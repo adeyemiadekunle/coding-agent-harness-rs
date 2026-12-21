@@ -320,32 +320,24 @@ impl LlmClient {
 }
 
 fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
-    if let Ok(v) = std::env::var("HARNESS_BASE_URL") {
-        if !v.trim().is_empty() {
-            return Some(v);
-        }
+    if let Some(v) = get_env_var("HARNESS_BASE_URL") {
+        return Some(v);
     }
     match provider {
-        ProviderKind::Ollama => std::env::var("OLLAMA_HOST").ok().filter(|s| !s.is_empty()),
-        ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
-            std::env::var("OPENAI_BASE_URL").ok().filter(|s| !s.is_empty())
-        }
-        ProviderKind::Anthropic => std::env::var("ANTHROPIC_BASE_URL")
-            .ok()
-            .filter(|s| !s.is_empty()),
-        ProviderKind::Gemini => std::env::var("GEMINI_BASE_URL").ok().filter(|s| !s.is_empty()),
-        ProviderKind::AzureOpenAi => std::env::var("AZURE_OPENAI_ENDPOINT")
-            .ok()
-            .filter(|s| !s.is_empty()),
-        ProviderKind::Bedrock => std::env::var("BEDROCK_BASE_URL").ok().filter(|s| !s.is_empty()),
-        ProviderKind::Nvidia => std::env::var("NVIDIA_BASE_URL").ok().filter(|s| !s.is_empty()),
+        ProviderKind::Ollama => get_env_var("OLLAMA_HOST"),
+        ProviderKind::OpenAi | ProviderKind::OpenAiResponses => get_env_var("OPENAI_BASE_URL"),
+        ProviderKind::Anthropic => get_env_var("ANTHROPIC_BASE_URL"),
+        ProviderKind::Gemini => get_env_var("GEMINI_BASE_URL"),
+        ProviderKind::AzureOpenAi => get_env_var("AZURE_OPENAI_ENDPOINT"),
+        ProviderKind::Bedrock => get_env_var("BEDROCK_BASE_URL"),
+        ProviderKind::Nvidia => get_env_var("NVIDIA_BASE_URL"),
         _ => None,
     }
 }
 
 pub fn has_provider_credentials(provider: ProviderKind) -> bool {
     match provider {
-        ProviderKind::Ollama => std::env::var("OLLAMA_HOST").is_ok_and(|s| !s.trim().is_empty()),
+        ProviderKind::Ollama => get_env_var("OLLAMA_HOST").is_some(),
         ProviderKind::Command | ProviderKind::Mock => false,
         _ => resolve_api_key_env(provider).is_some(),
     }
@@ -553,17 +545,99 @@ pub fn list_provider_models(
     Ok(out)
 }
 
-fn resolve_api_key_env(provider: ProviderKind) -> Option<String> {
-    if let Ok(v) = std::env::var("HARNESS_API_KEY") {
-        if !v.trim().is_empty() {
-            return Some(v);
+static DOTENV_VARS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+fn dotenv_store() -> &'static std::sync::Mutex<BTreeMap<String, String>> {
+    DOTENV_VARS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// Parses `.env` file contents without mutating process-wide environment variables.
+pub fn parse_dotenv(contents: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for raw_line in contents.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim_start();
+        }
+        let Some((k_raw, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let v_trimmed = v_raw.trim();
+        let val = if let Some(inner) = v_trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            inner.replace("\\\"", "\"").replace("\\n", "\n")
+        } else if let Some(inner) = v_trimmed
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+        {
+            inner.to_string()
+        } else {
+            let mut end = v_trimmed.len();
+            let bytes = v_trimmed.as_bytes();
+            for idx in 1..bytes.len() {
+                if bytes[idx] == b'#' && bytes[idx - 1].is_ascii_whitespace() {
+                    end = idx;
+                    break;
+                }
+            }
+            v_trimmed[..end].trim().to_string()
+        };
+        if !val.is_empty() {
+            map.insert(key.to_string(), val);
         }
     }
-    for var in provider.env_api_key_vars() {
-        if let Ok(v) = std::env::var(var) {
-            if !v.trim().is_empty() {
-                return Some(v);
+    map
+}
+
+/// Loads variables from a `.env` file into the harness in-memory credential store.
+pub fn load_dotenv_path(path: &std::path::Path) {
+    if !path.is_file() {
+        return;
+    }
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        let parsed = parse_dotenv(&raw);
+        if !parsed.is_empty() {
+            let mut store = dotenv_store().lock().unwrap();
+            for (k, v) in parsed {
+                store.insert(k, v);
             }
+        }
+    }
+}
+
+/// Reads a variable from OS env first, falling back to loaded `.env` entries.
+pub fn get_env_var(key: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(key) {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    dotenv_store()
+        .lock()
+        .unwrap()
+        .get(key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_api_key_env(provider: ProviderKind) -> Option<String> {
+    if let Some(v) = get_env_var("HARNESS_API_KEY") {
+        return Some(v);
+    }
+    for var in provider.env_api_key_vars() {
+        if let Some(v) = get_env_var(var) {
+            return Some(v);
         }
     }
     None

@@ -8,8 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Zero Hardcoded Models — Live `/models` Discovery & Self-Healing Protocol** (`src/llm/capabilities.rs`, `src/llm/mod.rs`, `src/llm/providers/`):
+- **Zero Hardcoded Models — Live `/models` Discovery, `.env` Loading & Self-Healing Protocol** (`src/llm/capabilities.rs`, `src/llm/mod.rs`, `src/config.rs`, `src/llm/providers/`):
   - Added first-class `ProviderKind::Nvidia` (`nvidia/<org>/<model>`, `nim/<org>/<model>`) routing to `https://integrate.api.nvidia.com/v1` with `NVIDIA_API_KEY` / `NGC_API_KEY` and smart `<org>/<model>` preservation.
+  - Added thread-safe automatic `.env` loading (`~/.config/coding-agent-harness/.env` and `<workspace>/.env`) into `HarnessConfig::load` without mutating process-wide OS environment variables.
   - Added live provider discovery via `list_provider_models` (`harness models --live [provider]`, REPL `/models live [provider]`, HTTP `GET /v1/models?live=true`).
   - Removed version-gated capability lockouts (`claude-4`, `2.5`, `gemini-3`, `gpt-4`) in `ModelCapabilities::infer` and replaced pinned model names in `builtin_model_catalog()` with dynamic `<provider>/<model>` patterns.
   - Added self-healing runtime parameter adaptation on HTTP 400/422 in `OpenAiChatProvider` (`max_completion_tokens`, `temperature`, `stream_options`, `reasoning_effort`, `developer` role), `GeminiProvider` (`thinkingBudget` -> `thinkingLevel` -> strip), and `AnthropicProvider` (`thinking` fallback), plus configurable `[profiles.*]` capability and cost overrides.

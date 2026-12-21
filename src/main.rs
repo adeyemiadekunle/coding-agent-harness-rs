@@ -390,12 +390,12 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
     for provider in ProviderKind::all() {
         for &var in provider.env_api_key_vars() {
             if seen.insert(var) {
-                let present = std::env::var(var).is_ok_and(|v| !v.trim().is_empty());
+                let present = coding_agent_harness::llm::get_env_var(var).is_some();
                 println!("  {var:<26} {}", if present { "set" } else { "not set" });
             }
         }
     }
-    let ollama_present = std::env::var("OLLAMA_HOST").is_ok_and(|v| !v.trim().is_empty());
+    let ollama_present = coding_agent_harness::llm::get_env_var("OLLAMA_HOST").is_some();
     println!(
         "  {:<26} {}",
         "OLLAMA_HOST",

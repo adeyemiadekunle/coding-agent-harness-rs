@@ -1041,10 +1041,15 @@ pub fn assert_slo_budgets(report: &BenchmarkSuiteReport) -> Result<()> {
             report.aggregate_speedup_factor
         );
     }
+    let micro_p95_budget_us: u128 = if cfg!(debug_assertions) {
+        20_000
+    } else {
+        5_000
+    };
     for name in ["codemode_vm_parse_and_exec", "tool_search_bm25_1000_tools"] {
         if let Some(s) = report.micro_benchmarks.iter().find(|b| b.name == name) {
-            if s.p95_us > 5_000 {
-                bail!("{} p95 {}us exceeded 5000us SLO", name, s.p95_us);
+            if s.p95_us > micro_p95_budget_us {
+                bail!("{} p95 {}us exceeded {}us SLO", name, s.p95_us, micro_p95_budget_us);
             }
         }
     }

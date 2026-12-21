@@ -321,7 +321,7 @@ Observed `--release` benchmark & eval highlights:
 - **Cold Init**: `348 µs` | **Peak RSS**: `17.17 MiB`
 - **Code Mode vs Classic**: `98.6%` input token reduction | `15.68x` projected E2E speedup
 - **6-Task Executable Eval**: `6/6 (100.0%)` Pass@1 in both `code` (`12,245` input tokens) and `classic` (`34,586` input tokens)
-- **Micro-Benchmarks**: `codemode_vm_parse_and_exec` (`7 µs` p50), `ts_codemode_vm_typed_script` (`42 µs` p50), `repo_map_index_50_files` (`455 µs` p50), `tool_search_bm25_1000_tools` (`427 µs` p50), `sse_stream_parser_1000_ev` (`93 µs` p50).
+- **Micro-Benchmarks**: `codemode_vm_parse_and_exec` (`7 µs` p50), `ts_codemode_vm_typed_script` (`42 µs` p50), `repo_map_index_50_files` (`450 µs` p50), `tool_search_bm25_1000_tools` (`23 µs` p50 / `45 µs` p95), `sse_stream_parser_1000_ev` (`91 µs` p50).
 
 ### 9. Configuration & Project Instructions
 
@@ -330,6 +330,6 @@ Config files load in priority order:
 2. `~/.config/coding-agent-harness/harness.toml`
 3. `./harness.toml`
 4. `--config <PATH>`
-5. Environment variables (`HARNESS_MODEL`, `HARNESS_BASE_URL`, `HARNESS_API_KEY`, provider keys) and CLI flags
+5. Environment variables (`HARNESS_MODEL`, `HARNESS_BASE_URL`, `HARNESS_API_KEY`, provider keys — auto-loaded from `.env` if not already exported) and CLI flags
 
 Workspace rule files (`AGENTS.md`, `CLAUDE.md`, `.harness/instructions.md`) are automatically discovered and injected into the system prompt. See [harness.example.toml](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/harness.example.toml) and [CHANGELOG.md](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/CHANGELOG.md).

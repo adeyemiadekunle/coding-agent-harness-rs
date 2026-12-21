@@ -46,6 +46,10 @@ pub fn is_secret_env_var(key: &str) -> bool {
             | "MISTRAL_API_KEY"
             | "XAI_API_KEY"
             | "HARNESS_API_KEY"
+            | "NVIDIA_API_KEY"
+            | "NGC_API_KEY"
+            | "HF_TOKEN"
+            | "AWS_BEARER_TOKEN_BEDROCK"
             | "AWS_SECRET_ACCESS_KEY"
             | "GITHUB_TOKEN"
     ) || upper.ends_with("_API_KEY")
