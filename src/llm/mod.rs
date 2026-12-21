@@ -5,7 +5,10 @@ pub mod react_xml;
 pub mod transport;
 pub mod types;
 
-use capabilities::{ModelCapabilities, ModelSpec, ProviderKind, ToolCallMode};
+use capabilities::{
+    estimate_cost_usd as default_estimate_cost_usd, ModelCapabilities, ModelSpec, ProviderKind,
+    ToolCallMode,
+};
 use normalize::{prepare_request, PreparedRequest};
 use providers::{
     anthropic::AnthropicProvider,
@@ -19,8 +22,11 @@ use react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use transport::{DefaultHttpTransport, HttpTransport, LlmError};
-use types::{CompletionRequest, CompletionResponse, ContentPart, Message, StopReason, StreamEvent};
+use transport::{classify_http_error, DefaultHttpTransport, HttpTransport, LlmError};
+use types::{
+    CompletionRequest, CompletionResponse, ContentPart, Message, StopReason, StreamEvent,
+    TokenUsage,
+};
 
 /// Provider-agnostic trait implemented by every LLM backend.
 pub trait LlmProvider: Send + Sync {
@@ -40,8 +46,23 @@ pub struct ClientOptions {
     pub tool_mode_override: Option<ToolCallMode>,
     pub system_role_override: Option<capabilities::SystemRoleMode>,
     pub context_window_override: Option<usize>,
+    pub is_reasoning_model: Option<bool>,
+    pub supports_vision: Option<bool>,
+    pub supports_temperature: Option<bool>,
+    pub input_cost_per_m: Option<f64>,
+    pub output_cost_per_m: Option<f64>,
     pub extra_headers: BTreeMap<String, String>,
     pub transport: Option<Arc<dyn HttpTransport>>,
+}
+
+/// Live model metadata returned by querying a provider's `/models` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteModelInfo {
+    pub id: String,
+    pub spec: String,
+    pub provider: ProviderKind,
+    pub display_name: Option<String>,
+    pub context_window: Option<usize>,
 }
 
 impl std::fmt::Debug for ClientOptions {
@@ -65,6 +86,7 @@ pub struct LlmClient {
     pub capabilities: ModelCapabilities,
     pub provider: Arc<dyn LlmProvider>,
     pub default_headers: BTreeMap<String, String>,
+    pub cost_per_m: Option<(f64, f64)>,
     pub force_xml_fallback: AtomicBool,
 }
 
@@ -80,6 +102,15 @@ impl LlmClient {
         }
         if let Some(cw) = opts.context_window_override {
             capabilities.context_window = cw;
+        }
+        if let Some(r) = opts.is_reasoning_model {
+            capabilities.is_reasoning_model = r;
+        }
+        if let Some(v) = opts.supports_vision {
+            capabilities.supports_vision = v;
+        }
+        if let Some(t) = opts.supports_temperature {
+            capabilities.supports_temperature = t;
         }
 
         let transport: Arc<dyn HttpTransport> = opts
@@ -118,6 +149,7 @@ impl LlmClient {
             | ProviderKind::Perplexity
             | ProviderKind::Cohere
             | ProviderKind::HuggingFace
+            | ProviderKind::Nvidia
             | ProviderKind::OpenAiCompatible => Arc::new(OpenAiChatProvider::new(
                 spec.provider,
                 base_url,
@@ -126,11 +158,19 @@ impl LlmClient {
             )),
         };
 
+        let cost_per_m = match (opts.input_cost_per_m, opts.output_cost_per_m) {
+            (Some(i), Some(o)) => Some((i, o)),
+            (Some(i), None) => Some((i, i * 3.0)),
+            (None, Some(o)) => Some((o / 3.0, o)),
+            (None, None) => None,
+        };
+
         Self {
             spec,
             capabilities,
             provider,
             default_headers: opts.extra_headers,
+            cost_per_m,
             force_xml_fallback: AtomicBool::new(false),
         }
     }
@@ -145,7 +185,17 @@ impl LlmClient {
             capabilities,
             provider,
             default_headers: BTreeMap::new(),
+            cost_per_m: None,
             force_xml_fallback: AtomicBool::new(false),
+        }
+    }
+
+    pub fn estimate_cost_usd(&self, usage: &TokenUsage) -> f64 {
+        if let Some((in_per_m, out_per_m)) = self.cost_per_m {
+            (usage.input_tokens as f64 / 1_000_000.0) * in_per_m
+                + (usage.output_tokens as f64 / 1_000_000.0) * out_per_m
+        } else {
+            default_estimate_cost_usd(&self.spec, usage)
         }
     }
 
@@ -288,8 +338,219 @@ fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
             .ok()
             .filter(|s| !s.is_empty()),
         ProviderKind::Bedrock => std::env::var("BEDROCK_BASE_URL").ok().filter(|s| !s.is_empty()),
+        ProviderKind::Nvidia => std::env::var("NVIDIA_BASE_URL").ok().filter(|s| !s.is_empty()),
         _ => None,
     }
+}
+
+pub fn has_provider_credentials(provider: ProviderKind) -> bool {
+    match provider {
+        ProviderKind::Ollama => std::env::var("OLLAMA_HOST").is_ok_and(|s| !s.trim().is_empty()),
+        ProviderKind::Command | ProviderKind::Mock => false,
+        _ => resolve_api_key_env(provider).is_some(),
+    }
+}
+
+/// Queries a provider's live `/models` (or `/api/tags`) endpoint so callers
+/// never rely on hardcoded model lists.
+pub fn list_provider_models(
+    provider: ProviderKind,
+    opts: &ClientOptions,
+) -> Result<Vec<RemoteModelInfo>, LlmError> {
+    match provider {
+        ProviderKind::Mock => {
+            return Ok(vec![
+                RemoteModelInfo {
+                    id: "demo".into(),
+                    spec: "mock://demo".into(),
+                    provider,
+                    display_name: Some("Offline Demo".into()),
+                    context_window: Some(128_000),
+                },
+                RemoteModelInfo {
+                    id: "eval-solver".into(),
+                    spec: "mock://eval-solver".into(),
+                    provider,
+                    display_name: Some("Offline Eval Solver".into()),
+                    context_window: Some(128_000),
+                },
+            ]);
+        }
+        ProviderKind::Command => return Ok(Vec::new()),
+        _ => {}
+    }
+
+    let transport: Arc<dyn HttpTransport> = opts
+        .transport
+        .clone()
+        .unwrap_or_else(|| Arc::new(DefaultHttpTransport));
+    let base_url = opts
+        .base_url
+        .clone()
+        .or_else(|| resolve_base_url_env(provider))
+        .or_else(|| provider.default_base_url().map(ToString::to_string))
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_string();
+    if base_url.is_empty() {
+        return Err(LlmError::AuthMissing(format!(
+            "missing base_url for provider {provider}"
+        )));
+    }
+    let api_key = opts
+        .api_key
+        .clone()
+        .or_else(|| resolve_api_key_env(provider));
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let url = match provider {
+        ProviderKind::Gemini => {
+            let key = api_key.ok_or_else(|| {
+                LlmError::AuthMissing("set GEMINI_API_KEY / GOOGLE_API_KEY or --api-key".into())
+            })?;
+            headers.push(("x-goog-api-key".into(), key));
+            format!("{base_url}/models")
+        }
+        ProviderKind::Anthropic => {
+            let key = api_key.ok_or_else(|| {
+                LlmError::AuthMissing("set ANTHROPIC_API_KEY or --api-key".into())
+            })?;
+            headers.push(("x-api-key".into(), key));
+            headers.push(("anthropic-version".into(), "2023-06-01".into()));
+            format!("{base_url}/models")
+        }
+        ProviderKind::Ollama => format!("{base_url}/api/tags"),
+        ProviderKind::AzureOpenAi => {
+            let key = api_key.ok_or_else(|| {
+                LlmError::AuthMissing("set AZURE_OPENAI_API_KEY or --api-key".into())
+            })?;
+            headers.push(("api-key".into(), key));
+            format!("{base_url}/openai/models?api-version=2024-10-21")
+        }
+        _ => {
+            if let Some(key) = api_key {
+                headers.push(("Authorization".into(), format!("Bearer {key}")));
+            } else if !provider.env_api_key_vars().is_empty()
+                && provider != ProviderKind::OpenAiCompatible
+            {
+                return Err(LlmError::AuthMissing(format!(
+                    "set {} or pass --api-key for {}",
+                    provider.env_api_key_vars().join(" / "),
+                    provider
+                )));
+            }
+            format!("{base_url}/models")
+        }
+    };
+    for (k, v) in &opts.extra_headers {
+        headers.push((k.clone(), v.clone()));
+    }
+    let header_refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    let resp = transport.send("GET", &url, &header_refs, None, 30)?;
+    if resp.status >= 400 {
+        let body_str = String::from_utf8_lossy(&resp.body);
+        return Err(classify_http_error(resp.status, &resp.headers, &body_str));
+    }
+
+    let v: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| LlmError::Parse(format!("invalid /models JSON from {provider}: {e}")))?;
+
+    let mut out = Vec::new();
+    match provider {
+        ProviderKind::Gemini => {
+            if let Some(arr) = v.get("models").and_then(|m| m.as_array()) {
+                for item in arr {
+                    if let Some(methods) = item
+                        .get("supportedGenerationMethods")
+                        .and_then(|m| m.as_array())
+                    {
+                        let supports_gen = methods
+                            .iter()
+                            .any(|m| m.as_str() == Some("generateContent"));
+                        if !supports_gen {
+                            continue;
+                        }
+                    }
+                    let raw_name = item.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                    let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+                    if id.is_empty() {
+                        continue;
+                    }
+                    out.push(RemoteModelInfo {
+                        id: id.to_string(),
+                        spec: format!("gemini/{id}"),
+                        provider,
+                        display_name: item
+                            .get("displayName")
+                            .and_then(|s| s.as_str())
+                            .map(ToString::to_string),
+                        context_window: item
+                            .get("inputTokenLimit")
+                            .and_then(|n| n.as_u64())
+                            .map(|n| n as usize),
+                    });
+                }
+            }
+        }
+        ProviderKind::Ollama => {
+            if let Some(arr) = v.get("models").and_then(|m| m.as_array()) {
+                for item in arr {
+                    let id = item
+                        .get("name")
+                        .or_else(|| item.get("model"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    if id.is_empty() {
+                        continue;
+                    }
+                    out.push(RemoteModelInfo {
+                        id: id.to_string(),
+                        spec: format!("ollama/{id}"),
+                        provider,
+                        display_name: None,
+                        context_window: None,
+                    });
+                }
+            }
+        }
+        _ => {
+            let arr_opt = v.get("data").and_then(|d| d.as_array()).or_else(|| v.as_array());
+            if let Some(arr) = arr_opt {
+                for item in arr {
+                    let id = item.get("id").and_then(|s| s.as_str()).unwrap_or("");
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let spec = if provider == ProviderKind::Nvidia && id.starts_with("nvidia/") {
+                        id.to_string()
+                    } else {
+                        format!("{}/{id}", provider.as_str())
+                    };
+                    let context_window = item
+                        .get("context_length")
+                        .or_else(|| item.get("context_window"))
+                        .or_else(|| item.get("max_model_len"))
+                        .and_then(|n| n.as_u64())
+                        .map(|n| n as usize);
+                    out.push(RemoteModelInfo {
+                        id: id.to_string(),
+                        spec,
+                        provider,
+                        display_name: item
+                            .get("display_name")
+                            .and_then(|s| s.as_str())
+                            .map(ToString::to_string),
+                        context_window,
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn resolve_api_key_env(provider: ProviderKind) -> Option<String> {

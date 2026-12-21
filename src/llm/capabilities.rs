@@ -26,11 +26,40 @@ pub enum ProviderKind {
     Cohere,
     HuggingFace,
     OpenAiCompatible,
+    Nvidia,
     Command,
     Mock,
 }
 
 impl ProviderKind {
+    pub fn all() -> &'static [ProviderKind] {
+        &[
+            Self::OpenAi,
+            Self::OpenAiResponses,
+            Self::Anthropic,
+            Self::Gemini,
+            Self::Nvidia,
+            Self::Ollama,
+            Self::OpenRouter,
+            Self::DeepSeek,
+            Self::Groq,
+            Self::Together,
+            Self::Mistral,
+            Self::Xai,
+            Self::AzureOpenAi,
+            Self::Bedrock,
+            Self::Fireworks,
+            Self::Cerebras,
+            Self::SambaNova,
+            Self::Perplexity,
+            Self::Cohere,
+            Self::HuggingFace,
+            Self::OpenAiCompatible,
+            Self::Command,
+            Self::Mock,
+        ]
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
@@ -52,6 +81,7 @@ impl ProviderKind {
             Self::Perplexity => "perplexity",
             Self::Cohere => "cohere",
             Self::HuggingFace => "huggingface",
+            Self::Nvidia => "nvidia",
             Self::OpenAiCompatible => "compatible",
             Self::Command => "cmd",
             Self::Mock => "mock",
@@ -78,6 +108,7 @@ impl ProviderKind {
             Self::Perplexity => Some("https://api.perplexity.ai"),
             Self::Cohere => Some("https://api.cohere.com/compatibility/v1"),
             Self::HuggingFace => Some("https://router.huggingface.co/v1"),
+            Self::Nvidia => Some("https://integrate.api.nvidia.com/v1"),
             Self::OpenAiCompatible => Some("http://127.0.0.1:8080/v1"),
             Self::Command | Self::Mock => None,
         }
@@ -103,6 +134,7 @@ impl ProviderKind {
             Self::Perplexity => &["PERPLEXITY_API_KEY"],
             Self::Cohere => &["COHERE_API_KEY"],
             Self::HuggingFace => &["HF_TOKEN", "HUGGINGFACE_API_KEY"],
+            Self::Nvidia => &["NVIDIA_API_KEY", "NGC_API_KEY"],
             Self::OpenAiCompatible => &["OPENAI_API_KEY", "LLM_API_KEY", "API_KEY"],
             Self::Command | Self::Mock => &[],
         }
@@ -129,6 +161,7 @@ impl ProviderKind {
             "perplexity" | "pplx" => Some(Self::Perplexity),
             "cohere" => Some(Self::Cohere),
             "hf" | "huggingface" => Some(Self::HuggingFace),
+            "nvidia" | "nim" | "nv" => Some(Self::Nvidia),
             "compatible" | "custom" | "local" | "vllm" | "lmstudio" | "llamacpp" => {
                 Some(Self::OpenAiCompatible)
             }
@@ -195,10 +228,15 @@ impl ModelSpec {
 
         if let Some((prefix, rest)) = trimmed.split_once('/') {
             if let Some(provider) = ProviderKind::from_prefix(prefix) {
-                return Self {
-                    provider,
-                    model: rest.to_string(),
+                let model = if provider == ProviderKind::Nvidia
+                    && prefix.eq_ignore_ascii_case("nvidia")
+                    && !rest.contains('/')
+                {
+                    format!("nvidia/{rest}")
+                } else {
+                    rest.to_string()
                 };
+                return Self { provider, model };
             }
         }
 
@@ -283,7 +321,7 @@ impl ModelCapabilities {
                         supports_streaming: true,
                         supports_temperature: false,
                         supports_thinking: true,
-                        supports_vision: !m.starts_with("o1-mini"),
+                        supports_vision: true,
                         supports_parallel_tools: true,
                         strict_turn_alternation: false,
                         is_reasoning_model: true,
@@ -297,8 +335,8 @@ impl ModelCapabilities {
                         system_role_mode: SystemRoleMode::System,
                         supports_streaming: true,
                         supports_temperature: true,
-                        supports_thinking: false,
-                        supports_vision: m.contains("gpt-4") || m.contains("4o"),
+                        supports_thinking: true,
+                        supports_vision: true,
                         supports_parallel_tools: true,
                         strict_turn_alternation: false,
                         is_reasoning_model: false,
@@ -307,50 +345,44 @@ impl ModelCapabilities {
                     }
                 }
             }
-            ProviderKind::Anthropic => {
-                let supports_thinking = m.contains("3-7")
-                    || m.contains("3.7")
-                    || m.contains("claude-4")
-                    || m.contains("sonnet-4")
+            ProviderKind::Anthropic => Self {
+                provider: spec.provider,
+                tool_call_mode: ToolCallMode::Auto,
+                system_role_mode: SystemRoleMode::System,
+                supports_streaming: true,
+                supports_temperature: true,
+                supports_thinking: true,
+                supports_vision: true,
+                supports_parallel_tools: true,
+                strict_turn_alternation: true,
+                is_reasoning_model: m.contains("thinking")
                     || m.contains("opus-4")
-                    || m.contains("haiku-4");
-                Self {
-                    provider: spec.provider,
-                    tool_call_mode: ToolCallMode::Auto,
-                    system_role_mode: SystemRoleMode::System,
-                    supports_streaming: true,
-                    supports_temperature: true,
-                    supports_thinking,
-                    supports_vision: true,
-                    supports_parallel_tools: true,
-                    strict_turn_alternation: true,
-                    is_reasoning_model: supports_thinking,
-                    context_window: 200_000,
-                    default_max_tokens: 8_192,
-                }
-            }
-            ProviderKind::Gemini => {
-                let supports_thinking =
-                    m.contains("2.5") || m.contains("gemini-3") || m.contains("thinking");
-                Self {
-                    provider: spec.provider,
-                    tool_call_mode: ToolCallMode::Auto,
-                    system_role_mode: if is_gemma {
-                        SystemRoleMode::MergeFirstUser
-                    } else {
-                        SystemRoleMode::System
-                    },
-                    supports_streaming: true,
-                    supports_temperature: true,
-                    supports_thinking,
-                    supports_vision: !is_gemma,
-                    supports_parallel_tools: true,
-                    strict_turn_alternation: true,
-                    is_reasoning_model: supports_thinking,
-                    context_window: if is_gemma { 128_000 } else { 1_000_000 },
-                    default_max_tokens: 8_192,
-                }
-            }
+                    || m.contains("sonnet-4")
+                    || m.contains("haiku-4")
+                    || m.contains("3-7")
+                    || m.contains("3.7"),
+                context_window: 200_000,
+                default_max_tokens: 8_192,
+            },
+            ProviderKind::Gemini => Self {
+                provider: spec.provider,
+                tool_call_mode: ToolCallMode::Auto,
+                system_role_mode: if is_gemma {
+                    SystemRoleMode::MergeFirstUser
+                } else {
+                    SystemRoleMode::System
+                },
+                supports_streaming: true,
+                supports_temperature: true,
+                supports_thinking: !is_gemma,
+                supports_vision: !is_gemma,
+                supports_parallel_tools: true,
+                strict_turn_alternation: true,
+                is_reasoning_model: !is_gemma
+                    && (m.contains("2.5") || m.contains("gemini-3") || m.contains("thinking")),
+                context_window: if is_gemma { 128_000 } else { 1_000_000 },
+                default_max_tokens: 8_192,
+            },
             ProviderKind::DeepSeek => Self {
                 provider: spec.provider,
                 tool_call_mode: ToolCallMode::Auto,
@@ -378,6 +410,7 @@ impl ModelCapabilities {
             | ProviderKind::Perplexity
             | ProviderKind::Cohere
             | ProviderKind::HuggingFace
+            | ProviderKind::Nvidia
             | ProviderKind::OpenAiCompatible => Self {
                 provider: spec.provider,
                 tool_call_mode: ToolCallMode::Auto,
@@ -388,12 +421,8 @@ impl ModelCapabilities {
                 },
                 supports_streaming: true,
                 supports_temperature: !is_r1_or_qwq && !is_openai_reasoning,
-                supports_thinking: is_r1_or_qwq || m.contains("claude-4") || m.contains("2.5"),
-                supports_vision: m.contains("vision")
-                    || m.contains("vl")
-                    || m.contains("4o")
-                    || m.contains("claude")
-                    || m.contains("gemini"),
+                supports_thinking: true,
+                supports_vision: true,
                 supports_parallel_tools: true,
                 strict_turn_alternation: is_gemma || m.contains("claude") || m.contains("gemini"),
                 is_reasoning_model: is_r1_or_qwq || is_openai_reasoning,
@@ -450,77 +479,112 @@ pub struct CatalogEntry {
 pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
     vec![
         CatalogEntry {
-            spec: "openai/gpt-4o",
+            spec: "openai/<model>",
             family: "OpenAI Chat",
-            notes: "Native parallel tools, vision, SSE streaming",
+            notes: "Any OpenAI Chat/Reasoning model; auto-adapts max_completion_tokens & reasoning_effort",
         },
         CatalogEntry {
-            spec: "openai/o3",
-            family: "OpenAI Reasoning",
-            notes: "Developer system role, max_completion_tokens, no temperature",
-        },
-        CatalogEntry {
-            spec: "openai-responses/gpt-5-codex",
+            spec: "openai-responses/<model>",
             family: "OpenAI Responses",
             notes: "Responses API (/v1/responses), reasoning summaries, coding",
         },
         CatalogEntry {
-            spec: "anthropic/claude-sonnet-4-20250514",
+            spec: "anthropic/<model>",
             family: "Anthropic Claude",
-            notes: "Extended thinking + signatures, strict alternation, vision",
+            notes: "Ephemeral prompt caching, extended thinking + signatures, strict alternation",
         },
         CatalogEntry {
-            spec: "gemini/gemini-2.5-pro",
+            spec: "gemini/<model>",
             family: "Google Gemini",
-            notes: "1M context, thought signatures, schema sanitizer, SSE",
+            notes: "1M context, thought signatures, schema sanitizer, auto thinkingBudget/Level",
         },
         CatalogEntry {
-            spec: "deepseek/deepseek-reasoner",
-            family: "DeepSeek R1",
+            spec: "nvidia/<org>/<model>",
+            family: "NVIDIA NIM",
+            notes: "integrate.api.nvidia.com/v1, NVIDIA_API_KEY, preserves org/model IDs",
+        },
+        CatalogEntry {
+            spec: "deepseek/<model>",
+            family: "DeepSeek",
             notes: "Reasoning content round-trip, auto XML fallback if needed",
         },
         CatalogEntry {
-            spec: "openrouter/meta-llama/llama-3.3-70b-instruct",
+            spec: "openrouter/<org>/<model>",
             family: "OpenRouter",
             notes: "Multi-slash model ID routing via OpenRouter",
         },
         CatalogEntry {
-            spec: "groq/llama-3.3-70b-versatile",
+            spec: "groq/<model>",
             family: "Groq",
             notes: "Fast OpenAI-compatible inference",
         },
         CatalogEntry {
-            spec: "ollama/qwen2.5-coder:32b",
-            family: "Ollama Local",
-            notes: "Local NDJSON streaming, object tool arguments, auto XML fallback",
+            spec: "together/<org>/<model>",
+            family: "Together AI",
+            notes: "Open-weight models via Together OpenAI-compatible endpoint",
         },
         CatalogEntry {
-            spec: "azure/gpt-4o-deployment",
+            spec: "mistral/<model>",
+            family: "Mistral AI",
+            notes: "Mistral Chat & Codestral models",
+        },
+        CatalogEntry {
+            spec: "xai/<model>",
+            family: "xAI Grok",
+            notes: "xAI OpenAI-compatible endpoint",
+        },
+        CatalogEntry {
+            spec: "azure/<deployment>",
             family: "Azure OpenAI",
             notes: "Deployment URL + api-key header + reasoning_effort",
         },
         CatalogEntry {
-            spec: "fireworks/accounts/fireworks/models/deepseek-v3",
+            spec: "bedrock/<model>",
+            family: "AWS Bedrock",
+            notes: "Gateway OpenAI-compatible endpoint (BEDROCK_BASE_URL)",
+        },
+        CatalogEntry {
+            spec: "fireworks/<model>",
             family: "Fireworks AI",
             notes: "Fast open-weight inference, multi-slash IDs",
         },
         CatalogEntry {
-            spec: "cerebras/llama-3.3-70b",
+            spec: "cerebras/<model>",
             family: "Cerebras",
             notes: "Ultra-low-latency wafer-scale inference",
         },
         CatalogEntry {
-            spec: "huggingface/Qwen/Qwen2.5-Coder-32B-Instruct",
+            spec: "sambanova/<model>",
+            family: "SambaNova",
+            notes: "SambaNova Cloud OpenAI-compatible endpoint",
+        },
+        CatalogEntry {
+            spec: "perplexity/<model>",
+            family: "Perplexity",
+            notes: "Web-grounded Sonar models",
+        },
+        CatalogEntry {
+            spec: "cohere/<model>",
+            family: "Cohere",
+            notes: "Cohere OpenAI-compatible v1 endpoint",
+        },
+        CatalogEntry {
+            spec: "huggingface/<org>/<model>",
             family: "HuggingFace Router",
             notes: "HF Inference Router OpenAI-compatible endpoint",
         },
         CatalogEntry {
-            spec: "compatible/gemma-2-9b-it",
-            family: "System-Restricted",
-            notes: "Merges system prompt into first user turn, strict alternation",
+            spec: "ollama/<model>:<tag>",
+            family: "Ollama Local",
+            notes: "Local NDJSON streaming, object tool arguments, auto XML fallback",
         },
         CatalogEntry {
-            spec: "cmd://llama-cli -m model.gguf -p -",
+            spec: "compatible/<model>",
+            family: "OpenAI-Compatible",
+            notes: "Any custom vLLM / llama.cpp / LM Studio / SGLang endpoint",
+        },
+        CatalogEntry {
+            spec: "cmd://<command>",
             family: "Local CLI Subprocess",
             notes: "Stdin/stdout subprocess model using XML/ReAct tool calling",
         },

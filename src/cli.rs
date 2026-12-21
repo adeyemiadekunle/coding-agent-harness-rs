@@ -122,10 +122,14 @@ pub enum Commands {
         json_events: bool,
     },
 
-    /// List supported LLM providers/models or inspect inferred capabilities for a specific spec
+    /// List supported LLM providers/models, inspect inferred capabilities, or query live /models API
     Models {
-        /// Optional model spec to inspect (e.g. anthropic/claude-sonnet-4-20250514)
+        /// Optional model spec to inspect, or provider name when used with --live (e.g. gemini, nvidia, openai)
         spec: Option<String>,
+
+        /// Query live model list directly from the provider's /models endpoint
+        #[arg(long)]
+        live: bool,
     },
 
     /// Diagnose environment API keys, config files, and workspace status

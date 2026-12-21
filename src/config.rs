@@ -22,6 +22,11 @@ pub struct ModelProfile {
     pub system_role_mode: Option<SystemRoleMode>,
     pub context_window: Option<usize>,
     pub thinking_budget_tokens: Option<u32>,
+    pub is_reasoning_model: Option<bool>,
+    pub supports_vision: Option<bool>,
+    pub supports_temperature: Option<bool>,
+    pub input_cost_per_m: Option<f64>,
+    pub output_cost_per_m: Option<f64>,
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
 }
@@ -223,6 +228,11 @@ impl HarnessConfig {
                 tool_mode_override: cli_tool_mode.or(prof.tool_mode),
                 system_role_override: prof.system_role_mode,
                 context_window_override: prof.context_window,
+                is_reasoning_model: prof.is_reasoning_model,
+                supports_vision: prof.supports_vision,
+                supports_temperature: prof.supports_temperature,
+                input_cost_per_m: prof.input_cost_per_m,
+                output_cost_per_m: prof.output_cost_per_m,
                 extra_headers: prof.extra_headers.clone(),
                 transport: None,
             };
@@ -235,10 +245,7 @@ impl HarnessConfig {
                 base_url: cli_base_url,
                 api_key: cli_api_key,
                 tool_mode_override: cli_tool_mode,
-                system_role_override: None,
-                context_window_override: None,
-                extra_headers: BTreeMap::new(),
-                transport: None,
+                ..Default::default()
             },
         )
     }

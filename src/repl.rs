@@ -2,8 +2,8 @@ use crate::agent::{AgentHarness, TerminalEventSink};
 use crate::codemode::ExecutionMode;
 use crate::config::HarnessConfig;
 use crate::context::{compact_conversation, estimate_messages_tokens};
-use crate::llm::capabilities::{builtin_model_catalog, ToolCallMode};
-use crate::llm::ClientOptions;
+use crate::llm::capabilities::{builtin_model_catalog, ModelSpec, ProviderKind, ToolCallMode};
+use crate::llm::{has_provider_credentials, list_provider_models, ClientOptions};
 use crate::policy::PermissionMode;
 use crate::session::Session;
 use anyhow::Result;
@@ -106,8 +106,32 @@ fn handle_slash_command(
             }
         }
         "/models" => {
-            for entry in builtin_model_catalog() {
-                println!("  {:<46} {:<20} {}", entry.spec, entry.family, entry.notes);
+            let mut parts = arg.split_whitespace();
+            if parts.next() == Some("live") {
+                let targets: Vec<ProviderKind> = if let Some(p) = parts.next() {
+                    vec![ProviderKind::from_prefix(p).unwrap_or_else(|| ModelSpec::parse(p).provider)]
+                } else {
+                    ProviderKind::all()
+                        .iter()
+                        .copied()
+                        .filter(|p| has_provider_credentials(*p))
+                        .collect()
+                };
+                for provider in targets {
+                    println!("Live models for `{provider}`:");
+                    match list_provider_models(provider, &ClientOptions::default()) {
+                        Ok(models) => {
+                            for m in models {
+                                println!("  {}", m.spec);
+                            }
+                        }
+                        Err(e) => println!("  [error] {e}"),
+                    }
+                }
+            } else {
+                for entry in builtin_model_catalog() {
+                    println!("  {:<46} {:<20} {}", entry.spec, entry.family, entry.notes);
+                }
             }
         }
         "/mode" => {

@@ -4,9 +4,11 @@ use clap::Parser;
 use coding_agent_harness::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
 use coding_agent_harness::cli::{Cli, Commands};
 use coding_agent_harness::config::HarnessConfig;
-use coding_agent_harness::llm::capabilities::{builtin_model_catalog, ModelCapabilities, ModelSpec};
+use coding_agent_harness::llm::capabilities::{
+    builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind,
+};
 use coding_agent_harness::llm::types::ContentPart;
-use coding_agent_harness::llm::LlmClient;
+use coding_agent_harness::llm::{has_provider_credentials, list_provider_models, ClientOptions, LlmClient};
 use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
 use coding_agent_harness::repl::run_repl;
 use coding_agent_harness::session::Session;
@@ -23,8 +25,8 @@ fn main() -> Result<()> {
     let config = HarnessConfig::load(cli.config.as_deref(), &workspace)?;
 
     match &cli.command {
-        Some(Commands::Models { spec }) => {
-            cmd_models(spec.as_deref());
+        Some(Commands::Models { spec, live }) => {
+            cmd_models(spec.as_deref(), *live, &cli, &config);
             return Ok(());
         }
         Some(Commands::Doctor) => {
@@ -280,7 +282,68 @@ fn load_image_parts(paths: &[PathBuf]) -> Result<Vec<ContentPart>> {
     Ok(parts)
 }
 
-fn cmd_models(spec_opt: Option<&str>) {
+fn cmd_models(spec_opt: Option<&str>, live: bool, cli: &Cli, config: &HarnessConfig) {
+    if live {
+        let targets: Vec<ProviderKind> = if let Some(raw) = spec_opt {
+            let p = ProviderKind::from_prefix(raw).unwrap_or_else(|| ModelSpec::parse(raw).provider);
+            vec![p]
+        } else {
+            ProviderKind::all()
+                .iter()
+                .copied()
+                .filter(|p| has_provider_credentials(*p))
+                .collect()
+        };
+
+        if targets.is_empty() {
+            println!("No provider credentials detected in environment. Set e.g. GEMINI_API_KEY, NVIDIA_API_KEY, OPENAI_API_KEY, or pass `harness models --live <provider>`.");
+            return;
+        }
+
+        for provider in targets {
+            let opts = if let Some(raw) = spec_opt {
+                if config.profiles.contains_key(raw) {
+                    config
+                        .resolve_model_and_options(raw, cli.base_url.clone(), cli.api_key.clone(), None)
+                        .1
+                } else {
+                    ClientOptions {
+                        base_url: cli.base_url.clone(),
+                        api_key: cli.api_key.clone(),
+                        ..Default::default()
+                    }
+                }
+            } else {
+                ClientOptions::default()
+            };
+
+            println!("Live models for provider `{provider}`:");
+            match list_provider_models(provider, &opts) {
+                Ok(models) if models.is_empty() => {
+                    println!("  (0 models returned)");
+                }
+                Ok(models) => {
+                    for m in models {
+                        let ctx = m
+                            .context_window
+                            .map(|c| format!(" ctx={c}"))
+                            .unwrap_or_default();
+                        let name = m
+                            .display_name
+                            .map(|d| format!(" ({d})"))
+                            .unwrap_or_default();
+                        println!("  {:<52}{}{}", m.spec, ctx, name);
+                    }
+                }
+                Err(e) => {
+                    println!("  [error] {e}");
+                }
+            }
+            println!();
+        }
+        return;
+    }
+
     if let Some(raw) = spec_opt {
         let spec = ModelSpec::parse(raw);
         let caps = ModelCapabilities::infer(&spec);
@@ -323,22 +386,21 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
         println!("  [{status:<7}] {}", p.display());
     }
     println!("\nDetected Provider Credentials:");
-    for var in [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "OPENROUTER_API_KEY",
-        "DEEPSEEK_API_KEY",
-        "GROQ_API_KEY",
-        "TOGETHER_API_KEY",
-        "MISTRAL_API_KEY",
-        "XAI_API_KEY",
-        "OLLAMA_HOST",
-    ] {
-        let present = std::env::var(var).is_ok_and(|v| !v.trim().is_empty());
-        println!("  {var:<20} {}", if present { "set" } else { "not set" });
+    let mut seen = std::collections::BTreeSet::new();
+    for provider in ProviderKind::all() {
+        for &var in provider.env_api_key_vars() {
+            if seen.insert(var) {
+                let present = std::env::var(var).is_ok_and(|v| !v.trim().is_empty());
+                println!("  {var:<26} {}", if present { "set" } else { "not set" });
+            }
+        }
     }
+    let ollama_present = std::env::var("OLLAMA_HOST").is_ok_and(|v| !v.trim().is_empty());
+    println!(
+        "  {:<26} {}",
+        "OLLAMA_HOST",
+        if ollama_present { "set" } else { "not set" }
+    );
 }
 
 fn cmd_demo() -> Result<()> {
