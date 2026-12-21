@@ -1,0 +1,430 @@
+use crate::agent::{AgentHarness, CollectingEventSink, EventSink, HarnessEvent};
+use crate::codemode::tool::CodeExecuteTool;
+use crate::codemode::ExecutionMode;
+use crate::intel::diagnostics::run_workspace_diagnostics;
+use crate::intel::repo_map::build_repo_map;
+use crate::llm::capabilities::builtin_model_catalog;
+use crate::llm::ClientOptions;
+use crate::mcp::{read_jsonrpc_message, write_jsonrpc_message};
+use crate::tools::Tool;
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::Mutex;
+
+struct StdioJsonRpcSink {
+    out: Mutex<io::Stdout>,
+    use_content_length: bool,
+}
+
+impl EventSink for StdioJsonRpcSink {
+    fn on_event(&self, event: &HarnessEvent) {
+        let note = json!({
+            "jsonrpc": "2.0",
+            "method": "harness/event",
+            "params": event,
+        });
+        let mut g = self.out.lock().unwrap();
+        let _ = write_jsonrpc_message(&mut *g, &note, self.use_content_length);
+    }
+}
+
+/// Runs the MCP 2024-11-05 tool server over stdio (supporting both NDJSON and Content-Length framing).
+pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut stdout = io::stdout();
+
+    loop {
+        let (msg, use_cl) = match read_jsonrpc_message(&mut reader) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        if id.is_none() {
+            // Notification (e.g. notifications/initialized)
+            continue;
+        }
+        let req_id = id.unwrap();
+
+        let resp = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "coding-agent-harness",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+            "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+            "tools/list" => {
+                let mut tools_list: Vec<Value> = harness
+                    .tools
+                    .definitions()
+                    .into_iter()
+                    .map(|d| {
+                        json!({
+                            "name": d.name,
+                            "description": d.description,
+                            "inputSchema": d.parameters,
+                        })
+                    })
+                    .collect();
+                for extra in ["repo_map", "diagnostics"] {
+                    if !tools_list
+                        .iter()
+                        .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(extra))
+                    {
+                        if let Some(tool) = harness.catalog.get(extra) {
+                            let d = tool.definition();
+                            tools_list.push(json!({
+                                "name": d.name,
+                                "description": d.description,
+                                "inputSchema": d.parameters,
+                            }));
+                        }
+                    }
+                }
+                tools_list.push(json!({
+                    "name": "agent_prompt",
+                    "description": "Run a full multi-step coding agent prompt in the harness workspace.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "prompt": { "type": "string" }
+                        },
+                        "required": ["prompt"]
+                    }
+                }));
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": { "tools": tools_list }
+                })
+            }
+            "tools/call" => {
+                let name = params.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let (text, is_err) = if name == "agent_prompt" {
+                    let p = args.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
+                    let sink = CollectingEventSink::default();
+                    match harness.run_prompt(p, Vec::new(), &sink) {
+                        Ok(reply) => (reply, false),
+                        Err(e) => (format!("{e:#}"), true),
+                    }
+                } else {
+                    let ctx = harness.make_tool_context();
+                    if let Some(tool) = harness.catalog.get(name) {
+                        let out = tool.execute(args, &ctx);
+                        (out.content, out.is_error)
+                    } else if let Some(tool) = harness.tools.get(name) {
+                        let out = tool.execute(args, &ctx);
+                        (out.content, out.is_error)
+                    } else {
+                        (format!("unknown tool: {name}"), true)
+                    }
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": is_err
+                    }
+                })
+            }
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32601, "message": format!("method not found: {other}") }
+            }),
+        };
+
+        write_jsonrpc_message(&mut stdout, &resp, use_cl)?;
+    }
+
+    Ok(())
+}
+
+/// Runs the bidirectional JSON-RPC 2.0 control plane over stdio.
+pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut stdout = io::stdout();
+
+    loop {
+        let (msg, use_cl) = match read_jsonrpc_message(&mut reader) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let Some(req_id) = msg.get("id").cloned() else {
+            continue;
+        };
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let resp = match method {
+            "harness.info" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "session_id": harness.session.id,
+                    "model": harness.client.spec.canonical_id(),
+                    "execution_mode": harness.config.execution_mode.as_str(),
+                    "permission_mode": harness.policy.mode.as_str(),
+                    "workspace": harness.policy.workspace_root,
+                }
+            }),
+            "session.prompt" => {
+                let prompt = params.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
+                let sink = StdioJsonRpcSink {
+                    out: Mutex::new(io::stdout()),
+                    use_content_length: use_cl,
+                };
+                match harness.run_prompt(prompt, Vec::new(), &sink) {
+                    Ok(reply) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "reply": reply,
+                            "usage": harness.session.total_usage,
+                            "session_id": harness.session.id,
+                        }
+                    }),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32000, "message": format!("{e:#}") }
+                    }),
+                }
+            }
+            "session.switch_model" => {
+                let spec = params.get("model").and_then(|s| s.as_str()).unwrap_or("");
+                match harness.switch_model(spec, ClientOptions::default()) {
+                    Ok(caps) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "model": harness.client.spec.canonical_id(), "context_window": caps.context_window }
+                    }),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32000, "message": e.to_string() }
+                    }),
+                }
+            }
+            "session.set_execution_mode" => {
+                let mode_str = params.get("mode").and_then(|s| s.as_str()).unwrap_or("code");
+                let em = match mode_str {
+                    "hybrid" => ExecutionMode::Hybrid,
+                    "classic" => ExecutionMode::Classic,
+                    _ => ExecutionMode::Code,
+                };
+                harness.set_execution_mode(em);
+                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "execution_mode": em.as_str() } })
+            }
+            "session.undo" => match harness.checkpoints.undo_last_turn() {
+                Ok(files) => json!({ "jsonrpc": "2.0", "id": req_id, "result": { "restored": files } }),
+                Err(e) => json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32000, "message": e.to_string() } }),
+            },
+            "session.diff" => {
+                let diffs = harness.checkpoints.diff_current_vs_last_turn();
+                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "diffs": diffs } })
+            }
+            "codemode.exec" => {
+                let ctx = harness.make_tool_context();
+                let out = CodeExecuteTool.execute(params, &ctx);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": { "content": out.content, "is_error": out.is_error }
+                })
+            }
+            "intel.repo_map" => {
+                let query = params.get("query").and_then(|s| s.as_str());
+                let max_tokens = params.get("max_tokens").and_then(|n| n.as_u64()).unwrap_or(1024) as usize;
+                let map = build_repo_map(&harness.policy.canonical_root, query, max_tokens);
+                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "repo_map": map } })
+            }
+            "intel.diagnostics" => {
+                let cmd = params.get("command").and_then(|s| s.as_str());
+                match run_workspace_diagnostics(&harness.policy, cmd) {
+                    Ok(rep) => json!({ "jsonrpc": "2.0", "id": req_id, "result": rep }),
+                    Err(e) => json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32000, "message": e.to_string() } }),
+                }
+            }
+            "bench.run" => {
+                let iters = params.get("iterations").and_then(|n| n.as_u64()).unwrap_or(20) as usize;
+                let rep = crate::bench::run_benchmark_suite(iters, 350, 85);
+                json!({ "jsonrpc": "2.0", "id": req_id, "result": rep })
+            }
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32601, "message": format!("method not found: {other}") }
+            }),
+        };
+
+        write_jsonrpc_message(&mut stdout, &resp, use_cl)?;
+    }
+
+    Ok(())
+}
+
+/// Pure HTTP daemon request router (testable in-memory without binding sockets).
+pub fn handle_http_daemon_request(
+    harness: &mut AgentHarness,
+    method: &str,
+    path: &str,
+    accept_sse: bool,
+    body: &[u8],
+) -> (u16, &'static str, String) {
+    let clean_path = path.split('?').next().unwrap_or(path);
+    match (method, clean_path) {
+        ("GET", "/health") => (
+            200,
+            "application/json",
+            json!({
+                "status": "ok",
+                "model": harness.client.spec.canonical_id(),
+                "execution_mode": harness.config.execution_mode.as_str(),
+                "session_id": harness.session.id,
+            })
+            .to_string(),
+        ),
+        ("GET", "/v1/models") => {
+            let items: Vec<Value> = builtin_model_catalog()
+                .into_iter()
+                .map(|e| json!({ "spec": e.spec, "family": e.family, "notes": e.notes }))
+                .collect();
+            (200, "application/json", json!({ "models": items }).to_string())
+        }
+        ("POST", "/v1/codemode") => {
+            let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            let ctx = harness.make_tool_context();
+            let out = CodeExecuteTool.execute(args, &ctx);
+            (
+                if out.is_error { 400 } else { 200 },
+                "application/json",
+                json!({ "is_error": out.is_error, "content": out.content }).to_string(),
+            )
+        }
+        ("POST", "/v1/repo-map") => {
+            let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            let query = args.get("query").and_then(|s| s.as_str());
+            let max_tokens = args.get("max_tokens").and_then(|n| n.as_u64()).unwrap_or(1024) as usize;
+            let map = build_repo_map(&harness.policy.canonical_root, query, max_tokens);
+            (200, "application/json", json!({ "repo_map": map }).to_string())
+        }
+        ("POST", "/v1/prompt") => {
+            let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            let prompt = args.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
+            let sink = CollectingEventSink::default();
+            match harness.run_prompt(prompt, Vec::new(), &sink) {
+                Ok(reply) => {
+                    if accept_sse {
+                        let mut sse = String::new();
+                        for ev in sink.events.lock().unwrap().iter() {
+                            if let Ok(line) = serde_json::to_string(ev) {
+                                sse.push_str(&format!("data: {line}\n\n"));
+                            }
+                        }
+                        sse.push_str(&format!(
+                            "event: done\ndata: {}\n\n",
+                            json!({ "reply": reply, "usage": harness.session.total_usage })
+                        ));
+                        (200, "text/event-stream", sse)
+                    } else {
+                        (
+                            200,
+                            "application/json",
+                            json!({
+                                "reply": reply,
+                                "usage": harness.session.total_usage,
+                                "session_id": harness.session.id,
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                Err(e) => (
+                    500,
+                    "application/json",
+                    json!({ "error": format!("{e:#}") }).to_string(),
+                ),
+            }
+        }
+        _ => (
+            404,
+            "application/json",
+            json!({ "error": format!("not found: {method} {clean_path}") }).to_string(),
+        ),
+    }
+}
+
+/// Runs a local HTTP/1.1 + SSE daemon bound to `addr`.
+pub fn serve_http(addr: &str, harness: &mut AgentHarness) -> Result<()> {
+    let listener = TcpListener::bind(addr)
+        .with_context(|| format!("failed binding HTTP daemon on {addr}"))?;
+    eprintln!("coding-agent-harness HTTP daemon listening on http://{addr}");
+
+    for stream in listener.incoming().flatten() {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+            continue;
+        }
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET");
+        let path = parts.next().unwrap_or("/");
+
+        let mut content_length = 0usize;
+        let mut accept_sse = false;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                } else if k.trim().eq_ignore_ascii_case("accept")
+                    && v.to_ascii_lowercase().contains("text/event-stream")
+                {
+                    accept_sse = true;
+                }
+            }
+        }
+
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            let _ = reader.read_exact(&mut body);
+        }
+
+        let (status, content_type, resp_body) =
+            handle_http_daemon_request(harness, method, path, accept_sse, &body);
+        let reason = match status {
+            200 => "OK",
+            400 => "Bad Request",
+            404 => "Not Found",
+            _ => "Internal Server Error",
+        };
+        let http_resp = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        let mut writer = stream;
+        let _ = writer.write_all(http_resp.as_bytes());
+        let _ = writer.flush();
+    }
+
+    Ok(())
+}

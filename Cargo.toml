@@ -1,0 +1,39 @@
+[package]
+name = "coding-agent-harness"
+version = "0.3.0"
+edition = "2021"
+repository = "https://github.com/adeyemiadekunle/coding-agent-harness-rs"
+description = "Universal Rust coding agent harness supporting all types of LLM models"
+
+[[bin]]
+name = "harness"
+path = "src/main.rs"
+
+[lib]
+name = "coding_agent_harness"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+glob = "0.3"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "1"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

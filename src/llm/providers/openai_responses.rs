@@ -1,0 +1,423 @@
+use crate::llm::capabilities::ModelCapabilities;
+use crate::llm::normalize::PreparedRequest;
+use crate::llm::transport::{HttpTransport, LlmError, SseReader};
+use crate::llm::types::{
+    CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
+};
+use crate::llm::LlmProvider;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Adapter for the OpenAI Responses API (`/v1/responses`), supporting reasoning
+/// summaries and `function_call` / `function_call_output` items.
+pub struct OpenAiResponsesProvider {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub transport: Arc<dyn HttpTransport>,
+}
+
+impl OpenAiResponsesProvider {
+    pub fn new(base_url: String, api_key: Option<String>, transport: Arc<dyn HttpTransport>) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            transport,
+        }
+    }
+
+    fn build_payload(&self, prep: &PreparedRequest) -> Value {
+        let req = &prep.request;
+        let mut input_items = Vec::new();
+
+        for msg in &req.messages {
+            match msg.role {
+                Role::System => {}
+                Role::User => {
+                    let mut content = Vec::new();
+                    for p in &msg.parts {
+                        match p {
+                            ContentPart::Text { text } => {
+                                content.push(json!({"type": "input_text", "text": text}));
+                            }
+                            ContentPart::Image {
+                                media_type,
+                                data_base64,
+                            } => {
+                                content.push(json!({
+                                    "type": "input_image",
+                                    "image_url": format!("data:{media_type};base64,{data_base64}"),
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    input_items.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": content,
+                    }));
+                }
+                Role::Assistant => {
+                    let text = msg.text_content();
+                    if !text.is_empty() {
+                        input_items.push(json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": text}],
+                        }));
+                    }
+                    for tc in msg.tool_calls() {
+                        let args_str =
+                            serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
+                        input_items.push(json!({
+                            "type": "function_call",
+                            "call_id": tc.id,
+                            "name": tc.name,
+                            "arguments": args_str,
+                        }));
+                    }
+                }
+                Role::Tool => {
+                    for p in &msg.parts {
+                        if let ContentPart::ToolResult(res) = p {
+                            input_items.push(json!({
+                                "type": "function_call_output",
+                                "call_id": res.tool_call_id,
+                                "output": res.content,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), json!(req.model));
+        body.insert("input".into(), Value::Array(input_items));
+        body.insert("stream".into(), json!(req.stream));
+
+        if let Some(sys) = &prep.system_prompt {
+            body.insert("instructions".into(), json!(sys));
+        }
+        if let Some(max_tok) = req.max_tokens {
+            body.insert("max_output_tokens".into(), json!(max_tok));
+        }
+        if let Some(temp) = req.temperature {
+            body.insert("temperature".into(), json!(temp));
+        }
+        if !req.tools.is_empty() {
+            let tools_json: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    })
+                })
+                .collect();
+            body.insert("tools".into(), Value::Array(tools_json));
+        }
+
+        Value::Object(body)
+    }
+
+    fn parse_response_object(&self, v: &Value, model: &str) -> Result<CompletionResponse, LlmError> {
+        let mut parts = Vec::new();
+        if let Some(outputs) = v.get("output").and_then(|o| o.as_array()) {
+            for item in outputs {
+                match item.get("type").and_then(|t| t.as_str()) {
+                    Some("reasoning") => {
+                        if let Some(summary) = item.get("summary").and_then(|s| s.as_array()) {
+                            let text = summary
+                                .iter()
+                                .filter_map(|s| s.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if !text.is_empty() {
+                                parts.push(ContentPart::Thinking {
+                                    text,
+                                    signature: None,
+                                });
+                            }
+                        }
+                    }
+                    Some("message") => {
+                        if let Some(content) = item.get("content").and_then(|c| c.as_array()) {
+                            for c in content {
+                                if let Some(text) = c.get("text").and_then(|t| t.as_str()) {
+                                    if !text.is_empty() {
+                                        parts.push(ContentPart::text(text));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some("function_call") => {
+                        let id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("call_1")
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let args_str = item
+                            .get("arguments")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("{}");
+                        let arguments = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                        if !name.is_empty() {
+                            parts.push(ContentPart::ToolCall(ToolCall {
+                                id,
+                                name,
+                                arguments,
+                                thought_signature: None,
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let usage = parse_responses_usage(v.get("usage"));
+        let stop_reason = if parts.iter().any(|p| matches!(p, ContentPart::ToolCall(_))) {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        };
+
+        Ok(CompletionResponse {
+            message: Message {
+                role: Role::Assistant,
+                parts,
+            },
+            stop_reason,
+            usage,
+            model: v
+                .get("model")
+                .and_then(|m| m.as_str())
+                .unwrap_or(model)
+                .to_string(),
+            raw_provider: "openai-responses".to_string(),
+        })
+    }
+}
+
+fn parse_responses_usage(u_opt: Option<&Value>) -> TokenUsage {
+    let Some(u) = u_opt else {
+        return TokenUsage::default();
+    };
+    TokenUsage {
+        input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        reasoning_tokens: u
+            .get("output_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        cached_tokens: u
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+    }
+}
+
+impl LlmProvider for OpenAiResponsesProvider {
+    fn complete(
+        &self,
+        prep: &PreparedRequest,
+        _caps: &ModelCapabilities,
+        on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<CompletionResponse, LlmError> {
+        let Some(key) = &self.api_key else {
+            return Err(LlmError::AuthMissing(
+                "set OPENAI_API_KEY or pass --api-key for openai-responses".into(),
+            ));
+        };
+
+        let url = format!("{}/responses", self.base_url);
+        let payload = self.build_payload(prep);
+        let body_bytes =
+            serde_json::to_vec(&payload).map_err(|e| LlmError::Parse(e.to_string()))?;
+
+        let mut header_pairs = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Authorization".to_string(), format!("Bearer {key}")),
+        ];
+        for (k, v) in &prep.request.extra_headers {
+            header_pairs.push((k.clone(), v.clone()));
+        }
+        let header_refs: Vec<(&str, &str)> = header_pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        if !prep.request.stream {
+            let resp = self
+                .transport
+                .send("POST", &url, &header_refs, Some(&body_bytes), 300)?;
+            let v: Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| LlmError::Parse(format!("invalid Responses JSON: {e}")))?;
+            return self.parse_response_object(&v, &prep.request.model);
+        }
+
+        let mut sse = SseReader::default();
+        let mut text_buf = String::new();
+        let mut thinking_buf = String::new();
+        let mut calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut completed_resp: Option<Value> = None;
+        let mut usage = TokenUsage::default();
+        let mut cb = on_event;
+
+        let mut handle_event = |ev: Option<String>, data: &str| {
+            let trimmed = data.trim();
+            if trimmed.is_empty() || trimmed == "[DONE]" {
+                return;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                return;
+            };
+            let kind = ev
+                .as_deref()
+                .or_else(|| v.get("type").and_then(|t| t.as_str()))
+                .unwrap_or("");
+            match kind {
+                "response.output_text.delta" => {
+                    if let Some(d) = v.get("delta").and_then(|s| s.as_str()) {
+                        text_buf.push_str(d);
+                        if let Some(ref mut f) = cb {
+                            f(StreamEvent::TextDelta(d.to_string()));
+                        }
+                    }
+                }
+                "response.reasoning_summary_text.delta" => {
+                    if let Some(d) = v.get("delta").and_then(|s| s.as_str()) {
+                        thinking_buf.push_str(d);
+                        if let Some(ref mut f) = cb {
+                            f(StreamEvent::ThinkingDelta(d.to_string()));
+                        }
+                    }
+                }
+                "response.output_item.added" => {
+                    let idx = v.get("output_index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    if let Some(item) = v.get("item") {
+                        if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
+                            let id = item
+                                .get("call_id")
+                                .or_else(|| item.get("id"))
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("call_1")
+                                .to_string();
+                            let name = item
+                                .get("name")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            calls.insert(idx, (id.clone(), name.clone(), String::new()));
+                            if let Some(ref mut f) = cb {
+                                f(StreamEvent::ToolCallStart {
+                                    index: idx,
+                                    id,
+                                    name,
+                                });
+                            }
+                        }
+                    }
+                }
+                "response.function_call_arguments.delta" => {
+                    let idx = v.get("output_index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    if let Some(d) = v.get("delta").and_then(|s| s.as_str()) {
+                        let entry = calls.entry(idx).or_insert_with(|| {
+                            (format!("call_{}", idx + 1), String::new(), String::new())
+                        });
+                        entry.2.push_str(d);
+                        if let Some(ref mut f) = cb {
+                            f(StreamEvent::ToolCallDelta {
+                                index: idx,
+                                arguments_delta: d.to_string(),
+                            });
+                        }
+                    }
+                }
+                "response.completed" => {
+                    if let Some(resp) = v.get("response") {
+                        usage = parse_responses_usage(resp.get("usage"));
+                        completed_resp = Some(resp.clone());
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        self.transport.send_stream(
+            "POST",
+            &url,
+            &header_refs,
+            Some(&body_bytes),
+            300,
+            &mut |chunk| {
+                for (ev, data) in sse.feed(chunk) {
+                    handle_event(ev, &data);
+                }
+                Ok(())
+            },
+        )?;
+        for (ev, data) in sse.finish() {
+            handle_event(ev, &data);
+        }
+
+        if let Some(resp) = completed_resp {
+            let parsed = self.parse_response_object(&resp, &prep.request.model)?;
+            if !parsed.message.parts.is_empty() {
+                return Ok(parsed);
+            }
+        }
+
+        let mut parts = Vec::new();
+        if !thinking_buf.is_empty() {
+            parts.push(ContentPart::Thinking {
+                text: thinking_buf,
+                signature: None,
+            });
+        }
+        if !text_buf.is_empty() {
+            parts.push(ContentPart::text(text_buf));
+        }
+        for (_, (id, name, args)) in calls {
+            if !name.is_empty() {
+                let arguments = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+                parts.push(ContentPart::ToolCall(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    thought_signature: None,
+                }));
+            }
+        }
+        let stop_reason = if parts.iter().any(|p| matches!(p, ContentPart::ToolCall(_))) {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        };
+
+        Ok(CompletionResponse {
+            message: Message {
+                role: Role::Assistant,
+                parts,
+            },
+            stop_reason,
+            usage,
+            model: prep.request.model.clone(),
+            raw_provider: "openai-responses".to_string(),
+        })
+    }
+}

@@ -1,0 +1,752 @@
+use crate::checkpoint::CheckpointManager;
+use crate::codemode::tool_search::ToolCatalog;
+use crate::codemode::{render_codemode_system_section, ExecutionMode};
+use crate::context::{
+    build_system_prompt, compact_conversation, estimate_messages_tokens, prune_old_tool_outputs,
+};
+use crate::llm::capabilities::ModelCapabilities;
+use crate::llm::transport::LlmError;
+use crate::llm::types::{
+    CompletionRequest, ContentPart, Message, Role, StreamEvent, TokenUsage, ToolCall, ToolChoice,
+};
+use crate::llm::{ClientOptions, LlmClient};
+use crate::policy::{PermissionMode, WorkspacePolicy};
+use crate::router::{ModelRole, ModelRouter};
+use crate::session::{PlanStep, Session};
+use crate::tools::subagent_tool::SubagentRunner;
+use crate::tools::{ToolContext, ToolOutput, ToolRegistry};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HarnessEvent {
+    StepStarted {
+        step: usize,
+        max_steps: usize,
+        model: String,
+    },
+    ThinkingDelta(String),
+    TextDelta(String),
+    FallbackActivated {
+        reason: String,
+    },
+    ToolCallRequested {
+        id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    ToolCallCompleted {
+        id: String,
+        name: String,
+        is_error: bool,
+        preview: String,
+        duration_ms: u64,
+    },
+    ContextCompacted {
+        before_est_tokens: usize,
+        after_est_tokens: usize,
+    },
+    RetryScheduled {
+        attempt: usize,
+        wait_ms: u64,
+        reason: String,
+    },
+    ModelFailover {
+        from: String,
+        to: String,
+        reason: String,
+    },
+    ArchitectPlanGenerated {
+        model: String,
+        plan_preview: String,
+    },
+    TurnFinished {
+        steps: usize,
+        usage: TokenUsage,
+    },
+}
+
+pub trait EventSink: Send + Sync {
+    fn on_event(&self, event: &HarnessEvent);
+}
+
+#[derive(Debug, Default)]
+pub struct TerminalEventSink {
+    pub show_thinking: bool,
+    state: Mutex<TerminalPrintState>,
+}
+
+impl TerminalEventSink {
+    pub fn new(show_thinking: bool) -> Self {
+        Self {
+            show_thinking,
+            state: Mutex::new(TerminalPrintState::default()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct TerminalPrintState {
+    in_thinking: bool,
+    in_text: bool,
+}
+
+impl EventSink for TerminalEventSink {
+    fn on_event(&self, event: &HarnessEvent) {
+        let mut st = self.state.lock().unwrap();
+        match event {
+            HarnessEvent::StepStarted { .. } => {}
+            HarnessEvent::ThinkingDelta(d) => {
+                if self.show_thinking {
+                    if !st.in_thinking {
+                        eprint!("\x1b[2m[thinking] ");
+                        st.in_thinking = true;
+                    }
+                    eprint!("{d}");
+                    let _ = std::io::stderr().flush();
+                }
+            }
+            HarnessEvent::TextDelta(d) => {
+                if st.in_thinking {
+                    eprintln!("\x1b[0m");
+                    st.in_thinking = false;
+                }
+                if !st.in_text {
+                    st.in_text = true;
+                }
+                print!("{d}");
+                let _ = std::io::stdout().flush();
+            }
+            HarnessEvent::FallbackActivated { reason } => {
+                if st.in_thinking || st.in_text {
+                    println!();
+                    st.in_thinking = false;
+                    st.in_text = false;
+                }
+                eprintln!("\x1b[33m[fallback]\x1b[0m {reason}");
+            }
+            HarnessEvent::ToolCallRequested { name, arguments, .. } => {
+                if st.in_thinking {
+                    eprintln!("\x1b[0m");
+                    st.in_thinking = false;
+                }
+                if st.in_text {
+                    println!();
+                    st.in_text = false;
+                }
+                let args_str = arguments.to_string();
+                let preview: String = args_str.chars().take(100).collect();
+                eprintln!("\x1b[36m[tool]\x1b[0m {name}({preview})");
+            }
+            HarnessEvent::ToolCallCompleted {
+                name,
+                is_error,
+                preview,
+                duration_ms,
+                ..
+            } => {
+                let color = if *is_error { "\x1b[31m" } else { "\x1b[32m" };
+                let status = if *is_error { "err" } else { "ok" };
+                let first_line = preview.lines().next().unwrap_or("").chars().take(120).collect::<String>();
+                eprintln!("  {color}[{status} {duration_ms}ms]\x1b[0m {name}: {first_line}");
+            }
+            HarnessEvent::ContextCompacted {
+                before_est_tokens,
+                after_est_tokens,
+            } => {
+                eprintln!(
+                    "\x1b[35m[compact]\x1b[0m {before_est_tokens} -> {after_est_tokens} est. tokens"
+                );
+            }
+            HarnessEvent::RetryScheduled {
+                attempt,
+                wait_ms,
+                reason,
+            } => {
+                eprintln!("\x1b[33m[retry #{attempt}]\x1b[0m waiting {wait_ms}ms ({reason})");
+            }
+            HarnessEvent::ModelFailover { from, to, reason } => {
+                eprintln!("\x1b[33m[failover]\x1b[0m {from} -> {to} ({reason})");
+            }
+            HarnessEvent::ArchitectPlanGenerated {
+                model,
+                plan_preview,
+            } => {
+                eprintln!("\x1b[34m[planner:{model}]\x1b[0m {plan_preview}");
+            }
+            HarnessEvent::TurnFinished { steps, usage } => {
+                if st.in_thinking {
+                    eprintln!("\x1b[0m");
+                    st.in_thinking = false;
+                }
+                if st.in_text {
+                    println!();
+                    st.in_text = false;
+                }
+                eprintln!(
+                    "\x1b[2m[done: {steps} step(s), tokens in={} out={} reasoning={}]\x1b[0m",
+                    usage.input_tokens, usage.output_tokens, usage.reasoning_tokens
+                );
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct JsonlEventSink;
+
+impl EventSink for JsonlEventSink {
+    fn on_event(&self, event: &HarnessEvent) {
+        if let Ok(line) = serde_json::to_string(event) {
+            println!("{line}");
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CollectingEventSink {
+    pub events: Mutex<Vec<HarnessEvent>>,
+}
+
+impl EventSink for CollectingEventSink {
+    fn on_event(&self, event: &HarnessEvent) {
+        self.events.lock().unwrap().push(event.clone());
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub max_steps: usize,
+    pub max_retries: usize,
+    pub stream: bool,
+    pub thinking_budget_tokens: Option<u32>,
+    pub max_subagent_depth: usize,
+    pub extra_instructions: Option<String>,
+    pub execution_mode: ExecutionMode,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: 24,
+            max_retries: 3,
+            stream: true,
+            thinking_budget_tokens: None,
+            max_subagent_depth: 2,
+            extra_instructions: None,
+            execution_mode: ExecutionMode::Code,
+        }
+    }
+}
+
+pub struct AgentHarness {
+    pub client: Arc<LlmClient>,
+    pub router: ModelRouter,
+    pub policy: WorkspacePolicy,
+    pub checkpoints: Arc<CheckpointManager>,
+    pub tools: ToolRegistry,
+    pub catalog: Arc<ToolCatalog>,
+    pub session: Session,
+    pub config: AgentConfig,
+    pub plan: Arc<Mutex<Vec<PlanStep>>>,
+    pub vm_state: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
+    pub depth: usize,
+}
+
+impl AgentHarness {
+    pub fn new(
+        client: Arc<LlmClient>,
+        policy: WorkspacePolicy,
+        config: AgentConfig,
+    ) -> Self {
+        Self::with_router(ModelRouter::new(client), policy, config)
+    }
+
+    pub fn with_router(
+        router: ModelRouter,
+        policy: WorkspacePolicy,
+        config: AgentConfig,
+    ) -> Self {
+        let client = router.executor.clone();
+        let session = Session::new(client.spec.canonical_id(), policy.workspace_root.clone());
+        let checkpoints = Arc::new(CheckpointManager::new());
+        let plan = Arc::new(Mutex::new(Vec::new()));
+        let vm_state = Arc::new(Mutex::new(BTreeMap::new()));
+        let (tools, catalog) = ToolRegistry::for_mode(
+            config.execution_mode,
+            policy.mode == PermissionMode::ReadOnly,
+            config.max_subagent_depth > 0,
+            Vec::new(),
+        );
+        Self {
+            client,
+            router,
+            policy,
+            checkpoints,
+            tools,
+            catalog,
+            session,
+            config,
+            plan,
+            vm_state,
+            depth: 0,
+        }
+    }
+
+    pub fn switch_model(&mut self, new_model_spec: &str, opts: ClientOptions) -> Result<ModelCapabilities> {
+        let new_client = Arc::new(LlmClient::from_spec(new_model_spec, opts));
+        let caps = new_client.capabilities.clone();
+        self.session.model_spec = new_client.spec.canonical_id();
+        self.router.executor = new_client.clone();
+        self.client = new_client;
+        Ok(caps)
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        self.policy.mode = mode;
+        let (tools, catalog) = ToolRegistry::for_mode(
+            self.config.execution_mode,
+            mode == PermissionMode::ReadOnly,
+            self.depth < self.config.max_subagent_depth,
+            Vec::new(),
+        );
+        self.tools = tools;
+        self.catalog = catalog;
+    }
+
+    pub fn set_execution_mode(&mut self, exec_mode: ExecutionMode) {
+        self.config.execution_mode = exec_mode;
+        let (tools, catalog) = ToolRegistry::for_mode(
+            exec_mode,
+            self.policy.mode == PermissionMode::ReadOnly,
+            self.depth < self.config.max_subagent_depth,
+            Vec::new(),
+        );
+        self.tools = tools;
+        self.catalog = catalog;
+        if let Some(first) = self.session.messages.first_mut() {
+            if first.role == Role::System {
+                let mut sys = build_system_prompt(
+                    &self.policy.workspace_root,
+                    self.policy.mode,
+                    self.config.extra_instructions.as_deref(),
+                );
+                sys.push_str(&render_codemode_system_section(
+                    &self.catalog,
+                    self.config.execution_mode,
+                ));
+                *first = Message::system(sys);
+            }
+        }
+    }
+
+    pub fn run_prompt(
+        &mut self,
+        user_prompt: &str,
+        images: Vec<ContentPart>,
+        sink: &dyn EventSink,
+    ) -> Result<String> {
+        self.checkpoints.begin_turn();
+
+        if self.session.messages.is_empty()
+            || !self
+                .session
+                .messages
+                .first()
+                .is_some_and(|m| m.role == Role::System)
+        {
+            let mut sys = build_system_prompt(
+                &self.policy.workspace_root,
+                self.policy.mode,
+                self.config.extra_instructions.as_deref(),
+            );
+            sys.push_str(&render_codemode_system_section(
+                &self.catalog,
+                self.config.execution_mode,
+            ));
+            self.session.messages.insert(0, Message::system(sys));
+        }
+
+        let effective_prompt = if let Some(ref planner) = self.router.planner {
+            let mut plan_req = CompletionRequest::new(
+                planner.spec.model.clone(),
+                vec![
+                    Message::system("You are the Architect/Planner tier. Produce a concise 3-5 step implementation plan for the coding task. Do not output code blocks unless essential."),
+                    Message::user(user_prompt),
+                ],
+            );
+            plan_req.stream = false;
+            plan_req.max_tokens = Some(512);
+            if let Ok((plan_resp, _)) = planner.complete(&plan_req, None) {
+                self.session.total_usage.accumulate(&plan_resp.usage);
+                let plan_txt = plan_resp.message.text_content();
+                if !plan_txt.trim().is_empty() {
+                    let preview: String = plan_txt.lines().take(2).collect::<Vec<_>>().join(" ").chars().take(120).collect();
+                    sink.on_event(&HarnessEvent::ArchitectPlanGenerated {
+                        model: planner.spec.canonical_id(),
+                        plan_preview: preview,
+                    });
+                    format!("{user_prompt}\n\n<architect_plan>\n{plan_txt}\n</architect_plan>")
+                } else {
+                    user_prompt.to_string()
+                }
+            } else {
+                user_prompt.to_string()
+            }
+        } else {
+            user_prompt.to_string()
+        };
+
+        let mut user_parts = vec![ContentPart::text(effective_prompt)];
+        user_parts.extend(images);
+        self.session.messages.push(Message {
+            role: Role::User,
+            parts: user_parts,
+        });
+
+        let mut consecutive_fail_sig: Option<(String, usize)> = None;
+        let mut final_text = String::new();
+        let mut steps_taken = 0usize;
+
+        for step in 1..=self.config.max_steps {
+            steps_taken = step;
+            sink.on_event(&HarnessEvent::StepStarted {
+                step,
+                max_steps: self.config.max_steps,
+                model: self.client.spec.canonical_id(),
+            });
+
+            self.maybe_compact_context(sink)?;
+
+            let mut req = CompletionRequest::new(
+                self.client.spec.model.clone(),
+                self.session.messages.clone(),
+            );
+            req.tools = self.tools.definitions();
+            req.tool_choice = if req.tools.is_empty() {
+                ToolChoice::None
+            } else {
+                ToolChoice::Auto
+            };
+            req.stream = self.config.stream && self.client.capabilities.supports_streaming;
+            req.thinking_budget_tokens = self.config.thinking_budget_tokens;
+
+            let (resp, used_fallback) = self.call_with_retries(&req, sink)?;
+            if used_fallback {
+                sink.on_event(&HarnessEvent::FallbackActivated {
+                    reason: "Model rejected native `tools`; switched automatically to XML/ReAct tool mode.".into(),
+                });
+            }
+
+            self.session.total_usage.accumulate(&resp.usage);
+            let tool_calls: Vec<ToolCall> = resp.message.tool_calls().into_iter().cloned().collect();
+            let text = resp.message.text_content();
+            self.session.messages.push(resp.message);
+
+            if tool_calls.is_empty() {
+                final_text = text;
+                break;
+            }
+
+            let outputs = self.execute_tool_calls(&tool_calls, sink);
+            let mut extra_image_parts = Vec::new();
+
+            for (tc, mut out) in tool_calls.into_iter().zip(outputs) {
+                if out.is_error {
+                    let sig = format!("{}:{}", tc.name, tc.arguments);
+                    let count = match &consecutive_fail_sig {
+                        Some((prev, c)) if prev == &sig => c + 1,
+                        _ => 1,
+                    };
+                    consecutive_fail_sig = Some((sig, count));
+                    if count >= 3 {
+                        out.content.push_str(
+                            "\n[harness hint: this identical tool call has failed 3 times consecutively; try a different approach or inspect the error carefully.]",
+                        );
+                    }
+                } else {
+                    consecutive_fail_sig = None;
+                }
+
+                extra_image_parts.extend(out.extra_parts);
+                self.session.messages.push(Message::tool_result(
+                    tc.id,
+                    tc.name,
+                    out.content,
+                    out.is_error,
+                ));
+            }
+
+            if !extra_image_parts.is_empty() {
+                let mut parts = vec![ContentPart::text("Attached image(s) from tool output:")];
+                parts.extend(extra_image_parts);
+                self.session.messages.push(Message {
+                    role: Role::User,
+                    parts,
+                });
+            }
+        }
+
+        if final_text.is_empty() && steps_taken >= self.config.max_steps {
+            final_text = format!(
+                "[Reached max_steps ({}) without a final text response. Inspect tool outputs or increase --max-steps.]",
+                self.config.max_steps
+            );
+        }
+
+        self.session.turns_completed += 1;
+        self.session.plan = self.plan.lock().unwrap().clone();
+        self.session.vm_state = self.vm_state.lock().unwrap().clone();
+        sink.on_event(&HarnessEvent::TurnFinished {
+            steps: steps_taken,
+            usage: self.session.total_usage,
+        });
+        Ok(final_text)
+    }
+
+    fn maybe_compact_context(&mut self, sink: &dyn EventSink) -> Result<()> {
+        let threshold = (self.client.capabilities.context_window as f64 * 0.80) as usize;
+        let before = estimate_messages_tokens(&self.session.messages);
+        if before <= threshold {
+            return Ok(());
+        }
+
+        prune_old_tool_outputs(&mut self.session.messages, 8, 600);
+        let after_prune = estimate_messages_tokens(&self.session.messages);
+        if after_prune <= threshold {
+            sink.on_event(&HarnessEvent::ContextCompacted {
+                before_est_tokens: before,
+                after_est_tokens: after_prune,
+            });
+            return Ok(());
+        }
+
+        let compacted = compact_conversation(
+            Some(self.router.fast_client()),
+            &self.session.messages,
+            6,
+        )?;
+        let after = estimate_messages_tokens(&compacted);
+        self.session.messages = compacted;
+        sink.on_event(&HarnessEvent::ContextCompacted {
+            before_est_tokens: before,
+            after_est_tokens: after,
+        });
+        Ok(())
+    }
+
+    fn call_with_retries(
+        &self,
+        req: &CompletionRequest,
+        sink: &dyn EventSink,
+    ) -> Result<(crate::llm::types::CompletionResponse, bool)> {
+        let mut attempt = 0usize;
+        loop {
+            let mut stream_cb = |ev: StreamEvent| match ev {
+                StreamEvent::TextDelta(t) => sink.on_event(&HarnessEvent::TextDelta(t)),
+                StreamEvent::ThinkingDelta(t) => sink.on_event(&HarnessEvent::ThinkingDelta(t)),
+                _ => {}
+            };
+
+            let res = self.router.complete_for_role(
+                ModelRole::Executor,
+                req,
+                req.stream,
+                if req.stream {
+                    Some(&mut stream_cb)
+                } else {
+                    None
+                },
+            );
+
+            match res {
+                Ok((resp, used_xml, failover)) => {
+                    if let Some((from, to)) = failover {
+                        sink.on_event(&HarnessEvent::ModelFailover {
+                            from,
+                            to,
+                            reason: "primary executor failed; switched to fallback".into(),
+                        });
+                    }
+                    return Ok((resp, used_xml));
+                }
+                Err(err) => {
+                    let retry_ms = match &err {
+                        LlmError::RateLimited { retry_after_ms, .. } => {
+                            Some(retry_after_ms.unwrap_or(500 * (1u64 << attempt)))
+                        }
+                        LlmError::HttpStatus { status, .. }
+                            if matches!(*status, 500 | 502 | 503 | 529) =>
+                        {
+                            Some(400 * (1u64 << attempt))
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(wait_ms) = retry_ms {
+                        if attempt < self.config.max_retries {
+                            attempt += 1;
+                            sink.on_event(&HarnessEvent::RetryScheduled {
+                                attempt,
+                                wait_ms,
+                                reason: err.to_string(),
+                            });
+                            std::thread::sleep(Duration::from_millis(wait_ms.min(10_000)));
+                            continue;
+                        }
+                    }
+                    return Err(err).context("LLM completion failed");
+                }
+            }
+        }
+    }
+
+    pub fn make_tool_context(&self) -> ToolContext {
+        let runner: Option<Arc<dyn SubagentRunner>> = if self.depth < self.config.max_subagent_depth
+        {
+            Some(Arc::new(HarnessSubagentSpawner {
+                client: self.client.clone(),
+                fast_client: self.router.fast_client().clone(),
+                policy: self.policy.clone(),
+                checkpoints: self.checkpoints.clone(),
+                config: self.config.clone(),
+            }))
+        } else {
+            None
+        };
+
+        ToolContext {
+            policy: self.policy.clone(),
+            checkpoints: self.checkpoints.clone(),
+            plan: self.plan.clone(),
+            subagent_runner: runner,
+            catalog: Some(self.catalog.clone()),
+            vm_state: self.vm_state.clone(),
+            depth: self.depth,
+            max_depth: self.config.max_subagent_depth,
+        }
+    }
+
+    fn execute_tool_calls(&self, calls: &[ToolCall], sink: &dyn EventSink) -> Vec<ToolOutput> {
+        let ctx = self.make_tool_context();
+        for tc in calls {
+            sink.on_event(&HarnessEvent::ToolCallRequested {
+                id: tc.id.clone(),
+                name: tc.name.clone(),
+                arguments: tc.arguments.clone(),
+            });
+        }
+
+        let all_read_only = calls.len() > 1
+            && self.client.capabilities.supports_parallel_tools
+            && calls.iter().all(|tc| {
+                self.tools
+                    .get(&tc.name)
+                    .is_some_and(|t| t.is_read_only())
+            });
+
+        if all_read_only {
+            let results: Vec<(ToolOutput, u64)> = std::thread::scope(|s| {
+                let handles: Vec<_> = calls
+                    .iter()
+                    .map(|tc| {
+                        let tools = &self.tools;
+                        let ctx_ref = &ctx;
+                        s.spawn(move || {
+                            let start = Instant::now();
+                            let out = match tools.get(&tc.name) {
+                                Some(tool) => tool.execute(tc.arguments.clone(), ctx_ref),
+                                None => ToolOutput::err(format!("unknown tool: {}", tc.name)),
+                            };
+                            (out, start.elapsed().as_millis() as u64)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            for (tc, (out, dur)) in calls.iter().zip(results.iter()) {
+                sink.on_event(&HarnessEvent::ToolCallCompleted {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    is_error: out.is_error,
+                    preview: out.content.chars().take(180).collect(),
+                    duration_ms: *dur,
+                });
+            }
+            return results.into_iter().map(|(o, _)| o).collect();
+        }
+
+        let mut outputs = Vec::with_capacity(calls.len());
+        for tc in calls {
+            let start = Instant::now();
+            let out = match self.tools.get(&tc.name) {
+                Some(tool) => tool.execute(tc.arguments.clone(), &ctx),
+                None => ToolOutput::err(format!("unknown tool: {}", tc.name)),
+            };
+            let dur = start.elapsed().as_millis() as u64;
+            sink.on_event(&HarnessEvent::ToolCallCompleted {
+                id: tc.id.clone(),
+                name: tc.name.clone(),
+                is_error: out.is_error,
+                preview: out.content.chars().take(180).collect(),
+                duration_ms: dur,
+            });
+            outputs.push(out);
+        }
+        outputs
+    }
+}
+
+struct HarnessSubagentSpawner {
+    client: Arc<LlmClient>,
+    fast_client: Arc<LlmClient>,
+    policy: WorkspacePolicy,
+    checkpoints: Arc<CheckpointManager>,
+    config: AgentConfig,
+}
+
+impl SubagentRunner for HarnessSubagentSpawner {
+    fn run_subagent(
+        &self,
+        prompt: &str,
+        mode: &str,
+        model_override: Option<&str>,
+        next_depth: usize,
+    ) -> Result<String> {
+        let child_client = match model_override {
+            Some(spec) => Arc::new(LlmClient::from_spec(spec, ClientOptions::default())),
+            None if mode == "explore" => self.fast_client.clone(),
+            None => self.client.clone(),
+        };
+        let mut child_policy = self.policy.clone();
+        if mode == "explore" {
+            child_policy.mode = PermissionMode::ReadOnly;
+        }
+        let mut child_cfg = self.config.clone();
+        child_cfg.stream = false;
+        child_cfg.max_steps = child_cfg.max_steps.min(12);
+
+        let mut child = AgentHarness::new(child_client, child_policy, child_cfg);
+        child.checkpoints = self.checkpoints.clone();
+        child.depth = next_depth;
+        if mode == "explore" || next_depth >= child.config.max_subagent_depth {
+            let (t, c) = ToolRegistry::for_mode(
+                child.config.execution_mode,
+                mode == "explore",
+                false,
+                Vec::new(),
+            );
+            child.tools = t;
+            child.catalog = c;
+        }
+
+        let sink = CollectingEventSink::default();
+        child.run_prompt(prompt, Vec::new(), &sink)
+    }
+}

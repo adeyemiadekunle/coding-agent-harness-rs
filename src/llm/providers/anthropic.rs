@@ -1,0 +1,591 @@
+use crate::llm::capabilities::ModelCapabilities;
+use crate::llm::normalize::PreparedRequest;
+use crate::llm::transport::{HttpTransport, LlmError, SseReader};
+use crate::llm::types::{
+    CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
+    ToolChoice,
+};
+use crate::llm::LlmProvider;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Anthropic Messages API adapter (`/v1/messages`).
+/// Supports extended thinking (`thinking` + `signature`), vision, and tool_use/tool_result.
+pub struct AnthropicProvider {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub transport: Arc<dyn HttpTransport>,
+}
+
+impl AnthropicProvider {
+    pub fn new(base_url: String, api_key: Option<String>, transport: Arc<dyn HttpTransport>) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            transport,
+        }
+    }
+
+    fn build_payload(&self, prep: &PreparedRequest, caps: &ModelCapabilities) -> Value {
+        let req = &prep.request;
+        let mut messages_json: Vec<Value> = Vec::new();
+
+        for msg in &req.messages {
+            match msg.role {
+                Role::System => {}
+                Role::User => {
+                    let mut blocks = Vec::new();
+                    for p in &msg.parts {
+                        match p {
+                            ContentPart::Text { text } => {
+                                blocks.push(json!({"type": "text", "text": text}));
+                            }
+                            ContentPart::Image {
+                                media_type,
+                                data_base64,
+                            } => {
+                                blocks.push(json!({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": media_type,
+                                        "data": data_base64,
+                                    }
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    push_or_coalesce_anthropic(&mut messages_json, "user", blocks);
+                }
+                Role::Assistant => {
+                    let mut blocks = Vec::new();
+                    for p in &msg.parts {
+                        match p {
+                            ContentPart::Thinking {
+                                text,
+                                signature: Some(sig),
+                            } => {
+                                blocks.push(json!({
+                                    "type": "thinking",
+                                    "thinking": text,
+                                    "signature": sig,
+                                }));
+                            }
+                            ContentPart::Text { text } => {
+                                if !text.is_empty() {
+                                    blocks.push(json!({"type": "text", "text": text}));
+                                }
+                            }
+                            ContentPart::ToolCall(tc) => {
+                                blocks.push(json!({
+                                    "type": "tool_use",
+                                    "id": tc.id,
+                                    "name": tc.name,
+                                    "input": tc.arguments,
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !blocks.is_empty() {
+                        push_or_coalesce_anthropic(&mut messages_json, "assistant", blocks);
+                    }
+                }
+                Role::Tool => {
+                    let mut blocks = Vec::new();
+                    for p in &msg.parts {
+                        if let ContentPart::ToolResult(res) = p {
+                            blocks.push(json!({
+                                "type": "tool_result",
+                                "tool_use_id": res.tool_call_id,
+                                "content": res.content,
+                                "is_error": res.is_error,
+                            }));
+                        }
+                    }
+                    if !blocks.is_empty() {
+                        push_or_coalesce_anthropic(&mut messages_json, "user", blocks);
+                    }
+                }
+            }
+        }
+
+        let mut max_tokens = req.max_tokens.unwrap_or(caps.default_max_tokens);
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), json!(req.model));
+        body.insert("messages".into(), Value::Array(messages_json));
+        body.insert("stream".into(), json!(req.stream));
+
+        if let Some(sys) = &prep.system_prompt {
+            body.insert("system".into(), json!(sys));
+        }
+
+        if let Some(budget) = req.thinking_budget_tokens {
+            if caps.supports_thinking && budget >= 1024 {
+                if max_tokens <= budget {
+                    max_tokens = budget + 4096;
+                }
+                body.insert(
+                    "thinking".into(),
+                    json!({"type": "enabled", "budget_tokens": budget}),
+                );
+            } else if let Some(temp) = req.temperature {
+                body.insert("temperature".into(), json!(temp));
+            }
+        } else if let Some(temp) = req.temperature {
+            body.insert("temperature".into(), json!(temp));
+        }
+
+        body.insert("max_tokens".into(), json!(max_tokens));
+
+        if !req.stop_sequences.is_empty() {
+            body.insert("stop_sequences".into(), json!(req.stop_sequences));
+        }
+
+        if !req.tools.is_empty() {
+            let tools_json: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters,
+                    })
+                })
+                .collect();
+            body.insert("tools".into(), Value::Array(tools_json));
+            match &req.tool_choice {
+                ToolChoice::Auto => {
+                    body.insert("tool_choice".into(), json!({"type": "auto"}));
+                }
+                ToolChoice::Required => {
+                    body.insert("tool_choice".into(), json!({"type": "any"}));
+                }
+                ToolChoice::Specific(name) => {
+                    body.insert(
+                        "tool_choice".into(),
+                        json!({"type": "tool", "name": name}),
+                    );
+                }
+                ToolChoice::None => {}
+            }
+        }
+
+        Value::Object(body)
+    }
+
+    fn parse_non_streaming(&self, body: &[u8], model: &str) -> Result<CompletionResponse, LlmError> {
+        let v: Value = serde_json::from_slice(body)
+            .map_err(|e| LlmError::Parse(format!("invalid Anthropic JSON: {e}")))?;
+
+        let mut parts = Vec::new();
+        if let Some(content) = v.get("content").and_then(|c| c.as_array()) {
+            for block in content {
+                match block.get("type").and_then(|t| t.as_str()) {
+                    Some("thinking") => {
+                        let thinking = block
+                            .get("thinking")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let signature = block
+                            .get("signature")
+                            .and_then(|s| s.as_str())
+                            .map(ToString::to_string);
+                        if !thinking.is_empty() {
+                            parts.push(ContentPart::Thinking {
+                                text: thinking,
+                                signature,
+                            });
+                        }
+                    }
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                            if !text.is_empty() {
+                                parts.push(ContentPart::text(text));
+                            }
+                        }
+                    }
+                    Some("tool_use") => {
+                        let id = block
+                            .get("id")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("toolu_1")
+                            .to_string();
+                        let name = block
+                            .get("name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        if !name.is_empty() {
+                            parts.push(ContentPart::ToolCall(ToolCall {
+                                id,
+                                name,
+                                arguments: input,
+                                thought_signature: None,
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let stop_reason = match v.get("stop_reason").and_then(|s| s.as_str()) {
+            Some("tool_use") => StopReason::ToolUse,
+            Some("max_tokens") => StopReason::MaxTokens,
+            Some("stop_sequence") => StopReason::StopSequence,
+            _ => {
+                if parts.iter().any(|p| matches!(p, ContentPart::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                }
+            }
+        };
+
+        let usage = parse_anthropic_usage(v.get("usage"));
+
+        Ok(CompletionResponse {
+            message: Message {
+                role: Role::Assistant,
+                parts,
+            },
+            stop_reason,
+            usage,
+            model: v
+                .get("model")
+                .and_then(|m| m.as_str())
+                .unwrap_or(model)
+                .to_string(),
+            raw_provider: "anthropic".to_string(),
+        })
+    }
+}
+
+fn push_or_coalesce_anthropic(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+    if let Some(last) = messages.last_mut() {
+        if last.get("role").and_then(|r| r.as_str()) == Some(role) {
+            if let Some(arr) = last.get_mut("content").and_then(|c| c.as_array_mut()) {
+                arr.extend(blocks);
+                return;
+            }
+        }
+    }
+    messages.push(json!({
+        "role": role,
+        "content": blocks,
+    }));
+}
+
+fn parse_anthropic_usage(u_opt: Option<&Value>) -> TokenUsage {
+    let Some(u) = u_opt else {
+        return TokenUsage::default();
+    };
+    TokenUsage {
+        input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        reasoning_tokens: 0,
+        cached_tokens: u
+            .get("cache_read_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+    }
+}
+
+enum AnthropicBlockAcc {
+    Text(String),
+    Thinking { text: String, signature: String },
+    ToolUse { id: String, name: String, json_buf: String },
+}
+
+impl LlmProvider for AnthropicProvider {
+    fn complete(
+        &self,
+        prep: &PreparedRequest,
+        caps: &ModelCapabilities,
+        on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<CompletionResponse, LlmError> {
+        let Some(key) = &self.api_key else {
+            return Err(LlmError::AuthMissing(
+                "set ANTHROPIC_API_KEY or pass --api-key for anthropic".into(),
+            ));
+        };
+
+        let url = format!("{}/messages", self.base_url);
+        let payload = self.build_payload(prep, caps);
+        let body_bytes =
+            serde_json::to_vec(&payload).map_err(|e| LlmError::Parse(e.to_string()))?;
+
+        let mut header_pairs = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("x-api-key".to_string(), key.clone()),
+            ("anthropic-version".to_string(), "2023-06-01".to_string()),
+        ];
+        for (k, v) in &prep.request.extra_headers {
+            header_pairs.push((k.clone(), v.clone()));
+        }
+        let header_refs: Vec<(&str, &str)> = header_pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        if !prep.request.stream {
+            let resp = self
+                .transport
+                .send("POST", &url, &header_refs, Some(&body_bytes), 300)?;
+            return self.parse_non_streaming(&resp.body, &prep.request.model);
+        }
+
+        let mut sse = SseReader::default();
+        let mut blocks: BTreeMap<usize, AnthropicBlockAcc> = BTreeMap::new();
+        let mut stop_reason_str: Option<String> = None;
+        let mut usage = TokenUsage::default();
+        let mut resp_model = prep.request.model.clone();
+        let mut cb = on_event;
+
+        let mut handle_event = |ev: Option<String>, data: &str| {
+            let trimmed = data.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                return;
+            };
+            let kind = ev
+                .as_deref()
+                .or_else(|| v.get("type").and_then(|t| t.as_str()))
+                .unwrap_or("");
+
+            match kind {
+                "message_start" => {
+                    if let Some(msg) = v.get("message") {
+                        if let Some(m) = msg.get("model").and_then(|s| s.as_str()) {
+                            resp_model = m.to_string();
+                        }
+                        let u = parse_anthropic_usage(msg.get("usage"));
+                        usage.input_tokens = u.input_tokens;
+                        usage.cached_tokens = u.cached_tokens;
+                    }
+                }
+                "content_block_start" => {
+                    let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    if let Some(cb_obj) = v.get("content_block") {
+                        match cb_obj.get("type").and_then(|t| t.as_str()) {
+                            Some("text") => {
+                                let initial = cb_obj
+                                    .get("text")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                blocks.insert(idx, AnthropicBlockAcc::Text(initial));
+                            }
+                            Some("thinking") => {
+                                let initial = cb_obj
+                                    .get("thinking")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let sig = cb_obj
+                                    .get("signature")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                blocks.insert(
+                                    idx,
+                                    AnthropicBlockAcc::Thinking {
+                                        text: initial,
+                                        signature: sig,
+                                    },
+                                );
+                            }
+                            Some("tool_use") => {
+                                let id = cb_obj
+                                    .get("id")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("toolu_1")
+                                    .to_string();
+                                let name = cb_obj
+                                    .get("name")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                blocks.insert(
+                                    idx,
+                                    AnthropicBlockAcc::ToolUse {
+                                        id: id.clone(),
+                                        name: name.clone(),
+                                        json_buf: String::new(),
+                                    },
+                                );
+                                if let Some(ref mut f) = cb {
+                                    f(StreamEvent::ToolCallStart {
+                                        index: idx,
+                                        id,
+                                        name,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "content_block_delta" => {
+                    let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    if let Some(delta) = v.get("delta") {
+                        match delta.get("type").and_then(|t| t.as_str()) {
+                            Some("text_delta") => {
+                                if let Some(t) = delta.get("text").and_then(|s| s.as_str()) {
+                                    if let Some(AnthropicBlockAcc::Text(buf)) = blocks.get_mut(&idx)
+                                    {
+                                        buf.push_str(t);
+                                    }
+                                    if let Some(ref mut f) = cb {
+                                        f(StreamEvent::TextDelta(t.to_string()));
+                                    }
+                                }
+                            }
+                            Some("thinking_delta") => {
+                                if let Some(t) = delta.get("thinking").and_then(|s| s.as_str()) {
+                                    if let Some(AnthropicBlockAcc::Thinking { text, .. }) =
+                                        blocks.get_mut(&idx)
+                                    {
+                                        text.push_str(t);
+                                    }
+                                    if let Some(ref mut f) = cb {
+                                        f(StreamEvent::ThinkingDelta(t.to_string()));
+                                    }
+                                }
+                            }
+                            Some("signature_delta") => {
+                                if let Some(s) = delta.get("signature").and_then(|s| s.as_str()) {
+                                    if let Some(AnthropicBlockAcc::Thinking { signature, .. }) =
+                                        blocks.get_mut(&idx)
+                                    {
+                                        signature.push_str(s);
+                                    }
+                                }
+                            }
+                            Some("input_json_delta") => {
+                                if let Some(pj) = delta.get("partial_json").and_then(|s| s.as_str())
+                                {
+                                    if let Some(AnthropicBlockAcc::ToolUse { json_buf, .. }) =
+                                        blocks.get_mut(&idx)
+                                    {
+                                        json_buf.push_str(pj);
+                                    }
+                                    if let Some(ref mut f) = cb {
+                                        f(StreamEvent::ToolCallDelta {
+                                            index: idx,
+                                            arguments_delta: pj.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "message_delta" => {
+                    if let Some(delta) = v.get("delta") {
+                        if let Some(sr) = delta.get("stop_reason").and_then(|s| s.as_str()) {
+                            stop_reason_str = Some(sr.to_string());
+                        }
+                    }
+                    if let Some(u) = v.get("usage") {
+                        if let Some(out) = u.get("output_tokens").and_then(|o| o.as_u64()) {
+                            usage.output_tokens = out;
+                        }
+                        if let Some(ref mut f) = cb {
+                            f(StreamEvent::Usage(usage));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        self.transport.send_stream(
+            "POST",
+            &url,
+            &header_refs,
+            Some(&body_bytes),
+            300,
+            &mut |chunk| {
+                for (ev, data) in sse.feed(chunk) {
+                    handle_event(ev, &data);
+                }
+                Ok(())
+            },
+        )?;
+        for (ev, data) in sse.finish() {
+            handle_event(ev, &data);
+        }
+
+        let mut parts = Vec::new();
+        for (_, block) in blocks {
+            match block {
+                AnthropicBlockAcc::Thinking { text, signature } => {
+                    if !text.is_empty() {
+                        parts.push(ContentPart::Thinking {
+                            text,
+                            signature: if signature.is_empty() {
+                                None
+                            } else {
+                                Some(signature)
+                            },
+                        });
+                    }
+                }
+                AnthropicBlockAcc::Text(t) => {
+                    if !t.is_empty() {
+                        parts.push(ContentPart::text(t));
+                    }
+                }
+                AnthropicBlockAcc::ToolUse { id, name, json_buf } => {
+                    if !name.is_empty() {
+                        let arguments = if json_buf.trim().is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str(&json_buf).unwrap_or_else(|_| json!({}))
+                        };
+                        parts.push(ContentPart::ToolCall(ToolCall {
+                            id,
+                            name,
+                            arguments,
+                            thought_signature: None,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let stop_reason = match stop_reason_str.as_deref() {
+            Some("tool_use") => StopReason::ToolUse,
+            Some("max_tokens") => StopReason::MaxTokens,
+            Some("stop_sequence") => StopReason::StopSequence,
+            _ => {
+                if parts.iter().any(|p| matches!(p, ContentPart::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                }
+            }
+        };
+
+        Ok(CompletionResponse {
+            message: Message {
+                role: Role::Assistant,
+                parts,
+            },
+            stop_reason,
+            usage,
+            model: resp_model,
+            raw_provider: "anthropic".to_string(),
+        })
+    }
+}

@@ -1,0 +1,758 @@
+use coding_agent_harness::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
+use coding_agent_harness::codemode::ExecutionMode;
+use coding_agent_harness::llm::transport::{classify_http_error, HttpTransport, LlmError};
+use coding_agent_harness::llm::types::{
+    CompletionRequest, ContentPart, Message, Role, StopReason, ToolDefinition,
+};
+use coding_agent_harness::llm::{ClientOptions, LlmClient};
+use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    path: String,
+    body: Value,
+}
+
+#[derive(Clone)]
+struct MockResponse {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+}
+
+/// In-memory HTTP/SSE/NDJSON transport that streams responses in 9-byte chunks
+/// to exercise incremental framing without binding OS sockets.
+struct MockHttpTransport {
+    responses: Mutex<VecDeque<MockResponse>>,
+    recorded: Mutex<Vec<RecordedRequest>>,
+}
+
+impl MockHttpTransport {
+    fn new(responses: Vec<MockResponse>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(responses.into_iter().collect()),
+            recorded: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.recorded.lock().unwrap().clone()
+    }
+}
+
+impl HttpTransport for MockHttpTransport {
+    fn send_stream(
+        &self,
+        _method: &str,
+        url: &str,
+        _headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        _timeout_secs: u64,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
+    ) -> Result<(u16, Vec<(String, String)>), LlmError> {
+        let path = url
+            .strip_prefix("http://mock.local")
+            .unwrap_or(url)
+            .to_string();
+        let body_val = body
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .unwrap_or(Value::Null);
+        self.recorded
+            .lock()
+            .unwrap()
+            .push(RecordedRequest { path, body: body_val });
+
+        let resp = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| LlmError::Transport("MockHttpTransport queue exhausted".into()))?;
+        let resp_headers = vec![("Content-Type".to_string(), resp.content_type.to_string())];
+
+        if resp.status >= 400 {
+            return Err(classify_http_error(resp.status, &resp_headers, &resp.body));
+        }
+
+        for chunk in resp.body.as_bytes().chunks(9) {
+            on_chunk(chunk)?;
+        }
+        Ok((resp.status, resp_headers))
+    }
+}
+
+fn sample_tools() -> Vec<ToolDefinition> {
+    vec![ToolDefinition {
+        name: "read_file".into(),
+        description: "Read a file".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" }
+            },
+            "required": ["path"],
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "additionalProperties": false
+        }),
+    }]
+}
+
+#[test]
+fn openai_chat_sse_and_reasoning_o3_and_deepseek() {
+    let sse_1 = concat!(
+        "data: {\"id\":\"1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"id\":\"1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"id\":\"1\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let tr = MockHttpTransport::new(vec![MockResponse {
+        status: 200,
+        content_type: "text/event-stream",
+        body: sse_1.to_string(),
+    }]);
+
+    let client = LlmClient::from_spec(
+        "openai/gpt-4o",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("sk-test".into()),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut req = CompletionRequest::new("gpt-4o", vec![Message::user("Read README.md")]);
+    req.tools = sample_tools();
+
+    let (resp, used_fallback) = client.complete(&req, None).unwrap();
+    assert!(!used_fallback);
+    assert_eq!(resp.stop_reason, StopReason::ToolUse);
+    assert_eq!(resp.message.tool_calls().len(), 1);
+    assert_eq!(resp.message.tool_calls()[0].name, "read_file");
+    assert_eq!(resp.message.tool_calls()[0].arguments["path"], "README.md");
+
+    // Verify o3 reasoning model uses `developer` role, `max_completion_tokens`, and omits `temperature`.
+    let o3_tr = MockHttpTransport::new(vec![MockResponse {
+        status: 200,
+        content_type: "application/json",
+        body: json!({
+            "model": "o3",
+            "choices": [{"message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        })
+        .to_string(),
+    }]);
+    let o3_client = LlmClient::from_spec(
+        "openai/o3",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("sk-test".into()),
+            transport: Some(o3_tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut o3_req = CompletionRequest::new(
+        "o3",
+        vec![Message::system("Follow rules."), Message::user("Hi")],
+    );
+    o3_req.stream = false;
+    let _ = o3_client.complete(&o3_req, None).unwrap();
+    let reqs = o3_tr.requests();
+    assert_eq!(reqs[0].body["messages"][0]["role"], "developer");
+    assert!(reqs[0].body.get("max_completion_tokens").is_some());
+    assert!(reqs[0].body.get("temperature").is_none());
+
+    // Verify DeepSeek `reasoning_content` round-trips in assistant messages.
+    let ds_tr = MockHttpTransport::new(vec![MockResponse {
+        status: 200,
+        content_type: "application/json",
+        body: json!({
+            "model": "deepseek-reasoner",
+            "choices": [{"message": {"role": "assistant", "content": "Ok"}, "finish_reason": "stop"}]
+        })
+        .to_string(),
+    }]);
+    let ds_client = LlmClient::from_spec(
+        "deepseek/deepseek-reasoner",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("ds-test".into()),
+            transport: Some(ds_tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut ds_req = CompletionRequest::new(
+        "deepseek-reasoner",
+        vec![
+            Message::user("Q1"),
+            Message {
+                role: Role::Assistant,
+                parts: vec![
+                    ContentPart::Thinking {
+                        text: "step 1".into(),
+                        signature: None,
+                    },
+                    ContentPart::text("A1"),
+                ],
+            },
+            Message::user("Q2"),
+        ],
+    );
+    ds_req.stream = false;
+    let _ = ds_client.complete(&ds_req, None).unwrap();
+    let ds_reqs = ds_tr.requests();
+    assert_eq!(ds_reqs[0].body["messages"][1]["reasoning_content"], "step 1");
+}
+
+#[test]
+fn openai_responses_api_round_trip() {
+    let tr = MockHttpTransport::new(vec![
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: json!({
+                "model": "gpt-5-codex",
+                "output": [
+                    {"type": "reasoning", "summary": [{"text": "checking file"}]},
+                    {"type": "function_call", "call_id": "fc_1", "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"}
+                ],
+                "usage": {"input_tokens": 30, "output_tokens": 12}
+            })
+            .to_string(),
+        },
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: json!({
+                "model": "gpt-5-codex",
+                "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "Looked at src/lib.rs."}]}
+                ],
+                "usage": {"input_tokens": 40, "output_tokens": 8}
+            })
+            .to_string(),
+        },
+    ]);
+
+    let client = LlmClient::from_spec(
+        "openai-responses/gpt-5-codex",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("sk-test".into()),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut req = CompletionRequest::new("gpt-5-codex", vec![Message::system("Sys"), Message::user("Hi")]);
+    req.stream = false;
+    req.tools = sample_tools();
+    let (r1, _) = client.complete(&req, None).unwrap();
+    assert_eq!(r1.message.tool_calls().len(), 1);
+    assert_eq!(r1.message.thinking_content(), "checking file");
+
+    req.messages.push(r1.message);
+    req.messages
+        .push(Message::tool_result("fc_1", "read_file", "fn ok() {}", false));
+    let (r2, _) = client.complete(&req, None).unwrap();
+    assert_eq!(r2.message.text_content(), "Looked at src/lib.rs.");
+
+    let sent = tr.requests();
+    assert_eq!(sent[0].path, "/responses");
+    assert_eq!(sent[1].body["input"][2]["type"], "function_call_output");
+    assert_eq!(sent[1].body["input"][2]["call_id"], "fc_1");
+}
+
+#[test]
+fn anthropic_messages_sse_thinking_signature_and_tool_use() {
+    let sse_1 = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-20250514\",\"usage\":{\"input_tokens\":50}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting.\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_xyz\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":25}}\n\n"
+    );
+    let sse_2 = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-20250514\",\"usage\":{\"input_tokens\":70}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"All good.\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n"
+    );
+
+    let tr = MockHttpTransport::new(vec![
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: sse_1.to_string(),
+        },
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: sse_2.to_string(),
+        },
+    ]);
+
+    let client = LlmClient::from_spec(
+        "anthropic/claude-sonnet-4-20250514",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("ant-test".into()),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut req = CompletionRequest::new(
+        "claude-sonnet-4-20250514",
+        vec![Message::system("Sys"), Message::user("Check a.rs")],
+    );
+    req.tools = sample_tools();
+    req.thinking_budget_tokens = Some(2048);
+
+    let (r1, _) = client.complete(&req, None).unwrap();
+    assert_eq!(r1.stop_reason, StopReason::ToolUse);
+    assert_eq!(r1.message.thinking_content(), "Inspecting.");
+
+    req.messages.push(r1.message);
+    req.messages
+        .push(Message::tool_result("toolu_1", "read_file", "fn a() {}", false));
+    let (r2, _) = client.complete(&req, None).unwrap();
+    assert_eq!(r2.message.text_content(), "All good.");
+
+    let sent = tr.requests();
+    assert_eq!(sent[1].body["messages"][1]["content"][0]["type"], "thinking");
+    assert_eq!(sent[1].body["messages"][1]["content"][0]["signature"], "sig_xyz");
+    assert_eq!(sent[1].body["messages"][2]["role"], "user");
+    assert_eq!(sent[1].body["messages"][2]["content"][0]["type"], "tool_result");
+}
+
+#[test]
+fn gemini_sse_schema_sanitization_thought_signature_and_function_response() {
+    let sse_1 = format!(
+        "data: {}\n\n",
+        json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"thought": true, "text": "Need to read file", "thoughtSignature": "gem_sig_1"},
+                        {"functionCall": {"name": "read_file", "args": {"path": "b.rs"}}, "thoughtSignature": "gem_sig_2"}
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 15, "candidatesTokenCount": 10, "thoughtsTokenCount": 4}
+        })
+    );
+    let sse_2 = format!(
+        "data: {}\n\n",
+        json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "Read b.rs."}]},
+                "finishReason": "STOP"
+            }]
+        })
+    );
+
+    let tr = MockHttpTransport::new(vec![
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: sse_1,
+        },
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: sse_2,
+        },
+    ]);
+
+    let client = LlmClient::from_spec(
+        "gemini/gemini-2.5-pro",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("gem-test".into()),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut req = CompletionRequest::new("gemini-2.5-pro", vec![Message::user("Read b.rs")]);
+    req.tools = sample_tools();
+
+    let (r1, _) = client.complete(&req, None).unwrap();
+    assert_eq!(r1.message.tool_calls().len(), 1);
+    assert_eq!(
+        r1.message.tool_calls()[0].thought_signature.as_deref(),
+        Some("gem_sig_2")
+    );
+
+    req.messages.push(r1.message);
+    req.messages
+        .push(Message::tool_result("gemini_call_1", "read_file", "fn b() {}", false));
+    let (r2, _) = client.complete(&req, None).unwrap();
+    assert_eq!(r2.message.text_content(), "Read b.rs.");
+
+    let sent = tr.requests();
+    let decl_params = &sent[0].body["tools"][0]["functionDeclarations"][0]["parameters"];
+    assert!(decl_params.get("$schema").is_none());
+    assert!(decl_params.get("additionalProperties").is_none());
+    assert_eq!(sent[1].body["contents"][1]["parts"][1]["thoughtSignature"], "gem_sig_2");
+    assert_eq!(sent[1].body["contents"][2]["role"], "user");
+    assert!(sent[1].body["contents"][2]["parts"][0].get("functionResponse").is_some());
+}
+
+#[test]
+fn ollama_native_ndjson_streaming_with_object_tool_args() {
+    let ndjson = concat!(
+        "{\"message\":{\"role\":\"assistant\",\"thinking\":\"Planning...\"},\"done\":false}\n",
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}}]},\"done\":true,\"prompt_eval_count\":12,\"eval_count\":7}\n"
+    );
+    let tr = MockHttpTransport::new(vec![MockResponse {
+        status: 200,
+        content_type: "application/x-ndjson",
+        body: ndjson.to_string(),
+    }]);
+
+    let client = LlmClient::from_spec(
+        "ollama/qwen2.5-coder:32b",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            transport: Some(tr),
+            ..Default::default()
+        },
+    );
+    let mut req = CompletionRequest::new("qwen2.5-coder:32b", vec![Message::user("Read Cargo.toml")]);
+    req.tools = sample_tools();
+    let (resp, _) = client.complete(&req, None).unwrap();
+    assert_eq!(resp.message.thinking_content(), "Planning...");
+    assert_eq!(resp.message.tool_calls().len(), 1);
+    assert_eq!(resp.message.tool_calls()[0].arguments["path"], "Cargo.toml");
+    assert_eq!(resp.usage.input_tokens, 12);
+    assert_eq!(resp.usage.output_tokens, 7);
+}
+
+#[test]
+fn auto_mode_fallback_on_http_400_unsupported_tools() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("hello.txt"), "world\n").unwrap();
+
+    let tr = MockHttpTransport::new(vec![
+        // Request 1: server rejects `tools`
+        MockResponse {
+            status: 400,
+            content_type: "application/json",
+            body: json!({"error": {"message": "Model does not support tools"}}).to_string(),
+        },
+        // Request 2 (automatic XML retry): model emits <tool_call>
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: json!({
+                "model": "tiny-text-model",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"hello.txt\"}}</tool_call>"
+                    },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string(),
+        },
+        // Request 3: final answer after receiving <tool_result>
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: json!({
+                "model": "tiny-text-model",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "The file contains: world"
+                    },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string(),
+        },
+    ]);
+
+    let client = Arc::new(LlmClient::from_spec(
+        "compatible/tiny-text-model",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    ));
+    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let cfg = AgentConfig {
+        stream: false,
+        execution_mode: ExecutionMode::Classic,
+        ..Default::default()
+    };
+    let mut harness = AgentHarness::new(client, policy, cfg);
+    let sink = CollectingEventSink::default();
+
+    let out = harness.run_prompt("Read hello.txt", Vec::new(), &sink).unwrap();
+    assert!(out.contains("world"));
+
+    let events = sink.events.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, HarnessEvent::FallbackActivated { .. })));
+
+    let sent = tr.requests();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[0].body.get("tools").is_some());
+    assert!(sent[1].body.get("tools").is_none());
+    assert!(sent[1].body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("<tools>"));
+    assert!(sent[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .contains("<tool_result"));
+}
+
+#[test]
+fn open_weight_text_tool_call_extraction_in_auto_mode() {
+    let tr = MockHttpTransport::new(vec![MockResponse {
+        status: 200,
+        content_type: "application/json",
+        body: json!({
+            "model": "qwen2.5-7b",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "<think>Let's list dir</think>\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"lib.rs\"}}\n</tool_call>"
+                },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string(),
+    }]);
+
+    let client = LlmClient::from_spec(
+        "compatible/qwen2.5-7b",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            transport: Some(tr),
+            ..Default::default()
+        },
+    );
+    let mut req = CompletionRequest::new("qwen2.5-7b", vec![Message::user("Read lib.rs")]);
+    req.stream = false;
+    req.tools = sample_tools();
+
+    let (resp, _) = client.complete(&req, None).unwrap();
+    assert_eq!(resp.stop_reason, StopReason::ToolUse);
+    assert_eq!(resp.message.thinking_content(), "Let's list dir");
+    assert_eq!(resp.message.tool_calls().len(), 1);
+    assert_eq!(resp.message.tool_calls()[0].name, "read_file");
+}
+
+#[test]
+fn non_tool_model_executes_codemode_xml_fence() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("alpha.txt"), "hello code mode").unwrap();
+
+    let tr = MockHttpTransport::new(vec![
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: json!({
+                "model": "plain-text-llm",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "<think>I'll run a Code Mode script</think>\n<code_mode>\nlet f = tools.read_file({ path: 'alpha.txt' });\nreturn f.trim();\n</code_mode>"
+                    },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string(),
+        },
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: json!({
+                "model": "plain-text-llm",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Verified alpha.txt via Code Mode."
+                    },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string(),
+        },
+    ]);
+
+    let client = Arc::new(LlmClient::from_spec(
+        "compatible/plain-text-llm",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            tool_mode_override: Some(coding_agent_harness::llm::capabilities::ToolCallMode::PromptXml),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    ));
+    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let cfg = AgentConfig {
+        stream: false,
+        execution_mode: ExecutionMode::Code,
+        ..Default::default()
+    };
+    let mut harness = AgentHarness::new(client, policy, cfg);
+    let sink = CollectingEventSink::default();
+
+    let out = harness.run_prompt("Check alpha.txt", Vec::new(), &sink).unwrap();
+    assert!(out.contains("Verified alpha.txt"));
+
+    let sent = tr.requests();
+    assert!(sent[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .contains("hello code mode"));
+}
+
+#[test]
+fn gemma_system_restricted_merge_first_user_and_strict_alternation() {
+    let tr = MockHttpTransport::new(vec![MockResponse {
+        status: 200,
+        content_type: "application/json",
+        body: json!({
+            "model": "gemma-2-9b-it",
+            "choices": [{"message": {"role": "assistant", "content": "Hi!"}, "finish_reason": "stop"}]
+        })
+        .to_string(),
+    }]);
+
+    let client = LlmClient::from_spec(
+        "compatible/gemma-2-9b-it",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut req = CompletionRequest::new(
+        "gemma-2-9b-it",
+        vec![
+            Message::system("System rule."),
+            Message::user("Part 1"),
+            Message::user("Part 2"),
+        ],
+    );
+    req.stream = false;
+    let _ = client.complete(&req, None).unwrap();
+
+    let sent = tr.requests();
+    let msgs = sent[0].body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["role"], "user");
+    let content = msgs[0]["content"].as_str().unwrap();
+    assert!(content.contains("<system_instructions>\nSystem rule.\n</system_instructions>"));
+    assert!(content.contains("Part 1"));
+    assert!(content.contains("Part 2"));
+}
+
+#[test]
+fn local_cli_subprocess_model_cmd_provider() {
+    let client = LlmClient::from_spec(
+        "cmd://printf 'Subprocess reply ready'",
+        ClientOptions::default(),
+    );
+    let req = CompletionRequest::new("cmd", vec![Message::user("Hello")]);
+    let (resp, _) = client.complete(&req, None).unwrap();
+    assert_eq!(resp.message.text_content(), "Subprocess reply ready");
+}
+
+#[test]
+fn hot_swap_models_mid_session() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("note.txt"), "alpha\n").unwrap();
+
+    let ant_tr = MockHttpTransport::new(vec![
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: json!({
+                "model": "claude-sonnet-4-20250514",
+                "content": [
+                    {"type": "thinking", "thinking": "Reading note", "signature": "sig1"},
+                    {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "note.txt"}}
+                ],
+                "stop_reason": "tool_use"
+            })
+            .to_string(),
+        },
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: json!({
+                "model": "claude-sonnet-4-20250514",
+                "content": [{"type": "text", "text": "Read alpha."}],
+                "stop_reason": "end_turn"
+            })
+            .to_string(),
+        },
+    ]);
+
+    let ollama_tr = MockHttpTransport::new(vec![MockResponse {
+        status: 200,
+        content_type: "application/x-ndjson",
+        body: "{\"message\":{\"role\":\"assistant\",\"content\":\"Continued on Ollama!\"},\"done\":true}\n"
+            .to_string(),
+    }]);
+
+    let client = Arc::new(LlmClient::from_spec(
+        "anthropic/claude-sonnet-4-20250514",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("ant-key".into()),
+            transport: Some(ant_tr),
+            ..Default::default()
+        },
+    ));
+    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let cfg = AgentConfig {
+        stream: false,
+        execution_mode: ExecutionMode::Classic,
+        ..Default::default()
+    };
+    let mut harness = AgentHarness::new(client, policy, cfg);
+    let sink = CollectingEventSink::default();
+
+    let r1 = harness.run_prompt("Read note.txt", Vec::new(), &sink).unwrap();
+    assert_eq!(r1, "Read alpha.");
+
+    harness
+        .switch_model(
+            "ollama/qwen2.5-coder:32b",
+            ClientOptions {
+                base_url: Some("http://mock.local".into()),
+                transport: Some(ollama_tr),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let r2 = harness.run_prompt("Summarize", Vec::new(), &sink).unwrap();
+    assert_eq!(r2, "Continued on Ollama!");
+    assert_eq!(harness.session.turns_completed, 2);
+}

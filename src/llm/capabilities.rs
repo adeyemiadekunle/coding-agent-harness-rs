@@ -1,0 +1,504 @@
+use crate::llm::types::TokenUsage;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Supported LLM wire protocols and provider backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    OpenAi,
+    OpenAiResponses,
+    Anthropic,
+    Gemini,
+    Ollama,
+    OpenRouter,
+    DeepSeek,
+    Groq,
+    Together,
+    Mistral,
+    Xai,
+    OpenAiCompatible,
+    Command,
+    Mock,
+}
+
+impl ProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::OpenAiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Ollama => "ollama",
+            Self::OpenRouter => "openrouter",
+            Self::DeepSeek => "deepseek",
+            Self::Groq => "groq",
+            Self::Together => "together",
+            Self::Mistral => "mistral",
+            Self::Xai => "xai",
+            Self::OpenAiCompatible => "compatible",
+            Self::Command => "cmd",
+            Self::Mock => "mock",
+        }
+    }
+
+    pub fn default_base_url(&self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => Some("https://api.openai.com/v1"),
+            Self::Anthropic => Some("https://api.anthropic.com/v1"),
+            Self::Gemini => Some("https://generativelanguage.googleapis.com/v1beta"),
+            Self::Ollama => Some("http://127.0.0.1:11434"),
+            Self::OpenRouter => Some("https://openrouter.ai/api/v1"),
+            Self::DeepSeek => Some("https://api.deepseek.com/v1"),
+            Self::Groq => Some("https://api.groq.com/openai/v1"),
+            Self::Together => Some("https://api.together.xyz/v1"),
+            Self::Mistral => Some("https://api.mistral.ai/v1"),
+            Self::Xai => Some("https://api.x.ai/v1"),
+            Self::OpenAiCompatible => Some("http://127.0.0.1:8080/v1"),
+            Self::Command | Self::Mock => None,
+        }
+    }
+
+    pub fn env_api_key_vars(&self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => &["OPENAI_API_KEY"],
+            Self::Anthropic => &["ANTHROPIC_API_KEY"],
+            Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            Self::Ollama => &[],
+            Self::OpenRouter => &["OPENROUTER_API_KEY"],
+            Self::DeepSeek => &["DEEPSEEK_API_KEY"],
+            Self::Groq => &["GROQ_API_KEY"],
+            Self::Together => &["TOGETHER_API_KEY"],
+            Self::Mistral => &["MISTRAL_API_KEY"],
+            Self::Xai => &["XAI_API_KEY"],
+            Self::OpenAiCompatible => &["OPENAI_API_KEY", "LLM_API_KEY", "API_KEY"],
+            Self::Command | Self::Mock => &[],
+        }
+    }
+
+    pub fn from_prefix(prefix: &str) -> Option<Self> {
+        match prefix.trim().to_ascii_lowercase().as_str() {
+            "openai" | "oai" => Some(Self::OpenAi),
+            "openai-responses" | "responses" => Some(Self::OpenAiResponses),
+            "anthropic" | "claude" => Some(Self::Anthropic),
+            "gemini" | "google" => Some(Self::Gemini),
+            "ollama" => Some(Self::Ollama),
+            "openrouter" => Some(Self::OpenRouter),
+            "deepseek" => Some(Self::DeepSeek),
+            "groq" => Some(Self::Groq),
+            "together" => Some(Self::Together),
+            "mistral" => Some(Self::Mistral),
+            "xai" | "grok" => Some(Self::Xai),
+            "compatible" | "custom" | "local" | "vllm" | "lmstudio" | "llamacpp" => {
+                Some(Self::OpenAiCompatible)
+            }
+            "cmd" | "command" => Some(Self::Command),
+            "mock" => Some(Self::Mock),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How tools are exposed to and parsed from a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallMode {
+    /// Use native wire tool calling, and automatically fall back to PromptXml if unsupported.
+    #[default]
+    Auto,
+    /// Force native wire tool calling only.
+    Native,
+    /// Inject tool schemas into the prompt and parse `<tool_call>` XML blocks.
+    PromptXml,
+    /// Disable all tools.
+    Disabled,
+}
+
+/// How system instructions should be formatted for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemRoleMode {
+    #[default]
+    System,
+    Developer,
+    MergeFirstUser,
+}
+
+/// Parsed `provider/model` specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSpec {
+    pub provider: ProviderKind,
+    pub model: String,
+}
+
+impl ModelSpec {
+    pub fn parse(spec: &str) -> Self {
+        let trimmed = spec.trim();
+        if let Some(cmd) = trimmed.strip_prefix("cmd://") {
+            return Self {
+                provider: ProviderKind::Command,
+                model: cmd.to_string(),
+            };
+        }
+        if let Some(mock_name) = trimmed.strip_prefix("mock://") {
+            return Self {
+                provider: ProviderKind::Mock,
+                model: mock_name.to_string(),
+            };
+        }
+
+        if let Some((prefix, rest)) = trimmed.split_once('/') {
+            if let Some(provider) = ProviderKind::from_prefix(prefix) {
+                return Self {
+                    provider,
+                    model: rest.to_string(),
+                };
+            }
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let provider = if lower.starts_with("claude-") {
+            ProviderKind::Anthropic
+        } else if lower.starts_with("gemini-") {
+            ProviderKind::Gemini
+        } else if lower.starts_with("deepseek-") {
+            ProviderKind::DeepSeek
+        } else if lower.starts_with("grok-") {
+            ProviderKind::Xai
+        } else if lower.starts_with("mistral-") || lower.starts_with("codestral") {
+            ProviderKind::Mistral
+        } else if lower.starts_with("codex-") {
+            ProviderKind::OpenAiResponses
+        } else if lower.starts_with("gpt-")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+        {
+            ProviderKind::OpenAi
+        } else if trimmed.contains(':') {
+            ProviderKind::Ollama
+        } else {
+            ProviderKind::OpenAiCompatible
+        };
+
+        Self {
+            provider,
+            model: trimmed.to_string(),
+        }
+    }
+
+    pub fn canonical_id(&self) -> String {
+        match self.provider {
+            ProviderKind::Command => format!("cmd://{}", self.model),
+            ProviderKind::Mock => format!("mock://{}", self.model),
+            _ => format!("{}/{}", self.provider.as_str(), self.model),
+        }
+    }
+}
+
+/// Behavioral capabilities inferred or configured for any LLM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    pub provider: ProviderKind,
+    pub tool_call_mode: ToolCallMode,
+    pub system_role_mode: SystemRoleMode,
+    pub supports_streaming: bool,
+    pub supports_temperature: bool,
+    pub supports_thinking: bool,
+    pub supports_vision: bool,
+    pub supports_parallel_tools: bool,
+    pub strict_turn_alternation: bool,
+    pub is_reasoning_model: bool,
+    pub context_window: usize,
+    pub default_max_tokens: u32,
+}
+
+impl ModelCapabilities {
+    pub fn infer(spec: &ModelSpec) -> Self {
+        let m = spec.model.to_ascii_lowercase();
+        let is_gemma = m.contains("gemma");
+        let is_openai_reasoning = m.starts_with("o1")
+            || m.starts_with("o3")
+            || m.starts_with("o4")
+            || m.starts_with("gpt-5")
+            || m.contains("codex");
+        let is_r1_or_qwq = m.contains("deepseek-reasoner")
+            || m.contains("deepseek-r1")
+            || m.contains("-r1")
+            || m.contains("qwq");
+
+        match spec.provider {
+            ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
+                if is_openai_reasoning {
+                    Self {
+                        provider: spec.provider,
+                        tool_call_mode: ToolCallMode::Auto,
+                        system_role_mode: SystemRoleMode::Developer,
+                        supports_streaming: true,
+                        supports_temperature: false,
+                        supports_thinking: true,
+                        supports_vision: !m.starts_with("o1-mini"),
+                        supports_parallel_tools: true,
+                        strict_turn_alternation: false,
+                        is_reasoning_model: true,
+                        context_window: 200_000,
+                        default_max_tokens: 16_384,
+                    }
+                } else {
+                    Self {
+                        provider: spec.provider,
+                        tool_call_mode: ToolCallMode::Auto,
+                        system_role_mode: SystemRoleMode::System,
+                        supports_streaming: true,
+                        supports_temperature: true,
+                        supports_thinking: false,
+                        supports_vision: m.contains("gpt-4") || m.contains("4o"),
+                        supports_parallel_tools: true,
+                        strict_turn_alternation: false,
+                        is_reasoning_model: false,
+                        context_window: 128_000,
+                        default_max_tokens: 8_192,
+                    }
+                }
+            }
+            ProviderKind::Anthropic => {
+                let supports_thinking = m.contains("3-7")
+                    || m.contains("3.7")
+                    || m.contains("claude-4")
+                    || m.contains("sonnet-4")
+                    || m.contains("opus-4")
+                    || m.contains("haiku-4");
+                Self {
+                    provider: spec.provider,
+                    tool_call_mode: ToolCallMode::Auto,
+                    system_role_mode: SystemRoleMode::System,
+                    supports_streaming: true,
+                    supports_temperature: true,
+                    supports_thinking,
+                    supports_vision: true,
+                    supports_parallel_tools: true,
+                    strict_turn_alternation: true,
+                    is_reasoning_model: supports_thinking,
+                    context_window: 200_000,
+                    default_max_tokens: 8_192,
+                }
+            }
+            ProviderKind::Gemini => {
+                let supports_thinking =
+                    m.contains("2.5") || m.contains("gemini-3") || m.contains("thinking");
+                Self {
+                    provider: spec.provider,
+                    tool_call_mode: ToolCallMode::Auto,
+                    system_role_mode: if is_gemma {
+                        SystemRoleMode::MergeFirstUser
+                    } else {
+                        SystemRoleMode::System
+                    },
+                    supports_streaming: true,
+                    supports_temperature: true,
+                    supports_thinking,
+                    supports_vision: !is_gemma,
+                    supports_parallel_tools: true,
+                    strict_turn_alternation: true,
+                    is_reasoning_model: supports_thinking,
+                    context_window: if is_gemma { 128_000 } else { 1_000_000 },
+                    default_max_tokens: 8_192,
+                }
+            }
+            ProviderKind::DeepSeek => Self {
+                provider: spec.provider,
+                tool_call_mode: ToolCallMode::Auto,
+                system_role_mode: SystemRoleMode::System,
+                supports_streaming: true,
+                supports_temperature: !is_r1_or_qwq,
+                supports_thinking: is_r1_or_qwq,
+                supports_vision: false,
+                supports_parallel_tools: true,
+                strict_turn_alternation: false,
+                is_reasoning_model: is_r1_or_qwq,
+                context_window: 128_000,
+                default_max_tokens: 8_192,
+            },
+            ProviderKind::Ollama
+            | ProviderKind::OpenRouter
+            | ProviderKind::Groq
+            | ProviderKind::Together
+            | ProviderKind::Mistral
+            | ProviderKind::Xai
+            | ProviderKind::OpenAiCompatible => Self {
+                provider: spec.provider,
+                tool_call_mode: ToolCallMode::Auto,
+                system_role_mode: if is_gemma {
+                    SystemRoleMode::MergeFirstUser
+                } else {
+                    SystemRoleMode::System
+                },
+                supports_streaming: true,
+                supports_temperature: !is_r1_or_qwq && !is_openai_reasoning,
+                supports_thinking: is_r1_or_qwq || m.contains("claude-4") || m.contains("2.5"),
+                supports_vision: m.contains("vision")
+                    || m.contains("vl")
+                    || m.contains("4o")
+                    || m.contains("claude")
+                    || m.contains("gemini"),
+                supports_parallel_tools: true,
+                strict_turn_alternation: is_gemma || m.contains("claude") || m.contains("gemini"),
+                is_reasoning_model: is_r1_or_qwq || is_openai_reasoning,
+                context_window: if m.contains("gemini") {
+                    1_000_000
+                } else if m.contains("claude") || m.contains("o3") || m.contains("gpt-5") {
+                    200_000
+                } else if m.contains("7b") || m.contains("8b") || m.contains("3b") {
+                    32_768
+                } else {
+                    128_000
+                },
+                default_max_tokens: 8_192,
+            },
+            ProviderKind::Command => Self {
+                provider: spec.provider,
+                tool_call_mode: ToolCallMode::PromptXml,
+                system_role_mode: SystemRoleMode::System,
+                supports_streaming: false,
+                supports_temperature: false,
+                supports_thinking: true,
+                supports_vision: false,
+                supports_parallel_tools: false,
+                strict_turn_alternation: false,
+                is_reasoning_model: false,
+                context_window: 32_768,
+                default_max_tokens: 4_096,
+            },
+            ProviderKind::Mock => Self {
+                provider: spec.provider,
+                tool_call_mode: ToolCallMode::Auto,
+                system_role_mode: SystemRoleMode::System,
+                supports_streaming: true,
+                supports_temperature: true,
+                supports_thinking: true,
+                supports_vision: true,
+                supports_parallel_tools: true,
+                strict_turn_alternation: false,
+                is_reasoning_model: false,
+                context_window: 128_000,
+                default_max_tokens: 4_096,
+            },
+        }
+    }
+}
+
+/// Entry in the built-in model catalog displayed by `harness models`.
+pub struct CatalogEntry {
+    pub spec: &'static str,
+    pub family: &'static str,
+    pub notes: &'static str,
+}
+
+pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
+    vec![
+        CatalogEntry {
+            spec: "openai/gpt-4o",
+            family: "OpenAI Chat",
+            notes: "Native parallel tools, vision, SSE streaming",
+        },
+        CatalogEntry {
+            spec: "openai/o3",
+            family: "OpenAI Reasoning",
+            notes: "Developer system role, max_completion_tokens, no temperature",
+        },
+        CatalogEntry {
+            spec: "openai-responses/gpt-5-codex",
+            family: "OpenAI Responses",
+            notes: "Responses API (/v1/responses), reasoning summaries, coding",
+        },
+        CatalogEntry {
+            spec: "anthropic/claude-sonnet-4-20250514",
+            family: "Anthropic Claude",
+            notes: "Extended thinking + signatures, strict alternation, vision",
+        },
+        CatalogEntry {
+            spec: "gemini/gemini-2.5-pro",
+            family: "Google Gemini",
+            notes: "1M context, thought signatures, schema sanitizer, SSE",
+        },
+        CatalogEntry {
+            spec: "deepseek/deepseek-reasoner",
+            family: "DeepSeek R1",
+            notes: "Reasoning content round-trip, auto XML fallback if needed",
+        },
+        CatalogEntry {
+            spec: "openrouter/meta-llama/llama-3.3-70b-instruct",
+            family: "OpenRouter",
+            notes: "Multi-slash model ID routing via OpenRouter",
+        },
+        CatalogEntry {
+            spec: "groq/llama-3.3-70b-versatile",
+            family: "Groq",
+            notes: "Fast OpenAI-compatible inference",
+        },
+        CatalogEntry {
+            spec: "ollama/qwen2.5-coder:32b",
+            family: "Ollama Local",
+            notes: "Local NDJSON streaming, object tool arguments, auto XML fallback",
+        },
+        CatalogEntry {
+            spec: "compatible/gemma-2-9b-it",
+            family: "System-Restricted",
+            notes: "Merges system prompt into first user turn, strict alternation",
+        },
+        CatalogEntry {
+            spec: "cmd://llama-cli -m model.gguf -p -",
+            family: "Local CLI Subprocess",
+            notes: "Stdin/stdout subprocess model using XML/ReAct tool calling",
+        },
+        CatalogEntry {
+            spec: "mock://demo",
+            family: "Offline Mock",
+            notes: "Built-in offline coding agent demo & testing model",
+        },
+    ]
+}
+
+/// Estimates USD cost from `ModelSpec` and `TokenUsage` using published list rates
+/// ($ per 1M input / output tokens). Returns `0.0` for local/offline models.
+pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
+    let m = spec.model.to_ascii_lowercase();
+    let (in_per_m, out_per_m) = match spec.provider {
+        ProviderKind::Ollama | ProviderKind::Command | ProviderKind::Mock => (0.0, 0.0),
+        ProviderKind::Anthropic => {
+            if m.contains("opus") {
+                (15.0, 75.0)
+            } else if m.contains("haiku") {
+                (0.8, 4.0)
+            } else {
+                (3.0, 15.0)
+            }
+        }
+        ProviderKind::Gemini => {
+            if m.contains("flash") {
+                (0.15, 0.60)
+            } else {
+                (1.25, 10.0)
+            }
+        }
+        ProviderKind::DeepSeek => (0.55, 2.19),
+        ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
+            if m.starts_with("o3") || m.starts_with("o1") {
+                (10.0, 40.0)
+            } else if m.contains("mini") || m.contains("nano") {
+                (0.15, 0.60)
+            } else {
+                (2.50, 10.0)
+            }
+        }
+        _ => (1.0, 3.0),
+    };
+    (usage.input_tokens as f64 / 1_000_000.0) * in_per_m
+        + (usage.output_tokens as f64 / 1_000_000.0) * out_per_m
+}

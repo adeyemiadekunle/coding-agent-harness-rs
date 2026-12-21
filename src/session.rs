@@ -1,0 +1,92 @@
+use crate::llm::types::{Message, TokenUsage};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub created_at_epoch_secs: u64,
+    pub model_spec: String,
+    pub workspace_root: PathBuf,
+    pub messages: Vec<Message>,
+    pub plan: Vec<PlanStep>,
+    pub total_usage: TokenUsage,
+    pub turns_completed: usize,
+    #[serde(default)]
+    pub vm_state: BTreeMap<String, serde_json::Value>,
+}
+
+impl Session {
+    pub fn new(model_spec: impl Into<String>, workspace_root: PathBuf) -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let id = format!("sess-{now}-{}", std::process::id());
+        Self {
+            id,
+            created_at_epoch_secs: now,
+            model_spec: model_spec.into(),
+            workspace_root,
+            messages: Vec::new(),
+            plan: Vec::new(),
+            total_usage: TokenUsage::default(),
+            turns_completed: 0,
+            vm_state: BTreeMap::new(),
+        }
+    }
+
+    pub fn sessions_dir(workspace_root: &Path) -> PathBuf {
+        workspace_root.join(".harness").join("sessions")
+    }
+
+    pub fn save(&self) -> Result<PathBuf> {
+        let dir = Self::sessions_dir(&self.workspace_root);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("failed creating sessions dir {}", dir.display()))?;
+        let path = dir.join(format!("{}.json", self.id));
+        let data = serde_json::to_string_pretty(self)?;
+        std::fs::write(&path, data)
+            .with_context(|| format!("failed saving session {}", path.display()))?;
+        Ok(path)
+    }
+
+    pub fn load(workspace_root: &Path, id: &str) -> Result<Self> {
+        let path = Self::sessions_dir(workspace_root).join(format!("{id}.json"));
+        let data = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed reading session {}", path.display()))?;
+        let session: Self = serde_json::from_str(&data)
+            .with_context(|| format!("invalid session JSON in {}", path.display()))?;
+        Ok(session)
+    }
+
+    pub fn list(workspace_root: &Path) -> Result<Vec<(String, String, usize)>> {
+        let dir = Self::sessions_dir(workspace_root);
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(sess) = serde_json::from_str::<Session>(&raw) {
+                        out.push((sess.id, sess.model_spec, sess.turns_completed));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(out)
+    }
+}

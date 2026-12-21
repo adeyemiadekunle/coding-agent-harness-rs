@@ -1,0 +1,5 @@
+/target/
+/.harness/
+/harness.toml
+.DS_Store
+*.swp

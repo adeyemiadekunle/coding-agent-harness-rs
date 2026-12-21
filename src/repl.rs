@@ -1,0 +1,243 @@
+use crate::agent::{AgentHarness, TerminalEventSink};
+use crate::codemode::ExecutionMode;
+use crate::config::HarnessConfig;
+use crate::context::{compact_conversation, estimate_messages_tokens};
+use crate::llm::capabilities::{builtin_model_catalog, ToolCallMode};
+use crate::llm::ClientOptions;
+use crate::policy::PermissionMode;
+use crate::session::Session;
+use anyhow::Result;
+use std::io::{self, BufRead, Write};
+
+pub fn run_repl(
+    harness: &mut AgentHarness,
+    config: &HarnessConfig,
+    show_thinking: bool,
+) -> Result<()> {
+    println!(
+        "\x1b[1mcoding-agent-harness\x1b[0m | model: \x1b[36m{}\x1b[0m | mode: \x1b[33m{}\x1b[0m | exec: \x1b[35m{}\x1b[0m | workspace: {}",
+        harness.client.spec.canonical_id(),
+        harness.policy.mode.as_str(),
+        harness.config.execution_mode.as_str(),
+        harness.policy.workspace_root.display()
+    );
+    println!("Type a coding prompt or `/help` for commands. `/quit` to exit.\n");
+
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let sink = TerminalEventSink::new(show_thinking);
+
+    loop {
+        print!("\x1b[1;34m>\x1b[0m ");
+        let _ = io::stdout().flush();
+
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            println!();
+            break;
+        }
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+
+        if input.starts_with('/') {
+            if !handle_slash_command(input, harness, config)? {
+                break;
+            }
+            continue;
+        }
+
+        match harness.run_prompt(input, Vec::new(), &sink) {
+            Ok(_) => {}
+            Err(e) => eprintln!("\x1b[31m[error]\x1b[0m {e:#}"),
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_slash_command(
+    input: &str,
+    harness: &mut AgentHarness,
+    config: &HarnessConfig,
+) -> Result<bool> {
+    let mut parts = input.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let arg = parts.next().unwrap_or("").trim();
+
+    match cmd {
+        "/help" => {
+            println!(
+                "Slash commands:\n\
+                 /help                 Show this help\n\
+                 /model <spec>         Hot-swap active LLM model mid-session\n\
+                 /models               Show built-in supported model families\n\
+                 /mode <mode>          Switch permission mode (read-only|workspace-write|interactive|yolo)\n\
+                 /codemode <mode>      Switch execution mode (code|hybrid|classic)\n\
+                 /tool-mode <mode>     Switch tool mode (auto|native|xml|none)\n\
+                 /bench                Run speed & token-efficiency benchmark suite\n\
+                 /plan                 Show current task plan\n\
+                 /diff                 Show file changes from last turn\n\
+                 /undo                 Revert file edits from last turn\n\
+                 /compact              Compact conversation history\n\
+                 /tokens               Show token usage & context estimate\n\
+                 /save                 Save session to .harness/sessions/\n\
+                 /sessions             List saved sessions\n\
+                 /clear                Clear conversation messages\n\
+                 /quit | /exit         Exit REPL"
+            );
+        }
+        "/quit" | "/exit" => return Ok(false),
+        "/model" => {
+            if arg.is_empty() {
+                println!("Active model: {}", harness.client.spec.canonical_id());
+            } else {
+                let (resolved, opts) = config.resolve_model_and_options(arg, None, None, None);
+                let caps = harness.switch_model(&resolved, opts)?;
+                println!(
+                    "Switched model to {} (tool_mode={:?}, system_role={:?}, ctx={})",
+                    harness.client.spec.canonical_id(),
+                    caps.tool_call_mode,
+                    caps.system_role_mode,
+                    caps.context_window
+                );
+            }
+        }
+        "/models" => {
+            for entry in builtin_model_catalog() {
+                println!("  {:<46} {:<20} {}", entry.spec, entry.family, entry.notes);
+            }
+        }
+        "/mode" => {
+            let new_mode = match arg {
+                "read-only" => Some(PermissionMode::ReadOnly),
+                "workspace-write" | "workspace" => Some(PermissionMode::WorkspaceWrite),
+                "interactive" => Some(PermissionMode::Interactive),
+                "yolo" => Some(PermissionMode::Yolo),
+                _ => None,
+            };
+            match new_mode {
+                Some(m) => {
+                    harness.set_permission_mode(m);
+                    println!("Permission mode set to {}", m.as_str());
+                }
+                None => println!("Usage: /mode <read-only|workspace-write|interactive|yolo>"),
+            }
+        }
+        "/codemode" => {
+            let em = match arg {
+                "code" => Some(ExecutionMode::Code),
+                "hybrid" => Some(ExecutionMode::Hybrid),
+                "classic" => Some(ExecutionMode::Classic),
+                _ => None,
+            };
+            match em {
+                Some(m) => {
+                    harness.set_execution_mode(m);
+                    println!("Execution mode set to {}", m.as_str());
+                }
+                None => println!("Usage: /codemode <code|hybrid|classic>"),
+            }
+        }
+        "/bench" => {
+            let report = crate::bench::run_benchmark_suite(30, 350, 85);
+            println!("{}", crate::bench::format_benchmark_report(&report));
+        }
+        "/tool-mode" => {
+            let tm = match arg {
+                "auto" => Some(ToolCallMode::Auto),
+                "native" => Some(ToolCallMode::Native),
+                "xml" => Some(ToolCallMode::PromptXml),
+                "none" | "disabled" => Some(ToolCallMode::Disabled),
+                _ => None,
+            };
+            match tm {
+                Some(mode) => {
+                    let cur = harness.client.spec.canonical_id();
+                    let opts = ClientOptions {
+                        tool_mode_override: Some(mode),
+                        ..Default::default()
+                    };
+                    harness.switch_model(&cur, opts)?;
+                    println!("Tool mode overridden to {:?}", mode);
+                }
+                None => println!("Usage: /tool-mode <auto|native|xml|none>"),
+            }
+        }
+        "/plan" => {
+            let plan = harness.plan.lock().unwrap();
+            if plan.is_empty() {
+                println!("No active plan steps.");
+            } else {
+                for (i, step) in plan.iter().enumerate() {
+                    println!("  {}. [{}] {}", i + 1, step.status, step.title);
+                }
+            }
+        }
+        "/diff" => {
+            let diffs = harness.checkpoints.diff_current_vs_last_turn();
+            if diffs.is_empty() {
+                println!("No recorded file modifications in the last turn.");
+            } else {
+                for d in diffs {
+                    println!("{d}");
+                }
+            }
+        }
+        "/undo" => {
+            let restored = harness.checkpoints.undo_last_turn()?;
+            if restored.is_empty() {
+                println!("Nothing to undo.");
+            } else {
+                println!("Reverted {} file(s):", restored.len());
+                for p in restored {
+                    println!("  {}", p.display());
+                }
+            }
+        }
+        "/compact" => {
+            let before = estimate_messages_tokens(&harness.session.messages);
+            let compacted =
+                compact_conversation(Some(&harness.client), &harness.session.messages, 6)?;
+            let after = estimate_messages_tokens(&compacted);
+            harness.session.messages = compacted;
+            println!("Compacted context: {before} -> {after} est. tokens");
+        }
+        "/tokens" => {
+            let est = estimate_messages_tokens(&harness.session.messages);
+            let u = &harness.session.total_usage;
+            println!(
+                "Session usage: in={}, out={}, reasoning={}, cached={}, est_context={}/{}",
+                u.input_tokens,
+                u.output_tokens,
+                u.reasoning_tokens,
+                u.cached_tokens,
+                est,
+                harness.client.capabilities.context_window
+            );
+        }
+        "/save" => {
+            let path = harness.session.save()?;
+            println!("Saved session {} to {}", harness.session.id, path.display());
+        }
+        "/sessions" => {
+            let list = Session::list(&harness.policy.workspace_root)?;
+            if list.is_empty() {
+                println!("No saved sessions.");
+            } else {
+                for (id, model, turns) in list {
+                    println!("  {id}  model={model}  turns={turns}");
+                }
+            }
+        }
+        "/clear" => {
+            harness.session.messages.clear();
+            println!("Cleared conversation history.");
+        }
+        other => println!("Unknown command `{other}`. Type `/help` for available commands."),
+    }
+
+    Ok(true)
+}

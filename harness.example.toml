@@ -1,0 +1,34 @@
+# Example configuration for coding-agent-harness
+default_model = "openai/gpt-4o"
+default_mode = "workspace-write"
+default_execution_mode = "code"
+sandbox_mode = "auto"
+max_steps = 24
+stream = true
+
+# Optional Role-Based Multi-Model Router + Failover
+[router]
+planner_model = "openai/o3"
+fast_model = "anthropic/claude-haiku-4"
+fallback_models = ["anthropic/claude-sonnet-4-20250514", "ollama/qwen2.5-coder:32b"]
+
+# Optional MCP servers bridged into Code Mode (deferred in ToolCatalog)
+# [[mcp_servers]]
+# name = "filesystem"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+
+# Custom profile for a local vLLM / llama.cpp / LM Studio server
+[profiles.local-qwen]
+provider = "compatible"
+model = "qwen2.5-coder-32b-instruct"
+base_url = "http://127.0.0.1:8080/v1"
+tool_mode = "auto"
+context_window = 32768
+
+# Custom profile for Anthropic Claude with extended thinking
+[profiles.claude-think]
+provider = "anthropic"
+model = "claude-sonnet-4-20250514"
+api_key_env = "ANTHROPIC_API_KEY"
+thinking_budget_tokens = 4096

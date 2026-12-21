@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to `coding-agent-harness` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.3.0] - 2026-12-21
+
+### Added
+- **TypeScript-Tolerant `CodeModeVm` & Persistent Session State** (`src/codemode/vm.rs`, `src/session.rs`):
+  - Strips TypeScript `interface` and `type` declarations, `: Type` / `?: Type` annotations, return type annotations, and `as Type` casts.
+  - Added object/array destructuring (`let { a, b: alias } = obj;`, `let [x, y] = arr;`), array/object spread (`...expr`), context-sensitive `/regex/flags` literals (`.test()`, `.exec()`), `.reduce()`, `.sort()`, `.reverse()`, and `Object.assign()`.
+  - Added persistent `state` global object synchronized across turns in `Session.vm_state` (rolled back on `dry_run` or unhandled error).
+- **Native MCP Client Bridge** (`src/mcp/mod.rs`, `src/config.rs`):
+  - Added `McpClient::connect_stdio` and `McpClient::connect_http` supporting JSON-RPC 2.0 `initialize`, `tools/list`, and `tools/call` (both newline-delimited and `Content-Length:` framing).
+  - Configured `[[mcp_servers]]` are automatically bridged into `ToolCatalog` with `defer_loading: true` for zero-bloat discovery via `tool_search` and execution inside `code_execute`.
+- **Role-Based Multi-Model Router & Automatic Failover** (`src/router.rs`, `src/agent.rs`):
+  - Added `ModelRouter` supporting optional `Planner` (`--planner-model`), primary `Executor`, and `Fast` (`--fast-model` for context compaction & `explore` subagents) tiers, plus `--fallback-model` failover chains on rate-limit, 5xx, transport, or auth errors.
+- **Codebase Intelligence** (`src/intel/repo_map.rs`, `src/intel/diagnostics.rs`):
+  - Added `repo_map`: reference-ranked, token-budgeted multi-language symbol indexer (Rust, TypeScript/JavaScript, Python, Go, C/C++, Java).
+  - Added `diagnostics`: auto-detects Cargo, TypeScript, or Python compiler checks (or custom command) and returns structured JSON diagnostics.
+- **Secret Environment Scrubbing & OS Kernel Sandboxing** (`src/sandbox.rs`, `src/policy.rs`):
+  - Added `SandboxMode` (`auto` | `env-scrub` | `os-enforced` | `none`) to scrub API keys/tokens from child `bash` and MCP environments and optionally enforce macOS `sandbox-exec` or Linux `bwrap` isolation with nested-sandbox auto-detection.
+- **Headless Daemon** (`src/server.rs`, `src/cli.rs`):
+  - Added `harness serve` supporting `--stdio` (JSON-RPC 2.0 control plane), `--mcp` (MCP `2024-11-05` tool server), and `--http <addr>` (REST + SSE streaming).
+- **Executable Multi-Model Eval Matrix & Memory/Cost Telemetry** (`src/eval.rs`, `src/bench.rs`, `src/llm/capabilities.rs`):
+  - Added `harness eval` running real `rustc --test` and JSON verification tasks across models and execution modes with Pass@1, TTFT, wall time, tokens/sec, USD cost (`estimate_cost_usd`), and Peak RSS (`libc::getrusage`).
+  - Added `ColdInit` (µs), `PeakRSS` (MiB), `Hybrid` paradigm row, `repo_map_index_50_files`, and `ts_codemode_vm_typed_script` benchmarks to `harness bench`.
+
+## [0.2.0] - 2026-12-21
+
+### Added
+- **Code Mode Execution Paradigm** (`src/codemode/mod.rs`, `src/codemode/tool_search.rs`, `src/codemode/tool.rs`):
+  - Added `--execution-mode code | hybrid | classic` (default `code`), exposing only `tool_search` (Okapi BM25 + Regex) and `code_execute` (~268 schema tokens per turn).
+  - Added `<code_mode>...</code_mode>` and ```` ```codemode ... ``` ```` extraction in `src/llm/react_xml.rs` for non-tool text models.
+- **Transactional Savepoints** (`src/checkpoint.rs`):
+  - Added nested `begin_savepoint`, `commit_savepoint`, `rollback_savepoint`, and `savepoint_diff_preview` for `atomic: true` rollback on script error and `dry_run: true` diff previews.
+- **Speed & Paradigm Benchmark Suite** (`src/bench.rs`, `harness exec-code`):
+  - Added `harness bench` comparing `Classic` vs `Hybrid` vs `Code` across multi-file refactoring, 120 KB log triage, and 250-tool enterprise discovery, plus Rust engine micro-benchmarks (`p50`/`p95`/`p99`).
+
+## [0.1.0] - 2026-12-21
+
+### Added
+- **Core Agent Harness & Session Engine** (`src/agent.rs`, `src/context.rs`, `src/session.rs`, `src/checkpoint.rs`):
+  - Built synchronous multi-threaded `AgentHarness` loop with parallel read-only tool execution (`std::thread::scope`), loop-breaker detection, exponential backoff retries, turn-safe context compaction, `/diff` & `/undo` checkpoints, and `.harness/sessions/` JSON persistence.
+- **Universal LLM Adapter & Hybrid Transport** (`src/llm/`):
+  - Implemented OpenAI Chat (plus OpenRouter, DeepSeek, Groq, Together, Mistral, xAI, vLLM/llama.cpp/LM Studio), OpenAI Responses, Anthropic Messages (extended thinking + signatures), Google Gemini (`thoughtSignature` + schema sanitization), Ollama Native (NDJSON), `cmd://` subprocess models, and `mock://` offline models.
+  - Added automatic `ToolCallMode::Auto` XML/ReAct fallback on HTTP 400/404/422 tool rejections, Gemma `MergeFirstUser` normalization, and hybrid `TcpStream` (`http://`) + streaming `curl --config -` (`https://`) transport.
+- **10-Tool Coding Suite, Policy, CLI & REPL** (`src/tools/`, `src/policy.rs`, `src/cli.rs`, `src/repl.rs`):
+  - Implemented `read_file`, `write_file`, `edit_file`, `apply_patch`, `list_dir`, `glob_files`, `grep_search`, `bash`, `task_plan`, and bounded `subagent`, plus workspace confinement (`read-only`, `workspace-write`, `interactive`, `yolo`), CLI, and interactive REPL.

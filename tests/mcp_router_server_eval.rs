@@ -1,0 +1,331 @@
+use coding_agent_harness::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
+use coding_agent_harness::checkpoint::CheckpointManager;
+use coding_agent_harness::codemode::tool::CodeExecuteTool;
+use coding_agent_harness::codemode::ExecutionMode;
+use coding_agent_harness::config::HarnessConfig;
+use coding_agent_harness::eval::{assert_eval_passed, builtin_eval_tasks, run_eval_suite};
+use coding_agent_harness::llm::transport::{classify_http_error, HttpTransport, LlmError};
+use coding_agent_harness::llm::types::{CompletionRequest, Message};
+use coding_agent_harness::llm::{ClientOptions, LlmClient};
+use coding_agent_harness::mcp::McpClient;
+use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
+use coding_agent_harness::router::ModelRouter;
+use coding_agent_harness::server::handle_http_daemon_request;
+use coding_agent_harness::tools::bash_tool::BashTool;
+use coding_agent_harness::tools::{Tool, ToolContext, ToolRegistry};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+
+struct MockSeqTransport {
+    responses: Mutex<VecDeque<(u16, String)>>,
+}
+
+impl MockSeqTransport {
+    fn new(responses: Vec<(u16, String)>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(responses.into_iter().collect()),
+        })
+    }
+}
+
+impl HttpTransport for MockSeqTransport {
+    fn send_stream(
+        &self,
+        _method: &str,
+        _url: &str,
+        _headers: &[(&str, &str)],
+        _body: Option<&[u8]>,
+        _timeout_secs: u64,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
+    ) -> Result<(u16, Vec<(String, String)>), LlmError> {
+        let (status, body) = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| LlmError::Transport("queue exhausted".into()))?;
+        let headers = vec![("Content-Type".into(), "application/json".into())];
+        if status >= 400 {
+            return Err(classify_http_error(status, &headers, &body));
+        }
+        on_chunk(body.as_bytes())?;
+        Ok((status, headers))
+    }
+}
+
+fn make_ctx(dir: &TempDir) -> ToolContext {
+    let policy =
+        WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, Vec::new());
+    ToolContext {
+        policy,
+        checkpoints: Arc::new(CheckpointManager::new()),
+        plan: Arc::new(Mutex::new(Vec::new())),
+        subagent_runner: None,
+        catalog: Some(catalog),
+        vm_state: Arc::new(Mutex::new(BTreeMap::new())),
+        depth: 0,
+        max_depth: 1,
+    }
+}
+
+#[test]
+fn typescript_codemode_vm_and_persistent_state() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_ctx(&tmp);
+    let tool = CodeExecuteTool;
+
+    let script_1 = r#"
+interface Row { name: string; score: number; }
+const raw: { base: number; tag: string } = { base: 10, tag: "ok" };
+const { base, tag: label } = raw;
+const list: number[] = [3, 1, 2];
+const merged = [...list, 4].sort((a: number, b: number): number => a - b);
+const sum: number = merged.reduce((acc: number, x: number): number => acc + x, base);
+const re = /ok/i;
+assert(re.test(label), "regex literal should match");
+state.counter = (state.counter ?? 0) + (sum as number);
+return { sum: sum, counter: state.counter };
+"#;
+    let out1 = tool.execute(json!({ "code": script_1 }), &ctx);
+    assert!(!out1.is_error, "{}", out1.content);
+    assert!(out1.content.contains("\"counter\": 20"));
+
+    // Second invocation sees persisted `state.counter == 20`.
+    let script_2 = r#"
+state.counter += 5;
+return state.counter;
+"#;
+    let out2 = tool.execute(json!({ "code": script_2 }), &ctx);
+    assert!(!out2.is_error, "{}", out2.content);
+    assert!(out2.content.contains("25"));
+}
+
+#[test]
+fn repo_map_and_diagnostics_inside_codemode() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("src/lib.rs"),
+        "pub fn compute_answer() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    let ctx = make_ctx(&tmp);
+    let tool = CodeExecuteTool;
+
+    let script = r#"
+let map = tools.repo_map({ max_tokens: 400 });
+let diag = tools.diagnostics({ command: "rustc --edition 2021 --emit=metadata src/lib.rs --crate-type lib -o lib.rmeta" });
+let parsed = JSON.parse(diag.content);
+return { has_symbol: map.includes("compute_answer"), clean: parsed.clean };
+"#;
+    let out = tool.execute(json!({ "code": script }), &ctx);
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("\"has_symbol\": true"));
+    assert!(out.content.contains("\"clean\": true"));
+}
+
+#[test]
+fn secret_env_scrubbing_blocks_api_key_leak() {
+    std::env::set_var("TEST_HARNESS_DUMMY_API_KEY", "super_secret_leak_999");
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_ctx(&tmp);
+    let out = BashTool.execute(
+        json!({ "command": "printf 'val=%s' \"$TEST_HARNESS_DUMMY_API_KEY\"" }),
+        &ctx,
+    );
+    assert!(!out.is_error, "{}", out.content);
+    assert!(!out.content.contains("super_secret_leak_999"));
+    assert!(out.content.contains("val="));
+}
+
+#[test]
+fn multi_model_router_planner_fast_and_failover() {
+    let tmp = TempDir::new().unwrap();
+    let planner_tr = MockSeqTransport::new(vec![(
+        200,
+        json!({
+            "model": "planner-model",
+            "choices": [{"message": {"role": "assistant", "content": "1. Inspect files\n2. Reply"}, "finish_reason": "stop"}]
+        })
+        .to_string(),
+    )]);
+    let failing_exec_tr = MockSeqTransport::new(vec![(
+        503,
+        json!({"error": {"message": "overloaded"}}).to_string(),
+    )]);
+    let fallback_tr = MockSeqTransport::new(vec![(
+        200,
+        json!({
+            "model": "fallback-model",
+            "choices": [{"message": {"role": "assistant", "content": "Recovered via fallback!"}, "finish_reason": "stop"}]
+        })
+        .to_string(),
+    )]);
+
+    let planner = Arc::new(LlmClient::from_spec(
+        "openai/gpt-4o",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("k".into()),
+            transport: Some(planner_tr),
+            ..Default::default()
+        },
+    ));
+    let primary = Arc::new(LlmClient::from_spec(
+        "openai/gpt-4o",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("k".into()),
+            transport: Some(failing_exec_tr),
+            ..Default::default()
+        },
+    ));
+    let fallback = Arc::new(LlmClient::from_spec(
+        "openai/o3",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("k".into()),
+            transport: Some(fallback_tr),
+            ..Default::default()
+        },
+    ));
+
+    let router = ModelRouter::new(primary)
+        .with_planner(Some(planner))
+        .with_fallbacks(vec![fallback]);
+
+    let policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let cfg = AgentConfig {
+        stream: false,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let mut harness = AgentHarness::with_router(router, policy, cfg);
+    let sink = CollectingEventSink::default();
+
+    let reply = harness
+        .run_prompt("Check project", Vec::new(), &sink)
+        .unwrap();
+    assert_eq!(reply, "Recovered via fallback!");
+
+    let events = sink.events.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, HarnessEvent::ArchitectPlanGenerated { .. })));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, HarnessEvent::ModelFailover { .. })));
+    let _ = CompletionRequest::new("x", vec![Message::user("y")]);
+}
+
+#[test]
+fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("demo.rs"),
+        "pub fn mcp_bridge_target() -> usize { 7 }\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_harness");
+    let args = vec![
+        "serve".to_string(),
+        "--mcp".to_string(),
+        "--workspace".to_string(),
+        tmp.path().to_string_lossy().to_string(),
+    ];
+    let mcp = McpClient::connect_stdio("local", bin, &args, &BTreeMap::new(), &[]).unwrap();
+    let bridged = mcp.bridge_all_tools().unwrap();
+    assert!(bridged
+        .iter()
+        .any(|t| t.definition().name == "local__repo_map"));
+
+    let (reg, cat) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, bridged);
+    assert!(reg.get("code_execute").is_some());
+    assert!(reg.get("local__repo_map").is_none()); // deferred in Code Mode!
+
+    let policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let ctx = ToolContext {
+        policy,
+        checkpoints: Arc::new(CheckpointManager::new()),
+        plan: Arc::new(Mutex::new(Vec::new())),
+        subagent_runner: None,
+        catalog: Some(cat),
+        vm_state: Arc::new(Mutex::new(BTreeMap::new())),
+        depth: 0,
+        max_depth: 1,
+    };
+
+    let out = CodeExecuteTool.execute(
+        json!({
+            "code": "let found = search_tools('repo_map', 3); let r = tools.local__repo_map({ max_tokens: 300 }); return { found: found[0].name, has_sym: r.includes('mcp_bridge_target') };"
+        }),
+        &ctx,
+    );
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("\"has_sym\": true"));
+}
+
+#[test]
+fn http_daemon_handler_json_and_sse_modes() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("lib.rs"), "pub fn ping_fn() {}\n").unwrap();
+    let client = Arc::new(LlmClient::from_spec("mock://echo", ClientOptions::default()));
+    let policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let cfg = AgentConfig {
+        stream: false,
+        ..Default::default()
+    };
+    let mut harness = AgentHarness::new(client, policy, cfg);
+
+    let (st, _, health) = handle_http_daemon_request(&mut harness, "GET", "/health", false, b"");
+    assert_eq!(st, 200);
+    let hv: Value = serde_json::from_str(&health).unwrap();
+    assert_eq!(hv["status"], "ok");
+
+    let (st2, _, cm) = handle_http_daemon_request(
+        &mut harness,
+        "POST",
+        "/v1/codemode",
+        false,
+        br#"{"code":"return tools.repo_map({ max_tokens: 300 }).includes('ping_fn');"}"#,
+    );
+    assert_eq!(st2, 200);
+    assert!(cm.contains("true"));
+
+    let (st3, ct3, sse) = handle_http_daemon_request(
+        &mut harness,
+        "POST",
+        "/v1/prompt",
+        true,
+        br#"{"prompt":"Hello daemon"}"#,
+    );
+    assert_eq!(st3, 200);
+    assert_eq!(ct3, "text/event-stream");
+    assert!(sse.contains("event: done"));
+    assert!(sse.contains("Echo: Hello daemon"));
+}
+
+#[test]
+fn eval_suite_runs_real_rustc_verification_across_modes() {
+    let tasks = builtin_eval_tasks();
+    let cfg = HarnessConfig::default();
+    let report = run_eval_suite(
+        &["mock://eval-solver".to_string()],
+        &[ExecutionMode::Code, ExecutionMode::Classic],
+        &tasks,
+        &cfg,
+    );
+    assert_eval_passed(&report).unwrap();
+    let code_row = &report.rows[0];
+    let classic_row = &report.rows[1];
+    assert_eq!(code_row.tasks_passed, 4);
+    assert_eq!(classic_row.tasks_passed, 4);
+    assert!(code_row.input_tokens < classic_row.input_tokens);
+}

@@ -1,0 +1,226 @@
+use crate::sandbox::SandboxMode;
+use anyhow::{bail, Context, Result};
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    ReadOnly,
+    #[default]
+    WorkspaceWrite,
+    Interactive,
+    Yolo,
+}
+
+impl PermissionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+            Self::Interactive => "interactive",
+            Self::Yolo => "yolo",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ActionKind {
+    ReadFile(PathBuf),
+    WriteFile(PathBuf),
+    ShellCommand(String),
+}
+
+pub trait ApprovalHandler: Send + Sync {
+    fn confirm(&self, action_summary: &str) -> bool;
+}
+
+#[derive(Debug, Default)]
+pub struct AutoApprovalHandler {
+    pub allow: bool,
+}
+
+impl ApprovalHandler for AutoApprovalHandler {
+    fn confirm(&self, _action_summary: &str) -> bool {
+        self.allow
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct StdinApprovalHandler;
+
+impl ApprovalHandler for StdinApprovalHandler {
+    fn confirm(&self, action_summary: &str) -> bool {
+        eprint!("[approval] Allow {action_summary}? [y/N]: ");
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line).is_ok() {
+            let trimmed = line.trim().to_ascii_lowercase();
+            return trimmed == "y" || trimmed == "yes";
+        }
+        false
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkspacePolicy {
+    pub workspace_root: PathBuf,
+    pub canonical_root: PathBuf,
+    pub mode: PermissionMode,
+    pub allow_shell_in_workspace: bool,
+    pub sandbox_mode: SandboxMode,
+    pub sandbox_passthrough_env: Vec<String>,
+    pub approval: Arc<dyn ApprovalHandler>,
+}
+
+impl WorkspacePolicy {
+    pub fn new(workspace_root: PathBuf, mode: PermissionMode) -> Result<Self> {
+        let canonical_root = workspace_root
+            .canonicalize()
+            .with_context(|| format!("failed to canonicalize workspace {}", workspace_root.display()))?;
+        Ok(Self {
+            workspace_root,
+            canonical_root,
+            mode,
+            allow_shell_in_workspace: true,
+            sandbox_mode: SandboxMode::Auto,
+            sandbox_passthrough_env: Vec::new(),
+            approval: Arc::new(StdinApprovalHandler),
+        })
+    }
+
+    pub fn with_approval(mut self, approval: Arc<dyn ApprovalHandler>) -> Self {
+        self.approval = approval;
+        self
+    }
+
+    /// Resolves a relative or workspace-scoped path and verifies it stays inside `canonical_root`.
+    /// Handles not-yet-created files by canonicalizing the deepest existing ancestor.
+    pub fn resolve_workspace_path(&self, raw_path: &str) -> Result<PathBuf> {
+        let p = Path::new(raw_path);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.workspace_root.join(p)
+        };
+
+        let normalized = lexical_normalize(&joined);
+        if let Ok(canon) = normalized.canonicalize() {
+            if !canon.starts_with(&self.canonical_root) {
+                bail!(
+                    "path '{}' resolves outside workspace root '{}'",
+                    raw_path,
+                    self.canonical_root.display()
+                );
+            }
+            return Ok(canon);
+        }
+
+        // Walk up until an existing ancestor is found, canonicalize it, and verify confinement.
+        let mut remainder = Vec::new();
+        let mut cursor = normalized.as_path();
+        while !cursor.exists() {
+            if let Some(name) = cursor.file_name() {
+                remainder.push(name.to_os_string());
+            }
+            match cursor.parent() {
+                Some(parent) => cursor = parent,
+                None => bail!("cannot resolve path '{}' inside workspace", raw_path),
+            }
+        }
+
+        let canon_ancestor = cursor
+            .canonicalize()
+            .with_context(|| format!("failed to canonicalize ancestor for '{}'", raw_path))?;
+        if !canon_ancestor.starts_with(&self.canonical_root) {
+            bail!(
+                "path '{}' escapes workspace root '{}'",
+                raw_path,
+                self.canonical_root.display()
+            );
+        }
+
+        let mut resolved = canon_ancestor;
+        for part in remainder.into_iter().rev() {
+            resolved.push(part);
+        }
+        Ok(resolved)
+    }
+
+    pub fn check_action(&self, action: &ActionKind) -> Result<()> {
+        match action {
+            ActionKind::ReadFile(_) => Ok(()),
+            ActionKind::WriteFile(path) => match self.mode {
+                PermissionMode::ReadOnly => {
+                    bail!("write blocked in read-only mode: {}", path.display())
+                }
+                PermissionMode::WorkspaceWrite | PermissionMode::Yolo => Ok(()),
+                PermissionMode::Interactive => {
+                    if self
+                        .approval
+                        .confirm(&format!("write to {}", path.display()))
+                    {
+                        Ok(())
+                    } else {
+                        bail!("user denied write to {}", path.display())
+                    }
+                }
+            },
+            ActionKind::ShellCommand(cmd) => {
+                if is_catastrophic_shell_command(cmd) {
+                    bail!("blocked catastrophic shell command: {cmd}");
+                }
+                match self.mode {
+                    PermissionMode::ReadOnly => {
+                        bail!("shell command blocked in read-only mode: {cmd}")
+                    }
+                    PermissionMode::Yolo => Ok(()),
+                    PermissionMode::WorkspaceWrite => {
+                        if self.allow_shell_in_workspace
+                            || self.approval.confirm(&format!("run command `{cmd}`"))
+                        {
+                            Ok(())
+                        } else {
+                            bail!("user denied shell command: {cmd}")
+                        }
+                    }
+                    PermissionMode::Interactive => {
+                        if self.approval.confirm(&format!("run command `{cmd}`")) {
+                            Ok(())
+                        } else {
+                            bail!("user denied shell command: {cmd}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
+fn is_catastrophic_shell_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("rm -rf /")
+        || lower.contains("rm -fr /")
+        || lower.contains(":(){ :|:& };:")
+        || lower.contains("mkfs.")
+        || (lower.contains("dd ") && lower.contains("of=/dev/"))
+}

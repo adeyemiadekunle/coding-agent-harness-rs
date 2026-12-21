@@ -1,0 +1,210 @@
+use crate::codemode::ExecutionMode;
+use crate::llm::capabilities::ToolCallMode;
+use crate::policy::PermissionMode;
+use crate::sandbox::SandboxMode;
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliToolMode {
+    Auto,
+    Native,
+    Xml,
+    None,
+}
+
+impl From<CliToolMode> for ToolCallMode {
+    fn from(v: CliToolMode) -> Self {
+        match v {
+            CliToolMode::Auto => ToolCallMode::Auto,
+            CliToolMode::Native => ToolCallMode::Native,
+            CliToolMode::Xml => ToolCallMode::PromptXml,
+            CliToolMode::None => ToolCallMode::Disabled,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "harness",
+    version,
+    about = "Universal Rust coding agent harness supporting all types of LLM models"
+)]
+pub struct Cli {
+    /// Model spec (e.g. openai/gpt-4o, openai/o3, anthropic/claude-sonnet-4-20250514, gemini/gemini-2.5-pro, ollama/qwen2.5-coder:32b, cmd://..., mock://demo) or profile name
+    #[arg(long, short = 'm', global = true)]
+    pub model: Option<String>,
+
+    /// Override provider base URL
+    #[arg(long, global = true)]
+    pub base_url: Option<String>,
+
+    /// Override provider API key
+    #[arg(long, global = true)]
+    pub api_key: Option<String>,
+
+    /// Target workspace directory (defaults to current directory)
+    #[arg(long, short = 'w', global = true)]
+    pub workspace: Option<PathBuf>,
+
+    /// Permission mode
+    #[arg(long, value_enum, global = true)]
+    pub mode: Option<PermissionMode>,
+
+    /// Tool execution paradigm (code = Code Mode, hybrid, classic)
+    #[arg(long = "execution-mode", alias = "exec-mode", value_enum, global = true)]
+    pub execution_mode: Option<ExecutionMode>,
+
+    /// Sandbox mode for child shell commands
+    #[arg(long, value_enum, global = true)]
+    pub sandbox: Option<SandboxMode>,
+
+    /// Optional Planner/Architect model spec
+    #[arg(long, global = true)]
+    pub planner_model: Option<String>,
+
+    /// Optional Fast model spec for compaction and explore subagents
+    #[arg(long, global = true)]
+    pub fast_model: Option<String>,
+
+    /// Fallback model spec(s) when primary executor fails
+    #[arg(long = "fallback-model", global = true)]
+    pub fallback_models: Vec<String>,
+
+    /// Tool calling strategy
+    #[arg(long, value_enum, global = true)]
+    pub tool_mode: Option<CliToolMode>,
+
+    /// Maximum agent steps per turn
+    #[arg(long, global = true)]
+    pub max_steps: Option<usize>,
+
+    /// Disable streaming output
+    #[arg(long, global = true)]
+    pub no_stream: bool,
+
+    /// Thinking/reasoning token budget (for Anthropic/Gemini reasoning models)
+    #[arg(long, global = true)]
+    pub thinking_budget: Option<u32>,
+
+    /// Show model thinking deltas in terminal output
+    #[arg(long, global = true)]
+    pub show_thinking: bool,
+
+    /// Path to custom harness.toml config file
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Resume a saved session ID from .harness/sessions/
+    #[arg(long, global = true)]
+    pub resume: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Start interactive coding agent REPL (default)
+    Repl,
+
+    /// Run a single coding prompt headlessly
+    Run {
+        /// Prompt instruction for the coding agent
+        prompt: String,
+
+        /// Attach one or more image files for vision-capable models
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
+
+        /// Emit structured JSONL events to stdout
+        #[arg(long)]
+        json_events: bool,
+    },
+
+    /// List supported LLM providers/models or inspect inferred capabilities for a specific spec
+    Models {
+        /// Optional model spec to inspect (e.g. anthropic/claude-sonnet-4-20250514)
+        spec: Option<String>,
+    },
+
+    /// Diagnose environment API keys, config files, and workspace status
+    Doctor,
+
+    /// Run a self-contained offline multi-turn coding agent repair demo
+    Demo,
+
+    /// List saved sessions in .harness/sessions/
+    Sessions,
+
+    /// Run Code Mode vs Hybrid vs Classic token & speed benchmarks
+    Bench {
+        /// Output machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+
+        /// Iterations for Rust engine micro-benchmarks
+        #[arg(long, default_value_t = 50)]
+        iterations: usize,
+
+        /// Simulated LLM time-to-first-token (ms) for end-to-end projection
+        #[arg(long, default_value_t = 350)]
+        sim_ttft_ms: u64,
+
+        /// Simulated LLM generation throughput (tokens/sec) for end-to-end projection
+        #[arg(long, default_value_t = 85)]
+        sim_tps: u64,
+
+        /// Fail with non-zero exit code if SLO budgets are violated
+        #[arg(long)]
+        assert_budgets: bool,
+    },
+
+    /// Execute a Code Mode script directly against the workspace (inline or @file)
+    ExecCode {
+        /// Inline script or @path/to/script.js
+        script: String,
+
+        /// Preview changes and roll back all file writes
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Start headless daemon (stdio JSON-RPC 2.0, MCP server, or HTTP/SSE)
+    Serve {
+        /// Run JSON-RPC 2.0 control plane over stdio (default)
+        #[arg(long)]
+        stdio: bool,
+
+        /// Run MCP 2024-11-05 tool server over stdio
+        #[arg(long)]
+        mcp: bool,
+
+        /// Run HTTP + SSE daemon on address (e.g. 127.0.0.1:7788)
+        #[arg(long)]
+        http: Option<String>,
+    },
+
+    /// Run executable multi-model coding task evaluation matrix
+    Eval {
+        /// Comma-separated model specs (default: mock://eval-solver)
+        #[arg(long, default_value = "mock://eval-solver")]
+        models: String,
+
+        /// Comma-separated execution modes (default: code,classic)
+        #[arg(long, default_value = "code,classic")]
+        modes: String,
+
+        /// Optional TOML eval suite path
+        #[arg(long)]
+        suite: Option<PathBuf>,
+
+        /// Output machine-readable JSON leaderboard
+        #[arg(long)]
+        json: bool,
+
+        /// Fail with non-zero exit if any task fails
+        #[arg(long)]
+        assert_pass: bool,
+    },
+}
