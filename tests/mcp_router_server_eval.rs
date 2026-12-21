@@ -325,7 +325,39 @@ fn eval_suite_runs_real_rustc_verification_across_modes() {
     assert_eval_passed(&report).unwrap();
     let code_row = &report.rows[0];
     let classic_row = &report.rows[1];
-    assert_eq!(code_row.tasks_passed, 4);
-    assert_eq!(classic_row.tasks_passed, 4);
+    assert_eq!(code_row.tasks_passed, 6);
+    assert_eq!(classic_row.tasks_passed, 6);
     assert!(code_row.input_tokens < classic_row.input_tokens);
+}
+
+#[test]
+fn agent_preserves_extra_deferred_tools_across_mode_switches() {
+    struct ProbeTool;
+    impl Tool for ProbeTool {
+        fn definition(&self) -> coding_agent_harness::llm::types::ToolDefinition {
+            coding_agent_harness::llm::types::ToolDefinition {
+                name: "custom_mcp_probe".into(),
+                description: "Custom MCP probe tool for testing".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        fn execute(&self, _args: Value, _ctx: &ToolContext) -> coding_agent_harness::tools::ToolOutput {
+            coding_agent_harness::tools::ToolOutput::ok("probe_ok")
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let client = Arc::new(LlmClient::from_spec("mock://echo", ClientOptions::default()));
+    let policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let mut harness = AgentHarness::new(client, policy, AgentConfig::default());
+    harness.set_extra_deferred_tools(vec![Arc::new(ProbeTool)]);
+
+    harness.set_execution_mode(ExecutionMode::Hybrid);
+    harness.set_permission_mode(PermissionMode::ReadOnly);
+    harness.set_execution_mode(ExecutionMode::Code);
+
+    let hits = harness.catalog.search("custom_mcp_probe", 5);
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].name, "custom_mcp_probe");
 }

@@ -82,6 +82,25 @@ impl Default for HarnessConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PartialHarnessConfig {
+    default_model: Option<String>,
+    default_mode: Option<PermissionMode>,
+    default_execution_mode: Option<ExecutionMode>,
+    sandbox_mode: Option<SandboxMode>,
+    #[serde(default)]
+    sandbox_passthrough_env: Vec<String>,
+    max_steps: Option<usize>,
+    stream: Option<bool>,
+    thinking_budget_tokens: Option<u32>,
+    #[serde(default)]
+    router: RouterConfig,
+    #[serde(default)]
+    mcp_servers: Vec<McpServerConfig>,
+    #[serde(default)]
+    profiles: BTreeMap<String, ModelProfile>,
+}
+
 impl HarnessConfig {
     pub fn load(explicit_path: Option<&Path>, workspace_root: &Path) -> Result<Self> {
         let mut cfg = Self::default();
@@ -114,19 +133,32 @@ impl HarnessConfig {
     fn merge_file(&mut self, path: &Path) -> Result<()> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed reading config file {}", path.display()))?;
-        let parsed: HarnessConfig = toml::from_str(&raw)
+        let parsed: PartialHarnessConfig = toml::from_str(&raw)
             .with_context(|| format!("invalid TOML in {}", path.display()))?;
-        self.default_model = parsed.default_model;
-        self.default_mode = parsed.default_mode;
-        self.max_steps = parsed.max_steps;
-        self.stream = parsed.stream;
+        if let Some(m) = parsed.default_model {
+            self.default_model = m;
+        }
+        if let Some(mode) = parsed.default_mode {
+            self.default_mode = mode;
+        }
+        if let Some(em) = parsed.default_execution_mode {
+            self.default_execution_mode = em;
+        }
+        if let Some(sm) = parsed.sandbox_mode {
+            self.sandbox_mode = sm;
+        }
+        if let Some(ms) = parsed.max_steps {
+            self.max_steps = ms;
+        }
+        if let Some(st) = parsed.stream {
+            self.stream = st;
+        }
         if parsed.thinking_budget_tokens.is_some() {
             self.thinking_budget_tokens = parsed.thinking_budget_tokens;
         }
         for (k, v) in parsed.profiles {
             self.profiles.insert(k, v);
         }
-        self.sandbox_mode = parsed.sandbox_mode;
         if !parsed.sandbox_passthrough_env.is_empty() {
             self.sandbox_passthrough_env = parsed.sandbox_passthrough_env;
         }
@@ -191,6 +223,7 @@ impl HarnessConfig {
                 tool_mode_override: cli_tool_mode.or(prof.tool_mode),
                 system_role_override: prof.system_role_mode,
                 context_window_override: prof.context_window,
+                extra_headers: prof.extra_headers.clone(),
                 transport: None,
             };
             return (model_spec, opts);
@@ -204,6 +237,7 @@ impl HarnessConfig {
                 tool_mode_override: cli_tool_mode,
                 system_role_override: None,
                 context_window_override: None,
+                extra_headers: BTreeMap::new(),
                 transport: None,
             },
         )
@@ -216,5 +250,41 @@ impl HarnessConfig {
         }
         out.push(workspace_root.join("harness.toml"));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layered_merge_preserves_unspecified_defaults_and_propagates_headers() {
+        let dir = std::env::temp_dir().join(format!("harness-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_toml = dir.join("base.toml");
+        let overlay_toml = dir.join("overlay.toml");
+        std::fs::write(
+            &base_toml,
+            "default_model = \"anthropic/claude-sonnet-4-20250514\"\ndefault_mode = \"read-only\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &overlay_toml,
+            "[profiles.corp]\nprovider = \"compatible\"\nmodel = \"llama-3\"\nextra_headers = { \"X-Org\" = \"acme\" }\n",
+        )
+        .unwrap();
+
+        let mut cfg = HarnessConfig::default();
+        cfg.merge_file(&base_toml).unwrap();
+        cfg.merge_file(&overlay_toml).unwrap();
+
+        assert_eq!(cfg.default_model, "anthropic/claude-sonnet-4-20250514");
+        assert_eq!(cfg.default_mode, PermissionMode::ReadOnly);
+
+        let (_, opts) = cfg.resolve_model_and_options("corp", None, None, None);
+        assert_eq!(opts.extra_headers.get("X-Org").map(String::as_str), Some("acme"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

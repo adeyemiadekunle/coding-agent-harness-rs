@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check & Clippy
+        run: |
+          cargo check --all-targets
+          cargo clippy --all-targets -- -D warnings
+      - name: Docs
+        run: cargo doc --no-deps
+      - name: Test Suite
+        run: cargo test
+      - name: Code Mode Benchmarks & Evals
+        run: |
+          cargo run --release -- bench --assert-budgets
+          cargo run --release -- eval --assert-pass

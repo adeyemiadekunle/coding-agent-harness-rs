@@ -119,7 +119,14 @@ impl AnthropicProvider {
         body.insert("stream".into(), json!(req.stream));
 
         if let Some(sys) = &prep.system_prompt {
-            body.insert("system".into(), json!(sys));
+            body.insert(
+                "system".into(),
+                json!([{
+                    "type": "text",
+                    "text": sys,
+                    "cache_control": { "type": "ephemeral" }
+                }]),
+            );
         }
 
         if let Some(budget) = req.thinking_budget_tokens {
@@ -145,7 +152,7 @@ impl AnthropicProvider {
         }
 
         if !req.tools.is_empty() {
-            let tools_json: Vec<Value> = req
+            let mut tools_json: Vec<Value> = req
                 .tools
                 .iter()
                 .map(|t| {
@@ -156,6 +163,12 @@ impl AnthropicProvider {
                     })
                 })
                 .collect();
+            if let Some(Value::Object(last_tool)) = tools_json.last_mut() {
+                last_tool.insert(
+                    "cache_control".into(),
+                    json!({ "type": "ephemeral" }),
+                );
+            }
             body.insert("tools".into(), Value::Array(tools_json));
             match &req.tool_choice {
                 ToolChoice::Auto => {
@@ -286,14 +299,19 @@ fn parse_anthropic_usage(u_opt: Option<&Value>) -> TokenUsage {
     let Some(u) = u_opt else {
         return TokenUsage::default();
     };
+    let cache_read = u
+        .get("cache_read_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_create = u
+        .get("cache_creation_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     TokenUsage {
-        input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) + cache_create,
         output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
         reasoning_tokens: 0,
-        cached_tokens: u
-            .get("cache_read_input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
+        cached_tokens: cache_read,
     }
 }
 

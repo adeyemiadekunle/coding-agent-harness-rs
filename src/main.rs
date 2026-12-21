@@ -213,14 +213,7 @@ fn main() -> Result<()> {
     let mut harness = AgentHarness::with_router(router, policy, agent_cfg);
     let mcp_tools = config.connect_configured_mcp_tools();
     if !mcp_tools.is_empty() {
-        let (tools, catalog) = coding_agent_harness::tools::ToolRegistry::for_mode(
-            harness.config.execution_mode,
-            harness.policy.mode == PermissionMode::ReadOnly,
-            harness.depth < harness.config.max_subagent_depth,
-            mcp_tools,
-        );
-        harness.tools = tools;
-        harness.catalog = catalog;
+        harness.set_extra_deferred_tools(mcp_tools);
     }
     if let Some(session_id) = &cli.resume {
         let loaded = Session::load(&workspace, session_id)?;

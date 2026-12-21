@@ -17,6 +17,14 @@ pub enum ProviderKind {
     Together,
     Mistral,
     Xai,
+    AzureOpenAi,
+    Bedrock,
+    Fireworks,
+    Cerebras,
+    SambaNova,
+    Perplexity,
+    Cohere,
+    HuggingFace,
     OpenAiCompatible,
     Command,
     Mock,
@@ -36,6 +44,14 @@ impl ProviderKind {
             Self::Together => "together",
             Self::Mistral => "mistral",
             Self::Xai => "xai",
+            Self::AzureOpenAi => "azure",
+            Self::Bedrock => "bedrock",
+            Self::Fireworks => "fireworks",
+            Self::Cerebras => "cerebras",
+            Self::SambaNova => "sambanova",
+            Self::Perplexity => "perplexity",
+            Self::Cohere => "cohere",
+            Self::HuggingFace => "huggingface",
             Self::OpenAiCompatible => "compatible",
             Self::Command => "cmd",
             Self::Mock => "mock",
@@ -54,6 +70,14 @@ impl ProviderKind {
             Self::Together => Some("https://api.together.xyz/v1"),
             Self::Mistral => Some("https://api.mistral.ai/v1"),
             Self::Xai => Some("https://api.x.ai/v1"),
+            Self::AzureOpenAi => None,
+            Self::Bedrock => Some("http://127.0.0.1:8080/v1"),
+            Self::Fireworks => Some("https://api.fireworks.ai/inference/v1"),
+            Self::Cerebras => Some("https://api.cerebras.ai/v1"),
+            Self::SambaNova => Some("https://api.sambanova.ai/v1"),
+            Self::Perplexity => Some("https://api.perplexity.ai"),
+            Self::Cohere => Some("https://api.cohere.com/compatibility/v1"),
+            Self::HuggingFace => Some("https://router.huggingface.co/v1"),
             Self::OpenAiCompatible => Some("http://127.0.0.1:8080/v1"),
             Self::Command | Self::Mock => None,
         }
@@ -71,6 +95,14 @@ impl ProviderKind {
             Self::Together => &["TOGETHER_API_KEY"],
             Self::Mistral => &["MISTRAL_API_KEY"],
             Self::Xai => &["XAI_API_KEY"],
+            Self::AzureOpenAi => &["AZURE_OPENAI_API_KEY", "OPENAI_API_KEY"],
+            Self::Bedrock => &["AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_API_KEY"],
+            Self::Fireworks => &["FIREWORKS_API_KEY"],
+            Self::Cerebras => &["CEREBRAS_API_KEY"],
+            Self::SambaNova => &["SAMBANOVA_API_KEY"],
+            Self::Perplexity => &["PERPLEXITY_API_KEY"],
+            Self::Cohere => &["COHERE_API_KEY"],
+            Self::HuggingFace => &["HF_TOKEN", "HUGGINGFACE_API_KEY"],
             Self::OpenAiCompatible => &["OPENAI_API_KEY", "LLM_API_KEY", "API_KEY"],
             Self::Command | Self::Mock => &[],
         }
@@ -89,6 +121,14 @@ impl ProviderKind {
             "together" => Some(Self::Together),
             "mistral" => Some(Self::Mistral),
             "xai" | "grok" => Some(Self::Xai),
+            "azure" | "azure-openai" => Some(Self::AzureOpenAi),
+            "bedrock" | "aws-bedrock" => Some(Self::Bedrock),
+            "fireworks" => Some(Self::Fireworks),
+            "cerebras" => Some(Self::Cerebras),
+            "sambanova" => Some(Self::SambaNova),
+            "perplexity" | "pplx" => Some(Self::Perplexity),
+            "cohere" => Some(Self::Cohere),
+            "hf" | "huggingface" => Some(Self::HuggingFace),
             "compatible" | "custom" | "local" | "vllm" | "lmstudio" | "llamacpp" => {
                 Some(Self::OpenAiCompatible)
             }
@@ -234,7 +274,7 @@ impl ModelCapabilities {
             || m.contains("qwq");
 
         match spec.provider {
-            ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
+            ProviderKind::OpenAi | ProviderKind::OpenAiResponses | ProviderKind::AzureOpenAi => {
                 if is_openai_reasoning {
                     Self {
                         provider: spec.provider,
@@ -331,6 +371,13 @@ impl ModelCapabilities {
             | ProviderKind::Together
             | ProviderKind::Mistral
             | ProviderKind::Xai
+            | ProviderKind::Bedrock
+            | ProviderKind::Fireworks
+            | ProviderKind::Cerebras
+            | ProviderKind::SambaNova
+            | ProviderKind::Perplexity
+            | ProviderKind::Cohere
+            | ProviderKind::HuggingFace
             | ProviderKind::OpenAiCompatible => Self {
                 provider: spec.provider,
                 tool_call_mode: ToolCallMode::Auto,
@@ -448,6 +495,26 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             notes: "Local NDJSON streaming, object tool arguments, auto XML fallback",
         },
         CatalogEntry {
+            spec: "azure/gpt-4o-deployment",
+            family: "Azure OpenAI",
+            notes: "Deployment URL + api-key header + reasoning_effort",
+        },
+        CatalogEntry {
+            spec: "fireworks/accounts/fireworks/models/deepseek-v3",
+            family: "Fireworks AI",
+            notes: "Fast open-weight inference, multi-slash IDs",
+        },
+        CatalogEntry {
+            spec: "cerebras/llama-3.3-70b",
+            family: "Cerebras",
+            notes: "Ultra-low-latency wafer-scale inference",
+        },
+        CatalogEntry {
+            spec: "huggingface/Qwen/Qwen2.5-Coder-32B-Instruct",
+            family: "HuggingFace Router",
+            notes: "HF Inference Router OpenAI-compatible endpoint",
+        },
+        CatalogEntry {
             spec: "compatible/gemma-2-9b-it",
             family: "System-Restricted",
             notes: "Merges system prompt into first user turn, strict alternation",
@@ -488,7 +555,7 @@ pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
             }
         }
         ProviderKind::DeepSeek => (0.55, 2.19),
-        ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
+        ProviderKind::OpenAi | ProviderKind::OpenAiResponses | ProviderKind::AzureOpenAi => {
             if m.starts_with("o3") || m.starts_with("o1") {
                 (10.0, 40.0)
             } else if m.contains("mini") || m.contains("nano") {

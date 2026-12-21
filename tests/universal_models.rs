@@ -756,3 +756,216 @@ fn hot_swap_models_mid_session() {
     assert_eq!(r2, "Continued on Ollama!");
     assert_eq!(harness.session.turns_completed, 2);
 }
+
+#[test]
+fn azure_openai_deployment_url_and_api_key_header() {
+    struct HeaderTransport {
+        urls: Mutex<Vec<String>>,
+        headers: Mutex<Vec<Vec<(String, String)>>>,
+        bodies: Mutex<Vec<Value>>,
+    }
+    impl HttpTransport for HeaderTransport {
+        fn send_stream(
+            &self,
+            _method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            _timeout_secs: u64,
+            on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
+        ) -> Result<(u16, Vec<(String, String)>), LlmError> {
+            self.urls.lock().unwrap().push(url.to_string());
+            self.headers.lock().unwrap().push(
+                headers
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+            let parsed: Value = body
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or(Value::Null);
+            self.bodies.lock().unwrap().push(parsed);
+            let resp = json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Azure OK" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 2 }
+            })
+            .to_string();
+            on_chunk(resp.as_bytes())?;
+            Ok((200, vec![("content-type".into(), "application/json".into())]))
+        }
+    }
+
+    let tr = Arc::new(HeaderTransport {
+        urls: Mutex::new(Vec::new()),
+        headers: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let client = LlmClient::from_spec(
+        "azure/o3-mini-deploy",
+        ClientOptions {
+            base_url: Some("https://contoso.openai.azure.com".into()),
+            api_key: Some("az-secret-123".into()),
+            extra_headers: std::collections::BTreeMap::from([(
+                "X-Env".to_string(),
+                "prod".to_string(),
+            )]),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut req = CompletionRequest::new("azure/o3-mini-deploy", vec![Message::user("hi")]);
+    req.stream = false;
+    req.max_tokens = Some(128);
+    req.thinking_budget_tokens = Some(4096);
+    let (resp, _) = client.complete(&req, None).unwrap();
+
+    assert_eq!(resp.message.text_content(), "Azure OK");
+    let url = &tr.urls.lock().unwrap()[0];
+    assert!(
+        url.contains("/openai/deployments/o3-mini-deploy/chat/completions?api-version="),
+        "unexpected azure url: {url}"
+    );
+    let hdrs = &tr.headers.lock().unwrap()[0];
+    assert!(hdrs.iter().any(|(k, v)| k == "api-key" && v == "az-secret-123"));
+    assert!(hdrs.iter().any(|(k, v)| k == "X-Env" && v == "prod"));
+    assert_eq!(tr.bodies.lock().unwrap()[0]["reasoning_effort"], "medium");
+}
+
+#[test]
+fn anthropic_prompt_caching_and_custom_headers() {
+    struct AntHeaderTransport {
+        headers: Mutex<Vec<Vec<(String, String)>>>,
+        bodies: Mutex<Vec<Value>>,
+    }
+    impl HttpTransport for AntHeaderTransport {
+        fn send_stream(
+            &self,
+            _method: &str,
+            _url: &str,
+            headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            _timeout_secs: u64,
+            on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
+        ) -> Result<(u16, Vec<(String, String)>), LlmError> {
+            self.headers.lock().unwrap().push(
+                headers
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+            let parsed: Value = body
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or(Value::Null);
+            self.bodies.lock().unwrap().push(parsed);
+            let resp = json!({
+                "content": [{ "type": "text", "text": "Cached!" }],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 20,
+                    "cache_creation_input_tokens": 100,
+                    "cache_read_input_tokens": 50,
+                    "output_tokens": 5
+                }
+            })
+            .to_string();
+            on_chunk(resp.as_bytes())?;
+            Ok((200, vec![("content-type".into(), "application/json".into())]))
+        }
+    }
+
+    let tr = Arc::new(AntHeaderTransport {
+        headers: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let client = LlmClient::from_spec(
+        "anthropic/claude-sonnet-4-20250514",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("ant-key".into()),
+            extra_headers: std::collections::BTreeMap::from([(
+                "X-Tenant".to_string(),
+                "acme".to_string(),
+            )]),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut req = CompletionRequest::new(
+        "anthropic/claude-sonnet-4-20250514",
+        vec![Message::system("You are helpful."), Message::user("hello")],
+    );
+    req.tools = vec![ToolDefinition {
+        name: "read_file".into(),
+        description: "Read a file".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    req.stream = false;
+    req.max_tokens = Some(128);
+    let (resp, _) = client.complete(&req, None).unwrap();
+
+    assert_eq!(resp.usage.input_tokens, 120);
+    assert_eq!(resp.usage.cached_tokens, 50);
+    let body = &tr.bodies.lock().unwrap()[0];
+    assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+    let hdrs = &tr.headers.lock().unwrap()[0];
+    assert!(hdrs.iter().any(|(k, v)| k == "X-Tenant" && v == "acme"));
+}
+
+#[test]
+fn xml_stream_filter_hides_think_and_tool_call_tags() {
+    use coding_agent_harness::llm::react_xml::XmlStreamFilter;
+    use coding_agent_harness::llm::types::StreamEvent;
+    let mut filter = XmlStreamFilter::default();
+    let chunks = [
+        "<th",
+        "ink>internal reasoning",
+        "</think>Hello ",
+        "<tool_",
+        "call>{\"name\":\"read_file\"}</tool_call>",
+        "world!",
+    ];
+    let mut text_out = String::new();
+    let mut think_out = String::new();
+    for c in chunks {
+        for ev in filter.push(c) {
+            match ev {
+                StreamEvent::TextDelta(t) => text_out.push_str(&t),
+                StreamEvent::ThinkingDelta(th) => think_out.push_str(&th),
+                _ => {}
+            }
+        }
+    }
+    for ev in filter.finish() {
+        match ev {
+            StreamEvent::TextDelta(t) => text_out.push_str(&t),
+            StreamEvent::ThinkingDelta(th) => think_out.push_str(&th),
+            _ => {}
+        }
+    }
+    assert_eq!(text_out, "Hello world!");
+    assert_eq!(think_out, "internal reasoning");
+}
+
+#[test]
+fn expanded_provider_prefixes_resolve_cleanly() {
+    use coding_agent_harness::llm::capabilities::{ModelCapabilities, ModelSpec, ProviderKind};
+    let cases = [
+        ("azure/gpt-4o", ProviderKind::AzureOpenAi),
+        ("bedrock/anthropic.claude-3-5-sonnet", ProviderKind::Bedrock),
+        ("fireworks/llama-v3p3-70b-instruct", ProviderKind::Fireworks),
+        ("cerebras/llama3.3-70b", ProviderKind::Cerebras),
+        ("sambanova/Meta-Llama-3.3-70B-Instruct", ProviderKind::SambaNova),
+        ("perplexity/sonar-pro", ProviderKind::Perplexity),
+        ("cohere/command-a-03-2025", ProviderKind::Cohere),
+        ("hf/Qwen/Qwen2.5-Coder-32B-Instruct", ProviderKind::HuggingFace),
+    ];
+    for (spec, expected_provider) in cases {
+        let parsed = ModelSpec::parse(spec);
+        let caps = ModelCapabilities::infer(&parsed);
+        assert_eq!(caps.provider, expected_provider, "spec={spec}");
+    }
+}

@@ -98,6 +98,26 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             prompt: "[EVAL:incident_json_rollup] Count ERROR <kind> lines across logs/*.log and write rollup.json with counts for auth, cache, db.".into(),
             verify_cmd: "test -f rollup.json && grep -q '\"auth\": 2' rollup.json && grep -q '\"db\": 2' rollup.json && grep -q '\"cache\": 1' rollup.json".into(),
         },
+        EvalTask {
+            id: "dag_cycle_detector".into(),
+            title: "Implement directed cycle detection in graph.rs".into(),
+            files: BTreeMap::from([(
+                "graph.rs".into(),
+                "pub fn has_cycle(n: usize, edges: &[(usize, usize)]) -> bool {\n    let _ = (n, edges);\n    false\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn test_dag_and_cycle() {\n        assert!(!has_cycle(4, &[(0, 1), (1, 2), (0, 2), (2, 3)]));\n        assert!(has_cycle(3, &[(0, 1), (1, 2), (2, 0)]));\n        assert!(has_cycle(2, &[(0, 0)]));\n    }\n}\n".into(),
+            )]),
+            prompt: "[EVAL:dag_cycle_detector] Implement has_cycle(n, edges) in graph.rs to detect directed cycles, then verify with rustc --edition 2021 --test graph.rs.".into(),
+            verify_cmd: "rustc --edition 2021 --test graph.rs -o eval_t && ./eval_t".into(),
+        },
+        EvalTask {
+            id: "env_template_expander".into(),
+            title: "Implement ${VAR} template expansion in tmpl.rs".into(),
+            files: BTreeMap::from([(
+                "tmpl.rs".into(),
+                "use std::collections::BTreeMap;\n\npub fn expand_env(input: &str, vars: &BTreeMap<String, String>) -> String {\n    let _ = vars;\n    input.to_string()\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn test_expand_env() {\n        let vars = BTreeMap::from([(\"HOST\".into(), \"localhost\".into()), (\"PORT\".into(), \"8080\".into())]);\n        assert_eq!(expand_env(\"http://${HOST}:${PORT}/api\", &vars), \"http://localhost:8080/api\");\n        assert_eq!(expand_env(\"keep ${MISSING} intact\", &vars), \"keep ${MISSING} intact\");\n    }\n}\n".into(),
+            )]),
+            prompt: "[EVAL:env_template_expander] Implement expand_env in tmpl.rs to replace ${KEY} placeholders from vars (leaving unknown keys intact), then verify with rustc --edition 2021 --test tmpl.rs.".into(),
+            verify_cmd: "rustc --edition 2021 --test tmpl.rs -o eval_t && ./eval_t".into(),
+        },
     ]
 }
 

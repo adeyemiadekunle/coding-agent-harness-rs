@@ -15,8 +15,8 @@ use providers::{
     openai_responses::OpenAiResponsesProvider,
     subproc::{CommandProvider, MockProvider},
 };
-use react_xml::extract_thinking_and_tool_calls;
-use std::collections::BTreeSet;
+use react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use transport::{DefaultHttpTransport, HttpTransport, LlmError};
@@ -40,6 +40,7 @@ pub struct ClientOptions {
     pub tool_mode_override: Option<ToolCallMode>,
     pub system_role_override: Option<capabilities::SystemRoleMode>,
     pub context_window_override: Option<usize>,
+    pub extra_headers: BTreeMap<String, String>,
     pub transport: Option<Arc<dyn HttpTransport>>,
 }
 
@@ -63,6 +64,7 @@ pub struct LlmClient {
     pub spec: ModelSpec,
     pub capabilities: ModelCapabilities,
     pub provider: Arc<dyn LlmProvider>,
+    pub default_headers: BTreeMap<String, String>,
     pub force_xml_fallback: AtomicBool,
 }
 
@@ -108,6 +110,14 @@ impl LlmClient {
             | ProviderKind::Together
             | ProviderKind::Mistral
             | ProviderKind::Xai
+            | ProviderKind::AzureOpenAi
+            | ProviderKind::Bedrock
+            | ProviderKind::Fireworks
+            | ProviderKind::Cerebras
+            | ProviderKind::SambaNova
+            | ProviderKind::Perplexity
+            | ProviderKind::Cohere
+            | ProviderKind::HuggingFace
             | ProviderKind::OpenAiCompatible => Arc::new(OpenAiChatProvider::new(
                 spec.provider,
                 base_url,
@@ -120,6 +130,7 @@ impl LlmClient {
             spec,
             capabilities,
             provider,
+            default_headers: opts.extra_headers,
             force_xml_fallback: AtomicBool::new(false),
         }
     }
@@ -133,6 +144,7 @@ impl LlmClient {
             spec,
             capabilities,
             provider,
+            default_headers: BTreeMap::new(),
             force_xml_fallback: AtomicBool::new(false),
         }
     }
@@ -143,35 +155,62 @@ impl LlmClient {
         req: &CompletionRequest,
         mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<(CompletionResponse, bool), LlmError> {
-        let force_xml = self.force_xml_fallback.load(Ordering::Relaxed);
-        let mut prep = prepare_request(req, &self.capabilities, force_xml);
-        let mut activated_fallback = false;
-        let has_cb = on_event.is_some();
-        let mut forward = |ev: StreamEvent| {
-            if let Some(ref mut cb) = on_event {
-                cb(ev);
+        let merged_req;
+        let effective_req = if !self.default_headers.is_empty() {
+            let mut r = req.clone();
+            for (k, v) in &self.default_headers {
+                r.extra_headers.entry(k.clone()).or_insert_with(|| v.clone());
             }
+            merged_req = r;
+            &merged_req
+        } else {
+            req
         };
 
-        let mut resp = match self.provider.complete(
-            &prep,
-            &self.capabilities,
-            if has_cb { Some(&mut forward) } else { None },
-        ) {
+        let force_xml = self.force_xml_fallback.load(Ordering::Relaxed);
+        let mut prep = prepare_request(effective_req, &self.capabilities, force_xml);
+        let mut activated_fallback = false;
+        let mut run_attempt = |prep_req: &PreparedRequest| -> Result<CompletionResponse, LlmError> {
+            let mut xml_filter = XmlStreamFilter::default();
+            let has_cb = on_event.is_some();
+            let r = {
+                let mut forward = |ev: StreamEvent| {
+                    if let Some(ref mut cb) = on_event {
+                        match ev {
+                            StreamEvent::TextDelta(t) => {
+                                for filtered in xml_filter.push(&t) {
+                                    cb(filtered);
+                                }
+                            }
+                            other => cb(other),
+                        }
+                    }
+                };
+                self.provider.complete(
+                    prep_req,
+                    &self.capabilities,
+                    if has_cb { Some(&mut forward) } else { None },
+                )?
+            };
+            if let Some(ref mut cb) = on_event {
+                for flushed in xml_filter.finish() {
+                    cb(flushed);
+                }
+            }
+            Ok(r)
+        };
+
+        let mut resp = match run_attempt(&prep) {
             Ok(r) => r,
             Err(LlmError::UnsupportedTools(_))
                 if !force_xml
                     && self.capabilities.tool_call_mode == ToolCallMode::Auto
-                    && !req.tools.is_empty() =>
+                    && !effective_req.tools.is_empty() =>
             {
                 self.force_xml_fallback.store(true, Ordering::Relaxed);
                 activated_fallback = true;
-                prep = prepare_request(req, &self.capabilities, true);
-                self.provider.complete(
-                    &prep,
-                    &self.capabilities,
-                    if has_cb { Some(&mut forward) } else { None },
-                )?
+                prep = prepare_request(effective_req, &self.capabilities, true);
+                run_attempt(&prep)?
             }
             Err(e) => return Err(e),
         };
@@ -245,6 +284,10 @@ fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
             .ok()
             .filter(|s| !s.is_empty()),
         ProviderKind::Gemini => std::env::var("GEMINI_BASE_URL").ok().filter(|s| !s.is_empty()),
+        ProviderKind::AzureOpenAi => std::env::var("AZURE_OPENAI_ENDPOINT")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        ProviderKind::Bedrock => std::env::var("BEDROCK_BASE_URL").ok().filter(|s| !s.is_empty()),
         _ => None,
     }
 }

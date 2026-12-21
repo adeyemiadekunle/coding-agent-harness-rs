@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- **Expanded Universal LLM Provider Support** (`src/llm/capabilities.rs`, `src/llm/mod.rs`, `src/llm/providers/`):
+  - Added 8 provider kinds: `AzureOpenAi` (`azure/<deployment>` with `/openai/deployments/{deployment}/chat/completions?api-version=` & `api-key` header), `Bedrock` (`bedrock/`), `Fireworks` (`fireworks/`), `Cerebras` (`cerebras/`), `SambaNova` (`sambanova/`), `Perplexity` (`perplexity/`), `Cohere` (`cohere/`), and `HuggingFace` (`hf/`).
+  - Added OpenAI Chat & Responses `reasoning_effort` (`low`/`medium`/`high`) derived from `thinking_budget_tokens`.
+  - Added Anthropic ephemeral `cache_control` prompt caching on `system` and last tool definition, plus `cache_creation_input_tokens` accounting.
+  - Added live `XmlStreamFilter` state machine in `LlmClient::complete` to strip `<think>`, `<tool_call>`, and `<code_mode>` tags from streamed `TextDelta` events and emit `ThinkingDelta` in real time.
+- **Hardened `CodeModeVm` TypeScript Subset & Builtins** (`src/codemode/vm.rs`):
+  - Added optional chaining (`?.prop`, `?.[idx]`, `?.()`), destructuring in `for..of`/`for..in` (`for (const [k, v] of Object.entries(obj))`, `for (const { a } of items)`), anonymous `function(...) { ... }` expressions, `*=`/`/=` compound assignments, and `/pat/gim` regex flags with global `.match(/.../g)`.
+  - Added `.forEach()`, `.concat()`, `Object.fromEntries()`, `parseInt()`, `parseFloat()`, and `isNaN()`.
+- **Config, Harness & Eval/Benchmark Upgrades** (`src/config.rs`, `src/agent.rs`, `src/bench.rs`, `src/eval.rs`, `.github/workflows/ci.yml`, `LICENSE`):
+  - Implemented `PartialHarnessConfig` for clean layered TOML merging without clobbering unspecified defaults, and propagated profile `extra_headers` to `ClientOptions`.
+  - Persisted `extra_deferred_tools` across `AgentHarness` mode/permission switches and subagent spawns.
+  - Fixed `bench_large_log_triage` hybrid benchmark, added `enterprise_250_mcp` hybrid row (9 paradigm rows total) and disk assertions, expanded `harness eval` from 4 to 6 real `rustc --test` / JSON tasks (`dag_cycle_detector`, `env_template_expander`), and added MIT `LICENSE` + GitHub Actions CI workflow.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

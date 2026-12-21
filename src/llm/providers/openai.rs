@@ -190,6 +190,23 @@ impl OpenAiChatProvider {
         if req.stream && self.provider_kind != ProviderKind::Mistral {
             body.insert("stream_options".into(), json!({"include_usage": true}));
         }
+        if caps.is_reasoning_model
+            && matches!(
+                self.provider_kind,
+                ProviderKind::OpenAi | ProviderKind::AzureOpenAi
+            )
+        {
+            if let Some(budget) = req.thinking_budget_tokens {
+                let effort = if budget <= 2048 {
+                    "low"
+                } else if budget <= 8192 {
+                    "medium"
+                } else {
+                    "high"
+                };
+                body.insert("reasoning_effort".into(), json!(effort));
+            }
+        }
         Value::Object(body)
     }
 
@@ -320,7 +337,23 @@ impl LlmProvider for OpenAiChatProvider {
         caps: &ModelCapabilities,
         on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
-        let url = format!("{}/chat/completions", self.base_url);
+        let url = if self.provider_kind == ProviderKind::AzureOpenAi {
+            if self.base_url.contains("/deployments/") {
+                format!("{}/chat/completions?api-version=2024-10-21", self.base_url)
+            } else {
+                let deployment = prep
+                    .request
+                    .model
+                    .strip_prefix("azure/")
+                    .unwrap_or(&prep.request.model);
+                format!(
+                    "{}/openai/deployments/{}/chat/completions?api-version=2024-10-21",
+                    self.base_url, deployment
+                )
+            }
+        } else {
+            format!("{}/chat/completions", self.base_url)
+        };
         let payload = self.build_payload(prep, caps);
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| LlmError::Parse(e.to_string()))?;
@@ -328,7 +361,11 @@ impl LlmProvider for OpenAiChatProvider {
         let mut header_pairs: Vec<(String, String)> =
             vec![("Content-Type".into(), "application/json".into())];
         if let Some(key) = &self.api_key {
-            header_pairs.push(("Authorization".into(), format!("Bearer {key}")));
+            if self.provider_kind == ProviderKind::AzureOpenAi {
+                header_pairs.push(("api-key".into(), key.clone()));
+            } else {
+                header_pairs.push(("Authorization".into(), format!("Bearer {key}")));
+            }
         } else if !self.provider_kind.env_api_key_vars().is_empty()
             && self.provider_kind != ProviderKind::OpenAiCompatible
         {

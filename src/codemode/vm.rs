@@ -79,6 +79,9 @@ enum TokKind {
     MinusMinus,
     PlusEq,
     MinusEq,
+    StarEq,
+    SlashEq,
+    QuestionDot,
     Eq,
     EqEq,
     NotEq,
@@ -356,10 +359,16 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
             (TokKind::MinusMinus, 2)
         } else if rem.starts_with("+=") {
             (TokKind::PlusEq, 2)
+        } else if rem.starts_with("?.") {
+            (TokKind::QuestionDot, 2)
         } else if rem.starts_with("...") {
             (TokKind::DotDotDot, 3)
         } else if rem.starts_with("-=") {
             (TokKind::MinusEq, 2)
+        } else if rem.starts_with("*=") {
+            (TokKind::StarEq, 2)
+        } else if rem.starts_with("/=") {
+            (TokKind::SlashEq, 2)
         } else {
             let k = match b {
                 b'(' => TokKind::LParen,
@@ -418,7 +427,7 @@ enum Stmt {
         else_br: Option<Box<Stmt>>,
     },
     ForOf {
-        var: String,
+        pat: Pattern,
         iter: Expr,
         body: Box<Stmt>,
     },
@@ -461,7 +470,12 @@ enum Expr {
     Number(f64),
     Str(String),
     Template(Vec<TemplateChunk>),
-    Regex { pattern: String, case_insensitive: bool },
+    Regex {
+        pattern: String,
+        case_insensitive: bool,
+        global: bool,
+        multiline: bool,
+    },
     Ident(String),
     Array(Vec<ArrayElem>),
     Object(Vec<ObjEntry>),
@@ -478,8 +492,11 @@ enum Expr {
         inc: bool,
     },
     Member(Box<Expr>, String),
+    OptionalMember(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
+    OptionalIndex(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
+    OptionalCall(Box<Expr>, Vec<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -499,6 +516,8 @@ enum AssignOp {
     Set,
     Add,
     Sub,
+    Mul,
+    Div,
 }
 
 struct Parser {
@@ -750,29 +769,25 @@ impl Parser {
         self.bump(); // `for`
         let has_paren = self.eat(&TokKind::LParen);
 
-        // Check `for (let x of expr)` / `for (let x in expr)` / `for x in expr`
-        let is_for_of = match (&self.peek().kind, &self.peek_next().kind) {
-            (TokKind::KwLet, TokKind::Ident(_)) => matches!(
-                self.toks.get(self.pos + 2).map(|t| &t.kind),
-                Some(TokKind::KwOf | TokKind::KwIn)
-            ),
-            (TokKind::Ident(_), TokKind::KwOf | TokKind::KwIn) => true,
-            _ => false,
-        };
-
-        if is_for_of {
-            let _ = self.eat(&TokKind::KwLet);
-            let var = self.expect_ident("loop variable")?;
-            if !self.eat(&TokKind::KwOf) {
-                self.expect(&TokKind::KwIn, "`of` or `in`")?;
+        // Check `for (let x of expr)` / `for (const [k, v] of expr)` / `for x in expr`
+        let saved_pos = self.pos;
+        let _ = self.eat(&TokKind::KwLet);
+        if matches!(
+            self.peek().kind,
+            TokKind::Ident(_) | TokKind::LBrace | TokKind::LBracket
+        ) {
+            if let Ok(pat) = self.parse_let_pattern() {
+                if self.eat(&TokKind::KwOf) || self.eat(&TokKind::KwIn) {
+                    let iter = self.parse_expr()?;
+                    if has_paren {
+                        self.expect(&TokKind::RParen, "`)`")?;
+                    }
+                    let body = Box::new(self.parse_block()?);
+                    return Ok(Stmt::ForOf { pat, iter, body });
+                }
             }
-            let iter = self.parse_expr()?;
-            if has_paren {
-                self.expect(&TokKind::RParen, "`)`")?;
-            }
-            let body = Box::new(self.parse_block()?);
-            return Ok(Stmt::ForOf { var, iter, body });
         }
+        self.pos = saved_pos;
 
         // C-style `for (init; cond; step) { ... }`
         let init = if self.eat(&TokKind::Semi) {
@@ -815,6 +830,8 @@ impl Parser {
             TokKind::Eq => Some(AssignOp::Set),
             TokKind::PlusEq => Some(AssignOp::Add),
             TokKind::MinusEq => Some(AssignOp::Sub),
+            TokKind::StarEq => Some(AssignOp::Mul),
+            TokKind::SlashEq => Some(AssignOp::Div),
             _ => None,
         };
         if let Some(op) = op {
@@ -930,6 +947,25 @@ impl Parser {
             if self.eat(&TokKind::Dot) {
                 let prop = self.expect_ident("property name")?;
                 expr = Expr::Member(Box::new(expr), prop);
+            } else if self.eat(&TokKind::QuestionDot) {
+                if self.eat(&TokKind::LBracket) {
+                    let idx = self.parse_expr()?;
+                    self.expect(&TokKind::RBracket, "`]`")?;
+                    expr = Expr::OptionalIndex(Box::new(expr), Box::new(idx));
+                } else if self.eat(&TokKind::LParen) {
+                    let mut args = Vec::new();
+                    while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
+                        args.push(self.parse_expr()?);
+                        if !self.eat(&TokKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokKind::RParen, "`)`")?;
+                    expr = Expr::OptionalCall(Box::new(expr), args);
+                } else {
+                    let prop = self.expect_ident("property name")?;
+                    expr = Expr::OptionalMember(Box::new(expr), prop);
+                }
             } else if self.eat(&TokKind::LBracket) {
                 let idx = self.parse_expr()?;
                 self.expect(&TokKind::RBracket, "`]`")?;
@@ -988,7 +1024,34 @@ impl Parser {
             TokKind::RegexLit { pattern, flags } => Ok(Expr::Regex {
                 pattern,
                 case_insensitive: flags.contains('i'),
+                global: flags.contains('g'),
+                multiline: flags.contains('m'),
             }),
+            TokKind::KwFunction => {
+                if matches!(self.peek().kind, TokKind::Ident(_)) {
+                    self.bump();
+                }
+                self.expect(&TokKind::LParen, "`(`")?;
+                let mut params = Vec::new();
+                while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
+                    params.push(self.expect_ident("parameter")?);
+                    let _ = self.eat(&TokKind::Question);
+                    if self.eat(&TokKind::Colon) {
+                        self.skip_ts_type();
+                    }
+                    if !self.eat(&TokKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokKind::RParen, "`)`")?;
+                if self.eat(&TokKind::Colon) {
+                    self.skip_ts_type();
+                }
+                let Stmt::Block(body) = self.parse_block()? else {
+                    unreachable!();
+                };
+                Ok(Expr::Lambda { params, body })
+            }
             TokKind::Ident(s) => Ok(Expr::Ident(s)),
             TokKind::LParen => {
                 let inner = self.parse_expr()?;
@@ -1239,6 +1302,8 @@ enum VmVal {
     Regex {
         pattern: String,
         case_insensitive: bool,
+        global: bool,
+        multiline: bool,
     },
     Arr(Rc<RefCell<Vec<VmVal>>>),
     Obj(Rc<RefCell<BTreeMap<String, VmVal>>>),
@@ -1342,6 +1407,9 @@ impl<'a> CodeModeVm<'a> {
                 "assert",
                 "String",
                 "Number",
+                "parseInt",
+                "parseFloat",
+                "isNaN",
             ] {
                 g.vars.insert(b.into(), VmVal::Builtin(b.into()));
             }
@@ -1420,37 +1488,7 @@ impl<'a> CodeModeVm<'a> {
             Stmt::Noop => Ok(Flow::None(VmVal::Null)),
             Stmt::Let(pat, expr) => {
                 let val = self.eval_expr(expr, env)?;
-                match pat {
-                    Pattern::Ident(name) => {
-                        env.borrow_mut().vars.insert(name.clone(), val);
-                    }
-                    Pattern::Obj(fields) => {
-                        let map_opt = match val {
-                            VmVal::Obj(m) => Some(m),
-                            _ => None,
-                        };
-                        for (key, alias) in fields {
-                            let v = map_opt
-                                .as_ref()
-                                .and_then(|m| m.borrow().get(key).cloned())
-                                .unwrap_or(VmVal::Null);
-                            env.borrow_mut().vars.insert(alias.clone(), v);
-                        }
-                    }
-                    Pattern::Arr(names) => {
-                        let arr_opt = match val {
-                            VmVal::Arr(a) => Some(a),
-                            _ => None,
-                        };
-                        for (idx, name) in names.iter().enumerate() {
-                            let v = arr_opt
-                                .as_ref()
-                                .and_then(|a| a.borrow().get(idx).cloned())
-                                .unwrap_or(VmVal::Null);
-                            env.borrow_mut().vars.insert(name.clone(), v);
-                        }
-                    }
-                }
+                bind_pattern(pat, val, env);
                 Ok(Flow::None(VmVal::Null))
             }
             Stmt::Expr(expr) => {
@@ -1485,7 +1523,7 @@ impl<'a> CodeModeVm<'a> {
                 }
                 Ok(Flow::None(VmVal::Null))
             }
-            Stmt::ForOf { var, iter, body } => {
+            Stmt::ForOf { pat, iter, body } => {
                 let iter_val = self.eval_expr(iter, env)?;
                 let items: Vec<VmVal> = match iter_val {
                     VmVal::Arr(arr) => arr.borrow().clone(),
@@ -1495,7 +1533,7 @@ impl<'a> CodeModeVm<'a> {
                 };
                 for item in items {
                     let loop_env = new_env(Some(env.clone()));
-                    loop_env.borrow_mut().vars.insert(var.clone(), item);
+                    bind_pattern(pat, item, &loop_env);
                     match self.exec_stmt(body, &loop_env)? {
                         Flow::Break => break,
                         Flow::Continue | Flow::None(_) => {}
@@ -1595,9 +1633,13 @@ impl<'a> CodeModeVm<'a> {
             Expr::Regex {
                 pattern,
                 case_insensitive,
+                global,
+                multiline,
             } => Ok(VmVal::Regex {
                 pattern: pattern.clone(),
                 case_insensitive: *case_insensitive,
+                global: *global,
+                multiline: *multiline,
             }),
             Expr::Ident(name) => Ok(env_get(env, name).unwrap_or(VmVal::Null)),
             Expr::Array(items) => {
@@ -1658,34 +1700,16 @@ impl<'a> CodeModeVm<'a> {
                 let rval = self.eval_expr(rhs, env)?;
                 match target.as_ref() {
                     Expr::Ident(name) => {
-                        let new_val = match op {
-                            AssignOp::Set => rval,
-                            AssignOp::Add => {
-                                let cur = env_get(env, name).unwrap_or(VmVal::Null);
-                                add_vals(&cur, &rval)
-                            }
-                            AssignOp::Sub => {
-                                let cur = env_get(env, name).unwrap_or(VmVal::Null);
-                                VmVal::Num(as_num(&cur) - as_num(&rval))
-                            }
-                        };
+                        let cur = env_get(env, name).unwrap_or(VmVal::Null);
+                        let new_val = apply_assign_op(*op, cur, rval);
                         env_set(env, name, new_val.clone());
                         Ok(new_val)
                     }
                     Expr::Member(obj_expr, prop) => {
                         let obj_val = self.eval_expr(obj_expr, env)?;
                         if let VmVal::Obj(map) = obj_val {
-                            let new_val = match op {
-                                AssignOp::Set => rval,
-                                AssignOp::Add => {
-                                    let cur = map.borrow().get(prop).cloned().unwrap_or(VmVal::Null);
-                                    add_vals(&cur, &rval)
-                                }
-                                AssignOp::Sub => {
-                                    let cur = map.borrow().get(prop).cloned().unwrap_or(VmVal::Null);
-                                    VmVal::Num(as_num(&cur) - as_num(&rval))
-                                }
-                            };
+                            let cur = map.borrow().get(prop).cloned().unwrap_or(VmVal::Null);
+                            let new_val = apply_assign_op(*op, cur, rval);
                             map.borrow_mut().insert(prop.clone(), new_val.clone());
                             Ok(new_val)
                         } else {
@@ -1730,38 +1754,39 @@ impl<'a> CodeModeVm<'a> {
                 let obj = self.eval_expr(obj_expr, env)?;
                 Ok(eval_member(&obj, prop))
             }
+            Expr::OptionalMember(obj_expr, prop) => {
+                let obj = self.eval_expr(obj_expr, env)?;
+                if matches!(obj, VmVal::Null) {
+                    Ok(VmVal::Null)
+                } else {
+                    Ok(eval_member(&obj, prop))
+                }
+            }
+            Expr::OptionalIndex(obj_expr, idx_expr) => {
+                let obj = self.eval_expr(obj_expr, env)?;
+                if matches!(obj, VmVal::Null) {
+                    return Ok(VmVal::Null);
+                }
+                let idx = self.eval_expr(idx_expr, env)?;
+                eval_index(&obj, &idx)
+            }
             Expr::Index(obj_expr, idx_expr) => {
                 let obj = self.eval_expr(obj_expr, env)?;
                 let idx = self.eval_expr(idx_expr, env)?;
-                match obj {
-                    VmVal::Arr(arr) => {
-                        let i = as_num(&idx) as isize;
-                        let b = arr.borrow();
-                        if i >= 0 && (i as usize) < b.len() {
-                            Ok(b[i as usize].clone())
-                        } else {
-                            Ok(VmVal::Null)
-                        }
-                    }
-                    VmVal::Obj(map) => {
-                        let k = val_to_display(&idx);
-                        Ok(map.borrow().get(&k).cloned().unwrap_or(VmVal::Null))
-                    }
-                    VmVal::Str(s) => {
-                        let i = as_num(&idx) as isize;
-                        if i >= 0 {
-                            Ok(s.chars()
-                                .nth(i as usize)
-                                .map(|c| VmVal::Str(c.to_string()))
-                                .unwrap_or(VmVal::Null))
-                        } else {
-                            Ok(VmVal::Null)
-                        }
-                    }
-                    _ => Ok(VmVal::Null),
-                }
+                eval_index(&obj, &idx)
             }
             Expr::Call(callee, arg_exprs) => self.eval_call(callee, arg_exprs, env),
+            Expr::OptionalCall(callee, arg_exprs) => {
+                let func_val = self.eval_expr(callee, env)?;
+                if matches!(func_val, VmVal::Null) {
+                    return Ok(VmVal::Null);
+                }
+                let mut args = Vec::with_capacity(arg_exprs.len());
+                for ae in arg_exprs {
+                    args.push(self.eval_expr(ae, env)?);
+                }
+                self.invoke_value(func_val, args)
+            }
         }
     }
 
@@ -1824,6 +1849,18 @@ impl<'a> CodeModeVm<'a> {
     }
 
     fn eval_call(&mut self, callee: &Expr, arg_exprs: &[Expr], env: &Env) -> Result<VmVal> {
+        if let Expr::OptionalMember(recv_expr, method) = callee {
+            let recv = self.eval_expr(recv_expr, env)?;
+            if matches!(recv, VmVal::Null) {
+                return Ok(VmVal::Null);
+            }
+            let mut args = Vec::with_capacity(arg_exprs.len());
+            for ae in arg_exprs {
+                args.push(self.eval_expr(ae, env)?);
+            }
+            return self.eval_method_call(recv, method, args);
+        }
+
         let mut args = Vec::with_capacity(arg_exprs.len());
         for ae in arg_exprs {
             args.push(self.eval_expr(ae, env)?);
@@ -1885,6 +1922,28 @@ impl<'a> CodeModeVm<'a> {
                 args.first().map(val_to_display).unwrap_or_default(),
             )),
             "Number" => Ok(VmVal::Num(args.first().map(as_num).unwrap_or(0.0))),
+            "parseInt" => {
+                let s = args.first().map(val_to_display).unwrap_or_default();
+                let radix = args.get(1).map(as_num).unwrap_or(10.0) as u32;
+                let trimmed = s.trim();
+                let parsed = if (2..=36).contains(&radix) {
+                    i64::from_str_radix(trimmed, radix)
+                        .map(|n| n as f64)
+                        .unwrap_or(f64::NAN)
+                } else {
+                    f64::NAN
+                };
+                Ok(VmVal::Num(parsed))
+            }
+            "parseFloat" => {
+                let s = args.first().map(val_to_display).unwrap_or_default();
+                let parsed = s.trim().parse::<f64>().unwrap_or(f64::NAN);
+                Ok(VmVal::Num(parsed))
+            }
+            "isNaN" => {
+                let n = args.first().map(as_num).unwrap_or(f64::NAN);
+                Ok(VmVal::Bool(n.is_nan()))
+            }
             "call" => {
                 let tool_name = args
                     .first()
@@ -2085,6 +2144,21 @@ impl<'a> CodeModeVm<'a> {
                     }
                     Ok(target)
                 }
+                "fromEntries" => {
+                    let mut map = BTreeMap::new();
+                    if let Some(VmVal::Arr(pairs)) = args.first() {
+                        for item in pairs.borrow().iter() {
+                            if let VmVal::Arr(pair) = item {
+                                let pb = pair.borrow();
+                                if let Some(k) = pb.first() {
+                                    let v = pb.get(1).cloned().unwrap_or(VmVal::Null);
+                                    map.insert(val_to_display(k), v);
+                                }
+                            }
+                        }
+                    }
+                    Ok(VmVal::Obj(Rc::new(RefCell::new(map))))
+                }
                 _ => bail!("unknown Object method: {method}"),
             },
             VmVal::MathNamespace => match method {
@@ -2106,13 +2180,10 @@ impl<'a> CodeModeVm<'a> {
             VmVal::Regex {
                 pattern,
                 case_insensitive,
+                multiline,
+                ..
             } => {
-                let pat = if case_insensitive {
-                    format!("(?i){pattern}")
-                } else {
-                    pattern
-                };
-                let re = Regex::new(&pat).map_err(|e| anyhow::anyhow!("invalid regex '{pat}': {e}"))?;
+                let re = compile_regex(&pattern, case_insensitive, multiline)?;
                 let input = args.first().map(val_to_display).unwrap_or_default();
                 match method {
                     "test" => Ok(VmVal::Bool(re.is_match(&input))),
@@ -2301,6 +2372,30 @@ impl<'a> CodeModeVm<'a> {
                     *arr.borrow_mut() = items;
                     Ok(VmVal::Arr(arr.clone()))
                 }
+                "forEach" => {
+                    let cb = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("forEach() requires a callback"))?;
+                    let items = arr.borrow().clone();
+                    for (idx, item) in items.into_iter().enumerate() {
+                        self.invoke_value(
+                            cb.clone(),
+                            vec![item, VmVal::Num(idx as f64), VmVal::Arr(arr.clone())],
+                        )?;
+                    }
+                    Ok(VmVal::Null)
+                }
+                "concat" => {
+                    let mut out = arr.borrow().clone();
+                    for a in args {
+                        match a {
+                            VmVal::Arr(other) => out.extend(other.borrow().iter().cloned()),
+                            other => out.push(other),
+                        }
+                    }
+                    Ok(VmVal::Arr(Rc::new(RefCell::new(out))))
+                }
                 _ => bail!("array has no method '{method}'"),
             },
             _ => bail!("cannot call method '{method}' on this value"),
@@ -2344,15 +2439,16 @@ fn eval_string_method(s: &str, method: &str, args: &[VmVal]) -> Result<VmVal> {
             if let Some(VmVal::Regex {
                 pattern,
                 case_insensitive,
+                global,
+                multiline,
             }) = args.first()
             {
-                let pat = if *case_insensitive {
-                    format!("(?i){pattern}")
+                let re = compile_regex(pattern, *case_insensitive, *multiline)?;
+                if *global {
+                    Ok(VmVal::Str(re.replace_all(s, to.as_str()).to_string()))
                 } else {
-                    pattern.clone()
-                };
-                let re = Regex::new(&pat).map_err(|e| anyhow::anyhow!("invalid regex '{pat}': {e}"))?;
-                Ok(VmVal::Str(re.replace(s, to.as_str()).to_string()))
+                    Ok(VmVal::Str(re.replace(s, to.as_str()).to_string()))
+                }
             } else {
                 let from = args.first().map(val_to_display).unwrap_or_default();
                 Ok(VmVal::Str(s.replacen(&from, &to, 1)))
@@ -2363,14 +2459,11 @@ fn eval_string_method(s: &str, method: &str, args: &[VmVal]) -> Result<VmVal> {
             if let Some(VmVal::Regex {
                 pattern,
                 case_insensitive,
+                multiline,
+                ..
             }) = args.first()
             {
-                let pat = if *case_insensitive {
-                    format!("(?i){pattern}")
-                } else {
-                    pattern.clone()
-                };
-                let re = Regex::new(&pat).map_err(|e| anyhow::anyhow!("invalid regex '{pat}': {e}"))?;
+                let re = compile_regex(pattern, *case_insensitive, *multiline)?;
                 Ok(VmVal::Str(re.replace_all(s, to.as_str()).to_string()))
             } else {
                 let from = args.first().map(val_to_display).unwrap_or_default();
@@ -2392,21 +2485,43 @@ fn eval_string_method(s: &str, method: &str, args: &[VmVal]) -> Result<VmVal> {
             Ok(VmVal::Str(out))
         }
         "match" => {
-            let pat = match args.first() {
+            let (pat, ci, global, ml) = match args.first() {
                 Some(VmVal::Regex {
                     pattern,
                     case_insensitive,
-                }) => {
-                    if *case_insensitive {
-                        format!("(?i){pattern}")
+                    global,
+                    multiline,
+                }) => (pattern.as_str(), *case_insensitive, *global, *multiline),
+                other => {
+                    let s_pat = other.map(val_to_display).unwrap_or_default();
+                    let re = Regex::new(&s_pat)
+                        .map_err(|e| anyhow::anyhow!("invalid regex '{s_pat}': {e}"))?;
+                    return if let Some(caps) = re.captures(s) {
+                        let items: Vec<VmVal> = caps
+                            .iter()
+                            .map(|m| match m {
+                                Some(mm) => VmVal::Str(mm.as_str().to_string()),
+                                None => VmVal::Null,
+                            })
+                            .collect();
+                        Ok(VmVal::Arr(Rc::new(RefCell::new(items))))
                     } else {
-                        pattern.clone()
-                    }
+                        Ok(VmVal::Null)
+                    };
                 }
-                other => other.map(val_to_display).unwrap_or_default(),
             };
-            let re = Regex::new(&pat).map_err(|e| anyhow::anyhow!("invalid regex '{pat}': {e}"))?;
-            if let Some(caps) = re.captures(s) {
+            let re = compile_regex(pat, ci, ml)?;
+            if global {
+                let matches: Vec<VmVal> = re
+                    .find_iter(s)
+                    .map(|m| VmVal::Str(m.as_str().to_string()))
+                    .collect();
+                if matches.is_empty() {
+                    Ok(VmVal::Null)
+                } else {
+                    Ok(VmVal::Arr(Rc::new(RefCell::new(matches))))
+                }
+            } else if let Some(caps) = re.captures(s) {
                 let items: Vec<VmVal> = caps
                     .iter()
                     .map(|m| match m {
@@ -2428,6 +2543,103 @@ fn norm_slice_idx(idx: isize, len: isize) -> usize {
         (len + idx).max(0) as usize
     } else {
         idx.min(len).max(0) as usize
+    }
+}
+
+fn bind_pattern(pat: &Pattern, val: VmVal, env: &Env) {
+    match pat {
+        Pattern::Ident(name) => {
+            env.borrow_mut().vars.insert(name.clone(), val);
+        }
+        Pattern::Obj(fields) => {
+            let map_opt = match val {
+                VmVal::Obj(m) => Some(m),
+                _ => None,
+            };
+            for (key, alias) in fields {
+                let v = map_opt
+                    .as_ref()
+                    .and_then(|m| m.borrow().get(key).cloned())
+                    .unwrap_or(VmVal::Null);
+                env.borrow_mut().vars.insert(alias.clone(), v);
+            }
+        }
+        Pattern::Arr(names) => {
+            let arr_opt = match val {
+                VmVal::Arr(a) => Some(a),
+                _ => None,
+            };
+            for (idx, name) in names.iter().enumerate() {
+                let v = arr_opt
+                    .as_ref()
+                    .and_then(|a| a.borrow().get(idx).cloned())
+                    .unwrap_or(VmVal::Null);
+                env.borrow_mut().vars.insert(name.clone(), v);
+            }
+        }
+    }
+}
+
+fn apply_assign_op(op: AssignOp, cur: VmVal, rval: VmVal) -> VmVal {
+    match op {
+        AssignOp::Set => rval,
+        AssignOp::Add => add_vals(&cur, &rval),
+        AssignOp::Sub => VmVal::Num(as_num(&cur) - as_num(&rval)),
+        AssignOp::Mul => VmVal::Num(as_num(&cur) * as_num(&rval)),
+        AssignOp::Div => {
+            let d = as_num(&rval);
+            if d == 0.0 {
+                VmVal::Num(0.0)
+            } else {
+                VmVal::Num(as_num(&cur) / d)
+            }
+        }
+    }
+}
+
+fn compile_regex(pattern: &str, case_insensitive: bool, multiline: bool) -> Result<Regex> {
+    let mut prefix = String::new();
+    if case_insensitive {
+        prefix.push('i');
+    }
+    if multiline {
+        prefix.push('m');
+    }
+    let pat = if prefix.is_empty() {
+        pattern.to_string()
+    } else {
+        format!("(?{prefix}){pattern}")
+    };
+    Regex::new(&pat).map_err(|e| anyhow::anyhow!("invalid regex '{pat}': {e}"))
+}
+
+fn eval_index(obj: &VmVal, idx: &VmVal) -> Result<VmVal> {
+    match obj {
+        VmVal::Arr(arr) => {
+            let i = as_num(idx) as isize;
+            let b = arr.borrow();
+            if i >= 0 && (i as usize) < b.len() {
+                Ok(b[i as usize].clone())
+            } else {
+                Ok(VmVal::Null)
+            }
+        }
+        VmVal::Obj(map) => {
+            let k = val_to_display(idx);
+            Ok(map.borrow().get(&k).cloned().unwrap_or(VmVal::Null))
+        }
+        VmVal::Str(s) => {
+            let i = as_num(idx) as isize;
+            if i >= 0 {
+                Ok(s.chars()
+                    .nth(i as usize)
+                    .map(|c| VmVal::Str(c.to_string()))
+                    .unwrap_or(VmVal::Null))
+            } else {
+                Ok(VmVal::Null)
+            }
+        }
+        _ => Ok(VmVal::Null),
     }
 }
 

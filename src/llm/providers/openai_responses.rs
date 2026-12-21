@@ -106,6 +106,19 @@ impl OpenAiResponsesProvider {
         if let Some(temp) = req.temperature {
             body.insert("temperature".into(), json!(temp));
         }
+        if let Some(budget) = req.thinking_budget_tokens {
+            let effort = if budget <= 2048 {
+                "low"
+            } else if budget <= 8192 {
+                "medium"
+            } else {
+                "high"
+            };
+            body.insert(
+                "reasoning".into(),
+                json!({ "effort": effort, "summary": "auto" }),
+            );
+        }
         if !req.tools.is_empty() {
             let tools_json: Vec<Value> = req
                 .tools

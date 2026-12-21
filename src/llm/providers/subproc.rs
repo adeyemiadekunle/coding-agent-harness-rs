@@ -404,5 +404,57 @@ return counts;
         };
     }
 
+    if prompt.contains("[EVAL:dag_cycle_detector]") {
+        let fixed_fn = "pub fn has_cycle(n: usize, edges: &[(usize, usize)]) -> bool {\n    let mut adj = vec![Vec::new(); n];\n    let mut indeg = vec![0usize; n];\n    for &(u, v) in edges {\n        if u < n && v < n {\n            adj[u].push(v);\n            indeg[v] += 1;\n        }\n    }\n    let mut q = std::collections::VecDeque::new();\n    for (i, &d) in indeg.iter().enumerate() {\n        if d == 0 { q.push_back(i); }\n    }\n    let mut seen = 0usize;\n    while let Some(u) = q.pop_front() {\n        seen += 1;\n        for &v in &adj[u] {\n            indeg[v] -= 1;\n            if indeg[v] == 0 { q.push_back(v); }\n        }\n    }\n    seen != n\n}";
+        let old_fn = "pub fn has_cycle(n: usize, edges: &[(usize, usize)]) -> bool {\n    let _ = (n, edges);\n    false\n}";
+        if has_codemode {
+            return match cur {
+                0 => tc(
+                    "e5",
+                    "code_execute",
+                    json!({
+                        "code": format!("tools.edit_file({{ path: \"graph.rs\", old_string: {}, new_string: {} }}); return \"fixed\";", serde_json::to_string(old_fn).unwrap(), serde_json::to_string(fixed_fn).unwrap())
+                    }),
+                ),
+                _ => Message::assistant_text("Implemented has_cycle in graph.rs."),
+            };
+        }
+        return match cur {
+            0 => tc("c1", "read_file", json!({"path": "graph.rs"})),
+            1 => tc(
+                "c2",
+                "edit_file",
+                json!({"path": "graph.rs", "old_string": old_fn, "new_string": fixed_fn}),
+            ),
+            _ => Message::assistant_text("Implemented has_cycle in graph.rs."),
+        };
+    }
+
+    if prompt.contains("[EVAL:env_template_expander]") {
+        let fixed_fn = "pub fn expand_env(input: &str, vars: &BTreeMap<String, String>) -> String {\n    let mut out = String::with_capacity(input.len());\n    let mut rest = input;\n    while let Some(start) = rest.find(\"${\") {\n        out.push_str(&rest[..start]);\n        let after = &rest[start + 2..];\n        if let Some(end) = after.find('}') {\n            let key = &after[..end];\n            if let Some(val) = vars.get(key) {\n                out.push_str(val);\n            } else {\n                out.push_str(\"${\");\n                out.push_str(key);\n                out.push('}');\n            }\n            rest = &after[end + 1..];\n        } else {\n            out.push_str(\"${\");\n            rest = after;\n        }\n    }\n    out.push_str(rest);\n    out\n}";
+        let old_fn = "pub fn expand_env(input: &str, vars: &BTreeMap<String, String>) -> String {\n    let _ = vars;\n    input.to_string()\n}";
+        if has_codemode {
+            return match cur {
+                0 => tc(
+                    "e6",
+                    "code_execute",
+                    json!({
+                        "code": format!("tools.edit_file({{ path: \"tmpl.rs\", old_string: {}, new_string: {} }}); return \"fixed\";", serde_json::to_string(old_fn).unwrap(), serde_json::to_string(fixed_fn).unwrap())
+                    }),
+                ),
+                _ => Message::assistant_text("Implemented expand_env in tmpl.rs."),
+            };
+        }
+        return match cur {
+            0 => tc("c1", "read_file", json!({"path": "tmpl.rs"})),
+            1 => tc(
+                "c2",
+                "edit_file",
+                json!({"path": "tmpl.rs", "old_string": old_fn, "new_string": fixed_fn}),
+            ),
+            _ => Message::assistant_text("Implemented expand_env in tmpl.rs."),
+        };
+    }
+
     Message::assistant_text("Done.")
 }

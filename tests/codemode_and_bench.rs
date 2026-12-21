@@ -163,3 +163,64 @@ fn benchmark_suite_meets_all_slo_budgets() {
     assert!(rendered.contains("enterprise_250_mcp"));
     assert_slo_budgets(&report).unwrap();
 }
+
+#[test]
+fn codemode_vm_v04_optional_chaining_for_of_destructuring_regex_and_builtins() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_ctx(&tmp);
+
+    let script = r#"
+let data = { nested: { value: 21 }, missing: null };
+let ok = data?.nested?.value;
+let nope = data?.missing?.deep ?? 99;
+let nopeIdx = data?.missing?.[0];
+let nopeCall = data?.missing?.run();
+
+let obj = { alpha: 10, beta: 20 };
+let sum = 0;
+let keys = [];
+for (const [k, v] of Object.entries(obj)) {
+  keys.push(k);
+  sum += v;
+}
+
+let items = [{ id: "a", score: 2 }, { id: "b", score: 3 }];
+let totalScore = 1;
+for (const { score } of items) {
+  totalScore *= score;
+}
+totalScore /= 2;
+
+let dbl = function(x) { return x * 2; };
+let mapped = [1, 2].map(dbl).concat([6, 8]);
+let seen = [];
+mapped.forEach((v, i) => { seen.push(`${i}:${v}`); });
+
+let matches = "ERR-101 ok err-202".match(/err-\d+/gi);
+let rebuilt = Object.fromEntries([["x", 1], ["y", 2]]);
+let hex = parseInt("ff", 16);
+let flt = parseFloat("3.25");
+let bad = isNaN(parseInt("xyz", 10));
+
+return {
+  ok, nope, nopeIdx, nopeCall,
+  sum, keys, totalScore,
+  seen, matches, rebuilt,
+  hex, flt, bad
+};
+"#;
+    let rep = CodeModeVm::execute(script, &ctx, VmLimits::default()).unwrap();
+    assert_eq!(rep.return_value["ok"], 21);
+    assert_eq!(rep.return_value["nope"], 99);
+    assert_eq!(rep.return_value["nopeIdx"], Value::Null);
+    assert_eq!(rep.return_value["nopeCall"], Value::Null);
+    assert_eq!(rep.return_value["sum"], 30);
+    assert_eq!(rep.return_value["keys"], json!(["alpha", "beta"]));
+    assert_eq!(rep.return_value["totalScore"], 3);
+    assert_eq!(rep.return_value["seen"], json!(["0:2", "1:4", "2:6", "3:8"]));
+    assert_eq!(rep.return_value["matches"], json!(["ERR-101", "err-202"]));
+    assert_eq!(rep.return_value["rebuilt"], json!({"x": 1, "y": 2}));
+    assert_eq!(rep.return_value["hex"], 255);
+    assert_eq!(rep.return_value["flt"], 3.25);
+    assert_eq!(rep.return_value["bad"], true);
+}

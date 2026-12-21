@@ -1,4 +1,4 @@
-use crate::llm::types::{ToolCall, ToolDefinition, ToolResultData};
+use crate::llm::types::{StreamEvent, ToolCall, ToolDefinition, ToolResultData};
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -222,6 +222,132 @@ pub fn extract_thinking_and_tool_calls(
         thinking_blocks,
         tool_calls,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FilterState {
+    #[default]
+    Normal,
+    InThink,
+    InSuppressed(&'static str),
+}
+
+/// Incremental streaming filter that routes `<think>...</think>` deltas to
+/// `StreamEvent::ThinkingDelta` and suppresses `<tool_call>` / `<code_mode>` blocks
+/// from live `StreamEvent::TextDelta` output across arbitrary chunk boundaries.
+#[derive(Debug, Default)]
+pub struct XmlStreamFilter {
+    buf: String,
+    state: FilterState,
+}
+
+impl XmlStreamFilter {
+    pub fn push(&mut self, delta: &str) -> Vec<StreamEvent> {
+        self.buf.push_str(delta);
+        self.drain(false)
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamEvent> {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, flush_all: bool) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        loop {
+            match self.state {
+                FilterState::Normal => {
+                    if let Some((idx, tag, next_state)) = find_earliest_open_tag(&self.buf) {
+                        if idx > 0 {
+                            let vis = self.buf[..idx].to_string();
+                            events.push(StreamEvent::TextDelta(vis));
+                        }
+                        self.buf.drain(..idx + tag.len());
+                        self.state = next_state;
+                    } else {
+                        let emit_len = if flush_all {
+                            self.buf.len()
+                        } else {
+                            safe_prefix_before_partial_tag(&self.buf)
+                        };
+                        if emit_len > 0 {
+                            let vis = self.buf[..emit_len].to_string();
+                            self.buf.drain(..emit_len);
+                            events.push(StreamEvent::TextDelta(vis));
+                        }
+                        break;
+                    }
+                }
+                FilterState::InThink => {
+                    if let Some(idx) = self.buf.to_ascii_lowercase().find("</think>") {
+                        if idx > 0 {
+                            let th = self.buf[..idx].to_string();
+                            events.push(StreamEvent::ThinkingDelta(th));
+                        }
+                        self.buf.drain(..idx + "</think>".len());
+                        self.state = FilterState::Normal;
+                    } else {
+                        let emit_len = if flush_all {
+                            self.buf.len()
+                        } else {
+                            safe_prefix_before_partial_tag(&self.buf)
+                        };
+                        if emit_len > 0 {
+                            let th = self.buf[..emit_len].to_string();
+                            self.buf.drain(..emit_len);
+                            events.push(StreamEvent::ThinkingDelta(th));
+                        }
+                        break;
+                    }
+                }
+                FilterState::InSuppressed(close_tag) => {
+                    if let Some(idx) = self.buf.to_ascii_lowercase().find(close_tag) {
+                        self.buf.drain(..idx + close_tag.len());
+                        self.state = FilterState::Normal;
+                    } else {
+                        if flush_all {
+                            self.buf.clear();
+                        } else if self.buf.len() > close_tag.len() {
+                            let keep_from = self.buf.len() - close_tag.len();
+                            let mut boundary = keep_from;
+                            while !self.buf.is_char_boundary(boundary) {
+                                boundary += 1;
+                            }
+                            self.buf.drain(..boundary);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        events
+    }
+}
+
+fn find_earliest_open_tag(s: &str) -> Option<(usize, &'static str, FilterState)> {
+    let lower = s.to_ascii_lowercase();
+    let candidates = [
+        ("<think>", FilterState::InThink),
+        ("<tool_call>", FilterState::InSuppressed("</tool_call>")),
+        ("<code_mode>", FilterState::InSuppressed("</code_mode>")),
+    ];
+    let mut best: Option<(usize, &'static str, FilterState)> = None;
+    for (tag, st) in candidates {
+        if let Some(idx) = lower.find(tag) {
+            if best.is_none_or(|(b_idx, _, _)| idx < b_idx) {
+                best = Some((idx, tag, st));
+            }
+        }
+    }
+    best
+}
+
+fn safe_prefix_before_partial_tag(s: &str) -> usize {
+    if let Some(lt) = s.rfind('<') {
+        if s.len() - lt <= 14 && !s[lt..].contains('>') {
+            return lt;
+        }
+    }
+    s.len()
 }
 
 #[cfg(test)]

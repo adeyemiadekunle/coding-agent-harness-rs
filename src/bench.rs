@@ -472,6 +472,13 @@ return { updated: 5 };
         sim_tps,
     });
 
+    let hy_sample = std::fs::read_to_string(ws_hybrid.path().join("src/mod_a/f_0.rs"))
+        .expect("hybrid migrated file missing");
+    assert!(
+        hy_sample.contains("connect_v2(") && !hy_sample.contains("legacy_connect("),
+        "hybrid multi_file_audit_20 did not migrate src/mod_a/f_0.rs"
+    );
+
     vec![m_classic, m_hybrid, m_code]
 }
 
@@ -575,48 +582,47 @@ return counts;
 
     // Hybrid Mode: 1 code_execute + 1 read_file verify + final (3 round-trips)
     let ws_hybrid = make_ws();
-    let hybrid_script = r#"
-let files = tools.glob_files({ pattern: "**/*.rs" }).lines();
-for (let f of files) {
-  let content = tools.read_file({ path: f });
-  if (content.includes("legacy_connect(")) {
-    tools.edit_file({ path: f, old_string: "legacy_connect(", new_string: "connect_v2(" });
-  }
-}
-return { updated: 5 };
-"#;
     let m_hybrid = run_harness_bench(HarnessBenchSpec {
-        workload: "multi_file_audit_20",
+        workload: "log_triage_120kb",
         mode_label: "hybrid",
         exec_mode: ExecutionMode::Hybrid,
         workspace: ws_hybrid.path(),
         responses: vec![
             mk_resp(
                 vec![ContentPart::ToolCall(ToolCall {
-                    id: "hy1".into(),
+                    id: "hy_log1".into(),
                     name: "code_execute".into(),
-                    arguments: json!({"code": hybrid_script}),
+                    arguments: json!({"code": script}),
                     thought_signature: None,
                 })],
-                65,
+                90,
             ),
             mk_resp(
                 vec![ContentPart::ToolCall(ToolCall {
-                    id: "hy2".into(),
+                    id: "hy_log2".into(),
                     name: "read_file".into(),
-                    arguments: json!({"path": "src/mod_a/f_0.rs"}),
+                    arguments: json!({"path": "triage.json"}),
                     thought_signature: None,
                 })],
                 18,
             ),
-            mk_resp(vec![ContentPart::text("Migrated 5 files in Hybrid mode.")], 14),
+            mk_resp(vec![ContentPart::text("Aggregated and verified triage.json.")], 14),
         ],
-        prompt: "Migrate legacy_connect( to connect_v2(",
+        prompt: "Aggregate ERROR codes across logs/*.log into triage.json",
         extra_tools: Vec::new(),
         expose_extra_in_classic: false,
         sim_ttft_ms,
         sim_tps,
     });
+
+    for (label, ws) in [("code", &ws_code), ("hybrid", &ws_hybrid)] {
+        let triage = std::fs::read_to_string(ws.path().join("triage.json"))
+            .unwrap_or_else(|_| panic!("{label} triage.json missing"));
+        assert!(
+            triage.contains("E-101") && triage.contains("E-102") && triage.contains("E-103"),
+            "{label} triage.json missing expected error codes: {triage}"
+        );
+    }
 
     vec![m_classic, m_hybrid, m_code]
 }
@@ -675,13 +681,37 @@ return { tool: found[0].name, result: res.content };
             mk_resp(vec![ContentPart::text("Queried via Code Mode.")], 12),
         ],
         prompt: "Query postgres users count",
+        extra_tools: extra.clone(),
+        expose_extra_in_classic: false,
+        sim_ttft_ms,
+        sim_tps,
+    });
+
+    let m_hybrid = run_harness_bench(HarnessBenchSpec {
+        workload: "enterprise_250_mcp",
+        mode_label: "hybrid",
+        exec_mode: ExecutionMode::Hybrid,
+        workspace: dir.path(),
+        responses: vec![
+            mk_resp(
+                vec![ContentPart::ToolCall(ToolCall {
+                    id: "hy_mcp".into(),
+                    name: "code_execute".into(),
+                    arguments: json!({"code": script}),
+                    thought_signature: None,
+                })],
+                55,
+            ),
+            mk_resp(vec![ContentPart::text("Queried via Hybrid Mode.")], 12),
+        ],
+        prompt: "Query postgres users count",
         extra_tools: extra,
         expose_extra_in_classic: false,
         sim_ttft_ms,
         sim_tps,
     });
 
-    vec![m_classic, m_code]
+    vec![m_classic, m_hybrid, m_code]
 }
 
 fn run_micro_benchmarks(iterations: usize) -> Vec<LatencyStats> {

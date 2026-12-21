@@ -14,7 +14,7 @@ use crate::policy::{PermissionMode, WorkspacePolicy};
 use crate::router::{ModelRole, ModelRouter};
 use crate::session::{PlanStep, Session};
 use crate::tools::subagent_tool::SubagentRunner;
-use crate::tools::{ToolContext, ToolOutput, ToolRegistry};
+use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -251,6 +251,7 @@ pub struct AgentHarness {
     pub checkpoints: Arc<CheckpointManager>,
     pub tools: ToolRegistry,
     pub catalog: Arc<ToolCatalog>,
+    pub extra_deferred_tools: Vec<Arc<dyn Tool>>,
     pub session: Session,
     pub config: AgentConfig,
     pub plan: Arc<Mutex<Vec<PlanStep>>>,
@@ -290,11 +291,38 @@ impl AgentHarness {
             checkpoints,
             tools,
             catalog,
+            extra_deferred_tools: Vec::new(),
             session,
             config,
             plan,
             vm_state,
             depth: 0,
+        }
+    }
+
+    pub fn set_extra_deferred_tools(&mut self, extra: Vec<Arc<dyn Tool>>) {
+        self.extra_deferred_tools = extra;
+        let (tools, catalog) = ToolRegistry::for_mode(
+            self.config.execution_mode,
+            self.policy.mode == PermissionMode::ReadOnly,
+            self.depth < self.config.max_subagent_depth,
+            self.extra_deferred_tools.clone(),
+        );
+        self.tools = tools;
+        self.catalog = catalog;
+        if let Some(first) = self.session.messages.first_mut() {
+            if first.role == Role::System {
+                let mut sys = build_system_prompt(
+                    &self.policy.workspace_root,
+                    self.policy.mode,
+                    self.config.extra_instructions.as_deref(),
+                );
+                sys.push_str(&render_codemode_system_section(
+                    &self.catalog,
+                    self.config.execution_mode,
+                ));
+                *first = Message::system(sys);
+            }
         }
     }
 
@@ -313,7 +341,7 @@ impl AgentHarness {
             self.config.execution_mode,
             mode == PermissionMode::ReadOnly,
             self.depth < self.config.max_subagent_depth,
-            Vec::new(),
+            self.extra_deferred_tools.clone(),
         );
         self.tools = tools;
         self.catalog = catalog;
@@ -325,7 +353,7 @@ impl AgentHarness {
             exec_mode,
             self.policy.mode == PermissionMode::ReadOnly,
             self.depth < self.config.max_subagent_depth,
-            Vec::new(),
+            self.extra_deferred_tools.clone(),
         );
         self.tools = tools;
         self.catalog = catalog;
@@ -614,6 +642,7 @@ impl AgentHarness {
                 fast_client: self.router.fast_client().clone(),
                 policy: self.policy.clone(),
                 checkpoints: self.checkpoints.clone(),
+                extra_deferred_tools: self.extra_deferred_tools.clone(),
                 config: self.config.clone(),
             }))
         } else {
@@ -708,6 +737,7 @@ struct HarnessSubagentSpawner {
     fast_client: Arc<LlmClient>,
     policy: WorkspacePolicy,
     checkpoints: Arc<CheckpointManager>,
+    extra_deferred_tools: Vec<Arc<dyn Tool>>,
     config: AgentConfig,
 }
 
@@ -735,12 +765,13 @@ impl SubagentRunner for HarnessSubagentSpawner {
         let mut child = AgentHarness::new(child_client, child_policy, child_cfg);
         child.checkpoints = self.checkpoints.clone();
         child.depth = next_depth;
-        if mode == "explore" || next_depth >= child.config.max_subagent_depth {
+        if !self.extra_deferred_tools.is_empty() || mode == "explore" || next_depth >= child.config.max_subagent_depth {
+            child.extra_deferred_tools = self.extra_deferred_tools.clone();
             let (t, c) = ToolRegistry::for_mode(
                 child.config.execution_mode,
                 mode == "explore",
-                false,
-                Vec::new(),
+                next_depth < child.config.max_subagent_depth && mode != "explore",
+                self.extra_deferred_tools.clone(),
             );
             child.tools = t;
             child.catalog = c;

@@ -1,7 +1,8 @@
 [package]
 name = "coding-agent-harness"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
+license = "MIT"
 repository = "https://github.com/adeyemiadekunle/coding-agent-harness-rs"
 description = "Universal Rust coding agent harness supporting all types of LLM models"
 

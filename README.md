@@ -131,17 +131,21 @@ Pass any model via `--model <spec>` or `HARNESS_MODEL`. The harness infers wire 
 | Model Spec Example | Wire Protocol | Auth Env Var(s) | Automatic Behavioral Adaptations |
 | :--- | :--- | :--- | :--- |
 | `openai/gpt-4o` | OpenAI Chat | `OPENAI_API_KEY` | Parallel tools, vision, SSE streaming |
-| `openai/o3` | OpenAI Chat | `OPENAI_API_KEY` | `developer` system role, `max_completion_tokens`, temperature omitted |
-| `openai-responses/gpt-5-codex` | OpenAI Responses | `OPENAI_API_KEY` | `/v1/responses`, reasoning summaries, `function_call_output` |
-| `anthropic/claude-sonnet-4-20250514` | Anthropic Messages | `ANTHROPIC_API_KEY` | Extended `thinking` + `signature`, strict alternation, vision |
+| `openai/o3` | OpenAI Chat | `OPENAI_API_KEY` | `developer` system role, `max_completion_tokens`, `reasoning_effort`, temperature omitted |
+| `openai-responses/gpt-5-codex` | OpenAI Responses | `OPENAI_API_KEY` | `/v1/responses`, `reasoning.effort` + summaries, `function_call_output` |
+| `azure/<deployment>` | Azure OpenAI | `AZURE_OPENAI_API_KEY` / `OPENAI_API_KEY` | `/openai/deployments/{id}/chat/completions`, `api-key` header, `AZURE_OPENAI_ENDPOINT` |
+| `anthropic/claude-sonnet-4-20250514` | Anthropic Messages | `ANTHROPIC_API_KEY` | Ephemeral `cache_control` (system + last tool), extended `thinking`, strict alternation |
+| `bedrock/<model>` | OpenAI-Compat / Gateway | `BEDROCK_API_KEY` / `OPENAI_API_KEY` | `BEDROCK_BASE_URL` routing for Bedrock gateways |
 | `gemini/gemini-2.5-pro` | Google Gemini | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | 1M context, `thoughtSignature`, JSON schema sanitizer, SSE |
 | `deepseek/deepseek-reasoner` | OpenAI Chat | `DEEPSEEK_API_KEY` | `reasoning_content` round-tripping, auto XML fallback if needed |
 | `openrouter/meta-llama/llama-3.3-70b-instruct` | OpenAI Chat | `OPENROUTER_API_KEY` | Multi-slash model ID routing |
 | `groq/llama-3.3-70b-versatile` | OpenAI Chat | `GROQ_API_KEY` | High-speed OpenAI-compatible inference |
+| `fireworks/<model>` / `cerebras/<model>` / `sambanova/<model>` | OpenAI Chat | `FIREWORKS_API_KEY` / `CEREBRAS_API_KEY` / `SAMBANOVA_API_KEY` | High-throughput OpenAI-compatible inference |
+| `perplexity/sonar-pro` / `cohere/<model>` / `hf/<model>` | OpenAI Chat | `PERPLEXITY_API_KEY` / `COHERE_API_KEY` / `HF_TOKEN` | Web-grounded, enterprise, and Hugging Face Inference Providers |
 | `ollama/qwen2.5-coder:32b` | Ollama Native | *(none; `OLLAMA_HOST`)* | NDJSON streaming, object `arguments`, auto XML fallback |
 | `compatible/gemma-2-9b-it` | OpenAI-Compatible | `OPENAI_API_KEY` / `LLM_API_KEY` | `MergeFirstUser` system instructions + strict alternation |
 | `cmd://llama-cli -m model.gguf -p -` | Local Subprocess | *(none)* | Stdin/stdout execution using XML/CodeMode tool extraction |
-| `mock://demo` / `mock://eval-solver` | Offline Mock | *(none)* | Built-in offline coding demo & eval solver |
+| `mock://demo` / `mock://eval-solver` | Offline Mock | *(none)* | Built-in offline coding demo & 6-task eval solver |
 
 ---
 
@@ -153,7 +157,7 @@ Pass any model via `--model <spec>` or `HARNESS_MODEL`. The harness infers wire 
 # Build optimized release binary (target/release/harness)
 cargo build --release
 
-# Run all 31 unit & integration tests offline
+# Run all 38 unit & integration tests offline
 cargo test --offline
 
 # Check environment keys, config paths, and workspace status
@@ -301,17 +305,18 @@ let reply = harness.run_prompt("Audit src/ for panics and fix them", vec![], &Te
 ### 8. Benchmarking (`harness bench`) & Multi-Model Evaluation (`harness eval`)
 
 ```bash
-# Run Paradigm A/B/C (classic vs hybrid vs code) + 7 Rust engine micro-benchmarks
+# Run Paradigm A/B/C (classic vs hybrid vs code, 9 workload rows) + 7 Rust engine micro-benchmarks
 cargo run --offline --release -- bench --assert-budgets
 
-# Run real rustc --test coding tasks across models and execution modes
+# Run 6 real rustc --test & JSON coding tasks across models and execution modes
 cargo run --offline --release -- eval --models mock://eval-solver --modes code,classic --assert-pass
 ```
 
-Observed `--release` benchmark highlights:
-- **Cold Init**: `237 µs` | **Peak RSS**: `16.95 MiB`
-- **Code Mode vs Classic**: `98.6%` input token reduction | `15.70x` projected E2E speedup
-- **Micro-Benchmarks**: `codemode_vm_parse_and_exec` (`7 µs` p50), `ts_codemode_vm_typed_script` (`42 µs` p50), `repo_map_index_50_files` (`451 µs` p50), `tool_search_bm25_1000_tools` (`412 µs` p50), `sse_stream_parser_1000_ev` (`95 µs` p50).
+Observed `--release` benchmark & eval highlights:
+- **Cold Init**: `348 µs` | **Peak RSS**: `17.17 MiB`
+- **Code Mode vs Classic**: `98.6%` input token reduction | `15.68x` projected E2E speedup
+- **6-Task Executable Eval**: `6/6 (100.0%)` Pass@1 in both `code` (`12,245` input tokens) and `classic` (`34,586` input tokens)
+- **Micro-Benchmarks**: `codemode_vm_parse_and_exec` (`7 µs` p50), `ts_codemode_vm_typed_script` (`42 µs` p50), `repo_map_index_50_files` (`455 µs` p50), `tool_search_bm25_1000_tools` (`427 µs` p50), `sse_stream_parser_1000_ev` (`93 µs` p50).
 
 ### 9. Configuration & Project Instructions
 
