@@ -304,6 +304,7 @@ pub fn handle_http_daemon_request(
             let query = p.split_once('?').map(|(_, q)| q).unwrap_or("");
             let is_live = query.split('&').any(|kv| kv == "live=true" || kv == "live=1");
             if is_live {
+                let show_all = query.split('&').any(|kv| kv == "all=true" || kv == "all=1");
                 let provider_opt = query
                     .split('&')
                     .find_map(|kv| kv.strip_prefix("provider="))
@@ -321,7 +322,11 @@ pub fn handle_http_daemon_request(
                 let mut live_items = Vec::new();
                 for prov in targets {
                     if let Ok(models) = list_provider_models(prov, &ClientOptions::default()) {
-                        live_items.extend(models);
+                        live_items.extend(
+                            models
+                                .into_iter()
+                                .filter(|m| show_all || m.coding_suitable),
+                        );
                     }
                 }
                 (

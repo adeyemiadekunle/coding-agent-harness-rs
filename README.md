@@ -168,9 +168,10 @@ cargo run --offline -- doctor
 cargo run --offline -- models
 cargo run --offline -- models anthropic/claude-sonnet-4-20250514
 
-# Query live /models directly from configured providers (e.g. gemini, nvidia, openai, ollama)
+# Query live coding-suitable /models directly from configured providers (pass --all to include TTS/image/embed/etc.)
 cargo run --offline -- models --live
-cargo run --offline -- models --live nvidia
+cargo run --offline -- models --live gemini
+cargo run --offline -- models --live nvidia --all
 
 # Run the self-contained offline Code Mode repair demo
 cargo run --offline -- demo

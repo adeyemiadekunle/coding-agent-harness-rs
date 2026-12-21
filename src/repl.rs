@@ -108,7 +108,16 @@ fn handle_slash_command(
         "/models" => {
             let mut parts = arg.split_whitespace();
             if parts.next() == Some("live") {
-                let targets: Vec<ProviderKind> = if let Some(p) = parts.next() {
+                let mut show_all = false;
+                let mut prov_arg = None;
+                for tok in parts {
+                    if tok == "--all" {
+                        show_all = true;
+                    } else if prov_arg.is_none() {
+                        prov_arg = Some(tok);
+                    }
+                }
+                let targets: Vec<ProviderKind> = if let Some(p) = prov_arg {
                     vec![ProviderKind::from_prefix(p).unwrap_or_else(|| ModelSpec::parse(p).provider)]
                 } else {
                     ProviderKind::all()
@@ -121,8 +130,16 @@ fn handle_slash_command(
                     println!("Live models for `{provider}`:");
                     match list_provider_models(provider, &ClientOptions::default()) {
                         Ok(models) => {
+                            let mut hidden = 0usize;
                             for m in models {
-                                println!("  {}", m.spec);
+                                if show_all || m.coding_suitable {
+                                    println!("  {}", m.spec);
+                                } else {
+                                    hidden += 1;
+                                }
+                            }
+                            if hidden > 0 {
+                                println!("  ({hidden} non-coding modality model(s) hidden; pass --all to show)");
                             }
                         }
                         Err(e) => println!("  [error] {e}"),

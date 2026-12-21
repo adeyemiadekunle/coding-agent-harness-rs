@@ -25,8 +25,8 @@ fn main() -> Result<()> {
     let config = HarnessConfig::load(cli.config.as_deref(), &workspace)?;
 
     match &cli.command {
-        Some(Commands::Models { spec, live }) => {
-            cmd_models(spec.as_deref(), *live, &cli, &config);
+        Some(Commands::Models { spec, live, all }) => {
+            cmd_models(spec.as_deref(), *live, *all, &cli, &config);
             return Ok(());
         }
         Some(Commands::Doctor) => {
@@ -282,7 +282,7 @@ fn load_image_parts(paths: &[PathBuf]) -> Result<Vec<ContentPart>> {
     Ok(parts)
 }
 
-fn cmd_models(spec_opt: Option<&str>, live: bool, cli: &Cli, config: &HarnessConfig) {
+fn cmd_models(spec_opt: Option<&str>, live: bool, show_all: bool, cli: &Cli, config: &HarnessConfig) {
     if live {
         let targets: Vec<ProviderKind> = if let Some(raw) = spec_opt {
             let p = ProviderKind::from_prefix(raw).unwrap_or_else(|| ModelSpec::parse(raw).provider);
@@ -323,7 +323,14 @@ fn cmd_models(spec_opt: Option<&str>, live: bool, cli: &Cli, config: &HarnessCon
                     println!("  (0 models returned)");
                 }
                 Ok(models) => {
-                    for m in models {
+                    let total = models.len();
+                    let filtered: Vec<_> = if show_all {
+                        models
+                    } else {
+                        models.into_iter().filter(|m| m.coding_suitable).collect()
+                    };
+                    let hidden = total.saturating_sub(filtered.len());
+                    for m in filtered {
                         let ctx = m
                             .context_window
                             .map(|c| format!(" ctx={c}"))
@@ -333,6 +340,11 @@ fn cmd_models(spec_opt: Option<&str>, live: bool, cli: &Cli, config: &HarnessCon
                             .map(|d| format!(" ({d})"))
                             .unwrap_or_default();
                         println!("  {:<52}{}{}", m.spec, ctx, name);
+                    }
+                    if hidden > 0 {
+                        println!(
+                            "  ({hidden} non-coding modality model(s) hidden; pass --all to include TTS/image/embed/etc.)"
+                        );
                     }
                 }
                 Err(e) => {

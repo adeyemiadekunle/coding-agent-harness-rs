@@ -130,6 +130,10 @@ pub enum Commands {
         /// Query live model list directly from the provider's /models endpoint
         #[arg(long)]
         live: bool,
+
+        /// Include non-coding modality models (TTS, image, music, embeddings, guards) when used with --live
+        #[arg(long)]
+        all: bool,
     },
 
     /// Diagnose environment API keys, config files, and workspace status

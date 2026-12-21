@@ -63,6 +63,48 @@ pub struct RemoteModelInfo {
     pub provider: ProviderKind,
     pub display_name: Option<String>,
     pub context_window: Option<usize>,
+    pub coding_suitable: bool,
+}
+
+/// Returns `false` for non-coding modality models (TTS, image/video/music generation,
+/// embeddings, rerankers, transcription, safety guards, PII extractors, robotics, etc.).
+pub fn is_coding_suitable_model(id: &str, display_name: Option<&str>) -> bool {
+    let lower_id = id.to_ascii_lowercase();
+    let lower_name = display_name.unwrap_or("").to_ascii_lowercase();
+    let excluded_tokens = [
+        "embed",
+        "rerank",
+        "tts",
+        "transcribe",
+        "whisper",
+        "speech",
+        "lyria",
+        "imagen",
+        "-image",
+        "image-",
+        "nano-banana",
+        "nvclip",
+        "clip",
+        "video-detector",
+        "nemoguard",
+        "safety-guard",
+        "moderation",
+        "gliner",
+        "-pii",
+        "translate",
+        "robotics",
+        "computer-use",
+        "dall-e",
+        "sora",
+        "veo",
+        "realtime",
+    ];
+    for tok in excluded_tokens {
+        if lower_id.contains(tok) || lower_name.contains(tok) {
+            return false;
+        }
+    }
+    true
 }
 
 impl std::fmt::Debug for ClientOptions {
@@ -358,6 +400,7 @@ pub fn list_provider_models(
                     provider,
                     display_name: Some("Offline Demo".into()),
                     context_window: Some(128_000),
+                    coding_suitable: true,
                 },
                 RemoteModelInfo {
                     id: "eval-solver".into(),
@@ -365,6 +408,7 @@ pub fn list_provider_models(
                     provider,
                     display_name: Some("Offline Eval Solver".into()),
                     context_window: Some(128_000),
+                    coding_suitable: true,
                 },
             ]);
         }
@@ -472,18 +516,21 @@ pub fn list_provider_models(
                     if id.is_empty() {
                         continue;
                     }
+                    let display_name = item
+                        .get("displayName")
+                        .and_then(|s| s.as_str())
+                        .map(ToString::to_string);
+                    let coding_suitable = is_coding_suitable_model(id, display_name.as_deref());
                     out.push(RemoteModelInfo {
                         id: id.to_string(),
                         spec: format!("gemini/{id}"),
                         provider,
-                        display_name: item
-                            .get("displayName")
-                            .and_then(|s| s.as_str())
-                            .map(ToString::to_string),
+                        display_name,
                         context_window: item
                             .get("inputTokenLimit")
                             .and_then(|n| n.as_u64())
                             .map(|n| n as usize),
+                        coding_suitable,
                     });
                 }
             }
@@ -499,12 +546,14 @@ pub fn list_provider_models(
                     if id.is_empty() {
                         continue;
                     }
+                    let coding_suitable = is_coding_suitable_model(id, None);
                     out.push(RemoteModelInfo {
                         id: id.to_string(),
                         spec: format!("ollama/{id}"),
                         provider,
                         display_name: None,
                         context_window: None,
+                        coding_suitable,
                     });
                 }
             }
@@ -528,15 +577,18 @@ pub fn list_provider_models(
                         .or_else(|| item.get("max_model_len"))
                         .and_then(|n| n.as_u64())
                         .map(|n| n as usize);
+                    let display_name = item
+                        .get("display_name")
+                        .and_then(|s| s.as_str())
+                        .map(ToString::to_string);
+                    let coding_suitable = is_coding_suitable_model(id, display_name.as_deref());
                     out.push(RemoteModelInfo {
                         id: id.to_string(),
                         spec,
                         provider,
-                        display_name: item
-                            .get("display_name")
-                            .and_then(|s| s.as_str())
-                            .map(ToString::to_string),
+                        display_name,
                         context_window,
+                        coding_suitable,
                     });
                 }
             }

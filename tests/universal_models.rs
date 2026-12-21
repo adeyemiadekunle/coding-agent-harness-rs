@@ -1222,8 +1222,22 @@ fn self_healing_runtime_adaptation_handles_unknown_future_models_without_hardcod
         gem_bodies[0]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
         4096
     );
-    assert_eq!(
-        gem_bodies[1]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-        "MEDIUM"
-    );
+    assert_eq!(gem_bodies[1]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM");
+}
+
+#[test]
+fn coding_suitability_filter_excludes_non_coding_modalities() {
+    use coding_agent_harness::llm::is_coding_suitable_model;
+
+    assert!(is_coding_suitable_model("gemini-3.5-flash", Some("Gemini 3.5 Flash")));
+    assert!(is_coding_suitable_model("nvidia/qwen/qwen4-35b-a3b", None));
+    assert!(is_coding_suitable_model("claude-sonnet-4-20250514", None));
+
+    assert!(!is_coding_suitable_model("gemini-2.5-flash-preview-tts", Some("Gemini 2.5 Flash Preview TTS")));
+    assert!(!is_coding_suitable_model("gemini-3.1-flash-image", Some("Nano Banana 2")));
+    assert!(!is_coding_suitable_model("lyria-3-pro-preview", Some("Lyria 3 Pro Preview")));
+    assert!(!is_coding_suitable_model("gemini-3.5-transcribe", Some("Gemini 3.5 Transcribe")));
+    assert!(!is_coding_suitable_model("nvidia/llama-3.1-nemoguard-8b-topic-control", None));
+    assert!(!is_coding_suitable_model("nvidia/nv-embedqa-mistral-7b-v2", None));
+    assert!(!is_coding_suitable_model("gemini-robotics-er-2-preview", None));
 }
