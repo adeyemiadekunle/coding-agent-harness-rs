@@ -1,29 +1,17 @@
 class Kestrel < Formula
   desc "Universal Rust coding agent harness with Code Mode, TUI, WASM, and Headless SDK"
   homepage "https://github.com/adeyemiadekunle/coding-agent-harness-rs"
-  version "0.6.0"
   license "MIT"
+  head "https://github.com/adeyemiadekunle/coding-agent-harness-rs.git", branch: "main"
 
-  on_macos do
-    on_arm do
-      url "https://github.com/adeyemiadekunle/coding-agent-harness-rs/releases/download/v#{version}/kestrel-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_AARCH64_APPLE_DARWIN"
-    end
-    on_intel do
-      url "https://github.com/adeyemiadekunle/coding-agent-harness-rs/releases/download/v#{version}/kestrel-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_X86_64_APPLE_DARWIN"
-    end
-  end
-
-  on_linux do
-    on_intel do
-      url "https://github.com/adeyemiadekunle/coding-agent-harness-rs/releases/download/v#{version}/kestrel-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_X86_64_UNKNOWN_LINUX_GNU"
-    end
-  end
+  # Prebuilt binary URLs and verified SHA-256 checksums are stamped automatically by
+  # .github/workflows/release.yml (scripts/update-formula.sh) whenever a v*.*.* tag
+  # is released. Until the first release tag is published, install from source via:
+  #   brew install --HEAD adeyemiadekunle/coding-agent-harness-rs/kestrel
+  depends_on "rust" => :build
 
   def install
-    bin.install "kestrel"
+    system "cargo", "install", *std_cargo_args
     doc.install "README.md", "CHANGELOG.md", "kestrel.example.toml"
   end
 

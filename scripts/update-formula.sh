@@ -41,6 +41,11 @@ class Kestrel < Formula
   version "${VERSION}"
   license "MIT"
 
+  head do
+    url "https://github.com/adeyemiadekunle/coding-agent-harness-rs.git", branch: "main"
+    depends_on "rust" => :build
+  end
+
   on_macos do
     on_arm do
       url "https://github.com/adeyemiadekunle/coding-agent-harness-rs/releases/download/v#{version}/kestrel-v#{version}-aarch64-apple-darwin.tar.gz"
@@ -60,7 +65,11 @@ class Kestrel < Formula
   end
 
   def install
-    bin.install "kestrel"
+    if build.head?
+      system "cargo", "install", *std_cargo_args
+    else
+      bin.install "kestrel"
+    end
     doc.install "README.md", "CHANGELOG.md", "kestrel.example.toml"
   end
 

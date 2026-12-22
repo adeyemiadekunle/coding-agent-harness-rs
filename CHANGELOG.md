@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Multi-Channel Release & Distribution Pipeline (`.github/workflows/release.yml`, `scripts/`, `Formula/kestrel.rb`, `crates/kestrel-wasm/package.json`)**:
   - Added tag-driven (`v*.*.*`) and dry-run (`workflow_dispatch`) release workflow building 4 prebuilt binary targets (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), packaging `@kestrel-code/wasm` with a `< 3.5 MiB` size gate, generating `SHA256SUMS.txt`, publishing GitHub Releases, and running optional secret-gated `crates.io` (`CARGO_REGISTRY_TOKEN`) and `npm` (`NPM_TOKEN`) publish jobs.
   - Added POSIX `sh` SHA-256 verified one-line installer (`scripts/install.sh`).
-  - Added Homebrew formula (`Formula/kestrel.rb`) and checksum-stamp helper (`scripts/update-formula.sh`).
+  - Added Homebrew formula (`Formula/kestrel.rb` with `--HEAD` source build support) and automated `update-homebrew-formula` job in `.github/workflows/release.yml` (`scripts/update-formula.sh`) that stamps verified release SHA-256 hashes on every `v*.*.*` tag.
   - Added npm-ready `@kestrel-code/wasm` package metadata (`crates/kestrel-wasm/package.json`) and `wasm-pack` bundler script (`scripts/build-wasm-npm.sh`).
 
 ### Changed
