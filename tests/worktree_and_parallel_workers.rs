@@ -313,3 +313,60 @@ fn worktree_mutating_tools_excluded_in_readonly_mode() {
     assert!(ro_cat.get("worktree_merge").is_none());
     assert!(ro_cat.get("worktree_remove").is_none());
 }
+
+#[test]
+fn legacy_harness_worktree_stays_discoverable_after_kestrel_dir_created() {
+    let repo = init_temp_git_repo();
+    // Simulate a legacy workspace that created a worktree under `.harness/worktrees` first.
+    std::fs::create_dir_all(repo.path().join(".harness")).unwrap();
+    let legacy_wt = WorktreeManager::create(repo.path(), Some("legacy-wt"), None).unwrap();
+    assert!(
+        legacy_wt
+            .path
+            .to_string_lossy()
+            .contains(".harness/worktrees")
+            || legacy_wt
+                .path
+                .to_string_lossy()
+                .contains(".harness\\worktrees")
+    );
+
+    // Now the workspace transitions to `.kestrel` and creates a new worktree there too.
+    std::fs::create_dir_all(repo.path().join(".kestrel")).unwrap();
+    let kestrel_wt = WorktreeManager::create(repo.path(), Some("new-wt"), None).unwrap();
+    assert!(
+        kestrel_wt
+            .path
+            .to_string_lossy()
+            .contains(".kestrel/worktrees")
+            || kestrel_wt
+                .path
+                .to_string_lossy()
+                .contains(".kestrel\\worktrees")
+    );
+
+    // Both worktrees must remain discoverable and actionable via list, diff, merge, and remove.
+    let listed = WorktreeManager::list(repo.path()).unwrap();
+    assert_eq!(
+        listed.len(),
+        2,
+        "expected both legacy and kestrel worktrees"
+    );
+    assert!(listed.iter().any(|w| w.id == legacy_wt.id));
+    assert!(listed.iter().any(|w| w.id == kestrel_wt.id));
+
+    std::fs::write(legacy_wt.path.join("legacy.txt"), "from legacy\n").unwrap();
+    let diff = WorktreeManager::diff(repo.path(), &legacy_wt.id).unwrap();
+    assert!(diff.contains("legacy.txt"));
+
+    let outcome = WorktreeManager::merge_into_workspace(repo.path(), &legacy_wt.id, true).unwrap();
+    assert!(
+        outcome.merged,
+        "legacy worktree merge failed: {}",
+        outcome.summary
+    );
+    assert!(repo.path().join("legacy.txt").is_file());
+
+    WorktreeManager::remove(repo.path(), &kestrel_wt.id, true).unwrap();
+    assert!(WorktreeManager::list(repo.path()).unwrap().is_empty());
+}

@@ -64,7 +64,21 @@ impl Session {
     }
 
     pub fn load(workspace_root: &Path, id: &str) -> Result<Self> {
-        let path = Self::sessions_dir(workspace_root).join(format!("{id}.json"));
+        let primary = workspace_root
+            .join(".kestrel")
+            .join("sessions")
+            .join(format!("{id}.json"));
+        let legacy = workspace_root
+            .join(".harness")
+            .join("sessions")
+            .join(format!("{id}.json"));
+        let path = if primary.is_file() {
+            primary
+        } else if legacy.is_file() {
+            legacy
+        } else {
+            Self::sessions_dir(workspace_root).join(format!("{id}.json"))
+        };
         let data = std::fs::read_to_string(&path)
             .with_context(|| format!("failed reading session {}", path.display()))?;
         let session: Self = serde_json::from_str(&data)
@@ -73,18 +87,25 @@ impl Session {
     }
 
     pub fn list(workspace_root: &Path) -> Result<Vec<(String, String, usize)>> {
-        let dir = Self::sessions_dir(workspace_root);
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
+        let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Ok(sess) = serde_json::from_str::<Session>(&raw) {
-                        out.push((sess.id, sess.model_spec, sess.turns_completed));
+        for dir in [
+            workspace_root.join(".kestrel").join("sessions"),
+            workspace_root.join(".harness").join("sessions"),
+        ] {
+            if !dir.exists() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        if let Ok(sess) = serde_json::from_str::<Session>(&raw) {
+                            if seen.insert(sess.id.clone()) {
+                                out.push((sess.id, sess.model_spec, sess.turns_completed));
+                            }
+                        }
                     }
                 }
             }
