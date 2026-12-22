@@ -34,3 +34,4 @@ jobs:
         run: |
           cargo run --release -- bench --assert-budgets
           cargo run --release -- eval --assert-pass
+          cargo run --release -- eval --suite real-repo --assert-pass

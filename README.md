@@ -5,7 +5,7 @@ A fast, zero-bloat coding agent harness written from scratch in Rust that suppor
 - **Cold Harness Init**: `237 µs` (`--release`)
 - **Peak RSS Footprint**: `16.95 MiB` (benchmark suite) / `6.38 MiB` (`eval`)
 - **Code Mode Efficiency**: **98.6% input token reduction** and **15.70x projected E2E speedup** vs. Classic JSON tool-calling
-- **Tests**: 53/53 offline workspace unit & integration tests passing with zero external network dependencies
+- **Tests**: 68/68 offline workspace unit & integration tests passing with zero external network dependencies
 
 ---
 
@@ -154,7 +154,7 @@ Pass any model via `--model <spec>` or `HARNESS_MODEL`. The harness infers wire 
 # Build optimized release binary (target/release/harness)
 cargo build --release
 
-# Run all 53 workspace unit & integration tests offline
+# Run all 68 workspace unit & integration tests offline
 cargo test --offline --workspace
 
 # Check environment keys, config paths, and workspace status
@@ -376,14 +376,22 @@ cargo build --target wasm32-unknown-unknown --release -p harness-wasm
 wasm-pack build crates/harness-wasm --target web --out-dir web/pkg
 ```
 
-### 9. Benchmarking (`harness bench`) & Multi-Model Evaluation (`harness eval`)
+### 9. Production Capabilities: Git Worktrees, Lazy LSP, Lifecycle Hooks & Background Tasks
+
+- **Isolated Git Worktrees & Parallel Write Workers**: Manage ephemeral branches under `.harness/worktrees/<id>` with `harness worktree list|create|diff|merge|remove`, or spawn concurrent write workers via `subagents_parallel({ tasks: [{ role: "API", mode: "worker", isolation: "worktree", auto_merge: true, prompt: "..." }] })` (conflict-free auto-merge; preserves branch & conflict diff on conflict).
+- **Lazy On-Demand LSP Intelligence**: Zero-cold-start stdio JSON-RPC `LspManager` auto-detects `rust-analyzer`, `typescript-language-server`, `pyright-langserver`, `gopls`, and `clangd` (plus `[[lsp_servers]]` overrides) and exposes read-only deferred tools `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, and `lsp_diagnostics` with graceful fallback.
+- **Lifecycle Hooks, TUI Approval Modal & Audit Trail**: Configure `[[hooks]]` (`PreToolUse`, `PostToolUse`, `PrePrompt`, `TurnFinished`, `SessionStart`) with JSON stdin, exit-`2` blocking, and optional stdout `updatedInput`/`additionalContext` rewriting; interactive TUI confirmation modal (`[y]` Allow once / `[a]` Always allow / `[n]` Deny); and structured `.harness/audit.jsonl`.
+- **Managed Background Tasks**: Run concurrent sandboxed background shells via `task_start`, `task_status`, `task_output`, `task_list`, and `task_stop` with ring-buffered + `.harness/tasks/<id>.log` capture, TUI `bg:N` header badge, and automatic `SIGTERM`→`SIGKILL` process-group cleanup on exit.
+
+### 10. Benchmarking (`harness bench`) & Multi-Model Evaluation (`harness eval`)
 
 ```bash
 # Run Paradigm A/B/C (classic vs hybrid vs code, 9 workload rows) + 7 Rust engine micro-benchmarks
 cargo run --offline --release -- bench --assert-budgets
 
-# Run 6 real rustc --test & JSON coding tasks across models and execution modes
+# Run 6-task default eval suite or 4-task multi-file real-repo suite (with hidden post-run grading tests)
 cargo run --offline --release -- eval --models mock://eval-solver --modes code,classic --assert-pass
+cargo run --offline --release -- eval --suite real-repo --models mock://eval-solver --modes code,classic --report-md leaderboard.md --assert-pass
 ```
 
 Observed `--release` benchmark & eval highlights:
@@ -392,7 +400,7 @@ Observed `--release` benchmark & eval highlights:
 - **6-Task Executable Eval**: `6/6 (100.0%)` Pass@1 in both `code` (`12,245` input tokens) and `classic` (`34,586` input tokens)
 - **Micro-Benchmarks**: `codemode_vm_parse_and_exec` (`7 µs` p50), `ts_codemode_vm_typed_script` (`42 µs` p50), `repo_map_index_50_files` (`450 µs` p50), `tool_search_bm25_1000_tools` (`23 µs` p50 / `45 µs` p95), `sse_stream_parser_1000_ev` (`91 µs` p50).
 
-### 10. Configuration & Project Instructions
+### 11. Configuration & Project Instructions
 
 Config files load in priority order:
 1. Built-in defaults

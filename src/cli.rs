@@ -213,9 +213,17 @@ pub enum Commands {
         #[arg(long, default_value = "code,classic")]
         modes: String,
 
-        /// Optional TOML eval suite path
+        /// Built-in suite name (`default`, `real-repo`, `all`) or path to a `.toml`/`.jsonl` eval suite
         #[arg(long)]
         suite: Option<PathBuf>,
+
+        /// Attempts per task for Pass@k scoring (default 1, max 5)
+        #[arg(long, default_value_t = 1)]
+        attempts: usize,
+
+        /// Write a Markdown leaderboard report to this file path
+        #[arg(long)]
+        report_md: Option<PathBuf>,
 
         /// Output machine-readable JSON leaderboard
         #[arg(long)]
