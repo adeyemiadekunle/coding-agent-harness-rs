@@ -1,14 +1,14 @@
-use coding_agent_harness::agent::{AgentConfig, AgentHarness, CollectingEventSink};
-use coding_agent_harness::codemode::ExecutionMode;
-use coding_agent_harness::context::compact_conversation;
-use coding_agent_harness::llm::capabilities::{ModelCapabilities, ModelSpec};
-use coding_agent_harness::llm::providers::subproc::ScriptedProvider;
-use coding_agent_harness::llm::types::{
+use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
+use kestrel::codemode::ExecutionMode;
+use kestrel::context::compact_conversation;
+use kestrel::llm::capabilities::{ModelCapabilities, ModelSpec};
+use kestrel::llm::providers::subproc::ScriptedProvider;
+use kestrel::llm::types::{
     CompletionResponse, ContentPart, Message, Role, StopReason, TokenUsage, ToolCall,
 };
-use coding_agent_harness::llm::LlmClient;
-use coding_agent_harness::policy::{ActionKind, PermissionMode, WorkspacePolicy};
-use coding_agent_harness::tools::ToolRegistry;
+use kestrel::llm::LlmClient;
+use kestrel::policy::{ActionKind, PermissionMode, WorkspacePolicy};
+use kestrel::tools::ToolRegistry;
 use serde_json::json;
 use std::sync::Arc;
 use tempfile::TempDir;

@@ -162,27 +162,27 @@ impl Tool for DeclarativeUserTool {
                 Ok(c) => c,
                 Err(e) => return ToolOutput::err(format!("sandbox setup failed: {e}")),
             };
-            cmd.env(
-                "HARNESS_TOOL_ARGS_JSON",
-                serde_json::to_string(&args).unwrap_or_else(|_| "{}".into()),
-            );
+            let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+            cmd.env("KESTREL_TOOL_ARGS_JSON", &args_json);
+            cmd.env("HARNESS_TOOL_ARGS_JSON", &args_json);
             if let Some(obj) = args.as_object() {
                 for (k, v) in obj {
-                    let env_k = format!(
-                        "HARNESS_ARG_{}",
-                        k.chars()
-                            .map(|c| if c.is_ascii_alphanumeric() {
+                    let normalized = k
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() {
                                 c.to_ascii_uppercase()
                             } else {
                                 '_'
-                            })
-                            .collect::<String>()
-                    );
+                            }
+                        })
+                        .collect::<String>();
                     let env_v = match v {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
-                    cmd.env(env_k, env_v);
+                    cmd.env(format!("KESTREL_ARG_{normalized}"), &env_v);
+                    cmd.env(format!("HARNESS_ARG_{normalized}"), &env_v);
                 }
             }
             return match cmd.output() {

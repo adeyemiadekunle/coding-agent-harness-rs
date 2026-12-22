@@ -30,13 +30,14 @@ pub struct WorktreeMergeOutcome {
     pub diff: String,
 }
 
-/// Manages ephemeral isolated Git worktrees under `<workspace>/.harness/worktrees/<id>`
-/// on branches `harness/<id>`, enabling conflict-safe parallel write subagents.
+/// Manages ephemeral isolated Git worktrees under `<workspace>/.kestrel/worktrees/<id>`
+/// (or legacy `.harness/worktrees/<id>`) on branches `kestrel/<id>`, enabling conflict-safe
+/// parallel write subagents.
 pub struct WorktreeManager;
 
 impl WorktreeManager {
     pub fn worktrees_dir(workspace_root: &Path) -> PathBuf {
-        workspace_root.join(".harness").join("worktrees")
+        crate::config::workspace_data_dir(workspace_root).join("worktrees")
     }
 
     pub fn is_git_repo(workspace_root: &Path) -> bool {
@@ -77,9 +78,9 @@ impl WorktreeManager {
         }
     }
 
-    /// Ensures the workspace's `.harness/` directory is listed in the repo's local `.git/info/exclude`
-    /// (anchored relative to the Git toplevel, including nested workspaces) so ephemeral worktrees
-    /// never show up as untracked files in `git status`.
+    /// Ensures the workspace's `.kestrel/` (and legacy `.harness/`) directories are listed in the
+    /// repo's local `.git/info/exclude` (anchored relative to the Git toplevel, including nested
+    /// workspaces) so ephemeral worktrees never show up as untracked files in `git status`.
     fn ensure_local_git_exclude(workspace_root: &Path) {
         if let Ok((true, git_dir_raw, _)) =
             Self::git_run(workspace_root, &["rev-parse", "--git-common-dir"])
@@ -98,21 +99,30 @@ impl WorktreeManager {
             if let Some(parent) = exclude_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let pattern = match Self::repo_relative_subdir(workspace_root) {
-                Some(rel) => format!("/{}/.harness/", rel.to_string_lossy().replace('\\', "/")),
-                None => "/.harness/".to_string(),
-            };
-            let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
-            let already = existing.lines().any(|l| {
-                l.trim() == pattern || (pattern == "/.harness/" && l.trim() == ".harness/")
-            });
-            if !already {
-                let mut updated = existing;
-                if !updated.is_empty() && !updated.ends_with('\n') {
+            let rel_opt = Self::repo_relative_subdir(workspace_root);
+            let mut updated = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+            let mut changed = false;
+            for dir_name in [".kestrel", ".harness"] {
+                let pattern = match &rel_opt {
+                    Some(rel) => {
+                        format!("/{}/{dir_name}/", rel.to_string_lossy().replace('\\', "/"))
+                    }
+                    None => format!("/{dir_name}/"),
+                };
+                let unanchored = format!("{dir_name}/");
+                let already = updated
+                    .lines()
+                    .any(|l| l.trim() == pattern || (rel_opt.is_none() && l.trim() == unanchored));
+                if !already {
+                    if !updated.is_empty() && !updated.ends_with('\n') {
+                        updated.push('\n');
+                    }
+                    updated.push_str(&pattern);
                     updated.push('\n');
+                    changed = true;
                 }
-                updated.push_str(&pattern);
-                updated.push('\n');
+            }
+            if changed {
                 let _ = std::fs::write(&exclude_path, updated);
             }
         }
@@ -180,7 +190,7 @@ impl WorktreeManager {
             .map(|s| format!("-{s}"))
             .unwrap_or_default();
         let id = format!("wt-{now}-{pid}-{seq}{suffix}");
-        let branch = format!("harness/{id}");
+        let branch = format!("kestrel/{id}");
         let wt_path = wt_dir.join(&id);
         let wt_path_str = wt_path.to_string_lossy().to_string();
 
@@ -245,7 +255,7 @@ impl WorktreeManager {
                         .unwrap_or("unknown")
                         .to_string();
                     let branch = if cur_branch.is_empty() {
-                        format!("harness/{id}")
+                        format!("kestrel/{id}")
                     } else {
                         cur_branch.clone()
                     };
@@ -308,9 +318,9 @@ impl WorktreeManager {
             wt_path,
             &[
                 "-c",
-                "user.name=coding-agent-harness",
+                "user.name=kestrel",
                 "-c",
-                "user.email=harness@local",
+                "user.email=kestrel@local",
                 "commit",
                 "-m",
                 message,
@@ -430,9 +440,9 @@ impl WorktreeManager {
             &canon_root,
             &[
                 "-c",
-                "user.name=coding-agent-harness",
+                "user.name=kestrel",
                 "-c",
-                "user.email=harness@local",
+                "user.email=kestrel@local",
                 "merge",
                 "--no-ff",
                 "--no-edit",

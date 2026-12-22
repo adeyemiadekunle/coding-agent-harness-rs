@@ -278,7 +278,7 @@ impl TuiApp {
         };
         let header_line = Line::from(vec![
             Span::styled(
-                " HARNESS TUI ",
+                " KESTREL TUI ",
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)
@@ -1127,7 +1127,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
         let rendered = format!("{:?}", terminal.backend().buffer());
-        assert!(rendered.contains("HARNESS TUI"));
+        assert!(rendered.contains("KESTREL TUI"));
         assert!(rendered.contains("code_execute"));
         assert!(rendered.contains("Result is 42."));
 

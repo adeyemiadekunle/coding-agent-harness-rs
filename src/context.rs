@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// Builds the system prompt tailored to the workspace, OS, git status, permission
-/// mode, and any project instruction files (`AGENTS.md`, `CLAUDE.md`, `.harness/instructions.md`).
+/// mode, and any project instruction files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`).
 pub fn build_system_prompt(
     workspace_root: &Path,
     mode: PermissionMode,
@@ -53,7 +53,13 @@ pub fn build_system_prompt(
         }
     }
 
-    for rule_rel in ["AGENTS.md", "CLAUDE.md", ".harness/instructions.md"] {
+    for rule_rel in [
+        "AGENTS.md",
+        "KESTREL.md",
+        "CLAUDE.md",
+        ".kestrel/instructions.md",
+        ".harness/instructions.md",
+    ] {
         let rule_path = workspace_root.join(rule_rel);
         if rule_path.is_file() {
             if let Ok(content) = std::fs::read_to_string(&rule_path) {

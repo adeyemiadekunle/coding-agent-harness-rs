@@ -300,7 +300,7 @@ pub struct AuditEntry {
 impl AuditLogger {
     pub fn new(workspace_root: &Path) -> Self {
         Self {
-            path: workspace_root.join(".harness").join("audit.jsonl"),
+            path: crate::config::workspace_data_dir(workspace_root).join("audit.jsonl"),
             lock: Mutex::new(()),
         }
     }

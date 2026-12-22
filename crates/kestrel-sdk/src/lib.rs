@@ -1,33 +1,29 @@
-//! Headless Rust SDK for embedding `coding-agent-harness` into services,
+//! Headless Rust SDK for embedding `kestrel` into services,
 //! CI pipelines, IDE extensions, and custom developer tools.
 
 use anyhow::Result;
-pub use coding_agent_harness::agent::{
-    AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent,
-};
-use coding_agent_harness::codemode::tool::CodeExecuteTool;
-pub use coding_agent_harness::codemode::ExecutionMode;
-pub use coding_agent_harness::config::{CatalogItem, HarnessConfig, ModelProfile};
-pub use coding_agent_harness::hooks::{AuditEntry, AuditLogger, HookConfig, HookEvent, HookRunner};
-pub use coding_agent_harness::intel::lsp::{LspManager, LspServerConfig};
-use coding_agent_harness::intel::repo_map::build_repo_map;
-pub use coding_agent_harness::llm::capabilities::{
+pub use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent};
+use kestrel::codemode::tool::CodeExecuteTool;
+pub use kestrel::codemode::ExecutionMode;
+pub use kestrel::config::{CatalogItem, HarnessConfig, ModelProfile};
+pub use kestrel::hooks::{AuditEntry, AuditLogger, HookConfig, HookEvent, HookRunner};
+pub use kestrel::intel::lsp::{LspManager, LspServerConfig};
+use kestrel::intel::repo_map::build_repo_map;
+pub use kestrel::llm::capabilities::{
     builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind, ToolCallMode,
 };
-pub use coding_agent_harness::llm::types::{ContentPart, TokenUsage, ToolDefinition};
-pub use coding_agent_harness::llm::{
-    list_provider_models, ClientOptions, LlmClient, RemoteModelInfo,
-};
-pub use coding_agent_harness::memory::{MemoryEntry, MemoryScope, MemoryStore};
-pub use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
-pub use coding_agent_harness::router::ModelRouter;
-pub use coding_agent_harness::sandbox::SandboxMode;
-use coding_agent_harness::server::{handle_http_daemon_request, handle_jsonrpc_line};
-pub use coding_agent_harness::tasks::{BackgroundTaskManager, BackgroundTaskState, TaskSummary};
-pub use coding_agent_harness::tools::custom_tools::CustomToolConfig;
-pub use coding_agent_harness::tools::subagent_tool::{SubagentPreset, SubagentSpec};
-pub use coding_agent_harness::tools::{Tool, ToolContext, ToolOutput};
-pub use coding_agent_harness::worktree::{WorktreeInfo, WorktreeManager, WorktreeMergeOutcome};
+pub use kestrel::llm::types::{ContentPart, TokenUsage, ToolDefinition};
+pub use kestrel::llm::{list_provider_models, ClientOptions, LlmClient, RemoteModelInfo};
+pub use kestrel::memory::{MemoryEntry, MemoryScope, MemoryStore};
+pub use kestrel::policy::{PermissionMode, WorkspacePolicy};
+pub use kestrel::router::ModelRouter;
+pub use kestrel::sandbox::SandboxMode;
+use kestrel::server::{handle_http_daemon_request, handle_jsonrpc_line};
+pub use kestrel::tasks::{BackgroundTaskManager, BackgroundTaskState, TaskSummary};
+pub use kestrel::tools::custom_tools::CustomToolConfig;
+pub use kestrel::tools::subagent_tool::{SubagentPreset, SubagentSpec};
+pub use kestrel::tools::{Tool, ToolContext, ToolOutput};
+pub use kestrel::worktree::{WorktreeInfo, WorktreeManager, WorktreeMergeOutcome};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -102,6 +98,11 @@ pub struct TurnResult {
     pub estimated_cost_usd: f64,
     pub events: Vec<HarnessEvent>,
 }
+
+/// Fluent builder for constructing an embedded `HeadlessHarness` (also aliased as `KestrelClientBuilder`).
+pub type KestrelClientBuilder = HeadlessHarnessBuilder;
+/// Idiomatic Kestrel alias for [`HeadlessHarness`].
+pub type KestrelClient = HeadlessHarness;
 
 /// Fluent builder for constructing an embedded `HeadlessHarness`.
 pub struct HeadlessHarnessBuilder {

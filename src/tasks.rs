@@ -175,7 +175,7 @@ impl BackgroundTaskManager {
     }
 
     pub fn tasks_dir(&self) -> PathBuf {
-        self.workspace_root.join(".harness").join("tasks")
+        crate::config::workspace_data_dir(&self.workspace_root).join("tasks")
     }
 
     pub fn start(

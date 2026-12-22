@@ -26,9 +26,9 @@ impl From<CliToolMode> for ToolCallMode {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "harness",
+    name = "kestrel",
     version,
-    about = "Universal Rust coding agent harness supporting all types of LLM models"
+    about = "Kestrel — Universal Rust coding agent harness with Code Mode, TUI, WASM, and Headless SDK"
 )]
 pub struct Cli {
     /// Model spec (e.g. openai/gpt-4o, openai/o3, anthropic/claude-sonnet-4-20250514, gemini/gemini-2.5-pro, ollama/qwen2.5-coder:32b, cmd://..., mock://demo) or profile name
@@ -96,11 +96,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub show_thinking: bool,
 
-    /// Path to custom harness.toml config file
+    /// Path to custom kestrel.toml (or legacy harness.toml) config file
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
-    /// Resume a saved session ID from .harness/sessions/
+    /// Resume a saved session ID from .kestrel/sessions/
     #[arg(long, global = true)]
     pub resume: Option<String>,
 
@@ -157,7 +157,7 @@ pub enum Commands {
     /// Run a self-contained offline multi-turn coding agent repair demo
     Demo,
 
-    /// List saved sessions in .harness/sessions/
+    /// List saved sessions in .kestrel/sessions/
     Sessions,
 
     /// Run Code Mode vs Hybrid vs Classic token & speed benchmarks
@@ -251,7 +251,7 @@ pub enum Commands {
         action: Option<ToolAction>,
     },
 
-    /// Manage isolated harness git worktrees (.harness/worktrees/)
+    /// Manage isolated Kestrel git worktrees (.kestrel/worktrees/)
     Worktree {
         #[command(subcommand)]
         action: Option<WorktreeAction>,
@@ -260,7 +260,7 @@ pub enum Commands {
 
 #[derive(Debug, Subcommand)]
 pub enum ModelAction {
-    /// Register a custom model alias in harness.toml
+    /// Register a custom model alias in kestrel.toml
     Add {
         /// Short alias name used with `-m <alias>` (e.g. my-qwen, local-coder)
         alias: String,
@@ -289,21 +289,21 @@ pub enum ModelAction {
         #[arg(long)]
         reasoning: bool,
 
-        /// Optional description shown in `harness models`
+        /// Optional description shown in `kestrel models`
         #[arg(long)]
         notes: Option<String>,
 
-        /// Save to workspace `./harness.toml` instead of user config
+        /// Save to workspace `./kestrel.toml` instead of user config
         #[arg(long)]
         local: bool,
     },
 
-    /// Remove a custom model alias from harness.toml
+    /// Remove a custom model alias from kestrel.toml
     Remove {
         /// Alias name to remove
         alias: String,
 
-        /// Remove from workspace `./harness.toml` instead of user config
+        /// Remove from workspace `./kestrel.toml` instead of user config
         #[arg(long)]
         local: bool,
     },
@@ -366,7 +366,7 @@ pub enum ToolAction {
         /// Clear description for LLM discovery (BM25 tool_search)
         #[arg(long)]
         description: String,
-        /// Sandboxed shell command template (supports {{arg}} interpolation & HARNESS_TOOL_ARGS_JSON)
+        /// Sandboxed shell command template (supports {{arg}} interpolation & KESTREL_TOOL_ARGS_JSON)
         #[arg(long)]
         command: Option<String>,
         /// HTTP(S) webhook URL template (supports {{arg}} interpolation)
@@ -381,15 +381,15 @@ pub enum ToolAction {
         /// Mark tool as read-only (safe for parallel execution & read-only mode)
         #[arg(long)]
         read_only: bool,
-        /// Save to workspace `./harness.toml` instead of user config
+        /// Save to workspace `./kestrel.toml` instead of user config
         #[arg(long)]
         local: bool,
     },
-    /// Remove a user custom tool from harness.toml
+    /// Remove a user custom tool from kestrel.toml
     Remove {
         /// Tool name to remove
         name: String,
-        /// Remove from workspace `./harness.toml` instead of user config
+        /// Remove from workspace `./kestrel.toml` instead of user config
         #[arg(long)]
         local: bool,
     },
@@ -397,9 +397,9 @@ pub enum ToolAction {
 
 #[derive(Debug, Subcommand)]
 pub enum WorktreeAction {
-    /// List active harness-managed git worktrees
+    /// List active Kestrel-managed git worktrees
     List,
-    /// Create a new isolated git worktree under .harness/worktrees/
+    /// Create a new isolated git worktree under .kestrel/worktrees/
     Create {
         /// Optional short label for the worktree ID & branch name
         #[arg(long)]
@@ -410,20 +410,20 @@ pub enum WorktreeAction {
     },
     /// Show diff of a worktree relative to HEAD
     Diff {
-        /// Worktree ID (wt-...) or branch name (harness/wt-...)
+        /// Worktree ID (wt-...) or branch name (kestrel/wt-...)
         id: String,
     },
     /// Merge a worktree branch back into the workspace (aborts cleanly on conflict)
     Merge {
-        /// Worktree ID (wt-...) or branch name (harness/wt-...)
+        /// Worktree ID (wt-...) or branch name (kestrel/wt-...)
         id: String,
         /// Keep the worktree and branch after a clean merge
         #[arg(long)]
         keep: bool,
     },
-    /// Remove a harness worktree and delete its ephemeral branch
+    /// Remove a Kestrel worktree and delete its ephemeral branch
     Remove {
-        /// Worktree ID (wt-...) or branch name (harness/wt-...)
+        /// Worktree ID (wt-...) or branch name (kestrel/wt-...)
         id: String,
         /// Do not force removal if worktree has uncommitted changes
         #[arg(long)]

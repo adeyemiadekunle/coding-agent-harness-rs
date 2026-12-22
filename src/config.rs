@@ -145,14 +145,37 @@ struct PartialHarnessConfig {
     profiles: BTreeMap<String, ModelProfile>,
 }
 
+/// Returns the active Kestrel workspace data directory (`.kestrel`),
+/// automatically falling back to legacy `.harness` if `.kestrel` does not
+/// exist yet and `.harness` is already present.
+pub fn workspace_data_dir(workspace_root: &Path) -> PathBuf {
+    let primary = workspace_root.join(".kestrel");
+    if primary.exists() {
+        return primary;
+    }
+    let legacy = workspace_root.join(".harness");
+    if legacy.exists() {
+        return legacy;
+    }
+    primary
+}
+
 impl HarnessConfig {
     pub fn load(explicit_path: Option<&Path>, workspace_root: &Path) -> Result<Self> {
         let mut cfg = Self::default();
 
         if let Some(conf_dir) = dirs::config_dir() {
-            let global_dir = conf_dir.join("coding-agent-harness");
+            // Load legacy global config first, then primary Kestrel config so Kestrel overrides legacy.
+            let legacy_global_dir = conf_dir.join("coding-agent-harness");
+            crate::llm::load_dotenv_path(&legacy_global_dir.join(".env"));
+            let legacy_global_path = legacy_global_dir.join("harness.toml");
+            if legacy_global_path.is_file() {
+                cfg.merge_file(&legacy_global_path)?;
+            }
+
+            let global_dir = conf_dir.join("kestrel");
             crate::llm::load_dotenv_path(&global_dir.join(".env"));
-            let global_path = global_dir.join("harness.toml");
+            let global_path = global_dir.join("kestrel.toml");
             if global_path.is_file() {
                 cfg.merge_file(&global_path)?;
             }
@@ -165,7 +188,12 @@ impl HarnessConfig {
         }
         crate::llm::load_dotenv_path(&workspace_root.join(".env"));
 
-        let local_path = workspace_root.join("harness.toml");
+        // Load legacy local harness.toml first, then primary kestrel.toml.
+        let legacy_local_path = workspace_root.join("harness.toml");
+        if legacy_local_path.is_file() {
+            cfg.merge_file(&legacy_local_path)?;
+        }
+        let local_path = workspace_root.join("kestrel.toml");
         if local_path.is_file() {
             cfg.merge_file(&local_path)?;
         }
@@ -174,7 +202,9 @@ impl HarnessConfig {
             cfg.merge_file(p)?;
         }
 
-        if let Some(env_model) = crate::llm::get_env_var("HARNESS_MODEL") {
+        if let Some(env_model) = crate::llm::get_env_var("KESTREL_MODEL")
+            .or_else(|| crate::llm::get_env_var("HARNESS_MODEL"))
+        {
             cfg.default_model = env_model;
         }
 
@@ -377,22 +407,30 @@ impl HarnessConfig {
     pub fn config_search_paths(workspace_root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if let Some(conf_dir) = dirs::config_dir() {
-            out.push(conf_dir.join("coding-agent-harness").join("harness.toml"));
+            out.push(conf_dir.join("kestrel").join("kestrel.toml"));
+            let legacy_global = conf_dir.join("coding-agent-harness").join("harness.toml");
+            if legacy_global.is_file() {
+                out.push(legacy_global);
+            }
         }
-        out.push(workspace_root.join("harness.toml"));
+        out.push(workspace_root.join("kestrel.toml"));
+        let legacy_local = workspace_root.join("harness.toml");
+        if legacy_local.is_file() {
+            out.push(legacy_local);
+        }
         out.push(workspace_root.join(".env"));
         out
     }
 
-    /// Returns the default user-level `harness.toml` path for saving custom models.
+    /// Returns the default user-level `kestrel.toml` path for saving custom models and tools.
     pub fn default_user_config_path(workspace_root: &Path, local: bool) -> PathBuf {
         if local {
-            return workspace_root.join("harness.toml");
+            return workspace_root.join("kestrel.toml");
         }
         if let Some(conf_dir) = dirs::config_dir() {
-            conf_dir.join("coding-agent-harness").join("harness.toml")
+            conf_dir.join("kestrel").join("kestrel.toml")
         } else {
-            workspace_root.join("harness.toml")
+            workspace_root.join("kestrel.toml")
         }
     }
 

@@ -1,10 +1,10 @@
-use coding_agent_harness::agent::{AgentConfig, AgentHarness, CollectingEventSink};
-use coding_agent_harness::codemode::ExecutionMode;
-use coding_agent_harness::llm::transport::{HttpTransport, LlmError};
-use coding_agent_harness::llm::{ClientOptions, LlmClient};
-use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
-use coding_agent_harness::tools::ToolRegistry;
-use coding_agent_harness::worktree::WorktreeManager;
+use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
+use kestrel::codemode::ExecutionMode;
+use kestrel::llm::transport::{HttpTransport, LlmError};
+use kestrel::llm::{ClientOptions, LlmClient};
+use kestrel::policy::{PermissionMode, WorkspacePolicy};
+use kestrel::tools::ToolRegistry;
+use kestrel::worktree::WorktreeManager;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
@@ -57,11 +57,11 @@ fn worktree_lifecycle_create_diff_merge_and_remove() {
 
     let wt = WorktreeManager::create(repo.path(), Some("feature-alpha"), None).unwrap();
     assert!(wt.id.contains("feature-alpha"));
-    assert!(wt.branch.starts_with("harness/"));
+    assert!(wt.branch.starts_with("kestrel/"));
     assert!(wt.path.is_dir());
     assert!(
         git_status_clean(repo.path()),
-        "parent repo git status must stay clean (.harness excluded locally)"
+        "parent repo git status must stay clean (.kestrel excluded locally)"
     );
 
     let listed = WorktreeManager::list(repo.path()).unwrap();

@@ -1,14 +1,14 @@
-use coding_agent_harness::agent::{AgentConfig, AgentHarness, CollectingEventSink};
-use coding_agent_harness::codemode::ExecutionMode;
-use coding_agent_harness::config::HarnessConfig;
-use coding_agent_harness::hooks::{HookConfig, HookEvent};
-use coding_agent_harness::llm::transport::{HttpTransport, LlmError};
-use coding_agent_harness::llm::{ClientOptions, LlmClient};
-use coding_agent_harness::policy::{
+use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
+use kestrel::codemode::ExecutionMode;
+use kestrel::config::HarnessConfig;
+use kestrel::hooks::{HookConfig, HookEvent};
+use kestrel::llm::transport::{HttpTransport, LlmError};
+use kestrel::llm::{ClientOptions, LlmClient};
+use kestrel::policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, ChannelApprovalHandler, PermissionMode,
     WorkspacePolicy,
 };
-use coding_agent_harness::tui::TuiApp;
+use kestrel::tui::TuiApp;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde_json::{json, Value};

@@ -98,7 +98,7 @@ impl McpClient {
             json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "coding-agent-harness", "version": "0.2.0" }
+                "clientInfo": { "name": "kestrel", "version": env!("CARGO_PKG_VERSION") }
             }),
         )?;
         client.rpc_notify("notifications/initialized", json!({}))?;
@@ -123,7 +123,7 @@ impl McpClient {
             json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "coding-agent-harness", "version": "0.2.0" }
+                "clientInfo": { "name": "kestrel", "version": env!("CARGO_PKG_VERSION") }
             }),
         )?;
         Ok(client)

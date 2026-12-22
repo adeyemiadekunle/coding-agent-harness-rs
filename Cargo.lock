@@ -153,28 +153,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "coding-agent-harness"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "base64",
- "clap",
- "crossterm",
- "dirs",
- "glob",
- "harness-core",
- "libc",
- "ratatui",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "toml",
- "walkdir",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -350,40 +328,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
-name = "harness-core"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "harness-sdk"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "coding-agent-harness",
- "harness-core",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "harness-wasm"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "harness-core",
- "js-sys",
- "serde",
- "serde_json",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -473,6 +417,62 @@ checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
 dependencies = [
  "cfg-if",
  "futures-util",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "kestrel"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "clap",
+ "crossterm",
+ "dirs",
+ "glob",
+ "kestrel-core",
+ "libc",
+ "ratatui",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "walkdir",
+]
+
+[[package]]
+name = "kestrel-core"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kestrel-sdk"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "kestrel",
+ "kestrel-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "kestrel-wasm"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "js-sys",
+ "kestrel-core",
+ "serde",
+ "serde_json",
  "wasm-bindgen",
 ]
 

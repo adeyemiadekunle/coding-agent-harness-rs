@@ -67,8 +67,8 @@ impl PortableToolCatalog {
     /// Builds an inverted-index Okapi BM25 + regex tool catalog.
     ///
     /// ```rust
-    /// use harness_core::tool_search::PortableToolCatalog;
-    /// use harness_core::types::ToolDefinition;
+    /// use kestrel_core::tool_search::PortableToolCatalog;
+    /// use kestrel_core::types::ToolDefinition;
     /// use serde_json::json;
     ///
     /// let catalog = PortableToolCatalog::build(vec![ToolDefinition {

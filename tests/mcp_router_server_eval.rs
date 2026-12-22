@@ -1,18 +1,18 @@
-use coding_agent_harness::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
-use coding_agent_harness::checkpoint::CheckpointManager;
-use coding_agent_harness::codemode::tool::CodeExecuteTool;
-use coding_agent_harness::codemode::ExecutionMode;
-use coding_agent_harness::config::HarnessConfig;
-use coding_agent_harness::eval::{assert_eval_passed, builtin_eval_tasks, run_eval_suite};
-use coding_agent_harness::llm::transport::{classify_http_error, HttpTransport, LlmError};
-use coding_agent_harness::llm::types::{CompletionRequest, Message};
-use coding_agent_harness::llm::{ClientOptions, LlmClient};
-use coding_agent_harness::mcp::McpClient;
-use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
-use coding_agent_harness::router::ModelRouter;
-use coding_agent_harness::server::handle_http_daemon_request;
-use coding_agent_harness::tools::bash_tool::BashTool;
-use coding_agent_harness::tools::{Tool, ToolContext, ToolRegistry};
+use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
+use kestrel::checkpoint::CheckpointManager;
+use kestrel::codemode::tool::CodeExecuteTool;
+use kestrel::codemode::ExecutionMode;
+use kestrel::config::HarnessConfig;
+use kestrel::eval::{assert_eval_passed, builtin_eval_tasks, run_eval_suite};
+use kestrel::llm::transport::{classify_http_error, HttpTransport, LlmError};
+use kestrel::llm::types::{CompletionRequest, Message};
+use kestrel::llm::{ClientOptions, LlmClient};
+use kestrel::mcp::McpClient;
+use kestrel::policy::{PermissionMode, WorkspacePolicy};
+use kestrel::router::ModelRouter;
+use kestrel::server::handle_http_daemon_request;
+use kestrel::tools::bash_tool::BashTool;
+use kestrel::tools::{Tool, ToolContext, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -66,12 +66,12 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         subagent_runner: None,
         catalog: Some(catalog),
         vm_state: Arc::new(Mutex::new(BTreeMap::new())),
-        memory: Arc::new(coding_agent_harness::memory::MemoryStore::new(dir.path())),
-        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+        memory: Arc::new(kestrel::memory::MemoryStore::new(dir.path())),
+        lsp: Arc::new(kestrel::intel::lsp::LspManager::new(
             dir.path().to_path_buf(),
             Vec::new(),
         )),
-        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+        tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             dir.path().to_path_buf(),
         )),
         depth: 0,
@@ -239,7 +239,7 @@ fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_harness");
+    let bin = env!("CARGO_BIN_EXE_kestrel");
     let args = vec![
         "serve".to_string(),
         "--mcp".to_string(),
@@ -265,12 +265,12 @@ fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
         subagent_runner: None,
         catalog: Some(cat),
         vm_state: Arc::new(Mutex::new(BTreeMap::new())),
-        memory: Arc::new(coding_agent_harness::memory::MemoryStore::new(tmp.path())),
-        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+        memory: Arc::new(kestrel::memory::MemoryStore::new(tmp.path())),
+        lsp: Arc::new(kestrel::intel::lsp::LspManager::new(
             tmp.path().to_path_buf(),
             Vec::new(),
         )),
-        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+        tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
         depth: 0,
@@ -353,8 +353,8 @@ fn eval_suite_runs_real_rustc_verification_across_modes() {
 fn agent_preserves_extra_deferred_tools_across_mode_switches() {
     struct ProbeTool;
     impl Tool for ProbeTool {
-        fn definition(&self) -> coding_agent_harness::llm::types::ToolDefinition {
-            coding_agent_harness::llm::types::ToolDefinition {
+        fn definition(&self) -> kestrel::llm::types::ToolDefinition {
+            kestrel::llm::types::ToolDefinition {
                 name: "custom_mcp_probe".into(),
                 description: "Custom MCP probe tool for testing".into(),
                 parameters: json!({"type": "object"}),
@@ -363,12 +363,8 @@ fn agent_preserves_extra_deferred_tools_across_mode_switches() {
         fn is_read_only(&self) -> bool {
             true
         }
-        fn execute(
-            &self,
-            _args: Value,
-            _ctx: &ToolContext,
-        ) -> coding_agent_harness::tools::ToolOutput {
-            coding_agent_harness::tools::ToolOutput::ok("probe_ok")
+        fn execute(&self, _args: Value, _ctx: &ToolContext) -> kestrel::tools::ToolOutput {
+            kestrel::tools::ToolOutput::ok("probe_ok")
         }
     }
 

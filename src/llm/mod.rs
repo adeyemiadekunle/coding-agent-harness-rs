@@ -1,9 +1,9 @@
-pub use harness_core::capabilities;
-pub use harness_core::normalize;
+pub use kestrel_core::capabilities;
+pub use kestrel_core::normalize;
 pub mod providers;
-pub use harness_core::react_xml;
+pub use kestrel_core::react_xml;
 pub mod transport;
-pub use harness_core::types;
+pub use kestrel_core::types;
 
 use capabilities::{
     estimate_cost_usd as default_estimate_cost_usd, ModelCapabilities, ModelSpec, ProviderKind,
@@ -353,7 +353,7 @@ impl LlmClient {
 }
 
 fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
-    if let Some(v) = get_env_var("HARNESS_BASE_URL") {
+    if let Some(v) = get_env_var("KESTREL_BASE_URL").or_else(|| get_env_var("HARNESS_BASE_URL")) {
         return Some(v);
     }
     match provider {
@@ -674,7 +674,7 @@ pub fn get_env_var(key: &str) -> Option<String> {
 }
 
 fn resolve_api_key_env(provider: ProviderKind) -> Option<String> {
-    if let Some(v) = get_env_var("HARNESS_API_KEY") {
+    if let Some(v) = get_env_var("KESTREL_API_KEY").or_else(|| get_env_var("HARNESS_API_KEY")) {
         return Some(v);
     }
     for var in provider.env_api_key_vars() {

@@ -1,11 +1,11 @@
-use harness_core::capabilities::{
+use kestrel_core::capabilities::{
     builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind,
 };
-use harness_core::normalize::prepare_request;
-use harness_core::react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
-use harness_core::tool_search::PortableToolCatalog;
-use harness_core::types::{CompletionRequest, ToolDefinition};
-use harness_core::vm::{CodeModeVm, VmHost, VmLimits, VmToolOutput, VmToolSearchHit};
+use kestrel_core::normalize::prepare_request;
+use kestrel_core::react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
+use kestrel_core::tool_search::PortableToolCatalog;
+use kestrel_core::types::{CompletionRequest, ToolDefinition};
+use kestrel_core::vm::{CodeModeVm, VmHost, VmLimits, VmToolOutput, VmToolSearchHit};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};

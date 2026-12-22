@@ -1,14 +1,12 @@
-use coding_agent_harness::bench::{
-    assert_slo_budgets, format_benchmark_report, run_benchmark_suite,
-};
-use coding_agent_harness::checkpoint::CheckpointManager;
-use coding_agent_harness::codemode::tool::CodeExecuteTool;
-use coding_agent_harness::codemode::tool_search::ToolCatalog;
-use coding_agent_harness::codemode::vm::{CodeModeVm, VmLimits};
-use coding_agent_harness::codemode::ExecutionMode;
-use coding_agent_harness::llm::types::ToolDefinition;
-use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
-use coding_agent_harness::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
+use kestrel::bench::{assert_slo_budgets, format_benchmark_report, run_benchmark_suite};
+use kestrel::checkpoint::CheckpointManager;
+use kestrel::codemode::tool::CodeExecuteTool;
+use kestrel::codemode::tool_search::ToolCatalog;
+use kestrel::codemode::vm::{CodeModeVm, VmLimits};
+use kestrel::codemode::ExecutionMode;
+use kestrel::llm::types::ToolDefinition;
+use kestrel::policy::{PermissionMode, WorkspacePolicy};
+use kestrel::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
@@ -38,12 +36,12 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         subagent_runner: None,
         catalog: Some(catalog),
         vm_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
-        memory: Arc::new(coding_agent_harness::memory::MemoryStore::new(dir.path())),
-        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+        memory: Arc::new(kestrel::memory::MemoryStore::new(dir.path())),
+        lsp: Arc::new(kestrel::intel::lsp::LspManager::new(
             dir.path().to_path_buf(),
             Vec::new(),
         )),
-        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+        tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             dir.path().to_path_buf(),
         )),
         depth: 0,

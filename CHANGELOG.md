@@ -1,15 +1,21 @@
 # Changelog
 
-All notable changes to `coding-agent-harness` are documented in this file.
+All notable changes to **Kestrel** (`kestrel`, formerly `coding-agent-harness`) are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
 ### Changed
-- **Optimized Parallel CI Pipeline & Combined Gate (`.github/workflows/ci.yml`)**:
-  - Replaced the single serial `verify` job with 6 parallel, independently cached jobs (`lint-and-docs` with `rustfmt`/`clippy`/`RUSTDOCFLAGS="-D warnings"`/examples, `unit-and-doctests`, `integration-tests`, `wasm-target` with a `< 3.5 MiB` bundle size budget, `bench-and-eval` with single release build + GitHub Step Summary leaderboard, and `macos-smoke` on `macos-latest`) gated by a single combined `ci-gate` (`CI / All Checks`) job and `concurrency` cancel-in-progress.
+- **Rebrand to Kestrel (`kestrel` v0.6.0) with Automatic Legacy Fallback**:
+  - Renamed Cargo workspace crates and binary from `coding-agent-harness` / `harness` / `harness-core` / `harness-sdk` / `harness-wasm` to `kestrel`, `kestrel-core`, `kestrel-sdk`, and `kestrel-wasm` (`version = "0.6.0"`), with crates.io publish metadata across all four manifests.
+  - Switched primary config, storage, and environment conventions to `kestrel.toml`, `~/.config/kestrel/`, `.kestrel/` (sessions, memory, worktrees on `kestrel/<id>` branches, background task logs, `audit.jsonl`), `KESTREL.md`, `KESTREL_MODEL`, `KESTREL_BASE_URL`, `KESTREL_API_KEY`, and `KESTREL_ARG_*` / `KESTREL_TOOL_ARGS_JSON`, while keeping **automatic backward-compatible fallback** to legacy `harness.toml`, `~/.config/coding-agent-harness/`, `.harness/`, and `HARNESS_*`.
+  - Added idiomatic Kestrel SDK/library aliases (`kestrel::KestrelAgent`, `kestrel::KestrelConfig`, `kestrel_sdk::KestrelClient`, `kestrel_sdk::KestrelClientBuilder`), updated TUI header (`KESTREL TUI`), `kestrel doctor`, MCP client/server identity, and `.github/workflows/ci.yml`.
+- **Optimized Parallel CI Pipeline & Combined Gate (`.github/workflows/ci.yml`, `.github/workflows/cross-platform.yml`)**:
+  - Replaced the single serial `verify` job with 5 parallel, independently cached Ubuntu jobs (`lint-and-docs` with `rustfmt`/`clippy`/`RUSTDOCFLAGS="-D warnings"`/examples, `unit-and-doctests`, `integration-tests`, `wasm-target` with a `< 3.5 MiB` bundle size budget, and `bench-and-eval` with single release build + GitHub Step Summary leaderboard) gated by a single combined `ci-gate` (`CI / All Checks`) job, and moved the `macos-latest`/`windows-latest` matrix to a nightly/manual `.github/workflows/cross-platform.yml` workflow.
 
 ### Added
 - **Comprehensive Rust & Coding Agent Harness Security, CLI, Concurrency & Doc-Test Suite (`tests/cli_and_security_suite.rs`, `crates/harness-core/src/vm.rs`)**:

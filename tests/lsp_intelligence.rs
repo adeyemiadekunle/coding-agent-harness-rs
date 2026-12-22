@@ -1,10 +1,10 @@
-use coding_agent_harness::checkpoint::CheckpointManager;
-use coding_agent_harness::codemode::tool::CodeExecuteTool;
-use coding_agent_harness::codemode::ExecutionMode;
-use coding_agent_harness::intel::lsp::{LspManager, LspServerConfig};
-use coding_agent_harness::memory::MemoryStore;
-use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
-use coding_agent_harness::tools::{Tool, ToolContext, ToolRegistry};
+use kestrel::checkpoint::CheckpointManager;
+use kestrel::codemode::tool::CodeExecuteTool;
+use kestrel::codemode::ExecutionMode;
+use kestrel::intel::lsp::{LspManager, LspServerConfig};
+use kestrel::memory::MemoryStore;
+use kestrel::policy::{PermissionMode, WorkspacePolicy};
+use kestrel::tools::{Tool, ToolContext, ToolRegistry};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -120,7 +120,7 @@ fn lazy_lsp_bridge_handles_definition_references_hover_symbols_and_diagnostics()
             None,
         )),
         lsp: Arc::new(LspManager::new(tmp.path().to_path_buf(), custom_lsp)),
-        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+        tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
         depth: 0,
@@ -174,7 +174,7 @@ fn missing_lsp_binary_degrades_gracefully_with_fallback() {
             None,
         )),
         lsp: Arc::new(LspManager::new(tmp.path().to_path_buf(), missing_lsp)),
-        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+        tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
         depth: 0,

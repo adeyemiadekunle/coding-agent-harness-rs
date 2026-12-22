@@ -132,9 +132,7 @@ impl Tool for WorktreeMergeTool {
             return ToolOutput::err("missing required argument: id");
         };
         if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(
-            ctx.policy
-                .canonical_root
-                .join(format!(".harness/worktrees/{id}")),
+            WorktreeManager::worktrees_dir(&ctx.policy.canonical_root).join(id),
         )) {
             return ToolOutput::err(format!("worktree_merge denied: {e}"));
         }
@@ -186,9 +184,7 @@ impl Tool for WorktreeRemoveTool {
             return ToolOutput::err("missing required argument: id");
         };
         if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(
-            ctx.policy
-                .canonical_root
-                .join(format!(".harness/worktrees/{id}")),
+            WorktreeManager::worktrees_dir(&ctx.policy.canonical_root).join(id),
         )) {
             return ToolOutput::err(format!("worktree_remove denied: {e}"));
         }

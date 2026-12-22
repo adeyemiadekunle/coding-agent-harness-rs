@@ -1,6 +1,6 @@
 use crate::tools::{ToolContext, ToolOutput};
 use anyhow::{bail, Result};
-pub use harness_core::vm::{
+pub use kestrel_core::vm::{
     CodeModeVm as CoreCodeModeVm, VmExecutionReport, VmHost, VmLimits, VmToolOutput,
     VmToolSearchHit,
 };
@@ -110,7 +110,7 @@ impl<'a> VmHost for NativeVmHost<'a> {
     }
 }
 
-/// Native host wrapper around `harness_core::vm::CodeModeVm`.
+/// Native host wrapper around `kestrel_core::vm::CodeModeVm`.
 pub struct CodeModeVm;
 
 impl CodeModeVm {

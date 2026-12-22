@@ -49,7 +49,7 @@ impl Session {
     }
 
     pub fn sessions_dir(workspace_root: &Path) -> PathBuf {
-        workspace_root.join(".harness").join("sessions")
+        crate::config::workspace_data_dir(workspace_root).join("sessions")
     }
 
     pub fn save(&self) -> Result<PathBuf> {

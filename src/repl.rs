@@ -15,7 +15,7 @@ pub fn run_repl(
     show_thinking: bool,
 ) -> Result<()> {
     println!(
-        "\x1b[1mcoding-agent-harness\x1b[0m | model: \x1b[36m{}\x1b[0m | mode: \x1b[33m{}\x1b[0m | exec: \x1b[35m{}\x1b[0m | workspace: {}",
+        "\x1b[1mkestrel\x1b[0m | model: \x1b[36m{}\x1b[0m | mode: \x1b[33m{}\x1b[0m | exec: \x1b[35m{}\x1b[0m | workspace: {}",
         harness.client.spec.canonical_id(),
         harness.policy.mode.as_str(),
         harness.config.execution_mode.as_str(),
@@ -83,7 +83,7 @@ fn handle_slash_command(
                  /undo                 Revert file edits from last turn\n\
                  /compact              Compact conversation history\n\
                  /tokens               Show token usage & context estimate\n\
-                 /save                 Save session to .harness/sessions/\n\
+                 /save                 Save session to .kestrel/sessions/\n\
                  /sessions             List saved sessions\n\
                  /clear                Clear conversation messages\n\
                  /quit | /exit         Exit REPL"
