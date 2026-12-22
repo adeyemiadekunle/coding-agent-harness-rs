@@ -1,13 +1,13 @@
 class Kestrel < Formula
   desc "Universal Rust coding agent harness with Code Mode, TUI, WASM, and Headless SDK"
-  homepage "https://github.com/adeyemiadekunle/coding-agent-harness-rs"
+  homepage "https://github.com/adeyemiadekunle/kestrel"
   license "MIT"
-  head "https://github.com/adeyemiadekunle/coding-agent-harness-rs.git", branch: "main"
+  head "https://github.com/adeyemiadekunle/kestrel.git", branch: "main"
 
   # Prebuilt binary URLs and verified SHA-256 checksums are stamped automatically by
   # .github/workflows/release.yml (scripts/update-formula.sh) whenever a v*.*.* tag
   # is released. Until the first release tag is published, install from source via:
-  #   brew install --HEAD adeyemiadekunle/coding-agent-harness-rs/kestrel
+  #   brew install --HEAD adeyemiadekunle/kestrel/kestrel
   depends_on "rust" => :build
 
   def install

@@ -1,15 +1,15 @@
 #!/usr/bin/env sh
 # Kestrel one-line installer (macOS & Linux)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/coding-agent-harness-rs/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/kestrel/main/scripts/install.sh | sh
 # Optional env overrides:
 #   KESTREL_VERSION=v0.6.0
 #   KESTREL_INSTALL_DIR=$HOME/.local/bin
-#   KESTREL_REPO=adeyemiadekunle/coding-agent-harness-rs
+#   KESTREL_REPO=adeyemiadekunle/kestrel
 
 set -eu
 
-REPO="${KESTREL_REPO:-adeyemiadekunle/coding-agent-harness-rs}"
+REPO="${KESTREL_REPO:-adeyemiadekunle/kestrel}"
 INSTALL_DIR="${KESTREL_INSTALL_DIR:-$HOME/.local/bin}"
 
 say() {
