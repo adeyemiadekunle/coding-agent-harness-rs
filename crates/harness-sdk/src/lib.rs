@@ -18,6 +18,7 @@ pub use coding_agent_harness::memory::{MemoryEntry, MemoryScope, MemoryStore};
 pub use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
 pub use coding_agent_harness::router::ModelRouter;
 pub use coding_agent_harness::sandbox::SandboxMode;
+pub use coding_agent_harness::tasks::{BackgroundTaskManager, BackgroundTaskState, TaskSummary};
 pub use coding_agent_harness::tools::custom_tools::CustomToolConfig;
 pub use coding_agent_harness::tools::subagent_tool::{SubagentPreset, SubagentSpec};
 pub use coding_agent_harness::tools::{Tool, ToolContext, ToolOutput};
@@ -447,6 +448,10 @@ impl HeadlessHarness {
 
     pub fn worktree_remove(&self, id_or_branch: &str, force: bool) -> Result<()> {
         WorktreeManager::remove(&self.inner.policy.canonical_root, id_or_branch, force)
+    }
+
+    pub fn background_tasks(&self) -> Vec<TaskSummary> {
+        self.inner.tasks.list()
     }
 
     /// Runs a single prompt turn and returns the reply, usage, cost, and captured events.

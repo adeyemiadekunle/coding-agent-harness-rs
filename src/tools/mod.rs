@@ -5,6 +5,7 @@ pub mod memory_tools;
 pub mod plan_tool;
 pub mod search_tools;
 pub mod subagent_tool;
+pub mod task_tools;
 pub mod worktree_tools;
 
 use crate::checkpoint::CheckpointManager;
@@ -61,6 +62,7 @@ pub struct ToolContext {
     pub vm_state: Arc<Mutex<BTreeMap<String, Value>>>,
     pub memory: Arc<crate::memory::MemoryStore>,
     pub lsp: Arc<LspManager>,
+    pub tasks: Arc<crate::tasks::BackgroundTaskManager>,
     pub depth: usize,
     pub max_depth: usize,
 }
@@ -143,6 +145,9 @@ impl ToolRegistry {
             (Arc::new(LspHoverTool), true),
             (Arc::new(LspSymbolsTool), true),
             (Arc::new(LspDiagnosticsTool), true),
+            (Arc::new(task_tools::TaskListTool), true),
+            (Arc::new(task_tools::TaskStatusTool), true),
+            (Arc::new(task_tools::TaskOutputTool), true),
         ];
         if !read_only {
             host_entries.push((Arc::new(fs_tools::WriteFileTool), false));
@@ -155,6 +160,8 @@ impl ToolRegistry {
             host_entries.push((Arc::new(worktree_tools::WorktreeCreateTool), false));
             host_entries.push((Arc::new(worktree_tools::WorktreeMergeTool), false));
             host_entries.push((Arc::new(worktree_tools::WorktreeRemoveTool), false));
+            host_entries.push((Arc::new(task_tools::TaskStartTool), true));
+            host_entries.push((Arc::new(task_tools::TaskStopTool), true));
             if include_subagent {
                 host_entries.push((Arc::new(subagent_tool::SubagentTool), false));
                 host_entries.push((Arc::new(subagent_tool::ParallelSubagentsTool), false));

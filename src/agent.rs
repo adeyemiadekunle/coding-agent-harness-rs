@@ -259,6 +259,7 @@ pub struct AgentHarness {
     pub vm_state: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
     pub memory: Arc<MemoryStore>,
     pub lsp: Arc<crate::intel::lsp::LspManager>,
+    pub tasks: Arc<crate::tasks::BackgroundTaskManager>,
     pub hooks: Arc<crate::hooks::HookRunner>,
     pub audit: Arc<crate::hooks::AuditLogger>,
     pub subagent_presets: Vec<SubagentPreset>,
@@ -291,6 +292,9 @@ impl AgentHarness {
             policy.canonical_root.clone(),
             Vec::new(),
         ));
+        let tasks = Arc::new(crate::tasks::BackgroundTaskManager::new(
+            policy.canonical_root.clone(),
+        ));
         let hooks = Arc::new(crate::hooks::HookRunner::default());
         let audit = Arc::new(crate::hooks::AuditLogger::new(&policy.canonical_root));
         let (tools, catalog) = ToolRegistry::for_mode(
@@ -313,6 +317,7 @@ impl AgentHarness {
             vm_state,
             memory,
             lsp,
+            tasks,
             hooks,
             audit,
             subagent_presets: Vec::new(),
@@ -770,6 +775,7 @@ impl AgentHarness {
                 checkpoints: self.checkpoints.clone(),
                 memory: self.memory.clone(),
                 lsp: self.lsp.clone(),
+                tasks: self.tasks.clone(),
                 hooks: self.hooks.clone(),
                 audit: self.audit.clone(),
                 extra_deferred_tools: self.extra_deferred_tools.clone(),
@@ -790,6 +796,7 @@ impl AgentHarness {
             vm_state: self.vm_state.clone(),
             memory: self.memory.clone(),
             lsp: self.lsp.clone(),
+            tasks: self.tasks.clone(),
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
         }
@@ -942,6 +949,7 @@ struct HarnessSubagentSpawner {
     checkpoints: Arc<CheckpointManager>,
     memory: Arc<MemoryStore>,
     lsp: Arc<crate::intel::lsp::LspManager>,
+    tasks: Arc<crate::tasks::BackgroundTaskManager>,
     hooks: Arc<crate::hooks::HookRunner>,
     audit: Arc<crate::hooks::AuditLogger>,
     extra_deferred_tools: Vec<Arc<dyn Tool>>,
@@ -1084,6 +1092,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
             }
         }
         child.memory = self.memory.clone();
+        child.tasks = self.tasks.clone();
         child.hooks = self.hooks.clone();
         child.audit = self.audit.clone();
         child.subagent_presets = self.presets.clone();

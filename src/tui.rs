@@ -72,6 +72,7 @@ pub struct TuiApp {
     pub total_in_tokens: u64,
     pub total_out_tokens: u64,
     pub total_cost_usd: f64,
+    pub running_bg_tasks: usize,
     pub status_message: String,
     pub show_model_picker: bool,
     pub model_filter: String,
@@ -104,6 +105,7 @@ impl TuiApp {
             total_in_tokens: harness.session.total_usage.input_tokens,
             total_out_tokens: harness.session.total_usage.output_tokens,
             total_cost_usd: harness.session.total_cost_usd,
+            running_bg_tasks: harness.tasks.running_count(),
             status_message: "Ready — F2/Ctrl+P: Model Picker | F3: Exec Mode | F4: Thinking | Ctrl+C: Quit".into(),
             show_model_picker: false,
             model_filter: String::new(),
@@ -285,6 +287,16 @@ impl TuiApp {
                 "  |  tok:{}in/{}out (${:.4})",
                 self.total_in_tokens, self.total_out_tokens, self.total_cost_usd
             )),
+            if self.running_bg_tasks > 0 {
+                Span::styled(
+                    format!("  |  bg:{}", self.running_bg_tasks),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("")
+            },
             Span::styled(spinner, Style::default().fg(Color::Cyan)),
         ]);
         let header = Paragraph::new(header_line).block(
@@ -643,6 +655,7 @@ fn run_tui_loop(
             app.total_in_tokens = h.session.total_usage.input_tokens;
             app.total_out_tokens = h.session.total_usage.output_tokens;
             app.total_cost_usd = h.session.total_cost_usd;
+            app.running_bg_tasks = h.tasks.running_count();
             match res {
                 Ok(reply) => {
                     if !app.streaming_text.is_empty() {
