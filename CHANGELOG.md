@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Optimized Parallel CI Pipeline & Combined Gate (`.github/workflows/ci.yml`)**:
+  - Replaced the single serial `verify` job with 6 parallel, independently cached jobs (`lint-and-docs` with `rustfmt`/`clippy`/`RUSTDOCFLAGS="-D warnings"`/examples, `unit-and-doctests`, `integration-tests`, `wasm-target` with a `< 3.5 MiB` bundle size budget, `bench-and-eval` with single release build + GitHub Step Summary leaderboard, and `macos-smoke` on `macos-latest`) gated by a single combined `ci-gate` (`CI / All Checks`) job and `concurrency` cancel-in-progress.
+
 ### Added
+- **Comprehensive Rust & Coding Agent Harness Security, CLI, Concurrency & Doc-Test Suite (`tests/cli_and_security_suite.rs`, `crates/harness-core/src/vm.rs`)**:
+  - Added binary CLI end-to-end tests invoking `CARGO_BIN_EXE_harness` across `doctor`, `models`, `memory`, `tools`, `exec-code --dry-run`, and `serve --stdio` JSON-RPC.
+  - Added Unix symlink escape & path traversal security tests across `read_file`, `write_file`, `edit_file`, and `list_dir`.
+  - Added `MAX_CALL_DEPTH` (`64`) recursion stack-overflow protection to `CodeModeVm` (`crates/harness-core/src/vm.rs`) plus adversarial syntax, recursion, and UTF-8/emoji resilience tests.
+  - Added multi-file `apply_patch` (`*** Begin Patch` + unified diff), `edit_file` ambiguity, `Session` persistence + corrupted JSON resilience, 8-thread concurrent `MemoryStore` atomic stress tests, and runnable Rust doc-tests across `harness-core` and `coding-agent-harness`.
 - **Real-Repo Multi-File Eval Pack, Hidden Grading Tests & Leaderboard Export (`src/eval.rs`, `src/cli.rs`, `src/main.rs`)**:
   - Added `--suite real-repo` (and `--suite all`) featuring 4 deterministic multi-file git repositories (`repo_rate_limiter_token_bucket`, `repo_http_router_params`, `repo_config_overlay_merge`, `repo_semver_range_matcher`) with **hidden post-run grading tests** applied only after the agent finishes.
   - Added SWE-bench-compatible `.jsonl` / `.ndjson` eval suite loading alongside `.toml`.

@@ -24,6 +24,15 @@ impl MemoryScope {
         }
     }
 
+    /// Parses a scope string (`workspace`/`project`/`local` or `global`/`user`).
+    ///
+    /// ```rust
+    /// use coding_agent_harness::memory::MemoryScope;
+    ///
+    /// assert_eq!(MemoryScope::parse("workspace"), Some(MemoryScope::Workspace));
+    /// assert_eq!(MemoryScope::parse("global"), Some(MemoryScope::Global));
+    /// assert_eq!(MemoryScope::parse("invalid"), None);
+    /// ```
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "workspace" | "project" | "local" => Some(Self::Workspace),
@@ -72,8 +81,8 @@ pub struct MemoryStore {
 impl MemoryStore {
     pub fn new(workspace_root: &Path) -> Self {
         let workspace_path = workspace_root.join(".harness").join("memory.json");
-        let global_path = dirs::config_dir()
-            .map(|d| d.join("coding-agent-harness").join("memory.json"));
+        let global_path =
+            dirs::config_dir().map(|d| d.join("coding-agent-harness").join("memory.json"));
         Self {
             workspace_path,
             global_path,
@@ -171,11 +180,11 @@ impl MemoryStore {
         let importance = importance.clamp(1, 5);
 
         if let Some(ref k) = clean_key {
-            if let Some(existing) = mf
-                .entries
-                .iter_mut()
-                .find(|e| e.key.as_deref().is_some_and(|ek| ek.eq_ignore_ascii_case(k)))
-            {
+            if let Some(existing) = mf.entries.iter_mut().find(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|ek| ek.eq_ignore_ascii_case(k))
+            }) {
                 existing.content = clean_content;
                 if !clean_tags.is_empty() {
                     existing.tags = clean_tags;
@@ -476,11 +485,15 @@ mod tests {
         let hits = reloaded.search("cargo test workspace", None, &[], 5);
         assert_eq!(hits[0].0.key.as_deref(), Some("test_cmd"));
 
-        let prompt = reloaded.render_recall_prompt("git pull request", 4).unwrap();
+        let prompt = reloaded
+            .render_recall_prompt("git pull request", 4)
+            .unwrap();
         assert!(prompt.contains("stacked PRs"));
         assert!(prompt.contains("cargo test --offline --workspace"));
 
-        assert!(reloaded.delete("test_cmd", Some(MemoryScope::Workspace)).unwrap());
+        assert!(reloaded
+            .delete("test_cmd", Some(MemoryScope::Workspace))
+            .unwrap());
         assert_eq!(reloaded.list(Some(MemoryScope::Workspace)).len(), 0);
         assert_eq!(reloaded.list(Some(MemoryScope::Global)).len(), 1);
     }

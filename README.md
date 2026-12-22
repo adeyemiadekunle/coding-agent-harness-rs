@@ -5,7 +5,7 @@ A fast, zero-bloat coding agent harness written from scratch in Rust that suppor
 - **Cold Harness Init**: `237 µs` (`--release`)
 - **Peak RSS Footprint**: `16.95 MiB` (benchmark suite) / `6.38 MiB` (`eval`)
 - **Code Mode Efficiency**: **98.6% input token reduction** and **15.70x projected E2E speedup** vs. Classic JSON tool-calling
-- **Tests**: 68/68 offline workspace unit & integration tests passing with zero external network dependencies
+- **Tests**: 77/77 offline workspace unit, integration, security, CLI & doc-tests passing with zero external network dependencies
 
 ---
 
@@ -154,7 +154,7 @@ Pass any model via `--model <spec>` or `HARNESS_MODEL`. The harness infers wire 
 # Build optimized release binary (target/release/harness)
 cargo build --release
 
-# Run all 68 workspace unit & integration tests offline
+# Run all 77 workspace unit, integration & doc-tests offline
 cargo test --offline --workspace
 
 # Check environment keys, config paths, and workspace status
