@@ -337,7 +337,15 @@ pub fn handle_http_daemon_request(
             } else {
                 let items: Vec<Value> = builtin_model_catalog()
                     .into_iter()
-                    .map(|e| json!({ "spec": e.spec, "family": e.family, "notes": e.notes }))
+                    .map(|e| {
+                        json!({
+                            "spec": e.spec,
+                            "provider": e.provider.as_str(),
+                            "family": e.family,
+                            "context_window": e.context_window,
+                            "notes": e.notes
+                        })
+                    })
                     .collect();
                 (200, "application/json", json!({ "models": items }).to_string())
             }

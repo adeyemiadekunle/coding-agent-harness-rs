@@ -2,11 +2,9 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use clap::Parser;
 use coding_agent_harness::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
-use coding_agent_harness::cli::{Cli, Commands};
-use coding_agent_harness::config::HarnessConfig;
-use coding_agent_harness::llm::capabilities::{
-    builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind,
-};
+use coding_agent_harness::cli::{Cli, Commands, ModelAction};
+use coding_agent_harness::config::{HarnessConfig, ModelProfile};
+use coding_agent_harness::llm::capabilities::{ModelSpec, ProviderKind};
 use coding_agent_harness::llm::types::ContentPart;
 use coding_agent_harness::llm::{has_provider_credentials, list_provider_models, ClientOptions, LlmClient};
 use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
@@ -25,8 +23,25 @@ fn main() -> Result<()> {
     let config = HarnessConfig::load(cli.config.as_deref(), &workspace)?;
 
     match &cli.command {
-        Some(Commands::Models { spec, live, all }) => {
-            cmd_models(spec.as_deref(), *live, *all, &cli, &config);
+        Some(Commands::Models {
+            action,
+            spec,
+            provider,
+            live,
+            all,
+        }) => {
+            if let Some(act) = action {
+                cmd_models_action(act, &workspace)?;
+            } else {
+                cmd_models(
+                    spec.as_deref(),
+                    provider.as_deref(),
+                    *live,
+                    *all,
+                    &cli,
+                    &config,
+                );
+            }
             return Ok(());
         }
         Some(Commands::Doctor) => {
@@ -282,7 +297,60 @@ fn load_image_parts(paths: &[PathBuf]) -> Result<Vec<ContentPart>> {
     Ok(parts)
 }
 
-fn cmd_models(spec_opt: Option<&str>, live: bool, show_all: bool, cli: &Cli, config: &HarnessConfig) {
+fn cmd_models_action(action: &ModelAction, workspace: &Path) -> Result<()> {
+    match action {
+        ModelAction::Add {
+            alias,
+            spec,
+            base_url,
+            api_key_env,
+            context_window,
+            vision,
+            reasoning,
+            notes,
+            local,
+        } => {
+            let parsed = ModelSpec::parse(spec);
+            let profile = ModelProfile {
+                provider: Some(parsed.provider.as_str().to_string()),
+                model: Some(parsed.model.clone()),
+                base_url: base_url.clone(),
+                api_key_env: api_key_env.clone(),
+                context_window: *context_window,
+                supports_vision: if *vision { Some(true) } else { None },
+                is_reasoning_model: if *reasoning { Some(true) } else { None },
+                notes: notes.clone(),
+                ..Default::default()
+            };
+            let target_path = HarnessConfig::default_user_config_path(workspace, *local);
+            HarnessConfig::add_custom_model(&target_path, alias, profile)?;
+            println!(
+                "Added custom model `{alias}` -> `{}` in {}",
+                parsed.canonical_id(),
+                target_path.display()
+            );
+            println!("Use it anytime with: harness -m {alias}");
+        }
+        ModelAction::Remove { alias, local } => {
+            let target_path = HarnessConfig::default_user_config_path(workspace, *local);
+            if HarnessConfig::remove_custom_model(&target_path, alias)? {
+                println!("Removed custom model `{alias}` from {}", target_path.display());
+            } else {
+                println!("Custom model `{alias}` not found in {}", target_path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_models(
+    spec_opt: Option<&str>,
+    provider_filter: Option<&str>,
+    live: bool,
+    show_all: bool,
+    cli: &Cli,
+    config: &HarnessConfig,
+) {
     if live {
         let targets: Vec<ProviderKind> = if let Some(raw) = spec_opt {
             let p = ProviderKind::from_prefix(raw).unwrap_or_else(|| ModelSpec::parse(raw).provider);
@@ -357,9 +425,13 @@ fn cmd_models(spec_opt: Option<&str>, live: bool, show_all: bool, cli: &Cli, con
     }
 
     if let Some(raw) = spec_opt {
-        let spec = ModelSpec::parse(raw);
-        let caps = ModelCapabilities::infer(&spec);
-        println!("Model Spec:        {}", spec.canonical_id());
+        let (resolved, opts) = config.resolve_model_and_options(raw, cli.base_url.clone(), cli.api_key.clone(), None);
+        let client = LlmClient::from_spec(&resolved, opts);
+        let caps = &client.capabilities;
+        println!("Model Spec:        {}", client.spec.canonical_id());
+        if config.profiles.contains_key(raw) {
+            println!("Custom Alias:      {raw}");
+        }
         println!("Provider:          {}", caps.provider);
         println!("Tool Call Mode:    {:?}", caps.tool_call_mode);
         println!("System Role Mode:  {:?}", caps.system_role_mode);
@@ -375,14 +447,28 @@ fn cmd_models(spec_opt: Option<&str>, live: bool, show_all: bool, cli: &Cli, con
         return;
     }
 
-    println!("Universal LLM Model Catalog (use `harness models <spec>` to inspect any model):\n");
+    let filter_kind = provider_filter.and_then(ProviderKind::from_prefix);
+    println!("Supported Model Catalog (add custom models with `harness models add <alias> --spec <provider/model>`):\n");
     println!(
-        "{:<46} {:<20} CAPABILITY PROFILE",
-        "MODEL SPEC", "FAMILY"
+        "{:<46} {:<18} {:>9}  NOTES",
+        "MODEL SPEC / ALIAS", "FAMILY", "CONTEXT"
     );
-    println!("{}", "-".repeat(100));
-    for entry in builtin_model_catalog() {
-        println!("{:<46} {:<20} {}", entry.spec, entry.family, entry.notes);
+    println!("{}", "-".repeat(108));
+    for item in config.all_models() {
+        if let Some(fk) = filter_kind {
+            if item.provider != fk {
+                continue;
+            }
+        }
+        let label = match &item.alias {
+            Some(a) => format!("{a} -> {}", item.spec),
+            None => item.spec.clone(),
+        };
+        let ctx_k = format!("{}k", item.context_window / 1000);
+        println!(
+            "{:<46} {:<18} {:>9}  {}",
+            label, item.family, ctx_k, item.notes
+        );
     }
 }
 

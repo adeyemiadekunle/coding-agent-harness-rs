@@ -122,10 +122,17 @@ pub enum Commands {
         json_events: bool,
     },
 
-    /// List supported LLM providers/models, inspect inferred capabilities, or query live /models API
+    /// List curated & custom models, inspect capabilities, add/remove custom models, or query live /models API
     Models {
-        /// Optional model spec to inspect, or provider name when used with --live (e.g. gemini, nvidia, openai)
+        #[command(subcommand)]
+        action: Option<ModelAction>,
+
+        /// Optional model spec/alias to inspect, or provider name when used with --live
         spec: Option<String>,
+
+        /// Filter catalog by provider (gemini, openai, anthropic, grok, nvidia, meta, deepseek)
+        #[arg(long)]
+        provider: Option<String>,
 
         /// Query live model list directly from the provider's /models endpoint
         #[arg(long)]
@@ -214,5 +221,56 @@ pub enum Commands {
         /// Fail with non-zero exit if any task fails
         #[arg(long)]
         assert_pass: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelAction {
+    /// Register a custom model alias in harness.toml
+    Add {
+        /// Short alias name used with `-m <alias>` (e.g. my-qwen, local-coder)
+        alias: String,
+
+        /// Provider/model spec (e.g. compatible/qwen3-32b, gemini/gemini-4-neon, nvidia/meta/llama-3.3-70b-instruct)
+        #[arg(long)]
+        spec: String,
+
+        /// Custom OpenAI-compatible or provider base URL
+        #[arg(long)]
+        base_url: Option<String>,
+
+        /// Environment variable holding the API key (e.g. OPENROUTER_API_KEY, NVIDIA_API_KEY)
+        #[arg(long)]
+        api_key_env: Option<String>,
+
+        /// Override context window size in tokens
+        #[arg(long)]
+        context_window: Option<usize>,
+
+        /// Mark model as vision-capable
+        #[arg(long)]
+        vision: bool,
+
+        /// Mark model as a reasoning model
+        #[arg(long)]
+        reasoning: bool,
+
+        /// Optional description shown in `harness models`
+        #[arg(long)]
+        notes: Option<String>,
+
+        /// Save to workspace `./harness.toml` instead of user config
+        #[arg(long)]
+        local: bool,
+    },
+
+    /// Remove a custom model alias from harness.toml
+    Remove {
+        /// Alias name to remove
+        alias: String,
+
+        /// Remove from workspace `./harness.toml` instead of user config
+        #[arg(long)]
+        local: bool,
     },
 }

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Streamlined 7 Core Providers + Curated Model Catalog + User Custom Model Management** (`src/llm/capabilities.rs`, `src/config.rs`, `src/cli.rs`, `src/main.rs`, `src/repl.rs`):
+  - Focused first-class providers on **Gemini, OpenAI (`openai/` & `openai-responses/`), Anthropic, Grok/xAI (`grok/`), NVIDIA NIM (`nvidia/`), Meta Llama API (`meta/`), and DeepSeek (`deepseek/`)**, plus local/custom backends (`ollama/`, `compatible/`, `cmd://`, `mock://`).
+  - Added curated coding-ready model catalog across all 7 core providers with context-window metadata (`harness models [--provider <name>]`).
+  - Added user custom model registration and persistence via `harness models add <alias> --spec <provider/model> [--base-url ...] [--api-key-env ...] [--local]`, `harness models remove <alias>`, and REPL `/models add` / `/models remove`.
+
 ### Added
 - **Zero Hardcoded Models — Live `/models` Discovery, `.env` Loading & Self-Healing Protocol** (`src/llm/capabilities.rs`, `src/llm/mod.rs`, `src/config.rs`, `src/llm/providers/`):
   - Added first-class `ProviderKind::Nvidia` (`nvidia/<org>/<model>`, `nim/<org>/<model>`) routing to `https://integrate.api.nvidia.com/v1` with `NVIDIA_API_KEY` / `NGC_API_KEY` and smart `<org>/<model>` preservation.

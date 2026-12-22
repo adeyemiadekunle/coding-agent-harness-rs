@@ -231,10 +231,7 @@ impl OpenAiChatProvider {
                 }
             }
         }
-        if req.stream
-            && self.provider_kind != ProviderKind::Mistral
-            && (flags & ADAPT_STRIP_STREAM_OPTIONS) == 0
-        {
+        if req.stream && (flags & ADAPT_STRIP_STREAM_OPTIONS) == 0 {
             body.insert("stream_options".into(), json!({"include_usage": true}));
         }
         if (flags & ADAPT_STRIP_REASONING_EFFORT) == 0 {
@@ -409,23 +406,7 @@ impl OpenAiChatProvider {
         flags: u8,
         on_event: &mut Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
-        let url = if self.provider_kind == ProviderKind::AzureOpenAi {
-            if self.base_url.contains("/deployments/") {
-                format!("{}/chat/completions?api-version=2024-10-21", self.base_url)
-            } else {
-                let deployment = prep
-                    .request
-                    .model
-                    .strip_prefix("azure/")
-                    .unwrap_or(&prep.request.model);
-                format!(
-                    "{}/openai/deployments/{}/chat/completions?api-version=2024-10-21",
-                    self.base_url, deployment
-                )
-            }
-        } else {
-            format!("{}/chat/completions", self.base_url)
-        };
+        let url = format!("{}/chat/completions", self.base_url);
         let payload = self.build_payload(prep, caps, flags);
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| LlmError::Parse(e.to_string()))?;
@@ -433,11 +414,7 @@ impl OpenAiChatProvider {
         let mut header_pairs: Vec<(String, String)> =
             vec![("Content-Type".into(), "application/json".into())];
         if let Some(key) = &self.api_key {
-            if self.provider_kind == ProviderKind::AzureOpenAi {
-                header_pairs.push(("api-key".into(), key.clone()));
-            } else {
-                header_pairs.push(("Authorization".into(), format!("Bearer {key}")));
-            }
+            header_pairs.push(("Authorization".into(), format!("Bearer {key}")));
         } else if !self.provider_kind.env_api_key_vars().is_empty()
             && self.provider_kind != ProviderKind::OpenAiCompatible
         {

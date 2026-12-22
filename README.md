@@ -130,22 +130,17 @@ Pass any model via `--model <spec>` or `HARNESS_MODEL`. The harness infers wire 
 
 | Model Spec Example | Wire Protocol | Auth Env Var(s) | Automatic Behavioral Adaptations |
 | :--- | :--- | :--- | :--- |
-| `openai/gpt-4o` | OpenAI Chat | `OPENAI_API_KEY` | Parallel tools, vision, SSE streaming |
-| `openai/o3` | OpenAI Chat | `OPENAI_API_KEY` | `developer` system role, `max_completion_tokens`, `reasoning_effort`, temperature omitted |
+| `gemini/gemini-3.5-flash` | Google Gemini | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | 1M context, `thoughtSignature`, JSON schema sanitizer, auto `thinkingBudget`/`thinkingLevel`, SSE |
+| `openai/gpt-5` / `openai/o3` | OpenAI Chat | `OPENAI_API_KEY` | `developer` system role, `max_completion_tokens`, `reasoning_effort`, self-healing params |
 | `openai-responses/gpt-5-codex` | OpenAI Responses | `OPENAI_API_KEY` | `/v1/responses`, `reasoning.effort` + summaries, `function_call_output` |
-| `azure/<deployment>` | Azure OpenAI | `AZURE_OPENAI_API_KEY` / `OPENAI_API_KEY` | `/openai/deployments/{id}/chat/completions`, `api-key` header, `AZURE_OPENAI_ENDPOINT` |
-| `anthropic/claude-sonnet-4-20250514` | Anthropic Messages | `ANTHROPIC_API_KEY` | Ephemeral `cache_control` (system + last tool), extended `thinking`, strict alternation |
-| `nvidia/<org>/<model>` | NVIDIA NIM | `NVIDIA_API_KEY` / `NGC_API_KEY` | `integrate.api.nvidia.com/v1`, preserves `<org>/<model>` IDs |
-| `bedrock/<model>` | OpenAI-Compat / Gateway | `BEDROCK_API_KEY` / `OPENAI_API_KEY` | `BEDROCK_BASE_URL` routing for Bedrock gateways |
-| `gemini/gemini-2.5-pro` | Google Gemini | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | 1M context, `thoughtSignature`, JSON schema sanitizer, SSE |
-| `deepseek/deepseek-reasoner` | OpenAI Chat | `DEEPSEEK_API_KEY` | `reasoning_content` round-tripping, auto XML fallback if needed |
-| `openrouter/meta-llama/llama-3.3-70b-instruct` | OpenAI Chat | `OPENROUTER_API_KEY` | Multi-slash model ID routing |
-| `groq/llama-3.3-70b-versatile` | OpenAI Chat | `GROQ_API_KEY` | High-speed OpenAI-compatible inference |
-| `fireworks/<model>` / `cerebras/<model>` / `sambanova/<model>` | OpenAI Chat | `FIREWORKS_API_KEY` / `CEREBRAS_API_KEY` / `SAMBANOVA_API_KEY` | High-throughput OpenAI-compatible inference |
-| `perplexity/sonar-pro` / `cohere/<model>` / `hf/<model>` | OpenAI Chat | `PERPLEXITY_API_KEY` / `COHERE_API_KEY` / `HF_TOKEN` | Web-grounded, enterprise, and Hugging Face Inference Providers |
-| `ollama/qwen2.5-coder:32b` | Ollama Native | *(none; `OLLAMA_HOST`)* | NDJSON streaming, object `arguments`, auto XML fallback |
-| `compatible/gemma-2-9b-it` | OpenAI-Compatible | `OPENAI_API_KEY` / `LLM_API_KEY` | `MergeFirstUser` system instructions + strict alternation |
-| `cmd://llama-cli -m model.gguf -p -` | Local Subprocess | *(none)* | Stdin/stdout execution using XML/CodeMode tool extraction |
+| `anthropic/claude-sonnet-4-6` | Anthropic Messages | `ANTHROPIC_API_KEY` | Ephemeral `cache_control` (system + last tool), extended `thinking`, strict alternation |
+| `grok/grok-4` | Grok (xAI) | `XAI_API_KEY` / `GROK_API_KEY` | `api.x.ai/v1`, OpenAI Chat streaming & tools |
+| `nvidia/qwen/qwen4-35b-a3b` | NVIDIA NIM | `NVIDIA_API_KEY` / `NGC_API_KEY` | `integrate.api.nvidia.com/v1`, preserves `<org>/<model>` IDs |
+| `meta/Llama-4-Maverick-17B-128E-Instruct-FP8` | Meta Llama API | `META_API_KEY` / `LLAMA_API_KEY` | `api.llama.com/compat/v1`, 1M context multimodal & coding |
+| `deepseek/deepseek-reasoner` | DeepSeek | `DEEPSEEK_API_KEY` | `reasoning_content` round-tripping, auto XML fallback if needed |
+| `ollama/qwen2.5-coder:32b` | Ollama Local | *(none; `OLLAMA_HOST`)* | NDJSON streaming, object `arguments`, auto XML fallback |
+| `compatible/<model>` *(or custom alias)* | OpenAI-Compatible | `OPENAI_API_KEY` / `LLM_API_KEY` | Any user-added endpoint via `harness models add` or `[profiles.*]` |
+| `cmd://<command>` | Local Subprocess | *(none)* | Stdin/stdout execution using XML/CodeMode tool extraction |
 | `mock://demo` / `mock://eval-solver` | Offline Mock | *(none)* | Built-in offline coding demo & 6-task eval solver |
 
 ---
@@ -164,9 +159,11 @@ cargo test --offline
 # Check environment keys, config paths, and workspace status
 cargo run --offline -- doctor
 
-# List supported provider routing patterns or inspect inferred capabilities for any model
+# List curated & custom models, filter by provider, or add your own custom model
 cargo run --offline -- models
-cargo run --offline -- models anthropic/claude-sonnet-4-20250514
+cargo run --offline -- models --provider gemini
+cargo run --offline -- models add my-qwen --spec compatible/qwen3-coder-32b --base-url http://127.0.0.1:8080/v1
+cargo run --offline -- models remove my-qwen
 
 # Query live coding-suitable /models directly from configured providers (pass --all to include TTS/image/embed/etc.)
 cargo run --offline -- models --live
