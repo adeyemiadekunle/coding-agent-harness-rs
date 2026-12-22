@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use clap::Parser;
 use kestrel::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
-use kestrel::cli::{Cli, Commands, MemoryAction, ModelAction, ToolAction, WorktreeAction};
+use kestrel::cli::{
+    Cli, Commands, MemoryAction, ModelAction, SkillAction, ToolAction, WorktreeAction,
+};
 use kestrel::config::{HarnessConfig, ModelProfile};
 use kestrel::llm::capabilities::{ModelSpec, ProviderKind};
 use kestrel::llm::types::ContentPart;
@@ -123,6 +125,7 @@ fn main() -> Result<()> {
                 tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
                     workspace.clone(),
                 )),
+                skills: Arc::new(kestrel::skills::SkillManager::discover(&workspace, &[])),
                 depth: 0,
                 max_depth: 1,
             };
@@ -195,6 +198,10 @@ fn main() -> Result<()> {
         }
         Some(Commands::Worktree { action }) => {
             cmd_worktree(action.as_ref(), &workspace)?;
+            return Ok(());
+        }
+        Some(Commands::Skill { action }) => {
+            cmd_skill(action.as_ref(), &workspace)?;
             return Ok(());
         }
         _ => {}
@@ -580,6 +587,16 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
             }
         );
     }
+    let skills = kestrel::skills::SkillManager::discover(workspace, &[]);
+    println!("\nDiscovered Skills (SKILL.md): {}", skills.len());
+    for sk in skills.list().into_iter().take(12) {
+        println!(
+            "  {:<26} [{}] {}",
+            sk.meta.name,
+            sk.source.label(),
+            sk.meta.description
+        );
+    }
 }
 
 fn cmd_demo() -> Result<()> {
@@ -862,6 +879,77 @@ fn cmd_worktree(action: Option<&WorktreeAction>, workspace: &Path) -> Result<()>
         Some(WorktreeAction::Remove { id, no_force }) => {
             WorktreeManager::remove(workspace, id, !*no_force)?;
             println!("Removed harness worktree `{id}`.");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_skill(action: Option<&SkillAction>, workspace: &Path) -> Result<()> {
+    match action {
+        None | Some(SkillAction::List) => {
+            let mgr = kestrel::skills::SkillManager::discover(workspace, &[]);
+            if mgr.is_empty() {
+                println!(
+                    "No SKILL.md skills discovered. Create one with `kestrel skill new <name>`."
+                );
+                return Ok(());
+            }
+            println!(
+                "{:<24} {:<20} {:<24} DESCRIPTION",
+                "SKILL", "SOURCE", "TRIGGERS / GLOBS"
+            );
+            println!("{}", "-".repeat(104));
+            for sk in mgr.list() {
+                let mut hints = sk.meta.triggers.clone();
+                hints.extend(sk.meta.globs.clone());
+                let hint_str: String = hints.join(", ").chars().take(22).collect();
+                println!(
+                    "{:<24} {:<20} {:<24} {}",
+                    sk.meta.name,
+                    sk.source.label(),
+                    hint_str,
+                    sk.meta.description
+                );
+            }
+        }
+        Some(SkillAction::Show { name }) => {
+            let mgr = kestrel::skills::SkillManager::discover(workspace, &[]);
+            let Some(sk) = mgr.get(name) else {
+                anyhow::bail!("skill '{name}' not found");
+            };
+            println!("Name:        {}", sk.meta.name);
+            println!("Source:      {}", sk.source.label());
+            println!("Path:        {}", sk.skill_file.display());
+            println!("Description: {}", sk.meta.description);
+            if !sk.meta.globs.is_empty() {
+                println!("Globs:       {}", sk.meta.globs.join(", "));
+            }
+            if !sk.meta.triggers.is_empty() {
+                println!("Triggers:    {}", sk.meta.triggers.join(", "));
+            }
+            if !sk.meta.allowed_tools.is_empty() {
+                println!("Tools:       {}", sk.meta.allowed_tools.join(", "));
+            }
+            let resources = mgr.list_resources(&sk.meta.name).unwrap_or_default();
+            if !resources.is_empty() {
+                println!("Resources:   {}", resources.join(", "));
+            }
+            println!("\n---\n\n{}", sk.body);
+        }
+        Some(SkillAction::New {
+            name,
+            description,
+            global,
+        }) => {
+            let base = if *global {
+                dirs::config_dir()
+                    .map(|d| d.join("kestrel").join("skills"))
+                    .unwrap_or_else(|| workspace.join(".kestrel").join("skills"))
+            } else {
+                workspace.join(".kestrel").join("skills")
+            };
+            let created = kestrel::skills::SkillManager::scaffold_skill(&base, name, description)?;
+            println!("Created skill `{name}` at {}", created.display());
         }
     }
     Ok(())

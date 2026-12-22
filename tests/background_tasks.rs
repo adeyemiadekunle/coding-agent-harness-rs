@@ -34,6 +34,7 @@ fn background_task_lifecycle_logs_tail_and_stop() {
         )),
         lsp: Arc::new(LspManager::new(tmp.path().to_path_buf(), Vec::new())),
         tasks: tasks.clone(),
+        skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
     };

@@ -123,6 +123,7 @@ fn lazy_lsp_bridge_handles_definition_references_hover_symbols_and_diagnostics()
         tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
+        skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
     };
@@ -177,6 +178,7 @@ fn missing_lsp_binary_degrades_gracefully_with_fallback() {
         tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
+        skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
     };

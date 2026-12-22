@@ -1,0 +1,176 @@
+use crate::llm::types::ToolDefinition;
+use crate::tools::{Tool, ToolContext, ToolOutput};
+use serde_json::{json, Value};
+
+pub struct SkillListTool;
+
+impl Tool for SkillListTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "skill_list".into(),
+            description: "List or search discovered SKILL.md agent skills (workspace, user, plugin, and read-only .agents/.claude roots).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional search query to filter skills by name, description, or tags" },
+                    "limit": { "type": "integer", "description": "Maximum number of results (default 20)" }
+                }
+            }),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(20)
+            .clamp(1, 100) as usize;
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let matches = if query.trim().is_empty() {
+            ctx.skills
+                .list()
+                .into_iter()
+                .take(limit)
+                .collect::<Vec<_>>()
+        } else {
+            ctx.skills.search(query, limit)
+        };
+        let items: Vec<Value> = matches
+            .into_iter()
+            .map(|r| {
+                let resources = ctx.skills.list_resources(&r.meta.name).unwrap_or_default();
+                json!({
+                    "name": r.meta.name,
+                    "description": r.meta.description,
+                    "source": r.source.label(),
+                    "globs": r.meta.globs,
+                    "triggers": r.meta.triggers,
+                    "tags": r.meta.tags,
+                    "resources": resources,
+                })
+            })
+            .collect();
+        ToolOutput::ok(
+            serde_json::to_string_pretty(&json!({
+                "count": items.len(),
+                "skills": items
+            }))
+            .unwrap_or_else(|_| "[]".into()),
+        )
+    }
+}
+
+pub struct SkillLoadTool;
+
+impl Tool for SkillLoadTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "skill_load".into(),
+            description: "Load the full SKILL.md instructions and bundled resource list for a discovered skill by name.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Skill name (from <available_skills> or skill_list)" }
+                },
+                "required": ["name"]
+            }),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(name) = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ToolOutput::err("missing required argument: name");
+        };
+        let Some(rec) = ctx.skills.get(name) else {
+            return ToolOutput::err(format!(
+                "skill '{name}' not found (call `skill_list` to inspect available skills)"
+            ));
+        };
+        let resources = ctx
+            .skills
+            .list_resources(&rec.meta.name)
+            .unwrap_or_default();
+        let mut out = format!(
+            "# Skill: {}\nSource: {}\nDescription: {}\n",
+            rec.meta.name,
+            rec.source.label(),
+            rec.meta.description
+        );
+        if !rec.meta.allowed_tools.is_empty() {
+            out.push_str(&format!(
+                "Recommended tools: {}\n",
+                rec.meta.allowed_tools.join(", ")
+            ));
+        }
+        if !resources.is_empty() {
+            out.push_str(&format!(
+                "Bundled resources (read via `skill_read_resource`): {}\n",
+                resources.join(", ")
+            ));
+        }
+        out.push_str("\n---\n\n");
+        out.push_str(&rec.body);
+        ToolOutput::ok(out)
+    }
+}
+
+pub struct SkillReadResourceTool;
+
+impl Tool for SkillReadResourceTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "skill_read_resource".into(),
+            description:
+                "Read a bundled reference or script file confined inside a skill's root directory."
+                    .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Skill name" },
+                    "path": { "type": "string", "description": "Relative path inside the skill directory (e.g. references/checklist.md)" }
+                },
+                "required": ["name", "path"]
+            }),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(name) = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ToolOutput::err("missing required argument: name");
+        };
+        let Some(path) = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ToolOutput::err("missing required argument: path");
+        };
+        match ctx.skills.read_resource(name, path) {
+            Ok(content) => ToolOutput::ok(content),
+            Err(e) => ToolOutput::err(format!("skill_read_resource failed: {e}")),
+        }
+    }
+}

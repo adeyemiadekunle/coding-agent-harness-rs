@@ -256,6 +256,12 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<WorktreeAction>,
     },
+
+    /// List, inspect, or scaffold SKILL.md agent skills
+    Skill {
+        #[command(subcommand)]
+        action: Option<SkillAction>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -428,5 +434,27 @@ pub enum WorktreeAction {
         /// Do not force removal if worktree has uncommitted changes
         #[arg(long)]
         no_force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillAction {
+    /// List all discovered SKILL.md agent skills
+    List,
+    /// Show metadata, bundled resources, and full SKILL.md body for a skill
+    Show {
+        /// Skill name
+        name: String,
+    },
+    /// Scaffold a new SKILL.md skill directory
+    New {
+        /// Skill name (e.g. rust-audit, sql-migrations)
+        name: String,
+        /// Short description shown in <available_skills>
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Create in ~/.config/kestrel/skills/ instead of workspace .kestrel/skills/
+        #[arg(long)]
+        global: bool,
     },
 }

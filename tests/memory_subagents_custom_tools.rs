@@ -129,6 +129,7 @@ fn durable_memory_auto_recalls_across_separate_agent_sessions() {
         tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
+        skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
     };
@@ -490,6 +491,7 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
         tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
+        skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
     };
@@ -631,6 +633,7 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
+        skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
     };
