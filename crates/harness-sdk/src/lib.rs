@@ -5,27 +5,29 @@ use anyhow::Result;
 pub use coding_agent_harness::agent::{
     AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent,
 };
+use coding_agent_harness::codemode::tool::CodeExecuteTool;
 pub use coding_agent_harness::codemode::ExecutionMode;
 pub use coding_agent_harness::config::{CatalogItem, HarnessConfig, ModelProfile};
+pub use coding_agent_harness::hooks::{AuditEntry, AuditLogger, HookConfig, HookEvent, HookRunner};
+pub use coding_agent_harness::intel::lsp::{LspManager, LspServerConfig};
+use coding_agent_harness::intel::repo_map::build_repo_map;
 pub use coding_agent_harness::llm::capabilities::{
     builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind, ToolCallMode,
 };
 pub use coding_agent_harness::llm::types::{ContentPart, TokenUsage, ToolDefinition};
-pub use coding_agent_harness::llm::{list_provider_models, ClientOptions, LlmClient, RemoteModelInfo};
-pub use coding_agent_harness::hooks::{AuditEntry, AuditLogger, HookConfig, HookEvent, HookRunner};
-pub use coding_agent_harness::intel::lsp::{LspManager, LspServerConfig};
+pub use coding_agent_harness::llm::{
+    list_provider_models, ClientOptions, LlmClient, RemoteModelInfo,
+};
 pub use coding_agent_harness::memory::{MemoryEntry, MemoryScope, MemoryStore};
 pub use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
 pub use coding_agent_harness::router::ModelRouter;
 pub use coding_agent_harness::sandbox::SandboxMode;
+use coding_agent_harness::server::{handle_http_daemon_request, handle_jsonrpc_line};
 pub use coding_agent_harness::tasks::{BackgroundTaskManager, BackgroundTaskState, TaskSummary};
 pub use coding_agent_harness::tools::custom_tools::CustomToolConfig;
 pub use coding_agent_harness::tools::subagent_tool::{SubagentPreset, SubagentSpec};
 pub use coding_agent_harness::tools::{Tool, ToolContext, ToolOutput};
 pub use coding_agent_harness::worktree::{WorktreeInfo, WorktreeManager, WorktreeMergeOutcome};
-use coding_agent_harness::codemode::tool::CodeExecuteTool;
-use coding_agent_harness::intel::repo_map::build_repo_map;
-use coding_agent_harness::server::{handle_http_daemon_request, handle_jsonrpc_line};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -231,8 +233,13 @@ impl HeadlessHarnessBuilder {
     where
         F: Fn(Value, &ToolContext) -> ToolOutput + Send + Sync + 'static,
     {
-        self.custom_tools
-            .push(Arc::new(FnTool::new(name, description, parameters, read_only, func)));
+        self.custom_tools.push(Arc::new(FnTool::new(
+            name,
+            description,
+            parameters,
+            read_only,
+            func,
+        )));
         self
     }
 
@@ -300,7 +307,9 @@ impl HeadlessHarnessBuilder {
         let agent_cfg = AgentConfig {
             max_steps: self.max_steps.unwrap_or(config.max_steps),
             stream: self.stream.unwrap_or(config.stream),
-            thinking_budget_tokens: self.thinking_budget_tokens.or(config.thinking_budget_tokens),
+            thinking_budget_tokens: self
+                .thinking_budget_tokens
+                .or(config.thinking_budget_tokens),
             execution_mode: self.execution_mode.unwrap_or(config.default_execution_mode),
             ..Default::default()
         };
@@ -358,9 +367,9 @@ impl HeadlessHarness {
     }
 
     pub fn switch_model(&mut self, spec_or_alias: &str) -> Result<ModelCapabilities> {
-        let (resolved, opts) = self
-            .config
-            .resolve_model_and_options(spec_or_alias, None, None, None);
+        let (resolved, opts) =
+            self.config
+                .resolve_model_and_options(spec_or_alias, None, None, None);
         self.inner.switch_model(&resolved, opts)
     }
 
@@ -398,7 +407,9 @@ impl HeadlessHarness {
         scope: MemoryScope,
         importance: u8,
     ) -> Result<MemoryEntry> {
-        self.inner.memory.save(content, key, tags, scope, importance)
+        self.inner
+            .memory
+            .save(content, key, tags, scope, importance)
     }
 
     pub fn memory_search(
@@ -632,7 +643,9 @@ return { ticket: ticket.content, hasText: file.includes("rust sdk ready") };
             )
             .unwrap();
         assert_eq!(saved.key.as_deref(), Some("rust_style"));
-        assert!(!sdk.memory_search("edition 2021", Some(MemoryScope::Workspace), 5).is_empty());
+        assert!(!sdk
+            .memory_search("edition 2021", Some(MemoryScope::Workspace), 5)
+            .is_empty());
         assert_eq!(sdk.memory_list(Some(MemoryScope::Workspace)).len(), 1);
 
         // Execute the declarative user tool alongside built-in memory_search inside Code Mode
@@ -648,7 +661,9 @@ return { mem, custom };
         assert!(out.content.contains("sdk-out:hello-sdk"));
         assert!(out.content.contains("rust_style"));
 
-        assert!(sdk.memory_delete("rust_style", Some(MemoryScope::Workspace)).unwrap());
+        assert!(sdk
+            .memory_delete("rust_style", Some(MemoryScope::Workspace))
+            .unwrap());
         assert!(sdk.memory_list(Some(MemoryScope::Workspace)).is_empty());
     }
 }

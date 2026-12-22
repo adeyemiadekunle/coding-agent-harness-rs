@@ -109,8 +109,8 @@ impl WasmHarness {
             context_window: context_window.unwrap_or(caps.context_window),
             notes: notes.unwrap_or_else(|| "User-added custom model".into()),
         };
-        let rendered = serde_json::to_string(&entry)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let rendered =
+            serde_json::to_string(&entry).map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.custom_models.push(entry);
         Ok(rendered)
     }

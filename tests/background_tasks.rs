@@ -102,7 +102,9 @@ fn background_task_manager_cleans_up_children_on_drop_and_respects_readonly() {
     let pid: u32;
     {
         let mgr = BackgroundTaskManager::new(tmp.path().to_path_buf());
-        let summary = mgr.start(&policy, "sleep 30", Some("orphan-check"), None).unwrap();
+        let summary = mgr
+            .start(&policy, "sleep 30", Some("orphan-check"), None)
+            .unwrap();
         pid = summary.pid;
         assert_eq!(summary.state, BackgroundTaskState::Running);
     } // Drop fires stop_all() here!

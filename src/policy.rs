@@ -140,9 +140,12 @@ pub struct WorkspacePolicy {
 
 impl WorkspacePolicy {
     pub fn new(workspace_root: PathBuf, mode: PermissionMode) -> Result<Self> {
-        let canonical_root = workspace_root
-            .canonicalize()
-            .with_context(|| format!("failed to canonicalize workspace {}", workspace_root.display()))?;
+        let canonical_root = workspace_root.canonicalize().with_context(|| {
+            format!(
+                "failed to canonicalize workspace {}",
+                workspace_root.display()
+            )
+        })?;
         Ok(Self {
             workspace_root,
             canonical_root,

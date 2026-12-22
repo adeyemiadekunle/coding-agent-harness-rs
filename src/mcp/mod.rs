@@ -270,7 +270,11 @@ impl McpClient {
         for def in defs {
             let remote_name = def.name.clone();
             let prefixed = ToolDefinition {
-                name: format!("{}__{}", sanitize_ident(&self.server_name), sanitize_ident(&remote_name)),
+                name: format!(
+                    "{}__{}",
+                    sanitize_ident(&self.server_name),
+                    sanitize_ident(&remote_name)
+                ),
                 description: format!("[MCP:{}] {}", self.server_name, def.description),
                 parameters: def.parameters,
             };
@@ -286,7 +290,13 @@ impl McpClient {
 
 fn sanitize_ident(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 

@@ -23,7 +23,11 @@ pub fn signature_for_tool(def: &ToolDefinition) -> String {
                 Some("object") => "Record<string, any>",
                 _ => "any",
             };
-            let opt = if required.contains(&k.as_str()) { "" } else { "?" };
+            let opt = if required.contains(&k.as_str()) {
+                ""
+            } else {
+                "?"
+            };
             fields.push(format!("{k}{opt}: {ty}"));
         }
     }
@@ -60,6 +64,21 @@ pub struct PortableToolCatalog {
 }
 
 impl PortableToolCatalog {
+    /// Builds an inverted-index Okapi BM25 + regex tool catalog.
+    ///
+    /// ```rust
+    /// use harness_core::tool_search::PortableToolCatalog;
+    /// use harness_core::types::ToolDefinition;
+    /// use serde_json::json;
+    ///
+    /// let catalog = PortableToolCatalog::build(vec![ToolDefinition {
+    ///     name: "read_file".into(),
+    ///     description: "Read a source file from disk".into(),
+    ///     parameters: json!({"type": "object"}),
+    /// }]);
+    /// let hits = catalog.search("read source file", 3);
+    /// assert_eq!(hits[0].name, "read_file");
+    /// ```
     pub fn build(defs: Vec<ToolDefinition>) -> Self {
         let mut entries = Vec::with_capacity(defs.len());
         let mut by_name = BTreeMap::new();
@@ -121,7 +140,10 @@ impl PortableToolCatalog {
                 let idf_val = idf.get(term).copied().unwrap_or(0.0);
                 let weight = idf_val * ((tf * (k1 + 1.0)) / (tf + norm));
                 if weight > 0.0 {
-                    postings.entry(term.clone()).or_default().push((doc_idx, weight));
+                    postings
+                        .entry(term.clone())
+                        .or_default()
+                        .push((doc_idx, weight));
                 }
             }
         }
@@ -184,8 +206,12 @@ impl PortableToolCatalog {
                     })
                     .collect();
                 hits.sort_by(|a, b| {
-                    b.1.total_cmp(&a.1)
-                        .then_with(|| self.entries[a.0].definition.name.cmp(&self.entries[b.0].definition.name))
+                    b.1.total_cmp(&a.1).then_with(|| {
+                        self.entries[a.0]
+                            .definition
+                            .name
+                            .cmp(&self.entries[b.0].definition.name)
+                    })
                 });
                 hits.truncate(limit);
                 return hits
@@ -229,9 +255,12 @@ impl PortableToolCatalog {
             }
         }
         touched.sort_by(|&a, &b| {
-            scores[b]
-                .total_cmp(&scores[a])
-                .then_with(|| self.entries[a].definition.name.cmp(&self.entries[b].definition.name))
+            scores[b].total_cmp(&scores[a]).then_with(|| {
+                self.entries[a]
+                    .definition
+                    .name
+                    .cmp(&self.entries[b].definition.name)
+            })
         });
         touched.truncate(limit);
 

@@ -40,10 +40,7 @@ impl Tool for ListDirTool {
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-        let max_depth = args
-            .get("max_depth")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(2) as usize;
+        let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
         let include_hidden = args
             .get("include_hidden")
             .and_then(|v| v.as_bool())
@@ -96,7 +93,8 @@ impl Tool for GlobFilesTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "glob_files".into(),
-            description: "Find files matching a glob pattern (e.g. `**/*.rs`, `src/**/*.ts`).".into(),
+            description: "Find files matching a glob pattern (e.g. `**/*.rs`, `src/**/*.ts`)."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

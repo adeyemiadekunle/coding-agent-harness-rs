@@ -125,10 +125,8 @@ impl Tool for DeclarativeUserTool {
             for (k, v) in &self.cfg.headers {
                 hdrs.push((k.clone(), interpolate_template(v, &args, false)));
             }
-            let hdr_refs: Vec<(&str, &str)> = hdrs
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
+            let hdr_refs: Vec<(&str, &str)> =
+                hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let body_bytes = if method == "GET" || method == "HEAD" {
                 None
             } else {
@@ -146,7 +144,9 @@ impl Tool for DeclarativeUserTool {
                         ToolOutput::ok(body)
                     }
                 }
-                Err(e) => ToolOutput::err(format!("custom HTTP tool `{}` failed: {e}", self.cfg.name)),
+                Err(e) => {
+                    ToolOutput::err(format!("custom HTTP tool `{}` failed: {e}", self.cfg.name))
+                }
             };
         }
 
@@ -206,7 +206,9 @@ impl Tool for DeclarativeUserTool {
                         ))
                     }
                 }
-                Err(e) => ToolOutput::err(format!("custom shell tool `{}` failed: {e}", self.cfg.name)),
+                Err(e) => {
+                    ToolOutput::err(format!("custom shell tool `{}` failed: {e}", self.cfg.name))
+                }
             };
         }
 

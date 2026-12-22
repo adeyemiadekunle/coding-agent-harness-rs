@@ -163,12 +163,12 @@ impl LlmClient {
             .or_else(|| resolve_base_url_env(spec.provider))
             .or_else(|| spec.provider.default_base_url().map(ToString::to_string))
             .unwrap_or_default();
-        let api_key = opts
-            .api_key
-            .or_else(|| resolve_api_key_env(spec.provider));
+        let api_key = opts.api_key.or_else(|| resolve_api_key_env(spec.provider));
 
         let provider: Arc<dyn LlmProvider> = match spec.provider {
-            ProviderKind::Anthropic => Arc::new(AnthropicProvider::new(base_url, api_key, transport)),
+            ProviderKind::Anthropic => {
+                Arc::new(AnthropicProvider::new(base_url, api_key, transport))
+            }
             ProviderKind::Gemini => Arc::new(GeminiProvider::new(base_url, api_key, transport)),
             ProviderKind::Ollama => Arc::new(OllamaProvider::new(base_url, transport)),
             ProviderKind::OpenAiResponses => {
@@ -240,7 +240,9 @@ impl LlmClient {
         let effective_req = if !self.default_headers.is_empty() {
             let mut r = req.clone();
             for (k, v) in &self.default_headers {
-                r.extra_headers.entry(k.clone()).or_insert_with(|| v.clone());
+                r.extra_headers
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
             }
             merged_req = r;
             &merged_req
@@ -361,7 +363,9 @@ fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
         ProviderKind::Gemini => get_env_var("GEMINI_BASE_URL"),
         ProviderKind::Xai => get_env_var("XAI_BASE_URL"),
         ProviderKind::Nvidia => get_env_var("NVIDIA_BASE_URL"),
-        ProviderKind::Meta => get_env_var("META_BASE_URL").or_else(|| get_env_var("LLAMA_BASE_URL")),
+        ProviderKind::Meta => {
+            get_env_var("META_BASE_URL").or_else(|| get_env_var("LLAMA_BASE_URL"))
+        }
         ProviderKind::DeepSeek => get_env_var("DEEPSEEK_BASE_URL"),
         _ => None,
     }
@@ -542,7 +546,10 @@ pub fn list_provider_models(
             }
         }
         _ => {
-            let arr_opt = v.get("data").and_then(|d| d.as_array()).or_else(|| v.as_array());
+            let arr_opt = v
+                .get("data")
+                .and_then(|d| d.as_array())
+                .or_else(|| v.as_array());
             if let Some(arr) = arr_opt {
                 for item in arr {
                     let id = item.get("id").and_then(|s| s.as_str()).unwrap_or("");

@@ -71,7 +71,9 @@ pub fn build_system_prompt(
 
     if let Some(extra) = extra_instructions {
         if !extra.trim().is_empty() {
-            prompt.push_str(&format!("\n<user_instructions>\n{extra}\n</user_instructions>\n"));
+            prompt.push_str(&format!(
+                "\n<user_instructions>\n{extra}\n</user_instructions>\n"
+            ));
         }
     }
 
@@ -115,7 +117,8 @@ pub fn prune_old_tool_outputs(
             for part in &mut msg.parts {
                 if let ContentPart::ToolResult(res) = part {
                     if res.content.len() > max_old_tool_chars {
-                        let preview: String = res.content.chars().take(max_old_tool_chars).collect();
+                        let preview: String =
+                            res.content.chars().take(max_old_tool_chars).collect();
                         let orig_len = res.content.len();
                         res.content = format!(
                             "{preview}\n[... pruned {orig_len} chars from older tool output ...]"
@@ -168,7 +171,9 @@ pub fn compact_conversation(
     let recent_slice = &messages[split_idx..];
 
     let summary_text = match client {
-        Some(c) => summarize_with_llm(c, old_slice).unwrap_or_else(|_| deterministic_summary(old_slice)),
+        Some(c) => {
+            summarize_with_llm(c, old_slice).unwrap_or_else(|_| deterministic_summary(old_slice))
+        }
         None => deterministic_summary(old_slice),
     };
 

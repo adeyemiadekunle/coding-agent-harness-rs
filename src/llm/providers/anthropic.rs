@@ -21,7 +21,11 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    pub fn new(base_url: String, api_key: Option<String>, transport: Arc<dyn HttpTransport>) -> Self {
+    pub fn new(
+        base_url: String,
+        api_key: Option<String>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
@@ -30,7 +34,12 @@ impl AnthropicProvider {
         }
     }
 
-    fn build_payload(&self, prep: &PreparedRequest, caps: &ModelCapabilities, strip_thinking: bool) -> Value {
+    fn build_payload(
+        &self,
+        prep: &PreparedRequest,
+        caps: &ModelCapabilities,
+        strip_thinking: bool,
+    ) -> Value {
         let req = &prep.request;
         let mut messages_json: Vec<Value> = Vec::new();
 
@@ -167,10 +176,7 @@ impl AnthropicProvider {
                 })
                 .collect();
             if let Some(Value::Object(last_tool)) = tools_json.last_mut() {
-                last_tool.insert(
-                    "cache_control".into(),
-                    json!({ "type": "ephemeral" }),
-                );
+                last_tool.insert("cache_control".into(), json!({ "type": "ephemeral" }));
             }
             body.insert("tools".into(), Value::Array(tools_json));
             match &req.tool_choice {
@@ -181,10 +187,7 @@ impl AnthropicProvider {
                     body.insert("tool_choice".into(), json!({"type": "any"}));
                 }
                 ToolChoice::Specific(name) => {
-                    body.insert(
-                        "tool_choice".into(),
-                        json!({"type": "tool", "name": name}),
-                    );
+                    body.insert("tool_choice".into(), json!({"type": "tool", "name": name}));
                 }
                 ToolChoice::None => {}
             }
@@ -193,7 +196,11 @@ impl AnthropicProvider {
         Value::Object(body)
     }
 
-    fn parse_non_streaming(&self, body: &[u8], model: &str) -> Result<CompletionResponse, LlmError> {
+    fn parse_non_streaming(
+        &self,
+        body: &[u8],
+        model: &str,
+    ) -> Result<CompletionResponse, LlmError> {
         let v: Value = serde_json::from_slice(body)
             .map_err(|e| LlmError::Parse(format!("invalid Anthropic JSON: {e}")))?;
 
@@ -320,8 +327,15 @@ fn parse_anthropic_usage(u_opt: Option<&Value>) -> TokenUsage {
 
 enum AnthropicBlockAcc {
     Text(String),
-    Thinking { text: String, signature: String },
-    ToolUse { id: String, name: String, json_buf: String },
+    Thinking {
+        text: String,
+        signature: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        json_buf: String,
+    },
 }
 
 impl LlmProvider for AnthropicProvider {

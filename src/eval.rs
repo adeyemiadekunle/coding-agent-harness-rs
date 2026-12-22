@@ -288,7 +288,10 @@ pub fn load_eval_suite(path: Option<&Path>) -> Result<Vec<EvalTask>> {
                             .or_else(|| val.get("prompt"))
                             .and_then(|v| v.as_str())
                             .ok_or_else(|| {
-                                anyhow::anyhow!("JSONL line {} missing prompt/problem_statement", idx + 1)
+                                anyhow::anyhow!(
+                                    "JSONL line {} missing prompt/problem_statement",
+                                    idx + 1
+                                )
                             })?
                             .to_string();
                         let title = val
@@ -441,7 +444,9 @@ pub fn run_eval_suite_k(
                     let (resolved_spec, client_opts) =
                         config.resolve_model_and_options(model_req, None, None, None);
                     let client = Arc::new(LlmClient::from_spec(&resolved_spec, client_opts));
-                    let Ok(policy) = WorkspacePolicy::new(dir.clone(), PermissionMode::WorkspaceWrite) else {
+                    let Ok(policy) =
+                        WorkspacePolicy::new(dir.clone(), PermissionMode::WorkspaceWrite)
+                    else {
                         continue;
                     };
                     let cfg = AgentConfig {
@@ -460,8 +465,9 @@ pub fn run_eval_suite_k(
                     // Measure effective input tokens if mock didn't populate usage.
                     let mut task_in = harness.session.total_usage.input_tokens;
                     if task_in == 0 {
-                        let schema_tok =
-                            crate::bench::estimate_tools_schema_tokens(&harness.tools.definitions());
+                        let schema_tok = crate::bench::estimate_tools_schema_tokens(
+                            &harness.tools.definitions(),
+                        );
                         let mut est = 0usize;
                         for idx in 0..harness.session.messages.len() {
                             if harness.session.messages[idx].role == Role::Assistant {
@@ -593,7 +599,16 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
         .unwrap_or_else(|| "PASS@1".into());
     out.push_str(&format!(
         "{:<22} {:<8} {:>7} {:>8} {:>9} {:>9} {:>10} {:>8} {:>9} {:>8}\n",
-        "MODEL", "MODE", k_label, "RATE%", "WALL_MS", "TTFT_MS", "IN_TOK", "OUT_TOK", "COST_USD", "RSS_MB"
+        "MODEL",
+        "MODE",
+        k_label,
+        "RATE%",
+        "WALL_MS",
+        "TTFT_MS",
+        "IN_TOK",
+        "OUT_TOK",
+        "COST_USD",
+        "RSS_MB"
     ));
     out.push_str(&format!("{}\n", "-".repeat(112)));
     for r in &report.rows {

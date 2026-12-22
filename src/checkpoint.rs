@@ -186,8 +186,9 @@ fn restore_snapshots(snapshots: BTreeMap<PathBuf, FileSnapshot>) -> Result<Vec<P
             }
             None => {
                 if path.exists() {
-                    std::fs::remove_file(&path)
-                        .with_context(|| format!("failed removing created file {}", path.display()))?;
+                    std::fs::remove_file(&path).with_context(|| {
+                        format!("failed removing created file {}", path.display())
+                    })?;
                 }
                 restored.push(path);
             }
@@ -202,7 +203,11 @@ fn format_snapshot_diffs(snapshots: &BTreeMap<PathBuf, FileSnapshot>) -> Vec<Str
         let now = std::fs::read(path).ok();
         match (&snap.previous_bytes, &now) {
             (None, Some(cur)) => {
-                diffs.push(format!("+ {} (new file, {} bytes)", path.display(), cur.len()));
+                diffs.push(format!(
+                    "+ {} (new file, {} bytes)",
+                    path.display(),
+                    cur.len()
+                ));
             }
             (Some(prev), None) => {
                 diffs.push(format!(

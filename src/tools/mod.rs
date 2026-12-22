@@ -118,7 +118,13 @@ impl ToolRegistry {
         include_subagent: bool,
         extra_deferred_tools: Vec<Arc<dyn Tool>>,
     ) -> (Self, Arc<ToolCatalog>) {
-        Self::for_mode_filtered(exec_mode, read_only, include_subagent, extra_deferred_tools, None)
+        Self::for_mode_filtered(
+            exec_mode,
+            read_only,
+            include_subagent,
+            extra_deferred_tools,
+            None,
+        )
     }
 
     /// Builds `ToolRegistry` and `ToolCatalog` with an optional dynamic `allowed_tools` allowlist
@@ -243,7 +249,9 @@ pub fn truncate_output(text: &str, max_bytes: usize, max_lines: usize) -> String
     let (head, tail, omitted_lines) = if lines.len() > max_lines && max_lines >= 4 {
         let h = lines[..head_lines_count].join("\n");
         let t = lines[lines.len() - tail_lines_count..].join("\n");
-        let omitted = lines.len().saturating_sub(head_lines_count + tail_lines_count);
+        let omitted = lines
+            .len()
+            .saturating_sub(head_lines_count + tail_lines_count);
         (h, t, omitted)
     } else {
         let head_bytes = ((max_bytes as f64) * 0.6) as usize;
@@ -254,9 +262,7 @@ pub fn truncate_output(text: &str, max_bytes: usize, max_lines: usize) -> String
     };
 
     let omitted_bytes = text.len().saturating_sub(head.len() + tail.len());
-    format!(
-        "{head}\n\n[... truncated {omitted_lines} lines / {omitted_bytes} bytes ...]\n\n{tail}"
-    )
+    format!("{head}\n\n[... truncated {omitted_lines} lines / {omitted_bytes} bytes ...]\n\n{tail}")
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {

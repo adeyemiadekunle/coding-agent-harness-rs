@@ -112,7 +112,10 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
             }
             "tools/call" => {
                 let name = params.get("name").and_then(|s| s.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let (text, is_err) = if name == "agent_prompt" {
                     let p = args.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
                     let sink = CollectingEventSink::default();
@@ -222,7 +225,10 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                 }
             }
             "session.set_execution_mode" => {
-                let mode_str = params.get("mode").and_then(|s| s.as_str()).unwrap_or("code");
+                let mode_str = params
+                    .get("mode")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("code");
                 let em = match mode_str {
                     "hybrid" => ExecutionMode::Hybrid,
                     "classic" => ExecutionMode::Classic,
@@ -232,8 +238,12 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                 json!({ "jsonrpc": "2.0", "id": req_id, "result": { "execution_mode": em.as_str() } })
             }
             "session.undo" => match harness.checkpoints.undo_last_turn() {
-                Ok(files) => json!({ "jsonrpc": "2.0", "id": req_id, "result": { "restored": files } }),
-                Err(e) => json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32000, "message": e.to_string() } }),
+                Ok(files) => {
+                    json!({ "jsonrpc": "2.0", "id": req_id, "result": { "restored": files } })
+                }
+                Err(e) => {
+                    json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32000, "message": e.to_string() } })
+                }
             },
             "session.diff" => {
                 let diffs = harness.checkpoints.diff_current_vs_last_turn();
@@ -250,7 +260,10 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
             }
             "intel.repo_map" => {
                 let query = params.get("query").and_then(|s| s.as_str());
-                let max_tokens = params.get("max_tokens").and_then(|n| n.as_u64()).unwrap_or(1024) as usize;
+                let max_tokens = params
+                    .get("max_tokens")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(1024) as usize;
                 let map = build_repo_map(&harness.policy.canonical_root, query, max_tokens);
                 json!({ "jsonrpc": "2.0", "id": req_id, "result": { "repo_map": map } })
             }
@@ -258,11 +271,16 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                 let cmd = params.get("command").and_then(|s| s.as_str());
                 match run_workspace_diagnostics(&harness.policy, cmd) {
                     Ok(rep) => json!({ "jsonrpc": "2.0", "id": req_id, "result": rep }),
-                    Err(e) => json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32000, "message": e.to_string() } }),
+                    Err(e) => {
+                        json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32000, "message": e.to_string() } })
+                    }
                 }
             }
             "bench.run" => {
-                let iters = params.get("iterations").and_then(|n| n.as_u64()).unwrap_or(20) as usize;
+                let iters = params
+                    .get("iterations")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(20) as usize;
                 let rep = crate::bench::run_benchmark_suite(iters, 350, 85);
                 json!({ "jsonrpc": "2.0", "id": req_id, "result": rep })
             }
@@ -329,7 +347,10 @@ pub fn handle_jsonrpc_line(harness: &mut AgentHarness, line: &str) -> Option<Str
         }
         "intel.repo_map" => {
             let query = params.get("query").and_then(|s| s.as_str());
-            let max_tokens = params.get("max_tokens").and_then(|n| n.as_u64()).unwrap_or(1024) as usize;
+            let max_tokens = params
+                .get("max_tokens")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(1024) as usize;
             let map = build_repo_map(&harness.policy.canonical_root, query, max_tokens);
             json!({ "jsonrpc": "2.0", "id": req_id, "result": { "repo_map": map } })
         }
@@ -365,7 +386,9 @@ pub fn handle_http_daemon_request(
         ),
         ("GET", p) if p.starts_with("/v1/models") => {
             let query = p.split_once('?').map(|(_, q)| q).unwrap_or("");
-            let is_live = query.split('&').any(|kv| kv == "live=true" || kv == "live=1");
+            let is_live = query
+                .split('&')
+                .any(|kv| kv == "live=true" || kv == "live=1");
             if is_live {
                 let show_all = query.split('&').any(|kv| kv == "all=true" || kv == "all=1");
                 let provider_opt = query
@@ -385,11 +408,8 @@ pub fn handle_http_daemon_request(
                 let mut live_items = Vec::new();
                 for prov in targets {
                     if let Ok(models) = list_provider_models(prov, &ClientOptions::default()) {
-                        live_items.extend(
-                            models
-                                .into_iter()
-                                .filter(|m| show_all || m.coding_suitable),
-                        );
+                        live_items
+                            .extend(models.into_iter().filter(|m| show_all || m.coding_suitable));
                     }
                 }
                 (
@@ -410,7 +430,11 @@ pub fn handle_http_daemon_request(
                         })
                     })
                     .collect();
-                (200, "application/json", json!({ "models": items }).to_string())
+                (
+                    200,
+                    "application/json",
+                    json!({ "models": items }).to_string(),
+                )
             }
         }
         ("POST", "/v1/codemode") => {
@@ -426,9 +450,16 @@ pub fn handle_http_daemon_request(
         ("POST", "/v1/repo-map") => {
             let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             let query = args.get("query").and_then(|s| s.as_str());
-            let max_tokens = args.get("max_tokens").and_then(|n| n.as_u64()).unwrap_or(1024) as usize;
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(1024) as usize;
             let map = build_repo_map(&harness.policy.canonical_root, query, max_tokens);
-            (200, "application/json", json!({ "repo_map": map }).to_string())
+            (
+                200,
+                "application/json",
+                json!({ "repo_map": map }).to_string(),
+            )
         }
         ("POST", "/v1/prompt") => {
             let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
@@ -478,8 +509,8 @@ pub fn handle_http_daemon_request(
 
 /// Runs a local HTTP/1.1 + SSE daemon bound to `addr`.
 pub fn serve_http(addr: &str, harness: &mut AgentHarness) -> Result<()> {
-    let listener = TcpListener::bind(addr)
-        .with_context(|| format!("failed binding HTTP daemon on {addr}"))?;
+    let listener =
+        TcpListener::bind(addr).with_context(|| format!("failed binding HTTP daemon on {addr}"))?;
     eprintln!("coding-agent-harness HTTP daemon listening on http://{addr}");
 
     for stream in listener.incoming().flatten() {

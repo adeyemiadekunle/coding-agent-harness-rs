@@ -89,7 +89,10 @@ impl ModelRouter {
         match primary.complete(req, if has_cb { Some(&mut forward) } else { None }) {
             Ok((resp, used_xml)) => Ok((resp, used_xml, None)),
             Err(primary_err) => {
-                if role != ModelRole::Executor || self.fallbacks.is_empty() || !is_failover_eligible(&primary_err) {
+                if role != ModelRole::Executor
+                    || self.fallbacks.is_empty()
+                    || !is_failover_eligible(&primary_err)
+                {
                     return Err(primary_err);
                 }
 

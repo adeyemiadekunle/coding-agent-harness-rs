@@ -101,10 +101,12 @@ fn parse_tool_call_json(
     idx: usize,
 ) -> Option<ToolCall> {
     let trimmed = raw.trim();
-    let parsed: serde_json::Value = serde_json::from_str(trimmed).or_else(|_| {
-        let repaired = trailing_comma_regex().replace_all(trimmed, "$1");
-        serde_json::from_str(&repaired)
-    }).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
+        .or_else(|_| {
+            let repaired = trailing_comma_regex().replace_all(trimmed, "$1");
+            serde_json::from_str(&repaired)
+        })
+        .ok()?;
 
     let obj = parsed.as_object()?;
     let name = obj.get("name")?.as_str()?.trim().to_string();

@@ -18,7 +18,11 @@ pub struct OpenAiResponsesProvider {
 }
 
 impl OpenAiResponsesProvider {
-    pub fn new(base_url: String, api_key: Option<String>, transport: Arc<dyn HttpTransport>) -> Self {
+    pub fn new(
+        base_url: String,
+        api_key: Option<String>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
@@ -138,7 +142,11 @@ impl OpenAiResponsesProvider {
         Value::Object(body)
     }
 
-    fn parse_response_object(&self, v: &Value, model: &str) -> Result<CompletionResponse, LlmError> {
+    fn parse_response_object(
+        &self,
+        v: &Value,
+        model: &str,
+    ) -> Result<CompletionResponse, LlmError> {
         let mut parts = Vec::new();
         if let Some(outputs) = v.get("output").and_then(|o| o.as_array()) {
             for item in outputs {
@@ -185,7 +193,8 @@ impl OpenAiResponsesProvider {
                             .get("arguments")
                             .and_then(|s| s.as_str())
                             .unwrap_or("{}");
-                        let arguments = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                        let arguments =
+                            serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
                         if !name.is_empty() {
                             parts.push(ContentPart::ToolCall(ToolCall {
                                 id,

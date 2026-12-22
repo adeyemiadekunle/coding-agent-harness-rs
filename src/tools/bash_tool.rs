@@ -30,7 +30,10 @@ impl Tool for BashTool {
         let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
             return ToolOutput::err("missing required argument: command");
         };
-        if let Err(e) = ctx.policy.check_action(&ActionKind::ShellCommand(cmd.to_string())) {
+        if let Err(e) = ctx
+            .policy
+            .check_action(&ActionKind::ShellCommand(cmd.to_string()))
+        {
             return ToolOutput::err(e.to_string());
         }
 

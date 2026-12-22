@@ -2,11 +2,15 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use clap::Parser;
 use coding_agent_harness::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
-use coding_agent_harness::cli::{Cli, Commands, MemoryAction, ModelAction, ToolAction, WorktreeAction};
+use coding_agent_harness::cli::{
+    Cli, Commands, MemoryAction, ModelAction, ToolAction, WorktreeAction,
+};
 use coding_agent_harness::config::{HarnessConfig, ModelProfile};
 use coding_agent_harness::llm::capabilities::{ModelSpec, ProviderKind};
 use coding_agent_harness::llm::types::ContentPart;
-use coding_agent_harness::llm::{has_provider_credentials, list_provider_models, ClientOptions, LlmClient};
+use coding_agent_harness::llm::{
+    has_provider_credentials, list_provider_models, ClientOptions, LlmClient,
+};
 use coding_agent_harness::memory::{MemoryScope, MemoryStore};
 use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
 use coding_agent_harness::repl::run_repl;
@@ -60,7 +64,10 @@ fn main() -> Result<()> {
         Some(Commands::Sessions) => {
             let list = Session::list(&workspace)?;
             if list.is_empty() {
-                println!("No saved sessions in {}", Session::sessions_dir(&workspace).display());
+                println!(
+                    "No saved sessions in {}",
+                    Session::sessions_dir(&workspace).display()
+                );
             } else {
                 for (id, model, turns) in list {
                     println!("{id:<28} model={model:<36} turns={turns}");
@@ -83,7 +90,10 @@ fn main() -> Result<()> {
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("{}", coding_agent_harness::bench::format_benchmark_report(&report));
+                println!(
+                    "{}",
+                    coding_agent_harness::bench::format_benchmark_report(&report)
+                );
             }
             if *assert_budgets {
                 coding_agent_harness::bench::assert_slo_budgets(&report)?;
@@ -179,7 +189,10 @@ fn main() -> Result<()> {
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("{}", coding_agent_harness::eval::format_eval_report(&report));
+                println!(
+                    "{}",
+                    coding_agent_harness::eval::format_eval_report(&report)
+                );
             }
             if *assert_pass {
                 coding_agent_harness::eval::assert_eval_passed(&report)?;
@@ -293,7 +306,11 @@ fn main() -> Result<()> {
             }
             let _ = harness.session.save();
         }
-        Some(Commands::Serve { stdio: _, mcp, http }) => {
+        Some(Commands::Serve {
+            stdio: _,
+            mcp,
+            http,
+        }) => {
             if let Some(addr) = http {
                 coding_agent_harness::server::serve_http(&addr, &mut harness)?;
             } else if mcp {
@@ -324,7 +341,8 @@ fn main() -> Result<()> {
 fn load_image_parts(paths: &[PathBuf]) -> Result<Vec<ContentPart>> {
     let mut parts = Vec::new();
     for p in paths {
-        let bytes = std::fs::read(p).with_context(|| format!("failed reading image {}", p.display()))?;
+        let bytes =
+            std::fs::read(p).with_context(|| format!("failed reading image {}", p.display()))?;
         let ext = p
             .extension()
             .and_then(|e| e.to_str())
@@ -382,9 +400,15 @@ fn cmd_models_action(action: &ModelAction, workspace: &Path) -> Result<()> {
         ModelAction::Remove { alias, local } => {
             let target_path = HarnessConfig::default_user_config_path(workspace, *local);
             if HarnessConfig::remove_custom_model(&target_path, alias)? {
-                println!("Removed custom model `{alias}` from {}", target_path.display());
+                println!(
+                    "Removed custom model `{alias}` from {}",
+                    target_path.display()
+                );
             } else {
-                println!("Custom model `{alias}` not found in {}", target_path.display());
+                println!(
+                    "Custom model `{alias}` not found in {}",
+                    target_path.display()
+                );
             }
         }
     }
@@ -401,7 +425,8 @@ fn cmd_models(
 ) {
     if live {
         let targets: Vec<ProviderKind> = if let Some(raw) = spec_opt {
-            let p = ProviderKind::from_prefix(raw).unwrap_or_else(|| ModelSpec::parse(raw).provider);
+            let p =
+                ProviderKind::from_prefix(raw).unwrap_or_else(|| ModelSpec::parse(raw).provider);
             vec![p]
         } else {
             ProviderKind::all()
@@ -420,7 +445,12 @@ fn cmd_models(
             let opts = if let Some(raw) = spec_opt {
                 if config.profiles.contains_key(raw) {
                     config
-                        .resolve_model_and_options(raw, cli.base_url.clone(), cli.api_key.clone(), None)
+                        .resolve_model_and_options(
+                            raw,
+                            cli.base_url.clone(),
+                            cli.api_key.clone(),
+                            None,
+                        )
                         .1
                 } else {
                     ClientOptions {
@@ -473,7 +503,8 @@ fn cmd_models(
     }
 
     if let Some(raw) = spec_opt {
-        let (resolved, opts) = config.resolve_model_and_options(raw, cli.base_url.clone(), cli.api_key.clone(), None);
+        let (resolved, opts) =
+            config.resolve_model_and_options(raw, cli.base_url.clone(), cli.api_key.clone(), None);
         let client = LlmClient::from_spec(&resolved, opts);
         let caps = &client.capabilities;
         println!("Model Spec:        {}", client.spec.canonical_id());
@@ -553,7 +584,11 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
     {
         println!(
             "  {lang:<14} {cmd:<30} {}",
-            if installed { "installed" } else { "not found (fallback ready)" }
+            if installed {
+                "installed"
+            } else {
+                "not found (fallback ready)"
+            }
         );
     }
 }
@@ -572,7 +607,10 @@ fn cmd_demo() -> Result<()> {
         "pub fn add_positive(a: i32, b: i32) -> i32 {\n    a + b + 1\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn test_add() {\n        assert_eq!(add_positive(2, 3), 5);\n    }\n}\n",
     )?;
 
-    println!("Running offline coding agent demo in {}\n", temp_dir.display());
+    println!(
+        "Running offline coding agent demo in {}\n",
+        temp_dir.display()
+    );
     let client = Arc::new(LlmClient::from_spec("mock://demo", Default::default()));
     let policy = WorkspacePolicy::new(temp_dir.clone(), PermissionMode::WorkspaceWrite)?;
     let mut harness = AgentHarness::new(client, policy, AgentConfig::default());
@@ -595,8 +633,9 @@ fn cmd_memory(action: Option<&MemoryAction>, workspace: &Path) -> Result<()> {
             print_memory_entries(&store.list(None), &store);
         }
         Some(MemoryAction::List { scope: Some(sc) }) => {
-            let parsed = MemoryScope::parse(sc)
-                .ok_or_else(|| anyhow::anyhow!("unknown scope '{sc}' (use 'workspace' or 'global')"))?;
+            let parsed = MemoryScope::parse(sc).ok_or_else(|| {
+                anyhow::anyhow!("unknown scope '{sc}' (use 'workspace' or 'global')")
+            })?;
             print_memory_entries(&store.list(Some(parsed)), &store);
         }
         Some(MemoryAction::Save {
@@ -671,7 +710,10 @@ fn cmd_memory(action: Option<&MemoryAction>, workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-fn print_memory_entries(entries: &[coding_agent_harness::memory::MemoryEntry], store: &MemoryStore) {
+fn print_memory_entries(
+    entries: &[coding_agent_harness::memory::MemoryEntry],
+    store: &MemoryStore,
+) {
     println!("Workspace store: {}", store.workspace_path().display());
     if let Some(gp) = store.global_path() {
         println!("Global store:    {}", gp.display());
@@ -680,7 +722,10 @@ fn print_memory_entries(entries: &[coding_agent_harness::memory::MemoryEntry], s
         println!("\nNo durable memories stored yet. Use `harness memory save \"...\"` or let the agent call `memory_save`.");
         return;
     }
-    println!("\n{:<10} {:<4} {:<24} {:<16} CONTENT", "SCOPE", "IMP", "ID", "KEY");
+    println!(
+        "\n{:<10} {:<4} {:<24} {:<16} CONTENT",
+        "SCOPE", "IMP", "ID", "KEY"
+    );
     println!("{}", "-".repeat(96));
     for e in entries {
         let key = e.key.as_deref().unwrap_or("-");
@@ -720,9 +765,19 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
             println!("{}", "-".repeat(96));
             for entry in catalog.entries() {
                 let def = &entry.definition;
-                let source = custom_names.get(def.name.as_str()).copied().unwrap_or("built-in");
-                let ro = if entry.tool.is_read_only() { "yes" } else { "no" };
-                println!("{:<24} {:<14} {:<6} {}", def.name, source, ro, def.description);
+                let source = custom_names
+                    .get(def.name.as_str())
+                    .copied()
+                    .unwrap_or("built-in");
+                let ro = if entry.tool.is_read_only() {
+                    "yes"
+                } else {
+                    "no"
+                };
+                println!(
+                    "{:<24} {:<14} {:<6} {}",
+                    def.name, source, ro, def.description
+                );
             }
             println!(
                 "\nTip: Add your own tools with `harness tools add <name> --description \"...\" --command \"...\"` (or `--http-url`)."

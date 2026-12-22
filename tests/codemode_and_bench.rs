@@ -1,4 +1,6 @@
-use coding_agent_harness::bench::{assert_slo_budgets, format_benchmark_report, run_benchmark_suite};
+use coding_agent_harness::bench::{
+    assert_slo_budgets, format_benchmark_report, run_benchmark_suite,
+};
 use coding_agent_harness::checkpoint::CheckpointManager;
 use coding_agent_harness::codemode::tool::CodeExecuteTool;
 use coding_agent_harness::codemode::tool_search::ToolCatalog;
@@ -26,7 +28,8 @@ impl Tool for DummyTool {
 }
 
 fn make_ctx(dir: &TempDir) -> ToolContext {
-    let policy = WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let policy =
+        WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, Vec::new());
     ToolContext {
         policy,
@@ -114,7 +117,9 @@ assert(false, "abort mid-script");
 "#;
     let err_out = tool.execute(json!({ "code": failing_script, "atomic": true }), &ctx);
     assert!(err_out.is_error);
-    assert!(err_out.content.contains("atomic rollback: reverted 2 file(s)"));
+    assert!(err_out
+        .content
+        .contains("atomic rollback: reverted 2 file(s)"));
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("keep.txt")).unwrap(),
         "original\n"
@@ -128,7 +133,9 @@ return "previewed";
 "#;
     let dry_out = tool.execute(json!({ "code": dry_script, "dry_run": true }), &ctx);
     assert!(!dry_out.is_error);
-    assert!(dry_out.content.contains("[dry_run: rolled back 1 file change(s)]"));
+    assert!(dry_out
+        .content
+        .contains("[dry_run: rolled back 1 file change(s)]"));
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("keep.txt")).unwrap(),
         "original\n"
@@ -225,7 +232,10 @@ return {
     assert_eq!(rep.return_value["sum"], 30);
     assert_eq!(rep.return_value["keys"], json!(["alpha", "beta"]));
     assert_eq!(rep.return_value["totalScore"], 3);
-    assert_eq!(rep.return_value["seen"], json!(["0:2", "1:4", "2:6", "3:8"]));
+    assert_eq!(
+        rep.return_value["seen"],
+        json!(["0:2", "1:4", "2:6", "3:8"])
+    );
     assert_eq!(rep.return_value["matches"], json!(["ERR-101", "err-202"]));
     assert_eq!(rep.return_value["rebuilt"], json!({"x": 1, "y": 2}));
     assert_eq!(rep.return_value["hex"], 255);

@@ -63,7 +63,8 @@ impl WorktreeManager {
         let canon = workspace_root
             .canonicalize()
             .unwrap_or_else(|_| workspace_root.to_path_buf());
-        let (true, top_raw, _) = Self::git_run(&canon, &["rev-parse", "--show-toplevel"]).ok()? else {
+        let (true, top_raw, _) = Self::git_run(&canon, &["rev-parse", "--show-toplevel"]).ok()?
+        else {
             return None;
         };
         let top = PathBuf::from(top_raw.trim());
@@ -102,9 +103,9 @@ impl WorktreeManager {
                 None => "/.harness/".to_string(),
             };
             let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
-            let already = existing
-                .lines()
-                .any(|l| l.trim() == pattern || (pattern == "/.harness/" && l.trim() == ".harness/"));
+            let already = existing.lines().any(|l| {
+                l.trim() == pattern || (pattern == "/.harness/" && l.trim() == ".harness/")
+            });
             if !already {
                 let mut updated = existing;
                 if !updated.is_empty() && !updated.ends_with('\n') {
@@ -185,7 +186,14 @@ impl WorktreeManager {
 
         let (ok, _stdout, stderr) = Self::git_run(
             &canon_root,
-            &["worktree", "add", "-b", &branch, &wt_path_str, &resolved_base],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                &wt_path_str,
+                &resolved_base,
+            ],
         )?;
         if !ok {
             bail!("git worktree add failed: {}", stderr.trim());
@@ -263,10 +271,7 @@ impl WorktreeManager {
                 cur_head = rest.trim().to_string();
             } else if let Some(rest) = trimmed.strip_prefix("branch ") {
                 let b = rest.trim();
-                cur_branch = b
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(b)
-                    .to_string();
+                cur_branch = b.strip_prefix("refs/heads/").unwrap_or(b).to_string();
             }
         }
         flush(&mut cur_path, &mut cur_head, &mut cur_branch, &mut results);
@@ -333,11 +338,16 @@ impl WorktreeManager {
             wt.path.display()
         ));
 
-        if let Ok((true, stat, _)) =
-            Self::git_run(&canon_root, &["diff", "--stat", &format!("HEAD...{}", wt.branch)])
-        {
+        if let Ok((true, stat, _)) = Self::git_run(
+            &canon_root,
+            &["diff", "--stat", &format!("HEAD...{}", wt.branch)],
+        ) {
             if !stat.trim().is_empty() {
-                sections.push(format!("--- Committed Diff Stat (HEAD...{}) ---\n{}", wt.branch, stat.trim()));
+                sections.push(format!(
+                    "--- Committed Diff Stat (HEAD...{}) ---\n{}",
+                    wt.branch,
+                    stat.trim()
+                ));
             }
         }
         if let Ok((true, committed, _)) =
@@ -380,7 +390,8 @@ impl WorktreeManager {
             .unwrap_or_else(|_| workspace_root.to_path_buf());
         let wt = Self::resolve(&canon_root, id_or_branch)?;
 
-        let _ = Self::commit_all_if_dirty(&wt.path, &format!("harness worktree changes ({})", wt.id))?;
+        let _ =
+            Self::commit_all_if_dirty(&wt.path, &format!("harness worktree changes ({})", wt.id))?;
 
         let (cnt_ok, cnt_out, cnt_err) = Self::git_run(
             &canon_root,
@@ -457,17 +468,15 @@ impl WorktreeManager {
         }
 
         // Capture conflict details, then abort cleanly so parent workspace is never left dirty/half-merged.
-        let conflicts: Vec<String> = Self::git_run(
-            &canon_root,
-            &["diff", "--name-only", "--diff-filter=U"],
-        )
-        .map(|(_, out, _)| {
-            out.lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+        let conflicts: Vec<String> =
+            Self::git_run(&canon_root, &["diff", "--name-only", "--diff-filter=U"])
+                .map(|(_, out, _)| {
+                    out.lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
 
         let conflict_diff = Self::git_run(&canon_root, &["diff"])
             .map(|(_, out, _)| out)

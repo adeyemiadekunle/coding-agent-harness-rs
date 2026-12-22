@@ -61,10 +61,10 @@ impl HttpTransport for MockHttpTransport {
         let body_val = body
             .and_then(|b| serde_json::from_slice::<Value>(b).ok())
             .unwrap_or(Value::Null);
-        self.recorded
-            .lock()
-            .unwrap()
-            .push(RecordedRequest { path, body: body_val });
+        self.recorded.lock().unwrap().push(RecordedRequest {
+            path,
+            body: body_val,
+        });
 
         let resp = self
             .responses
@@ -204,7 +204,10 @@ fn openai_chat_sse_and_reasoning_o3_and_deepseek() {
     ds_req.stream = false;
     let _ = ds_client.complete(&ds_req, None).unwrap();
     let ds_reqs = ds_tr.requests();
-    assert_eq!(ds_reqs[0].body["messages"][1]["reasoning_content"], "step 1");
+    assert_eq!(
+        ds_reqs[0].body["messages"][1]["reasoning_content"],
+        "step 1"
+    );
 }
 
 #[test]
@@ -246,7 +249,10 @@ fn openai_responses_api_round_trip() {
             ..Default::default()
         },
     );
-    let mut req = CompletionRequest::new("gpt-5-codex", vec![Message::system("Sys"), Message::user("Hi")]);
+    let mut req = CompletionRequest::new(
+        "gpt-5-codex",
+        vec![Message::system("Sys"), Message::user("Hi")],
+    );
     req.stream = false;
     req.tools = sample_tools();
     let (r1, _) = client.complete(&req, None).unwrap();
@@ -254,8 +260,12 @@ fn openai_responses_api_round_trip() {
     assert_eq!(r1.message.thinking_content(), "checking file");
 
     req.messages.push(r1.message);
-    req.messages
-        .push(Message::tool_result("fc_1", "read_file", "fn ok() {}", false));
+    req.messages.push(Message::tool_result(
+        "fc_1",
+        "read_file",
+        "fn ok() {}",
+        false,
+    ));
     let (r2, _) = client.complete(&req, None).unwrap();
     assert_eq!(r2.message.text_content(), "Looked at src/lib.rs.");
 
@@ -317,16 +327,29 @@ fn anthropic_messages_sse_thinking_signature_and_tool_use() {
     assert_eq!(r1.message.thinking_content(), "Inspecting.");
 
     req.messages.push(r1.message);
-    req.messages
-        .push(Message::tool_result("toolu_1", "read_file", "fn a() {}", false));
+    req.messages.push(Message::tool_result(
+        "toolu_1",
+        "read_file",
+        "fn a() {}",
+        false,
+    ));
     let (r2, _) = client.complete(&req, None).unwrap();
     assert_eq!(r2.message.text_content(), "All good.");
 
     let sent = tr.requests();
-    assert_eq!(sent[1].body["messages"][1]["content"][0]["type"], "thinking");
-    assert_eq!(sent[1].body["messages"][1]["content"][0]["signature"], "sig_xyz");
+    assert_eq!(
+        sent[1].body["messages"][1]["content"][0]["type"],
+        "thinking"
+    );
+    assert_eq!(
+        sent[1].body["messages"][1]["content"][0]["signature"],
+        "sig_xyz"
+    );
     assert_eq!(sent[1].body["messages"][2]["role"], "user");
-    assert_eq!(sent[1].body["messages"][2]["content"][0]["type"], "tool_result");
+    assert_eq!(
+        sent[1].body["messages"][2]["content"][0]["type"],
+        "tool_result"
+    );
 }
 
 #[test]
@@ -390,8 +413,12 @@ fn gemini_sse_schema_sanitization_thought_signature_and_function_response() {
     );
 
     req.messages.push(r1.message);
-    req.messages
-        .push(Message::tool_result("gemini_call_1", "read_file", "fn b() {}", false));
+    req.messages.push(Message::tool_result(
+        "gemini_call_1",
+        "read_file",
+        "fn b() {}",
+        false,
+    ));
     let (r2, _) = client.complete(&req, None).unwrap();
     assert_eq!(r2.message.text_content(), "Read b.rs.");
 
@@ -399,9 +426,14 @@ fn gemini_sse_schema_sanitization_thought_signature_and_function_response() {
     let decl_params = &sent[0].body["tools"][0]["functionDeclarations"][0]["parameters"];
     assert!(decl_params.get("$schema").is_none());
     assert!(decl_params.get("additionalProperties").is_none());
-    assert_eq!(sent[1].body["contents"][1]["parts"][1]["thoughtSignature"], "gem_sig_2");
+    assert_eq!(
+        sent[1].body["contents"][1]["parts"][1]["thoughtSignature"],
+        "gem_sig_2"
+    );
     assert_eq!(sent[1].body["contents"][2]["role"], "user");
-    assert!(sent[1].body["contents"][2]["parts"][0].get("functionResponse").is_some());
+    assert!(sent[1].body["contents"][2]["parts"][0]
+        .get("functionResponse")
+        .is_some());
 }
 
 #[test]
@@ -424,7 +456,8 @@ fn ollama_native_ndjson_streaming_with_object_tool_args() {
             ..Default::default()
         },
     );
-    let mut req = CompletionRequest::new("qwen2.5-coder:32b", vec![Message::user("Read Cargo.toml")]);
+    let mut req =
+        CompletionRequest::new("qwen2.5-coder:32b", vec![Message::user("Read Cargo.toml")]);
     req.tools = sample_tools();
     let (resp, _) = client.complete(&req, None).unwrap();
     assert_eq!(resp.message.thinking_content(), "Planning...");
@@ -488,7 +521,8 @@ fn auto_mode_fallback_on_http_400_unsupported_tools() {
             ..Default::default()
         },
     ));
-    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let cfg = AgentConfig {
         stream: false,
         execution_mode: ExecutionMode::Classic,
@@ -497,7 +531,9 @@ fn auto_mode_fallback_on_http_400_unsupported_tools() {
     let mut harness = AgentHarness::new(client, policy, cfg);
     let sink = CollectingEventSink::default();
 
-    let out = harness.run_prompt("Read hello.txt", Vec::new(), &sink).unwrap();
+    let out = harness
+        .run_prompt("Read hello.txt", Vec::new(), &sink)
+        .unwrap();
     assert!(out.contains("world"));
 
     let events = sink.events.lock().unwrap();
@@ -513,14 +549,12 @@ fn auto_mode_fallback_on_http_400_unsupported_tools() {
         .as_str()
         .unwrap()
         .contains("<tools>"));
-    assert!(sent[2].body["messages"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()["content"]
-        .as_str()
-        .unwrap()
-        .contains("<tool_result"));
+    assert!(
+        sent[2].body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("<tool_result")
+    );
 }
 
 #[test]
@@ -602,12 +636,15 @@ fn non_tool_model_executes_codemode_xml_fence() {
         "compatible/plain-text-llm",
         ClientOptions {
             base_url: Some("http://mock.local".into()),
-            tool_mode_override: Some(coding_agent_harness::llm::capabilities::ToolCallMode::PromptXml),
+            tool_mode_override: Some(
+                coding_agent_harness::llm::capabilities::ToolCallMode::PromptXml,
+            ),
             transport: Some(tr.clone()),
             ..Default::default()
         },
     ));
-    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let cfg = AgentConfig {
         stream: false,
         execution_mode: ExecutionMode::Code,
@@ -616,18 +653,18 @@ fn non_tool_model_executes_codemode_xml_fence() {
     let mut harness = AgentHarness::new(client, policy, cfg);
     let sink = CollectingEventSink::default();
 
-    let out = harness.run_prompt("Check alpha.txt", Vec::new(), &sink).unwrap();
+    let out = harness
+        .run_prompt("Check alpha.txt", Vec::new(), &sink)
+        .unwrap();
     assert!(out.contains("Verified alpha.txt"));
 
     let sent = tr.requests();
-    assert!(sent[1].body["messages"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()["content"]
-        .as_str()
-        .unwrap()
-        .contains("hello code mode"));
+    assert!(
+        sent[1].body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("hello code mode")
+    );
 }
 
 #[test]
@@ -729,7 +766,8 @@ fn hot_swap_models_mid_session() {
             ..Default::default()
         },
     ));
-    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let cfg = AgentConfig {
         stream: false,
         execution_mode: ExecutionMode::Classic,
@@ -738,7 +776,9 @@ fn hot_swap_models_mid_session() {
     let mut harness = AgentHarness::new(client, policy, cfg);
     let sink = CollectingEventSink::default();
 
-    let r1 = harness.run_prompt("Read note.txt", Vec::new(), &sink).unwrap();
+    let r1 = harness
+        .run_prompt("Read note.txt", Vec::new(), &sink)
+        .unwrap();
     assert_eq!(r1, "Read alpha.");
 
     harness
@@ -794,7 +834,10 @@ fn meta_llama_api_and_openai_reasoning_effort_headers() {
             })
             .to_string();
             on_chunk(resp.as_bytes())?;
-            Ok((200, vec![("content-type".into(), "application/json".into())]))
+            Ok((
+                200,
+                vec![("content-type".into(), "application/json".into())],
+            ))
         }
     }
 
@@ -873,7 +916,10 @@ fn anthropic_prompt_caching_and_custom_headers() {
             })
             .to_string();
             on_chunk(resp.as_bytes())?;
-            Ok((200, vec![("content-type".into(), "application/json".into())]))
+            Ok((
+                200,
+                vec![("content-type".into(), "application/json".into())],
+            ))
         }
     }
 
@@ -961,12 +1007,18 @@ fn streamlined_seven_core_providers_and_custom_models_work_cleanly() {
     let cases = [
         ("gemini/gemini-3.5-flash", ProviderKind::Gemini),
         ("openai/gpt-5", ProviderKind::OpenAi),
-        ("openai-responses/gpt-5-codex", ProviderKind::OpenAiResponses),
+        (
+            "openai-responses/gpt-5-codex",
+            ProviderKind::OpenAiResponses,
+        ),
         ("anthropic/claude-sonnet-4-6", ProviderKind::Anthropic),
         ("grok/grok-4", ProviderKind::Xai),
         ("xai/grok-3", ProviderKind::Xai),
         ("nvidia/qwen/qwen4-35b-a3b", ProviderKind::Nvidia),
-        ("meta/Llama-4-Maverick-17B-128E-Instruct-FP8", ProviderKind::Meta),
+        (
+            "meta/Llama-4-Maverick-17B-128E-Instruct-FP8",
+            ProviderKind::Meta,
+        ),
         ("deepseek/deepseek-reasoner", ProviderKind::DeepSeek),
         ("openseek/deepseek-chat", ProviderKind::DeepSeek),
     ];
@@ -1096,7 +1148,10 @@ fn live_model_discovery_parses_openai_nvidia_gemini_anthropic_and_ollama_endpoin
             }
             .to_string();
             on_chunk(body.as_bytes())?;
-            Ok((200, vec![("content-type".into(), "application/json".into())]))
+            Ok((
+                200,
+                vec![("content-type".into(), "application/json".into())],
+            ))
         }
     }
 
@@ -1179,7 +1234,10 @@ fn self_healing_runtime_adaptation_handles_unknown_future_models_without_hardcod
                 return Err(classify_http_error(status, &[], &resp_body));
             }
             on_chunk(resp_body.as_bytes())?;
-            Ok((status, vec![("content-type".into(), "application/json".into())]))
+            Ok((
+                status,
+                vec![("content-type".into(), "application/json".into())],
+            ))
         }
     }
 
@@ -1276,24 +1334,51 @@ fn self_healing_runtime_adaptation_handles_unknown_future_models_without_hardcod
         gem_bodies[0]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
         4096
     );
-    assert_eq!(gem_bodies[1]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM");
+    assert_eq!(
+        gem_bodies[1]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "MEDIUM"
+    );
 }
 
 #[test]
 fn coding_suitability_filter_excludes_non_coding_modalities() {
     use coding_agent_harness::llm::is_coding_suitable_model;
 
-    assert!(is_coding_suitable_model("gemini-3.5-flash", Some("Gemini 3.5 Flash")));
+    assert!(is_coding_suitable_model(
+        "gemini-3.5-flash",
+        Some("Gemini 3.5 Flash")
+    ));
     assert!(is_coding_suitable_model("nvidia/qwen/qwen4-35b-a3b", None));
     assert!(is_coding_suitable_model("claude-sonnet-4-20250514", None));
 
-    assert!(!is_coding_suitable_model("gemini-2.5-flash-preview-tts", Some("Gemini 2.5 Flash Preview TTS")));
-    assert!(!is_coding_suitable_model("gemini-3.1-flash-image", Some("Nano Banana 2")));
-    assert!(!is_coding_suitable_model("lyria-3-pro-preview", Some("Lyria 3 Pro Preview")));
-    assert!(!is_coding_suitable_model("gemini-3.5-transcribe", Some("Gemini 3.5 Transcribe")));
-    assert!(!is_coding_suitable_model("nvidia/llama-3.1-nemoguard-8b-topic-control", None));
-    assert!(!is_coding_suitable_model("nvidia/nv-embedqa-mistral-7b-v2", None));
-    assert!(!is_coding_suitable_model("gemini-robotics-er-2-preview", None));
+    assert!(!is_coding_suitable_model(
+        "gemini-2.5-flash-preview-tts",
+        Some("Gemini 2.5 Flash Preview TTS")
+    ));
+    assert!(!is_coding_suitable_model(
+        "gemini-3.1-flash-image",
+        Some("Nano Banana 2")
+    ));
+    assert!(!is_coding_suitable_model(
+        "lyria-3-pro-preview",
+        Some("Lyria 3 Pro Preview")
+    ));
+    assert!(!is_coding_suitable_model(
+        "gemini-3.5-transcribe",
+        Some("Gemini 3.5 Transcribe")
+    ));
+    assert!(!is_coding_suitable_model(
+        "nvidia/llama-3.1-nemoguard-8b-topic-control",
+        None
+    ));
+    assert!(!is_coding_suitable_model(
+        "nvidia/nv-embedqa-mistral-7b-v2",
+        None
+    ));
+    assert!(!is_coding_suitable_model(
+        "gemini-robotics-er-2-preview",
+        None
+    ));
 }
 
 #[test]

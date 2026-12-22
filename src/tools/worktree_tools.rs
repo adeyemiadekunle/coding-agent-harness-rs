@@ -10,7 +10,9 @@ impl Tool for WorktreeListTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "worktree_list".into(),
-            description: "List active harness-managed isolated git worktrees under .harness/worktrees/.".into(),
+            description:
+                "List active harness-managed isolated git worktrees under .harness/worktrees/."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {}
@@ -24,9 +26,9 @@ impl Tool for WorktreeListTool {
 
     fn execute(&self, _args: Value, ctx: &ToolContext) -> ToolOutput {
         match WorktreeManager::list(&ctx.policy.canonical_root) {
-            Ok(list) => ToolOutput::ok(
-                serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()),
-            ),
+            Ok(list) => {
+                ToolOutput::ok(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()))
+            }
             Err(e) => ToolOutput::err(format!("worktree_list failed: {e}")),
         }
     }
@@ -54,7 +56,11 @@ impl Tool for WorktreeDiffTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        let Some(id) = args.get("id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+        let Some(id) = args
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
             return ToolOutput::err("missing required argument: id");
         };
         match WorktreeManager::diff(&ctx.policy.canonical_root, id) {
@@ -82,17 +88,18 @@ impl Tool for WorktreeCreateTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(
-            WorktreeManager::worktrees_dir(&ctx.policy.canonical_root),
-        )) {
+        if let Err(e) =
+            ctx.policy
+                .check_action(&ActionKind::WriteFile(WorktreeManager::worktrees_dir(
+                    &ctx.policy.canonical_root,
+                )))
+        {
             return ToolOutput::err(format!("worktree_create denied: {e}"));
         }
         let label = args.get("label").and_then(|v| v.as_str());
         let base_ref = args.get("base_ref").and_then(|v| v.as_str());
         match WorktreeManager::create(&ctx.policy.canonical_root, label, base_ref) {
-            Ok(info) => ToolOutput::ok(
-                serde_json::to_string_pretty(&info).unwrap_or(info.id),
-            ),
+            Ok(info) => ToolOutput::ok(serde_json::to_string_pretty(&info).unwrap_or(info.id)),
             Err(e) => ToolOutput::err(format!("worktree_create failed: {e}")),
         }
     }
@@ -117,15 +124,24 @@ impl Tool for WorktreeMergeTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        let Some(id) = args.get("id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+        let Some(id) = args
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
             return ToolOutput::err("missing required argument: id");
         };
         if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(
-            ctx.policy.canonical_root.join(format!(".harness/worktrees/{id}")),
+            ctx.policy
+                .canonical_root
+                .join(format!(".harness/worktrees/{id}")),
         )) {
             return ToolOutput::err(format!("worktree_merge denied: {e}"));
         }
-        let cleanup = args.get("cleanup").and_then(|v| v.as_bool()).unwrap_or(true);
+        let cleanup = args
+            .get("cleanup")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         match WorktreeManager::merge_into_workspace(&ctx.policy.canonical_root, id, cleanup) {
             Ok(outcome) => {
                 let text = serde_json::to_string_pretty(&outcome)
@@ -147,7 +163,9 @@ impl Tool for WorktreeRemoveTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "worktree_remove".into(),
-            description: "Remove a harness-managed git worktree and delete its ephemeral harness/* branch.".into(),
+            description:
+                "Remove a harness-managed git worktree and delete its ephemeral harness/* branch."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -160,11 +178,17 @@ impl Tool for WorktreeRemoveTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        let Some(id) = args.get("id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+        let Some(id) = args
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
             return ToolOutput::err("missing required argument: id");
         };
         if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(
-            ctx.policy.canonical_root.join(format!(".harness/worktrees/{id}")),
+            ctx.policy
+                .canonical_root
+                .join(format!(".harness/worktrees/{id}")),
         )) {
             return ToolOutput::err(format!("worktree_remove denied: {e}"));
         }

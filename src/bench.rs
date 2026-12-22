@@ -152,7 +152,10 @@ fn synthetic_mcp_tools(count: usize) -> Vec<Arc<dyn Tool>> {
         ("aws", "s3 buckets, lambda functions, cloudwatch metrics"),
         ("stripe", "customers, invoices, subscriptions, charges"),
         ("slack", "channels, messages, threads, reactions"),
-        ("cloudflare", "workers, dns records, kv namespaces, firewall rules"),
+        (
+            "cloudflare",
+            "workers, dns records, kv namespaces, firewall rules",
+        ),
     ];
     (0..count)
         .map(|i| {
@@ -201,8 +204,12 @@ fn compute_stats(name: &str, mut samples_us: Vec<u128>, notes: String) -> Latenc
     let n = samples_us.len().max(1);
     let min_us = samples_us[0];
     let p50_us = samples_us[n / 2];
-    let p95_us = samples_us[((n as f64 * 0.95).ceil() as usize).saturating_sub(1).min(n - 1)];
-    let p99_us = samples_us[((n as f64 * 0.99).ceil() as usize).saturating_sub(1).min(n - 1)];
+    let p95_us = samples_us[((n as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1)];
+    let p99_us = samples_us[((n as f64 * 0.99).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1)];
     let sum_us: u128 = samples_us.iter().sum();
     let mean_us = sum_us as f64 / n as f64;
     let ops_per_sec = if mean_us > 0.0 {
@@ -418,7 +425,10 @@ return { scanned: files.length, updated: updated };
                 })],
                 85,
             ),
-            mk_resp(vec![ContentPart::text("Migrated 5 files in 1 Code Mode script.")], 16),
+            mk_resp(
+                vec![ContentPart::text("Migrated 5 files in 1 Code Mode script.")],
+                16,
+            ),
         ],
         prompt: "Migrate legacy_connect( to connect_v2(",
         extra_tools: Vec::new(),
@@ -463,7 +473,10 @@ return { updated: 5 };
                 })],
                 18,
             ),
-            mk_resp(vec![ContentPart::text("Migrated 5 files in Hybrid mode.")], 14),
+            mk_resp(
+                vec![ContentPart::text("Migrated 5 files in Hybrid mode.")],
+                14,
+            ),
         ],
         prompt: "Migrate legacy_connect( to connect_v2(",
         extra_tools: Vec::new(),
@@ -571,7 +584,10 @@ return counts;
                 })],
                 90,
             ),
-            mk_resp(vec![ContentPart::text("Aggregated logs into triage.json.")], 14),
+            mk_resp(
+                vec![ContentPart::text("Aggregated logs into triage.json.")],
+                14,
+            ),
         ],
         prompt: "Aggregate ERROR codes across logs/*.log into triage.json",
         extra_tools: Vec::new(),
@@ -606,7 +622,10 @@ return counts;
                 })],
                 18,
             ),
-            mk_resp(vec![ContentPart::text("Aggregated and verified triage.json.")], 14),
+            mk_resp(
+                vec![ContentPart::text("Aggregated and verified triage.json.")],
+                14,
+            ),
         ],
         prompt: "Aggregate ERROR codes across logs/*.log into triage.json",
         extra_tools: Vec::new(),
@@ -720,7 +739,8 @@ fn run_micro_benchmarks(iterations: usize) -> Vec<LatencyStats> {
 
     // 1. CodeModeVm parse + execute
     let dir = BenchTempDir::new();
-    let policy = WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let policy =
+        WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, Vec::new());
     let ctx = ToolContext {
         policy: policy.clone(),
@@ -730,8 +750,13 @@ fn run_micro_benchmarks(iterations: usize) -> Vec<LatencyStats> {
         catalog: Some(catalog),
         vm_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         memory: Arc::new(crate::memory::MemoryStore::new(dir.path())),
-        lsp: Arc::new(crate::intel::lsp::LspManager::new(dir.path().to_path_buf(), Vec::new())),
-        tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(dir.path().to_path_buf())),
+        lsp: Arc::new(crate::intel::lsp::LspManager::new(
+            dir.path().to_path_buf(),
+            Vec::new(),
+        )),
+        tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(
+            dir.path().to_path_buf(),
+        )),
         depth: 0,
         max_depth: 1,
     };
@@ -825,7 +850,8 @@ return `sum=${sum}`;
         )
         .unwrap();
     }
-    let grep_policy = WorkspacePolicy::new(grep_dir.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
+    let grep_policy =
+        WorkspacePolicy::new(grep_dir.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
     let (_, grep_cat) = ToolRegistry::for_mode(ExecutionMode::Code, true, false, Vec::new());
     let grep_ctx = ToolContext {
         policy: grep_policy,
@@ -835,8 +861,13 @@ return `sum=${sum}`;
         catalog: Some(grep_cat),
         vm_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         memory: Arc::new(crate::memory::MemoryStore::new(grep_dir.path())),
-        lsp: Arc::new(crate::intel::lsp::LspManager::new(grep_dir.path().to_path_buf(), Vec::new())),
-        tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(grep_dir.path().to_path_buf())),
+        lsp: Arc::new(crate::intel::lsp::LspManager::new(
+            grep_dir.path().to_path_buf(),
+            Vec::new(),
+        )),
+        tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(
+            grep_dir.path().to_path_buf(),
+        )),
         depth: 0,
         max_depth: 1,
     };
@@ -926,8 +957,15 @@ pub fn run_benchmark_suite(
     let init_dir = BenchTempDir::new();
     let t_init = Instant::now();
     let spec = ModelSpec::parse("mock://init");
-    let client = Arc::new(LlmClient::from_spec(&spec.canonical_id(), Default::default()));
-    let policy = WorkspacePolicy::new(init_dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let client = Arc::new(LlmClient::from_spec(
+        &spec.canonical_id(),
+        Default::default(),
+    ));
+    let policy = WorkspacePolicy::new(
+        init_dir.path().to_path_buf(),
+        PermissionMode::WorkspaceWrite,
+    )
+    .unwrap();
     let _h = AgentHarness::new(client, policy, AgentConfig::default());
     let cold_harness_init_us = t_init.elapsed().as_micros();
 
@@ -1055,7 +1093,12 @@ pub fn assert_slo_budgets(report: &BenchmarkSuiteReport) -> Result<()> {
     for name in ["codemode_vm_parse_and_exec", "tool_search_bm25_1000_tools"] {
         if let Some(s) = report.micro_benchmarks.iter().find(|b| b.name == name) {
             if s.p95_us > micro_p95_budget_us {
-                bail!("{} p95 {}us exceeded {}us SLO", name, s.p95_us, micro_p95_budget_us);
+                bail!(
+                    "{} p95 {}us exceeded {}us SLO",
+                    name,
+                    s.p95_us,
+                    micro_p95_budget_us
+                );
             }
         }
     }

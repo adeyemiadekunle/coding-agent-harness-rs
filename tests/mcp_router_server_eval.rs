@@ -291,7 +291,10 @@ fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
 fn http_daemon_handler_json_and_sse_modes() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("lib.rs"), "pub fn ping_fn() {}\n").unwrap();
-    let client = Arc::new(LlmClient::from_spec("mock://echo", ClientOptions::default()));
+    let client = Arc::new(LlmClient::from_spec(
+        "mock://echo",
+        ClientOptions::default(),
+    ));
     let policy =
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let cfg = AgentConfig {
@@ -360,13 +363,20 @@ fn agent_preserves_extra_deferred_tools_across_mode_switches() {
         fn is_read_only(&self) -> bool {
             true
         }
-        fn execute(&self, _args: Value, _ctx: &ToolContext) -> coding_agent_harness::tools::ToolOutput {
+        fn execute(
+            &self,
+            _args: Value,
+            _ctx: &ToolContext,
+        ) -> coding_agent_harness::tools::ToolOutput {
             coding_agent_harness::tools::ToolOutput::ok("probe_ok")
         }
     }
 
     let tmp = TempDir::new().unwrap();
-    let client = Arc::new(LlmClient::from_spec("mock://echo", ClientOptions::default()));
+    let client = Arc::new(LlmClient::from_spec(
+        "mock://echo",
+        ClientOptions::default(),
+    ));
     let policy =
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let mut harness = AgentHarness::new(client, policy, AgentConfig::default());

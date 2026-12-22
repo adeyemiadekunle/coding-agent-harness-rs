@@ -88,7 +88,11 @@ impl ManagedTask {
         let ring = self.ring.lock().unwrap();
         let n = lines.clamp(1, RING_CAP);
         let skip = ring.len().saturating_sub(n);
-        ring.iter().skip(skip).cloned().collect::<Vec<_>>().join("\n")
+        ring.iter()
+            .skip(skip)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn terminate(&self) {
@@ -126,8 +130,8 @@ impl ManagedTask {
         }
 
         #[cfg(unix)]
-        let needs_sigkill = exited_code.is_none()
-            || unsafe { libc::kill(-(self.pid as libc::pid_t), 0) == 0 };
+        let needs_sigkill =
+            exited_code.is_none() || unsafe { libc::kill(-(self.pid as libc::pid_t), 0) == 0 };
         #[cfg(not(unix))]
         let needs_sigkill = exited_code.is_none();
 
@@ -146,7 +150,11 @@ impl ManagedTask {
 
         let mut st = self.state.lock().unwrap();
         if st.0 == BackgroundTaskState::Running {
-            *st = (BackgroundTaskState::Stopped, exited_code, Some(epoch_secs()));
+            *st = (
+                BackgroundTaskState::Stopped,
+                exited_code,
+                Some(epoch_secs()),
+            );
         }
     }
 }

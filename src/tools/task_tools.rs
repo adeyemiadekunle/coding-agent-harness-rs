@@ -32,9 +32,9 @@ impl Tool for TaskStartTool {
         let label = args.get("label").and_then(|v| v.as_str());
         let working_dir = args.get("working_dir").and_then(|v| v.as_str());
         match ctx.tasks.start(&ctx.policy, command, label, working_dir) {
-            Ok(summary) => ToolOutput::ok(
-                serde_json::to_string_pretty(&summary).unwrap_or(summary.id),
-            ),
+            Ok(summary) => {
+                ToolOutput::ok(serde_json::to_string_pretty(&summary).unwrap_or(summary.id))
+            }
             Err(e) => ToolOutput::err(format!("task_start failed: {e}")),
         }
     }
@@ -70,7 +70,8 @@ impl Tool for TaskStatusTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "task_status".into(),
-            description: "Check status, PID, exit code, and log path of a background task by ID.".into(),
+            description: "Check status, PID, exit code, and log path of a background task by ID."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -90,9 +91,9 @@ impl Tool for TaskStatusTool {
             return ToolOutput::err("missing required argument: id");
         };
         match ctx.tasks.status(id) {
-            Ok(summary) => ToolOutput::ok(
-                serde_json::to_string_pretty(&summary).unwrap_or(summary.id),
-            ),
+            Ok(summary) => {
+                ToolOutput::ok(serde_json::to_string_pretty(&summary).unwrap_or(summary.id))
+            }
             Err(e) => ToolOutput::err(e.to_string()),
         }
     }
@@ -104,7 +105,8 @@ impl Tool for TaskOutputTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "task_output".into(),
-            description: "Read recent stdout/stderr tail lines from a managed background task.".into(),
+            description: "Read recent stdout/stderr tail lines from a managed background task."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -170,9 +172,9 @@ impl Tool for TaskStopTool {
             return ToolOutput::err("missing required argument: id");
         };
         match ctx.tasks.stop(id) {
-            Ok(summary) => ToolOutput::ok(
-                serde_json::to_string_pretty(&summary).unwrap_or(summary.id),
-            ),
+            Ok(summary) => {
+                ToolOutput::ok(serde_json::to_string_pretty(&summary).unwrap_or(summary.id))
+            }
             Err(e) => ToolOutput::err(e.to_string()),
         }
     }

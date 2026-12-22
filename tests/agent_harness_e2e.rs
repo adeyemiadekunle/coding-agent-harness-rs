@@ -115,7 +115,9 @@ fn end_to_end_coding_agent_tools_undo_and_security() {
             }),
         ]),
         // Subagent response (consumed by child harness)
-        scripted_resp(vec![ContentPart::text("Explored workspace: src/math.rs and src/extra.rs")]),
+        scripted_resp(vec![ContentPart::text(
+            "Explored workspace: src/math.rs and src/extra.rs",
+        )]),
         // Step 6: final parent response
         scripted_resp(vec![ContentPart::text("Fixed triple() and added quad().")]),
     ]));
@@ -163,7 +165,9 @@ fn policy_blocks_path_traversal_and_readonly_writes() {
     let ro_policy =
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
 
-    assert!(ro_policy.resolve_workspace_path("../../etc/passwd").is_err());
+    assert!(ro_policy
+        .resolve_workspace_path("../../etc/passwd")
+        .is_err());
     assert!(ro_policy
         .check_action(&ActionKind::WriteFile(tmp.path().join("a.txt")))
         .is_err());
@@ -201,10 +205,16 @@ fn compaction_preserves_tool_call_and_tool_result_pairs() {
     let compacted = compact_conversation(None, &msgs, 2).unwrap();
     assert_eq!(compacted[0].role, Role::System);
     assert_eq!(compacted[1].role, Role::User);
-    assert!(compacted[1].text_content().contains("<conversation_summary>"));
+    assert!(compacted[1]
+        .text_content()
+        .contains("<conversation_summary>"));
     for (i, m) in compacted.iter().enumerate() {
         if m.role == Role::Tool {
-            assert!(i > 0 && compacted[i - 1].role == Role::Assistant && compacted[i - 1].has_tool_calls());
+            assert!(
+                i > 0
+                    && compacted[i - 1].role == Role::Assistant
+                    && compacted[i - 1].has_tool_calls()
+            );
         }
     }
 }

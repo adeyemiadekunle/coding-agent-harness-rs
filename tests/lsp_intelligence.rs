@@ -106,8 +106,7 @@ fn lazy_lsp_bridge_handles_definition_references_hover_symbols_and_diagnostics()
         extensions: vec!["rs".into()],
     }];
 
-    let policy =
-        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
+    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
     let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, true, false, Vec::new());
     let ctx = ToolContext {
         policy,
@@ -161,8 +160,7 @@ fn missing_lsp_binary_degrades_gracefully_with_fallback() {
         args: vec![],
         extensions: vec!["rs".into()],
     }];
-    let policy =
-        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
+    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
     let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, true, false, Vec::new());
     let ctx = ToolContext {
         policy,
@@ -193,7 +191,11 @@ return { def: def.content, syms: syms.content };
         }),
         &ctx,
     );
-    assert!(!out.is_error, "expected graceful fallback, got: {}", out.content);
+    assert!(
+        !out.is_error,
+        "expected graceful fallback, got: {}",
+        out.content
+    );
     assert!(out.content.contains("lsp_available"));
     assert!(out.content.contains("fallback_fn"));
 }

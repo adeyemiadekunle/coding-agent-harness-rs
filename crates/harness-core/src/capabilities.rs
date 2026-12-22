@@ -149,6 +149,15 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
+    /// Parses a provider-qualified or bare model string into a [`ModelSpec`].
+    ///
+    /// ```rust
+    /// use harness_core::capabilities::{ModelSpec, ProviderKind};
+    ///
+    /// let spec = ModelSpec::parse("gemini/gemini-3.5-flash");
+    /// assert_eq!(spec.provider, ProviderKind::Gemini);
+    /// assert_eq!(spec.model, "gemini-3.5-flash");
+    /// ```
     pub fn parse(spec: &str) -> Self {
         let trimmed = spec.trim();
         if let Some(cmd) = trimmed.strip_prefix("cmd://") {
