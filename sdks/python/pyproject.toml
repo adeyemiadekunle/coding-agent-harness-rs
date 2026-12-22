@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kestrel-sdk"
+version = "0.7.0"
+description = "Official Python SDK for Kestrel — universal Rust coding agent harness with Code Mode, Skills, Plugins, and bidirectional custom host tools"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["kestrel", "coding-agent", "ai-agent", "llm", "code-mode", "mcp", "sdk"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/adeyemiadekunle/kestrel"
+Repository = "https://github.com/adeyemiadekunle/kestrel"
+Issues = "https://github.com/adeyemiadekunle/kestrel/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+kestrel_sdk = ["py.typed"]

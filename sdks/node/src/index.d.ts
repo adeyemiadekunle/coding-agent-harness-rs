@@ -1,0 +1,195 @@
+export type ExecutionMode = "code" | "hybrid" | "classic";
+export type PermissionMode = "read-only" | "workspace-write" | "interactive" | "yolo";
+export type SandboxMode = "auto" | "env-only" | "os-strict" | "none";
+
+export interface KestrelConnectOptions {
+  workspace?: string;
+  model?: string;
+  mode?: PermissionMode;
+  executionMode?: ExecutionMode;
+  sandbox?: SandboxMode;
+  baseUrl?: string;
+  apiKey?: string;
+  configPath?: string;
+  binaryPath?: string;
+  env?: Record<string, string | undefined>;
+}
+
+export interface HarnessInfo {
+  version: string;
+  session_id: string;
+  model: string;
+  execution_mode: ExecutionMode;
+  permission_mode: PermissionMode;
+  workspace: string;
+}
+
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  cached_tokens: number;
+}
+
+export interface PromptResult {
+  reply: string;
+  usage: TokenUsage;
+  estimated_cost_usd: number;
+  turns_completed: number;
+  session_id: string;
+}
+
+export interface CodeExecResult {
+  content: string;
+  is_error: boolean;
+}
+
+export interface CustomToolDefinition {
+  name: string;
+  description: string;
+  parameters?: Record<string, unknown>;
+  readOnly?: boolean;
+}
+
+export type ToolHandlerResult =
+  | string
+  | { content: string; isError?: boolean; is_error?: boolean }
+  | Record<string, unknown>;
+
+export type ToolHandler = (
+  args: Record<string, unknown>
+) => ToolHandlerResult | Promise<ToolHandlerResult>;
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  source: string;
+  globs: string[];
+  triggers: string[];
+  tags: string[];
+}
+
+export interface LoadedSkill {
+  name: string;
+  description: string;
+  source: string;
+  body: string;
+  resources: string[];
+}
+
+export interface PluginSummary {
+  name: string;
+  version: string;
+  description: string;
+  scope: string;
+  enabled: boolean;
+  trust: string;
+  capabilities: string[];
+}
+
+export interface SlashCommandSummary {
+  name: string;
+  description: string;
+  source: string;
+}
+
+export interface MemoryEntry {
+  id: string;
+  key?: string | null;
+  content: string;
+  tags: string[];
+  scope: "workspace" | "global";
+  importance: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WorktreeInfo {
+  id: string;
+  branch: string;
+  path: string;
+  base_ref: string;
+}
+
+export class KestrelRpcError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
+  constructor(message: string, code?: number, data?: unknown);
+}
+
+export class KestrelClient {
+  readonly skills: {
+    list(query?: string): Promise<SkillSummary[]>;
+    load(name: string): Promise<LoadedSkill>;
+    readResource(name: string, path: string): Promise<string>;
+  };
+  readonly plugins: {
+    list(): Promise<PluginSummary[]>;
+  };
+  readonly commands: {
+    list(): Promise<SlashCommandSummary[]>;
+    expand(input: string): Promise<{ name: string; prompt: string }>;
+  };
+  readonly memory: {
+    save(
+      content: string,
+      opts?: { key?: string; tags?: string[]; scope?: "workspace" | "global"; importance?: number }
+    ): Promise<MemoryEntry>;
+    search(
+      query: string,
+      opts?: { scope?: "workspace" | "global"; limit?: number }
+    ): Promise<Array<{ entry: MemoryEntry; score: number }>>;
+    list(scope?: "workspace" | "global"): Promise<MemoryEntry[]>;
+    delete(idOrKey: string, scope?: "workspace" | "global"): Promise<boolean>;
+  };
+  readonly worktrees: {
+    list(): Promise<WorktreeInfo[]>;
+    create(opts?: { label?: string; base?: string }): Promise<WorktreeInfo>;
+    diff(id: string): Promise<string>;
+    merge(id: string, opts?: { cleanup?: boolean }): Promise<Record<string, unknown>>;
+    remove(id: string, opts?: { force?: boolean }): Promise<{ removed: string }>;
+  };
+  readonly models: {
+    list(provider?: string): Promise<Array<Record<string, unknown>>>;
+  };
+
+  constructor(options?: KestrelConnectOptions);
+  static connect(options?: KestrelConnectOptions): Promise<KestrelClient>;
+
+  rpc<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
+  onEvent(listener: (event: Record<string, unknown>) => void): () => void;
+  info(): Promise<HarnessInfo>;
+  prompt(
+    promptText: string,
+    opts?: { onEvent?: (event: Record<string, unknown>) => void; expandCommands?: boolean }
+  ): Promise<PromptResult>;
+  streamPrompt(
+    promptText: string,
+    opts?: { expandCommands?: boolean }
+  ): AsyncGenerator<Record<string, unknown>, void, unknown>;
+  execCode(code: string, opts?: { dryRun?: boolean; atomic?: boolean }): Promise<CodeExecResult>;
+  registerTool(
+    definition: CustomToolDefinition,
+    handler: ToolHandler
+  ): Promise<{ registered: string; read_only: boolean }>;
+  switchModel(model: string): Promise<{ model: string; context_window: number }>;
+  setExecutionMode(mode: ExecutionMode): Promise<{ execution_mode: ExecutionMode }>;
+  repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;
+  diagnostics(command?: string): Promise<Record<string, unknown>>;
+  undo(): Promise<string[]>;
+  diff(): Promise<string[]>;
+  close(): Promise<void>;
+}
+
+export class KestrelHttpClient {
+  readonly baseUrl: string;
+  constructor(baseUrl: string);
+  health(): Promise<Record<string, unknown>>;
+  models(): Promise<Array<Record<string, unknown>>>;
+  skills(): Promise<SkillSummary[]>;
+  plugins(): Promise<PluginSummary[]>;
+  commands(): Promise<SlashCommandSummary[]>;
+  prompt(promptText: string): Promise<PromptResult>;
+  execCode(code: string, opts?: { dryRun?: boolean; atomic?: boolean }): Promise<CodeExecResult>;
+  repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;
+}

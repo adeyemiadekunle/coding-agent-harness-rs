@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "regex",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-sdk"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "kestrel",
@@ -466,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-wasm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "js-sys",

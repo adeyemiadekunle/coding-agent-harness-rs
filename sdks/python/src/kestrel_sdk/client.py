@@ -1,0 +1,665 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import queue
+import subprocess
+import threading
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import (
+    Any,
+    AsyncIterator,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+)
+
+
+class KestrelRpcError(RuntimeError):
+    """Raised when a Kestrel JSON-RPC or HTTP call returns an error."""
+
+    def __init__(self, message: str, code: int = -32000, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+
+@dataclass
+class PromptResult:
+    reply: str
+    usage: Dict[str, Any] = field(default_factory=dict)
+    estimated_cost_usd: float = 0.0
+    turns_completed: int = 0
+    session_id: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PromptResult":
+        return cls(
+            reply=str(data.get("reply", "")),
+            usage=dict(data.get("usage", {})),
+            estimated_cost_usd=float(data.get("estimated_cost_usd", 0.0)),
+            turns_completed=int(data.get("turns_completed", 0)),
+            session_id=str(data.get("session_id", "")),
+        )
+
+
+@dataclass
+class CodeExecResult:
+    content: str
+    is_error: bool
+
+
+class _SkillsApi:
+    def __init__(self, client: "KestrelClient") -> None:
+        self._c = client
+
+    def list(self, query: Optional[str] = None) -> List[Dict[str, Any]]:
+        params = {"query": query} if query else {}
+        return list(self._c.rpc("skills.list", params).get("skills", []))
+
+    def load(self, name: str) -> Dict[str, Any]:
+        return dict(self._c.rpc("skills.load", {"name": name}))
+
+    def read_resource(self, name: str, path: str) -> str:
+        return str(self._c.rpc("skills.read_resource", {"name": name, "path": path})["content"])
+
+
+class _PluginsApi:
+    def __init__(self, client: "KestrelClient") -> None:
+        self._c = client
+
+    def list(self) -> List[Dict[str, Any]]:
+        return list(self._c.rpc("plugins.list", {}).get("plugins", []))
+
+
+class _CommandsApi:
+    def __init__(self, client: "KestrelClient") -> None:
+        self._c = client
+
+    def list(self) -> List[Dict[str, Any]]:
+        return list(self._c.rpc("commands.list", {}).get("commands", []))
+
+    def expand(self, input_text: str) -> Dict[str, str]:
+        return dict(self._c.rpc("commands.expand", {"input": input_text}))
+
+
+class _MemoryApi:
+    def __init__(self, client: "KestrelClient") -> None:
+        self._c = client
+
+    def save(
+        self,
+        content: str,
+        *,
+        key: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+        scope: str = "workspace",
+        importance: int = 3,
+    ) -> Dict[str, Any]:
+        return dict(
+            self._c.rpc(
+                "memory.save",
+                {
+                    "content": content,
+                    "key": key,
+                    "tags": tags or [],
+                    "scope": scope,
+                    "importance": importance,
+                },
+            )
+        )
+
+    def search(
+        self,
+        query: str,
+        *,
+        scope: Optional[str] = None,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        return list(
+            self._c.rpc(
+                "memory.search", {"query": query, "scope": scope, "limit": limit}
+            ).get("hits", [])
+        )
+
+    def list(self, scope: Optional[str] = None) -> List[Dict[str, Any]]:
+        params = {"scope": scope} if scope else {}
+        return list(self._c.rpc("memory.list", params).get("entries", []))
+
+    def delete(self, id_or_key: str, scope: Optional[str] = None) -> bool:
+        return bool(
+            self._c.rpc("memory.delete", {"id_or_key": id_or_key, "scope": scope}).get(
+                "deleted", False
+            )
+        )
+
+
+class _WorktreesApi:
+    def __init__(self, client: "KestrelClient") -> None:
+        self._c = client
+
+    def list(self) -> List[Dict[str, Any]]:
+        return list(self._c.rpc("worktree.list", {}).get("worktrees", []))
+
+    def create(
+        self, *, label: Optional[str] = None, base: Optional[str] = None
+    ) -> Dict[str, Any]:
+        return dict(self._c.rpc("worktree.create", {"label": label, "base": base}))
+
+    def diff(self, worktree_id: str) -> str:
+        return str(self._c.rpc("worktree.diff", {"id": worktree_id}).get("diff", ""))
+
+    def merge(self, worktree_id: str, *, cleanup: bool = True) -> Dict[str, Any]:
+        return dict(self._c.rpc("worktree.merge", {"id": worktree_id, "cleanup": cleanup}))
+
+    def remove(self, worktree_id: str, *, force: bool = True) -> Dict[str, Any]:
+        return dict(self._c.rpc("worktree.remove", {"id": worktree_id, "force": force}))
+
+
+class _ModelsApi:
+    def __init__(self, client: "KestrelClient") -> None:
+        self._c = client
+
+    def list(self, provider: Optional[str] = None) -> List[Dict[str, Any]]:
+        params = {"provider": provider} if provider else {}
+        return list(self._c.rpc("models.list", params).get("models", []))
+
+
+class KestrelClient:
+    """Synchronous managed stdio JSON-RPC 2.0 client for Kestrel (`kestrel serve --stdio`)."""
+
+    def __init__(
+        self,
+        workspace: Optional[str] = None,
+        *,
+        model: Optional[str] = None,
+        mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        sandbox: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        config_path: Optional[str] = None,
+        binary_path: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+        timeout: float = 120.0,
+    ) -> None:
+        self._workspace = workspace
+        self._model = model
+        self._mode = mode
+        self._execution_mode = execution_mode
+        self._sandbox = sandbox
+        self._base_url = base_url
+        self._api_key = api_key
+        self._config_path = config_path
+        self._binary_path = binary_path or os.environ.get("KESTREL_BIN") or "kestrel"
+        self._extra_env = dict(env or {})
+        self._timeout = timeout
+
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._write_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._next_id = 1
+        self._pending: Dict[int, "queue.Queue[Dict[str, Any]]"] = {}
+        self._tool_handlers: Dict[str, Callable[[Dict[str, Any]], Any]] = {}
+        self._event_listeners: List[Callable[[Dict[str, Any]], None]] = []
+        self._reader_thread: Optional[threading.Thread] = None
+        self._closed = False
+
+        self.skills = _SkillsApi(self)
+        self.plugins = _PluginsApi(self)
+        self.commands = _CommandsApi(self)
+        self.memory = _MemoryApi(self)
+        self.worktrees = _WorktreesApi(self)
+        self.models = _ModelsApi(self)
+
+        self._start()
+
+    def _start(self) -> None:
+        args = [self._binary_path]
+        if self._workspace:
+            args.extend(["--workspace", str(self._workspace)])
+        if self._model:
+            args.extend(["--model", str(self._model)])
+        if self._mode:
+            args.extend(["--mode", str(self._mode)])
+        if self._execution_mode:
+            args.extend(["--execution-mode", str(self._execution_mode)])
+        if self._sandbox:
+            args.extend(["--sandbox", str(self._sandbox)])
+        if self._base_url:
+            args.extend(["--base-url", str(self._base_url)])
+        if self._api_key:
+            args.extend(["--api-key", str(self._api_key)])
+        if self._config_path:
+            args.extend(["--config", str(self._config_path)])
+        args.extend(["serve", "--stdio"])
+
+        proc_env = os.environ.copy()
+        proc_env.update(self._extra_env)
+
+        self._proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            env=proc_env,
+        )
+        self._reader_thread = threading.Thread(
+            target=self._read_loop, name="kestrel-rpc-reader", daemon=True
+        )
+        self._reader_thread.start()
+
+    def _write_json(self, payload: Dict[str, Any]) -> None:
+        if self._closed or self._proc is None or self._proc.stdin is None:
+            raise KestrelRpcError("Kestrel client is closed", -32001)
+        raw = json.dumps(payload, separators=(",", ":")) + "\n"
+        with self._write_lock:
+            self._proc.stdin.write(raw)
+            self._proc.stdin.flush()
+
+    def _read_loop(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        try:
+            for line in self._proc.stdout:
+                trimmed = line.strip()
+                if not trimmed:
+                    continue
+                try:
+                    msg = json.loads(trimmed)
+                except json.JSONDecodeError:
+                    continue
+                self._handle_incoming(msg)
+        finally:
+            with self._state_lock:
+                pending = list(self._pending.values())
+                self._pending.clear()
+            for q in pending:
+                q.put({"error": {"code": -32001, "message": "Kestrel stdio process exited"}})
+
+    def _handle_incoming(self, msg: Dict[str, Any]) -> None:
+        method = msg.get("method")
+        if method == "harness/event":
+            ev = msg.get("params") or {}
+            with self._state_lock:
+                listeners = list(self._event_listeners)
+            for fn in listeners:
+                try:
+                    fn(ev)
+                except Exception:
+                    pass
+            return
+
+        if method == "tool.invoke" and "id" in msg:
+            threading.Thread(
+                target=self._dispatch_host_tool,
+                args=(msg["id"], msg.get("params") or {}),
+                daemon=True,
+            ).start()
+            return
+
+        req_id = msg.get("id")
+        if req_id is not None:
+            with self._state_lock:
+                waiter = self._pending.pop(req_id, None)
+            if waiter is not None:
+                waiter.put(msg)
+
+    def _dispatch_host_tool(self, req_id: Any, params: Dict[str, Any]) -> None:
+        name = str(params.get("name", ""))
+        args = params.get("arguments") or {}
+        with self._state_lock:
+            handler = self._tool_handlers.get(name)
+        if handler is None:
+            self._write_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"host tool '{name}' is not registered"},
+                }
+            )
+            return
+        try:
+            out = handler(args)
+            if isinstance(out, dict) and "content" in out:
+                result = {
+                    "content": str(out["content"]),
+                    "is_error": bool(out.get("is_error", False)),
+                }
+            elif isinstance(out, str):
+                result = {"content": out, "is_error": False}
+            else:
+                result = {"content": json.dumps(out), "is_error": False}
+            self._write_json({"jsonrpc": "2.0", "id": req_id, "result": result})
+        except Exception as exc:
+            self._write_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": str(exc), "is_error": True},
+                }
+            )
+
+    def rpc(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        waiter: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=1)
+        with self._state_lock:
+            req_id = self._next_id
+            self._next_id += 1
+            self._pending[req_id] = waiter
+        try:
+            self._write_json(
+                {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
+            )
+        except Exception:
+            with self._state_lock:
+                self._pending.pop(req_id, None)
+            raise
+        try:
+            resp = waiter.get(timeout=self._timeout)
+        except queue.Empty as exc:
+            with self._state_lock:
+                self._pending.pop(req_id, None)
+            raise KestrelRpcError(f"RPC call '{method}' timed out", -32002) from exc
+        if "error" in resp:
+            err = resp["error"] or {}
+            raise KestrelRpcError(
+                str(err.get("message", "RPC error")),
+                int(err.get("code", -32000)),
+                err.get("data"),
+            )
+        return dict(resp.get("result") or {})
+
+    def info(self) -> Dict[str, Any]:
+        return self.rpc("harness.info", {})
+
+    def prompt(
+        self,
+        prompt_text: str,
+        *,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        expand_commands: bool = True,
+    ) -> PromptResult:
+        if on_event is not None:
+            with self._state_lock:
+                self._event_listeners.append(on_event)
+        try:
+            res = self.rpc(
+                "session.prompt",
+                {"prompt": prompt_text, "expand_commands": expand_commands},
+            )
+            return PromptResult.from_dict(res)
+        finally:
+            if on_event is not None:
+                with self._state_lock:
+                    if on_event in self._event_listeners:
+                        self._event_listeners.remove(on_event)
+
+    def stream_prompt(
+        self, prompt_text: str, *, expand_commands: bool = True
+    ) -> Iterator[Dict[str, Any]]:
+        """Yields live HarnessEvent dicts while a prompt runs, ending with `PromptCompleted`."""
+        ev_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+
+        def listener(ev: Dict[str, Any]) -> None:
+            ev_queue.put(("event", ev))
+
+        def runner() -> None:
+            try:
+                res = self.prompt(
+                    prompt_text, on_event=listener, expand_commands=expand_commands
+                )
+                ev_queue.put(("done", res))
+            except Exception as exc:
+                ev_queue.put(("error", exc))
+
+        t = threading.Thread(target=runner, daemon=True)
+        t.start()
+        while True:
+            kind, payload = ev_queue.get()
+            if kind == "event":
+                yield payload
+            elif kind == "done":
+                yield {"type": "PromptCompleted", "result": payload}
+                break
+            else:
+                raise payload
+
+    def exec_code(
+        self, code: str, *, dry_run: bool = False, atomic: bool = True
+    ) -> CodeExecResult:
+        res = self.rpc("codemode.exec", {"code": code, "dry_run": dry_run, "atomic": atomic})
+        return CodeExecResult(
+            content=str(res.get("content", "")), is_error=bool(res.get("is_error", False))
+        )
+
+    def register_tool(
+        self,
+        name: str,
+        description: str,
+        handler: Callable[[Dict[str, Any]], Any],
+        *,
+        parameters: Optional[Dict[str, Any]] = None,
+        read_only: bool = True,
+    ) -> Dict[str, Any]:
+        with self._state_lock:
+            self._tool_handlers[name] = handler
+        return self.rpc(
+            "tools.register",
+            {
+                "name": name,
+                "description": description,
+                "parameters": parameters or {"type": "object", "properties": {}},
+                "read_only": read_only,
+            },
+        )
+
+    def tool(
+        self,
+        name: Optional[str] = None,
+        *,
+        description: str = "",
+        parameters: Optional[Dict[str, Any]] = None,
+        read_only: bool = True,
+    ) -> Callable[[Callable[[Dict[str, Any]], Any]], Callable[[Dict[str, Any]], Any]]:
+        """Decorator registering a Python function as a bidirectional Kestrel host tool."""
+
+        def decorator(fn: Callable[[Dict[str, Any]], Any]) -> Callable[[Dict[str, Any]], Any]:
+            tool_name = name or fn.__name__
+            tool_desc = description or (fn.__doc__ or "").strip() or f"Python tool {tool_name}"
+            self.register_tool(
+                tool_name,
+                tool_desc,
+                fn,
+                parameters=parameters,
+                read_only=read_only,
+            )
+            return fn
+
+        return decorator
+
+    def switch_model(self, model: str) -> Dict[str, Any]:
+        return self.rpc("session.switch_model", {"model": model})
+
+    def set_execution_mode(self, mode: str) -> Dict[str, Any]:
+        return self.rpc("session.set_execution_mode", {"mode": mode})
+
+    def repo_map(
+        self, *, query: Optional[str] = None, max_tokens: int = 1024
+    ) -> str:
+        return str(
+            self.rpc("intel.repo_map", {"query": query, "max_tokens": max_tokens}).get(
+                "repo_map", ""
+            )
+        )
+
+    def undo(self) -> List[str]:
+        return list(self.rpc("session.undo", {}).get("restored", []))
+
+    def diff(self) -> List[str]:
+        return list(self.rpc("session.diff", {}).get("diffs", []))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._proc is not None:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self._proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=2.0)
+
+    def __enter__(self) -> "KestrelClient":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+class AsyncKestrelClient:
+    """Asyncio wrapper over `KestrelClient` with `async with` and `async for` streaming."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._sync = KestrelClient(*args, **kwargs)
+
+    async def info(self) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.info)
+
+    async def prompt(
+        self, prompt_text: str, *, expand_commands: bool = True
+    ) -> PromptResult:
+        return await asyncio.to_thread(
+            self._sync.prompt, prompt_text, expand_commands=expand_commands
+        )
+
+    async def stream_prompt(
+        self, prompt_text: str, *, expand_commands: bool = True
+    ) -> AsyncIterator[Dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        q: "asyncio.Queue[Tuple[str, Any]]" = asyncio.Queue()
+
+        def worker() -> None:
+            try:
+                for item in self._sync.stream_prompt(
+                    prompt_text, expand_commands=expand_commands
+                ):
+                    loop.call_soon_threadsafe(q.put_nowait, ("item", item))
+                loop.call_soon_threadsafe(q.put_nowait, ("end", None))
+            except Exception as exc:
+                loop.call_soon_threadsafe(q.put_nowait, ("err", exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+        while True:
+            kind, payload = await q.get()
+            if kind == "item":
+                yield payload
+            elif kind == "end":
+                break
+            else:
+                raise payload
+
+    async def exec_code(
+        self, code: str, *, dry_run: bool = False, atomic: bool = True
+    ) -> CodeExecResult:
+        return await asyncio.to_thread(
+            self._sync.exec_code, code, dry_run=dry_run, atomic=atomic
+        )
+
+    async def register_tool(
+        self,
+        name: str,
+        description: str,
+        handler: Callable[[Dict[str, Any]], Any],
+        *,
+        parameters: Optional[Dict[str, Any]] = None,
+        read_only: bool = True,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._sync.register_tool,
+            name,
+            description,
+            handler,
+            parameters=parameters,
+            read_only=read_only,
+        )
+
+    async def close(self) -> None:
+        await asyncio.to_thread(self._sync.close)
+
+    async def __aenter__(self) -> "AsyncKestrelClient":
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        await self.close()
+
+
+class KestrelHttpClient:
+    """Zero-dependency HTTP client for a running `kestrel serve --http <addr>` daemon."""
+
+    def __init__(self, base_url: str, *, timeout: float = 60.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._timeout = timeout
+
+    def _request(
+        self, method: str, path: str, body: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(
+            f"{self.base_url}{path}", data=data, headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                return dict(json.loads(raw))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+                msg = parsed.get("error", raw)
+            except Exception:
+                msg = raw
+            raise KestrelRpcError(str(msg), exc.code) from exc
+
+    def health(self) -> Dict[str, Any]:
+        return self._request("GET", "/health")
+
+    def models(self) -> List[Dict[str, Any]]:
+        return list(self._request("GET", "/v1/models").get("models", []))
+
+    def skills(self) -> List[Dict[str, Any]]:
+        return list(self._request("GET", "/v1/skills").get("skills", []))
+
+    def plugins(self) -> List[Dict[str, Any]]:
+        return list(self._request("GET", "/v1/plugins").get("plugins", []))
+
+    def commands(self) -> List[Dict[str, Any]]:
+        return list(self._request("GET", "/v1/commands").get("commands", []))
+
+    def prompt(self, prompt_text: str) -> PromptResult:
+        return PromptResult.from_dict(
+            self._request("POST", "/v1/prompt", {"prompt": prompt_text})
+        )
+
+    def exec_code(
+        self, code: str, *, dry_run: bool = False, atomic: bool = True
+    ) -> CodeExecResult:
+        res = self._request(
+            "POST", "/v1/codemode", {"code": code, "dry_run": dry_run, "atomic": atomic}
+        )
+        return CodeExecResult(
+            content=str(res.get("content", "")), is_error=bool(res.get("is_error", False))
+        )
