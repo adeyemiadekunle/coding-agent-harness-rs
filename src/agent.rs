@@ -859,7 +859,20 @@ impl SubagentRunner for HarnessSubagentSpawner {
         };
 
         let mut child_policy = if let Some(ref wt) = created_worktree {
-            let mut p = WorkspacePolicy::new(wt.path.clone(), self.policy.mode)?;
+            let child_root = match crate::worktree::WorktreeManager::repo_relative_subdir(
+                &self.policy.canonical_root,
+            ) {
+                Some(rel) => {
+                    let sub = wt.path.join(rel);
+                    if sub.is_dir() {
+                        sub
+                    } else {
+                        wt.path.clone()
+                    }
+                }
+                None => wt.path.clone(),
+            };
+            let mut p = WorkspacePolicy::new(child_root, self.policy.mode)?;
             p.allow_shell_in_workspace = self.policy.allow_shell_in_workspace;
             p.sandbox_mode = self.policy.sandbox_mode;
             p.sandbox_passthrough_env = self.policy.sandbox_passthrough_env.clone();
@@ -934,22 +947,32 @@ impl SubagentRunner for HarnessSubagentSpawner {
             );
             let _ = crate::worktree::WorktreeManager::commit_all_if_dirty(&wt.path, &commit_msg);
             if spec.auto_merge {
-                match crate::worktree::WorktreeManager::merge_into_workspace(
-                    &self.policy.canonical_root,
-                    &wt.id,
-                    true,
-                ) {
-                    Ok(outcome) => {
-                        let json_out = serde_json::to_string_pretty(&outcome)
-                            .unwrap_or_else(|_| outcome.summary.clone());
-                        report.push_str(&format!("\n\n<worktree_result>\n{json_out}\n</worktree_result>"));
-                    }
-                    Err(e) => {
-                        report.push_str(&format!(
-                            "\n\n<worktree_result>\nAuto-merge failed (worktree preserved at {} on branch '{}'): {e}\n</worktree_result>",
-                            wt.path.display(),
-                            wt.branch
-                        ));
+                if let Err(e) = self.policy.check_action(&crate::policy::ActionKind::WriteFile(
+                    self.policy.canonical_root.join(format!(".harness/worktrees/{}", wt.id)),
+                )) {
+                    report.push_str(&format!(
+                        "\n\n<worktree_result>\nAuto-merge requires approval and was skipped (worktree preserved at {} on branch '{}'): {e}\n</worktree_result>",
+                        wt.path.display(),
+                        wt.branch
+                    ));
+                } else {
+                    match crate::worktree::WorktreeManager::merge_into_workspace(
+                        &self.policy.canonical_root,
+                        &wt.id,
+                        true,
+                    ) {
+                        Ok(outcome) => {
+                            let json_out = serde_json::to_string_pretty(&outcome)
+                                .unwrap_or_else(|_| outcome.summary.clone());
+                            report.push_str(&format!("\n\n<worktree_result>\n{json_out}\n</worktree_result>"));
+                        }
+                        Err(e) => {
+                            report.push_str(&format!(
+                                "\n\n<worktree_result>\nAuto-merge failed (worktree preserved at {} on branch '{}'): {e}\n</worktree_result>",
+                                wt.path.display(),
+                                wt.branch
+                            ));
+                        }
                     }
                 }
             } else {

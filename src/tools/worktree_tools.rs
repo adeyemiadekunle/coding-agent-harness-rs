@@ -1,5 +1,5 @@
 use crate::llm::types::ToolDefinition;
-use crate::policy::PermissionMode;
+use crate::policy::ActionKind;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use crate::worktree::WorktreeManager;
 use serde_json::{json, Value};
@@ -82,8 +82,10 @@ impl Tool for WorktreeCreateTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        if ctx.policy.mode == PermissionMode::ReadOnly {
-            return ToolOutput::err("worktree_create is blocked in read-only mode");
+        if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(
+            WorktreeManager::worktrees_dir(&ctx.policy.canonical_root),
+        )) {
+            return ToolOutput::err(format!("worktree_create denied: {e}"));
         }
         let label = args.get("label").and_then(|v| v.as_str());
         let base_ref = args.get("base_ref").and_then(|v| v.as_str());
@@ -115,12 +117,14 @@ impl Tool for WorktreeMergeTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        if ctx.policy.mode == PermissionMode::ReadOnly {
-            return ToolOutput::err("worktree_merge is blocked in read-only mode");
-        }
         let Some(id) = args.get("id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
             return ToolOutput::err("missing required argument: id");
         };
+        if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(
+            ctx.policy.canonical_root.join(format!(".harness/worktrees/{id}")),
+        )) {
+            return ToolOutput::err(format!("worktree_merge denied: {e}"));
+        }
         let cleanup = args.get("cleanup").and_then(|v| v.as_bool()).unwrap_or(true);
         match WorktreeManager::merge_into_workspace(&ctx.policy.canonical_root, id, cleanup) {
             Ok(outcome) => {
@@ -156,12 +160,14 @@ impl Tool for WorktreeRemoveTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        if ctx.policy.mode == PermissionMode::ReadOnly {
-            return ToolOutput::err("worktree_remove is blocked in read-only mode");
-        }
         let Some(id) = args.get("id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
             return ToolOutput::err("missing required argument: id");
         };
+        if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(
+            ctx.policy.canonical_root.join(format!(".harness/worktrees/{id}")),
+        )) {
+            return ToolOutput::err(format!("worktree_remove denied: {e}"));
+        }
         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(true);
         match WorktreeManager::remove(&ctx.policy.canonical_root, id, force) {
             Ok(()) => ToolOutput::ok(format!("Removed harness worktree '{id}'.")),

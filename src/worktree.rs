@@ -58,8 +58,27 @@ impl WorktreeManager {
         Ok((out.status.success(), stdout, stderr))
     }
 
-    /// Ensures `.harness/` is listed in the repo's local `.git/info/exclude` so
-    /// ephemeral worktrees never show up as untracked files in `git status`.
+    /// Returns the workspace's relative path inside the Git repository root, if nested.
+    pub fn repo_relative_subdir(workspace_root: &Path) -> Option<PathBuf> {
+        let canon = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let (true, top_raw, _) = Self::git_run(&canon, &["rev-parse", "--show-toplevel"]).ok()? else {
+            return None;
+        };
+        let top = PathBuf::from(top_raw.trim());
+        let top_canon = top.canonicalize().unwrap_or(top);
+        let rel = canon.strip_prefix(&top_canon).ok()?;
+        if rel.as_os_str().is_empty() {
+            None
+        } else {
+            Some(rel.to_path_buf())
+        }
+    }
+
+    /// Ensures the workspace's `.harness/` directory is listed in the repo's local `.git/info/exclude`
+    /// (anchored relative to the Git toplevel, including nested workspaces) so ephemeral worktrees
+    /// never show up as untracked files in `git status`.
     fn ensure_local_git_exclude(workspace_root: &Path) {
         if let Ok((true, git_dir_raw, _)) =
             Self::git_run(workspace_root, &["rev-parse", "--git-common-dir"])
@@ -78,16 +97,21 @@ impl WorktreeManager {
             if let Some(parent) = exclude_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            let pattern = match Self::repo_relative_subdir(workspace_root) {
+                Some(rel) => format!("/{}/.harness/", rel.to_string_lossy().replace('\\', "/")),
+                None => "/.harness/".to_string(),
+            };
             let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
             let already = existing
                 .lines()
-                .any(|l| l.trim() == ".harness/" || l.trim() == "/.harness/");
+                .any(|l| l.trim() == pattern || (pattern == "/.harness/" && l.trim() == ".harness/"));
             if !already {
                 let mut updated = existing;
                 if !updated.is_empty() && !updated.ends_with('\n') {
                     updated.push('\n');
                 }
-                updated.push_str("/.harness/\n");
+                updated.push_str(&pattern);
+                updated.push('\n');
                 let _ = std::fs::write(&exclude_path, updated);
             }
         }
@@ -148,12 +172,13 @@ impl WorktreeManager {
             .unwrap_or_default()
             .as_secs();
         let seq = WT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
         let suffix = label
             .map(Self::sanitize_label)
             .filter(|s| !s.is_empty())
             .map(|s| format!("-{s}"))
             .unwrap_or_default();
-        let id = format!("wt-{now}-{seq}{suffix}");
+        let id = format!("wt-{now}-{pid}-{seq}{suffix}");
         let branch = format!("harness/{id}");
         let wt_path = wt_dir.join(&id);
         let wt_path_str = wt_path.to_string_lossy().to_string();
