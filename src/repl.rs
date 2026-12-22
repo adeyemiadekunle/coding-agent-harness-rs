@@ -11,7 +11,7 @@ use std::io::{self, BufRead, Write};
 
 pub fn run_repl(
     harness: &mut AgentHarness,
-    config: &HarnessConfig,
+    config: &mut HarnessConfig,
     show_thinking: bool,
 ) -> Result<()> {
     println!(
@@ -61,7 +61,7 @@ pub fn run_repl(
 fn handle_slash_command(
     input: &str,
     harness: &mut AgentHarness,
-    config: &HarnessConfig,
+    config: &mut HarnessConfig,
 ) -> Result<bool> {
     let mut parts = input.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
@@ -166,7 +166,8 @@ fn handle_slash_command(
                             &harness.policy.canonical_root,
                             false,
                         );
-                        HarnessConfig::add_custom_model(&cfg_path, alias, prof)?;
+                        HarnessConfig::add_custom_model(&cfg_path, alias, prof.clone())?;
+                        config.profiles.insert(alias.to_string(), prof);
                         println!(
                             "Added custom model `{alias}` -> `{}` (saved to {})",
                             parsed.canonical_id(),
@@ -183,6 +184,7 @@ fn handle_slash_command(
                             false,
                         );
                         if HarnessConfig::remove_custom_model(&cfg_path, alias)? {
+                            config.profiles.remove(alias);
                             println!("Removed custom model `{alias}`.");
                         } else {
                             println!("Custom model `{alias}` not found.");

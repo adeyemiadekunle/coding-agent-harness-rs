@@ -20,7 +20,7 @@ fn main() -> Result<()> {
         Some(w) => w.clone(),
         None => std::env::current_dir().context("failed to read current directory")?,
     };
-    let config = HarnessConfig::load(cli.config.as_deref(), &workspace)?;
+    let mut config = HarnessConfig::load(cli.config.as_deref(), &workspace)?;
 
     match &cli.command {
         Some(Commands::Models {
@@ -265,7 +265,7 @@ fn main() -> Result<()> {
             }
         }
         Some(Commands::Repl) | None => {
-            run_repl(&mut harness, &config, cli.show_thinking)?;
+            run_repl(&mut harness, &mut config, cli.show_thinking)?;
         }
         _ => {}
     }
