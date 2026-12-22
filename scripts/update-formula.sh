@@ -67,10 +67,12 @@ class Kestrel < Formula
   def install
     if build.head?
       system "cargo", "install", *std_cargo_args
+      doc.install "README.md", "CHANGELOG.md", "kestrel.example.toml"
     else
-      bin.install "kestrel"
+      src_dir = Dir.glob("kestrel-v#{version}-*").find { |p| File.directory?(p) } || "."
+      bin.install "#{src_dir}/kestrel"
+      doc.install "#{src_dir}/README.md", "#{src_dir}/CHANGELOG.md", "#{src_dir}/kestrel.example.toml"
     end
-    doc.install "README.md", "CHANGELOG.md", "kestrel.example.toml"
   end
 
   test do
