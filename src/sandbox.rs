@@ -45,18 +45,24 @@ pub fn is_secret_env_var(key: &str) -> bool {
             | "TOGETHER_API_KEY"
             | "MISTRAL_API_KEY"
             | "XAI_API_KEY"
+            | "GROK_API_KEY"
+            | "META_API_KEY"
+            | "LLAMA_API_KEY"
             | "HARNESS_API_KEY"
             | "NVIDIA_API_KEY"
             | "NGC_API_KEY"
             | "HF_TOKEN"
+            | "HUGGINGFACE_TOKEN"
             | "AWS_BEARER_TOKEN_BEDROCK"
             | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
             | "GITHUB_TOKEN"
     ) || upper.ends_with("_API_KEY")
         || upper.ends_with("_SECRET")
         || upper.ends_with("_SECRET_KEY")
         || upper.ends_with("_PRIVATE_KEY")
         || upper.ends_with("_ACCESS_TOKEN")
+        || upper.ends_with("_BEARER_TOKEN")
 }
 
 /// Probes once whether OS kernel sandboxing (`sandbox-exec` on macOS, `bwrap` on Linux)
@@ -183,4 +189,20 @@ pub fn build_sandboxed_command(
     }
 
     Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_env_scrubbing_covers_legacy_and_current_provider_tokens() {
+        assert!(is_secret_env_var("HF_TOKEN"));
+        assert!(is_secret_env_var("AWS_BEARER_TOKEN_BEDROCK"));
+        assert!(is_secret_env_var("AWS_SESSION_TOKEN"));
+        assert!(is_secret_env_var("NVIDIA_API_KEY"));
+        assert!(is_secret_env_var("GEMINI_API_KEY"));
+        assert!(!is_secret_env_var("PATH"));
+        assert!(!is_secret_env_var("CARGO_HOME"));
+    }
 }

@@ -1,8 +1,8 @@
 use crate::agent::{AgentHarness, TerminalEventSink};
 use crate::codemode::ExecutionMode;
-use crate::config::HarnessConfig;
+use crate::config::{HarnessConfig, ModelProfile};
 use crate::context::{compact_conversation, estimate_messages_tokens};
-use crate::llm::capabilities::{builtin_model_catalog, ModelSpec, ProviderKind, ToolCallMode};
+use crate::llm::capabilities::{ModelSpec, ProviderKind, ToolCallMode};
 use crate::llm::{has_provider_credentials, list_provider_models, ClientOptions};
 use crate::policy::PermissionMode;
 use crate::session::Session;
@@ -11,7 +11,7 @@ use std::io::{self, BufRead, Write};
 
 pub fn run_repl(
     harness: &mut AgentHarness,
-    config: &HarnessConfig,
+    config: &mut HarnessConfig,
     show_thinking: bool,
 ) -> Result<()> {
     println!(
@@ -61,7 +61,7 @@ pub fn run_repl(
 fn handle_slash_command(
     input: &str,
     harness: &mut AgentHarness,
-    config: &HarnessConfig,
+    config: &mut HarnessConfig,
 ) -> Result<bool> {
     let mut parts = input.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
@@ -107,47 +107,100 @@ fn handle_slash_command(
         }
         "/models" => {
             let mut parts = arg.split_whitespace();
-            if parts.next() == Some("live") {
-                let mut show_all = false;
-                let mut prov_arg = None;
-                for tok in parts {
-                    if tok == "--all" {
-                        show_all = true;
-                    } else if prov_arg.is_none() {
-                        prov_arg = Some(tok);
+            match parts.next() {
+                Some("live") => {
+                    let mut show_all = false;
+                    let mut prov_arg = None;
+                    for tok in parts {
+                        if tok == "--all" {
+                            show_all = true;
+                        } else if prov_arg.is_none() {
+                            prov_arg = Some(tok);
+                        }
                     }
-                }
-                let targets: Vec<ProviderKind> = if let Some(p) = prov_arg {
-                    vec![ProviderKind::from_prefix(p).unwrap_or_else(|| ModelSpec::parse(p).provider)]
-                } else {
-                    ProviderKind::all()
-                        .iter()
-                        .copied()
-                        .filter(|p| has_provider_credentials(*p))
-                        .collect()
-                };
-                for provider in targets {
-                    println!("Live models for `{provider}`:");
-                    match list_provider_models(provider, &ClientOptions::default()) {
-                        Ok(models) => {
-                            let mut hidden = 0usize;
-                            for m in models {
-                                if show_all || m.coding_suitable {
-                                    println!("  {}", m.spec);
-                                } else {
-                                    hidden += 1;
+                    let targets: Vec<ProviderKind> = if let Some(p) = prov_arg {
+                        vec![ProviderKind::from_prefix(p)
+                            .unwrap_or_else(|| ModelSpec::parse(p).provider)]
+                    } else {
+                        ProviderKind::all()
+                            .iter()
+                            .copied()
+                            .filter(|p| has_provider_credentials(*p))
+                            .collect()
+                    };
+                    for provider in targets {
+                        println!("Live models for `{provider}`:");
+                        match list_provider_models(provider, &ClientOptions::default()) {
+                            Ok(models) => {
+                                let mut hidden = 0usize;
+                                for m in models {
+                                    if show_all || m.coding_suitable {
+                                        println!("  {}", m.spec);
+                                    } else {
+                                        hidden += 1;
+                                    }
+                                }
+                                if hidden > 0 {
+                                    println!(
+                                        "  ({hidden} non-coding modality model(s) hidden; pass --all to show)"
+                                    );
                                 }
                             }
-                            if hidden > 0 {
-                                println!("  ({hidden} non-coding modality model(s) hidden; pass --all to show)");
-                            }
+                            Err(e) => println!("  [error] {e}"),
                         }
-                        Err(e) => println!("  [error] {e}"),
                     }
                 }
-            } else {
-                for entry in builtin_model_catalog() {
-                    println!("  {:<46} {:<20} {}", entry.spec, entry.family, entry.notes);
+                Some("add") => {
+                    let alias = parts.next();
+                    let spec_str = parts.next();
+                    let base_url = parts.next().map(ToString::to_string);
+                    if let (Some(alias), Some(spec_str)) = (alias, spec_str) {
+                        let parsed = ModelSpec::parse(spec_str);
+                        let prof = ModelProfile {
+                            provider: Some(parsed.provider.as_str().to_string()),
+                            model: Some(parsed.model.clone()),
+                            base_url,
+                            ..Default::default()
+                        };
+                        let cfg_path = HarnessConfig::default_user_config_path(
+                            &harness.policy.canonical_root,
+                            false,
+                        );
+                        HarnessConfig::add_custom_model(&cfg_path, alias, prof.clone())?;
+                        config.profiles.insert(alias.to_string(), prof);
+                        println!(
+                            "Added custom model `{alias}` -> `{}` (saved to {})",
+                            parsed.canonical_id(),
+                            cfg_path.display()
+                        );
+                    } else {
+                        println!("Usage: /models add <alias> <provider/model> [base_url]");
+                    }
+                }
+                Some("remove") => {
+                    if let Some(alias) = parts.next() {
+                        let cfg_path = HarnessConfig::default_user_config_path(
+                            &harness.policy.canonical_root,
+                            false,
+                        );
+                        if HarnessConfig::remove_custom_model(&cfg_path, alias)? {
+                            config.profiles.remove(alias);
+                            println!("Removed custom model `{alias}`.");
+                        } else {
+                            println!("Custom model `{alias}` not found.");
+                        }
+                    } else {
+                        println!("Usage: /models remove <alias>");
+                    }
+                }
+                _ => {
+                    for entry in config.all_models() {
+                        let label = match &entry.alias {
+                            Some(a) => format!("{a} -> {}", entry.spec),
+                            None => entry.spec.clone(),
+                        };
+                        println!("  {:<46} {:<18} {}", label, entry.family, entry.notes);
+                    }
                 }
             }
         }

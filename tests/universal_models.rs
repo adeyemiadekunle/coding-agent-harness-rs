@@ -758,7 +758,7 @@ fn hot_swap_models_mid_session() {
 }
 
 #[test]
-fn azure_openai_deployment_url_and_api_key_header() {
+fn meta_llama_api_and_openai_reasoning_effort_headers() {
     struct HeaderTransport {
         urls: Mutex<Vec<String>>,
         headers: Mutex<Vec<Vec<(String, String)>>>,
@@ -787,7 +787,7 @@ fn azure_openai_deployment_url_and_api_key_header() {
             self.bodies.lock().unwrap().push(parsed);
             let resp = json!({
                 "choices": [{
-                    "message": { "role": "assistant", "content": "Azure OK" },
+                    "message": { "role": "assistant", "content": "Meta OK" },
                     "finish_reason": "stop"
                 }],
                 "usage": { "prompt_tokens": 10, "completion_tokens": 2 }
@@ -804,10 +804,9 @@ fn azure_openai_deployment_url_and_api_key_header() {
         bodies: Mutex::new(Vec::new()),
     });
     let client = LlmClient::from_spec(
-        "azure/o3-mini-deploy",
+        "meta/Llama-4-Maverick-17B-128E-Instruct-FP8",
         ClientOptions {
-            base_url: Some("https://contoso.openai.azure.com".into()),
-            api_key: Some("az-secret-123".into()),
+            api_key: Some("meta-secret-123".into()),
             extra_headers: std::collections::BTreeMap::from([(
                 "X-Env".to_string(),
                 "prod".to_string(),
@@ -816,20 +815,22 @@ fn azure_openai_deployment_url_and_api_key_header() {
             ..Default::default()
         },
     );
-    let mut req = CompletionRequest::new("azure/o3-mini-deploy", vec![Message::user("hi")]);
+    let mut req = CompletionRequest::new(
+        "Llama-4-Maverick-17B-128E-Instruct-FP8",
+        vec![Message::user("hi")],
+    );
     req.stream = false;
     req.max_tokens = Some(128);
     req.thinking_budget_tokens = Some(4096);
     let (resp, _) = client.complete(&req, None).unwrap();
 
-    assert_eq!(resp.message.text_content(), "Azure OK");
+    assert_eq!(resp.message.text_content(), "Meta OK");
     let url = &tr.urls.lock().unwrap()[0];
-    assert!(
-        url.contains("/openai/deployments/o3-mini-deploy/chat/completions?api-version="),
-        "unexpected azure url: {url}"
-    );
+    assert_eq!(url, "https://api.llama.com/compat/v1/chat/completions");
     let hdrs = &tr.headers.lock().unwrap()[0];
-    assert!(hdrs.iter().any(|(k, v)| k == "api-key" && v == "az-secret-123"));
+    assert!(hdrs
+        .iter()
+        .any(|(k, v)| k == "Authorization" && v == "Bearer meta-secret-123"));
     assert!(hdrs.iter().any(|(k, v)| k == "X-Env" && v == "prod"));
     assert_eq!(tr.bodies.lock().unwrap()[0]["reasoning_effort"], "medium");
 }
@@ -951,23 +952,76 @@ fn xml_stream_filter_hides_think_and_tool_call_tags() {
 }
 
 #[test]
-fn expanded_provider_prefixes_resolve_cleanly() {
-    use coding_agent_harness::llm::capabilities::{ModelCapabilities, ModelSpec, ProviderKind};
+fn streamlined_seven_core_providers_and_custom_models_work_cleanly() {
+    use coding_agent_harness::config::{HarnessConfig, ModelProfile};
+    use coding_agent_harness::llm::capabilities::{
+        builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind,
+    };
+
     let cases = [
-        ("azure/gpt-4o", ProviderKind::AzureOpenAi),
-        ("bedrock/anthropic.claude-3-5-sonnet", ProviderKind::Bedrock),
-        ("fireworks/llama-v3p3-70b-instruct", ProviderKind::Fireworks),
-        ("cerebras/llama3.3-70b", ProviderKind::Cerebras),
-        ("sambanova/Meta-Llama-3.3-70B-Instruct", ProviderKind::SambaNova),
-        ("perplexity/sonar-pro", ProviderKind::Perplexity),
-        ("cohere/command-a-03-2025", ProviderKind::Cohere),
-        ("hf/Qwen/Qwen2.5-Coder-32B-Instruct", ProviderKind::HuggingFace),
+        ("gemini/gemini-3.5-flash", ProviderKind::Gemini),
+        ("openai/gpt-5", ProviderKind::OpenAi),
+        ("openai-responses/gpt-5-codex", ProviderKind::OpenAiResponses),
+        ("anthropic/claude-sonnet-4-6", ProviderKind::Anthropic),
+        ("grok/grok-4", ProviderKind::Xai),
+        ("xai/grok-3", ProviderKind::Xai),
+        ("nvidia/qwen/qwen4-35b-a3b", ProviderKind::Nvidia),
+        ("meta/Llama-4-Maverick-17B-128E-Instruct-FP8", ProviderKind::Meta),
+        ("deepseek/deepseek-reasoner", ProviderKind::DeepSeek),
+        ("openseek/deepseek-chat", ProviderKind::DeepSeek),
     ];
     for (spec, expected_provider) in cases {
         let parsed = ModelSpec::parse(spec);
         let caps = ModelCapabilities::infer(&parsed);
         assert_eq!(caps.provider, expected_provider, "spec={spec}");
     }
+
+    // Verify curated catalog covers all 7 core providers
+    let catalog = builtin_model_catalog();
+    for prov in [
+        ProviderKind::Gemini,
+        ProviderKind::OpenAi,
+        ProviderKind::Anthropic,
+        ProviderKind::Xai,
+        ProviderKind::Nvidia,
+        ProviderKind::Meta,
+        ProviderKind::DeepSeek,
+    ] {
+        assert!(
+            catalog.iter().any(|e| e.provider == prov),
+            "missing curated catalog entries for {prov}"
+        );
+    }
+
+    // Verify user custom model add/load/remove round-trip
+    let tmp = TempDir::new().unwrap();
+    let toml_path = tmp.path().join("harness.toml");
+    HarnessConfig::add_custom_model(
+        &toml_path,
+        "my-local-qwen",
+        ModelProfile {
+            provider: Some("compatible".into()),
+            model: Some("qwen3-coder-32b".into()),
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            context_window: Some(65_536),
+            notes: Some("Local vLLM coding server".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let cfg = HarnessConfig::load(Some(&toml_path), tmp.path()).unwrap();
+    let custom = cfg
+        .all_models()
+        .into_iter()
+        .find(|m| m.alias.as_deref() == Some("my-local-qwen"))
+        .expect("custom model missing from all_models()");
+    assert!(custom.is_custom);
+    assert_eq!(custom.context_window, 65_536);
+
+    assert!(HarnessConfig::remove_custom_model(&toml_path, "my-local-qwen").unwrap());
+    let cfg_after = HarnessConfig::load(Some(&toml_path), tmp.path()).unwrap();
+    assert!(!cfg_after.profiles.contains_key("my-local-qwen"));
 }
 
 #[test]

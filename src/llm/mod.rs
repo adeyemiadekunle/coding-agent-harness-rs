@@ -177,21 +177,10 @@ impl LlmClient {
             ProviderKind::Command => Arc::new(CommandProvider::new(spec.model.clone())),
             ProviderKind::Mock => Arc::new(MockProvider::new(spec.model.clone())),
             ProviderKind::OpenAi
-            | ProviderKind::OpenRouter
             | ProviderKind::DeepSeek
-            | ProviderKind::Groq
-            | ProviderKind::Together
-            | ProviderKind::Mistral
             | ProviderKind::Xai
-            | ProviderKind::AzureOpenAi
-            | ProviderKind::Bedrock
-            | ProviderKind::Fireworks
-            | ProviderKind::Cerebras
-            | ProviderKind::SambaNova
-            | ProviderKind::Perplexity
-            | ProviderKind::Cohere
-            | ProviderKind::HuggingFace
             | ProviderKind::Nvidia
+            | ProviderKind::Meta
             | ProviderKind::OpenAiCompatible => Arc::new(OpenAiChatProvider::new(
                 spec.provider,
                 base_url,
@@ -370,9 +359,10 @@ fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
         ProviderKind::OpenAi | ProviderKind::OpenAiResponses => get_env_var("OPENAI_BASE_URL"),
         ProviderKind::Anthropic => get_env_var("ANTHROPIC_BASE_URL"),
         ProviderKind::Gemini => get_env_var("GEMINI_BASE_URL"),
-        ProviderKind::AzureOpenAi => get_env_var("AZURE_OPENAI_ENDPOINT"),
-        ProviderKind::Bedrock => get_env_var("BEDROCK_BASE_URL"),
+        ProviderKind::Xai => get_env_var("XAI_BASE_URL"),
         ProviderKind::Nvidia => get_env_var("NVIDIA_BASE_URL"),
+        ProviderKind::Meta => get_env_var("META_BASE_URL").or_else(|| get_env_var("LLAMA_BASE_URL")),
+        ProviderKind::DeepSeek => get_env_var("DEEPSEEK_BASE_URL"),
         _ => None,
     }
 }
@@ -456,13 +446,6 @@ pub fn list_provider_models(
             format!("{base_url}/models")
         }
         ProviderKind::Ollama => format!("{base_url}/api/tags"),
-        ProviderKind::AzureOpenAi => {
-            let key = api_key.ok_or_else(|| {
-                LlmError::AuthMissing("set AZURE_OPENAI_API_KEY or --api-key".into())
-            })?;
-            headers.push(("api-key".into(), key));
-            format!("{base_url}/openai/models?api-version=2024-10-21")
-        }
         _ => {
             if let Some(key) = api_key {
                 headers.push(("Authorization".into(), format!("Bearer {key}")));

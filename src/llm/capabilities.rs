@@ -3,30 +3,23 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Supported LLM wire protocols and provider backends.
+///
+/// Streamlined around 7 core providers (Gemini, OpenAI, Anthropic, Grok/xAI,
+/// NVIDIA NIM, Meta Llama API, DeepSeek) plus local/custom backends (`Ollama`,
+/// `OpenAiCompatible`, `Command`, `Mock`) for user-added models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
+    Gemini,
     OpenAi,
     OpenAiResponses,
     Anthropic,
-    Gemini,
-    Ollama,
-    OpenRouter,
-    DeepSeek,
-    Groq,
-    Together,
-    Mistral,
     Xai,
-    AzureOpenAi,
-    Bedrock,
-    Fireworks,
-    Cerebras,
-    SambaNova,
-    Perplexity,
-    Cohere,
-    HuggingFace,
-    OpenAiCompatible,
     Nvidia,
+    Meta,
+    DeepSeek,
+    Ollama,
+    OpenAiCompatible,
     Command,
     Mock,
 }
@@ -34,26 +27,15 @@ pub enum ProviderKind {
 impl ProviderKind {
     pub fn all() -> &'static [ProviderKind] {
         &[
+            Self::Gemini,
             Self::OpenAi,
             Self::OpenAiResponses,
             Self::Anthropic,
-            Self::Gemini,
-            Self::Nvidia,
-            Self::Ollama,
-            Self::OpenRouter,
-            Self::DeepSeek,
-            Self::Groq,
-            Self::Together,
-            Self::Mistral,
             Self::Xai,
-            Self::AzureOpenAi,
-            Self::Bedrock,
-            Self::Fireworks,
-            Self::Cerebras,
-            Self::SambaNova,
-            Self::Perplexity,
-            Self::Cohere,
-            Self::HuggingFace,
+            Self::Nvidia,
+            Self::Meta,
+            Self::DeepSeek,
+            Self::Ollama,
             Self::OpenAiCompatible,
             Self::Command,
             Self::Mock,
@@ -62,26 +44,15 @@ impl ProviderKind {
 
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Gemini => "gemini",
             Self::OpenAi => "openai",
             Self::OpenAiResponses => "openai-responses",
             Self::Anthropic => "anthropic",
-            Self::Gemini => "gemini",
-            Self::Ollama => "ollama",
-            Self::OpenRouter => "openrouter",
-            Self::DeepSeek => "deepseek",
-            Self::Groq => "groq",
-            Self::Together => "together",
-            Self::Mistral => "mistral",
-            Self::Xai => "xai",
-            Self::AzureOpenAi => "azure",
-            Self::Bedrock => "bedrock",
-            Self::Fireworks => "fireworks",
-            Self::Cerebras => "cerebras",
-            Self::SambaNova => "sambanova",
-            Self::Perplexity => "perplexity",
-            Self::Cohere => "cohere",
-            Self::HuggingFace => "huggingface",
+            Self::Xai => "grok",
             Self::Nvidia => "nvidia",
+            Self::Meta => "meta",
+            Self::DeepSeek => "deepseek",
+            Self::Ollama => "ollama",
             Self::OpenAiCompatible => "compatible",
             Self::Command => "cmd",
             Self::Mock => "mock",
@@ -90,25 +61,14 @@ impl ProviderKind {
 
     pub fn default_base_url(&self) -> Option<&'static str> {
         match self {
+            Self::Gemini => Some("https://generativelanguage.googleapis.com/v1beta"),
             Self::OpenAi | Self::OpenAiResponses => Some("https://api.openai.com/v1"),
             Self::Anthropic => Some("https://api.anthropic.com/v1"),
-            Self::Gemini => Some("https://generativelanguage.googleapis.com/v1beta"),
-            Self::Ollama => Some("http://127.0.0.1:11434"),
-            Self::OpenRouter => Some("https://openrouter.ai/api/v1"),
-            Self::DeepSeek => Some("https://api.deepseek.com/v1"),
-            Self::Groq => Some("https://api.groq.com/openai/v1"),
-            Self::Together => Some("https://api.together.xyz/v1"),
-            Self::Mistral => Some("https://api.mistral.ai/v1"),
             Self::Xai => Some("https://api.x.ai/v1"),
-            Self::AzureOpenAi => None,
-            Self::Bedrock => Some("http://127.0.0.1:8080/v1"),
-            Self::Fireworks => Some("https://api.fireworks.ai/inference/v1"),
-            Self::Cerebras => Some("https://api.cerebras.ai/v1"),
-            Self::SambaNova => Some("https://api.sambanova.ai/v1"),
-            Self::Perplexity => Some("https://api.perplexity.ai"),
-            Self::Cohere => Some("https://api.cohere.com/compatibility/v1"),
-            Self::HuggingFace => Some("https://router.huggingface.co/v1"),
             Self::Nvidia => Some("https://integrate.api.nvidia.com/v1"),
+            Self::Meta => Some("https://api.llama.com/compat/v1"),
+            Self::DeepSeek => Some("https://api.deepseek.com/v1"),
+            Self::Ollama => Some("http://127.0.0.1:11434"),
             Self::OpenAiCompatible => Some("http://127.0.0.1:8080/v1"),
             Self::Command | Self::Mock => None,
         }
@@ -116,25 +76,14 @@ impl ProviderKind {
 
     pub fn env_api_key_vars(&self) -> &'static [&'static str] {
         match self {
+            Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             Self::OpenAi | Self::OpenAiResponses => &["OPENAI_API_KEY"],
             Self::Anthropic => &["ANTHROPIC_API_KEY"],
-            Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-            Self::Ollama => &[],
-            Self::OpenRouter => &["OPENROUTER_API_KEY"],
-            Self::DeepSeek => &["DEEPSEEK_API_KEY"],
-            Self::Groq => &["GROQ_API_KEY"],
-            Self::Together => &["TOGETHER_API_KEY"],
-            Self::Mistral => &["MISTRAL_API_KEY"],
-            Self::Xai => &["XAI_API_KEY"],
-            Self::AzureOpenAi => &["AZURE_OPENAI_API_KEY", "OPENAI_API_KEY"],
-            Self::Bedrock => &["AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_API_KEY"],
-            Self::Fireworks => &["FIREWORKS_API_KEY"],
-            Self::Cerebras => &["CEREBRAS_API_KEY"],
-            Self::SambaNova => &["SAMBANOVA_API_KEY"],
-            Self::Perplexity => &["PERPLEXITY_API_KEY"],
-            Self::Cohere => &["COHERE_API_KEY"],
-            Self::HuggingFace => &["HF_TOKEN", "HUGGINGFACE_API_KEY"],
+            Self::Xai => &["XAI_API_KEY", "GROK_API_KEY"],
             Self::Nvidia => &["NVIDIA_API_KEY", "NGC_API_KEY"],
+            Self::Meta => &["META_API_KEY", "LLAMA_API_KEY"],
+            Self::DeepSeek => &["DEEPSEEK_API_KEY"],
+            Self::Ollama => &[],
             Self::OpenAiCompatible => &["OPENAI_API_KEY", "LLM_API_KEY", "API_KEY"],
             Self::Command | Self::Mock => &[],
         }
@@ -142,26 +91,15 @@ impl ProviderKind {
 
     pub fn from_prefix(prefix: &str) -> Option<Self> {
         match prefix.trim().to_ascii_lowercase().as_str() {
+            "gemini" | "google" => Some(Self::Gemini),
             "openai" | "oai" => Some(Self::OpenAi),
             "openai-responses" | "responses" => Some(Self::OpenAiResponses),
             "anthropic" | "claude" => Some(Self::Anthropic),
-            "gemini" | "google" => Some(Self::Gemini),
-            "ollama" => Some(Self::Ollama),
-            "openrouter" => Some(Self::OpenRouter),
-            "deepseek" => Some(Self::DeepSeek),
-            "groq" => Some(Self::Groq),
-            "together" => Some(Self::Together),
-            "mistral" => Some(Self::Mistral),
-            "xai" | "grok" => Some(Self::Xai),
-            "azure" | "azure-openai" => Some(Self::AzureOpenAi),
-            "bedrock" | "aws-bedrock" => Some(Self::Bedrock),
-            "fireworks" => Some(Self::Fireworks),
-            "cerebras" => Some(Self::Cerebras),
-            "sambanova" => Some(Self::SambaNova),
-            "perplexity" | "pplx" => Some(Self::Perplexity),
-            "cohere" => Some(Self::Cohere),
-            "hf" | "huggingface" => Some(Self::HuggingFace),
+            "grok" | "xai" => Some(Self::Xai),
             "nvidia" | "nim" | "nv" => Some(Self::Nvidia),
+            "meta" | "llama" => Some(Self::Meta),
+            "deepseek" | "openseek" => Some(Self::DeepSeek),
+            "ollama" => Some(Self::Ollama),
             "compatible" | "custom" | "local" | "vllm" | "lmstudio" | "llamacpp" => {
                 Some(Self::OpenAiCompatible)
             }
@@ -249,8 +187,8 @@ impl ModelSpec {
             ProviderKind::DeepSeek
         } else if lower.starts_with("grok-") {
             ProviderKind::Xai
-        } else if lower.starts_with("mistral-") || lower.starts_with("codestral") {
-            ProviderKind::Mistral
+        } else if lower.starts_with("llama-") {
+            ProviderKind::Meta
         } else if lower.starts_with("codex-") {
             ProviderKind::OpenAiResponses
         } else if lower.starts_with("gpt-")
@@ -312,7 +250,7 @@ impl ModelCapabilities {
             || m.contains("qwq");
 
         match spec.provider {
-            ProviderKind::OpenAi | ProviderKind::OpenAiResponses | ProviderKind::AzureOpenAi => {
+            ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
                 if is_openai_reasoning {
                     Self {
                         provider: spec.provider,
@@ -398,19 +336,9 @@ impl ModelCapabilities {
                 default_max_tokens: 8_192,
             },
             ProviderKind::Ollama
-            | ProviderKind::OpenRouter
-            | ProviderKind::Groq
-            | ProviderKind::Together
-            | ProviderKind::Mistral
             | ProviderKind::Xai
-            | ProviderKind::Bedrock
-            | ProviderKind::Fireworks
-            | ProviderKind::Cerebras
-            | ProviderKind::SambaNova
-            | ProviderKind::Perplexity
-            | ProviderKind::Cohere
-            | ProviderKind::HuggingFace
             | ProviderKind::Nvidia
+            | ProviderKind::Meta
             | ProviderKind::OpenAiCompatible => Self {
                 provider: spec.provider,
                 tool_call_mode: ToolCallMode::Auto,
@@ -480,129 +408,252 @@ impl ModelCapabilities {
     }
 }
 
-/// Entry in the built-in model catalog displayed by `harness models`.
+/// Entry in the built-in curated model catalog displayed by `harness models`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogEntry {
     pub spec: &'static str,
+    pub provider: ProviderKind,
     pub family: &'static str,
+    pub context_window: usize,
     pub notes: &'static str,
 }
 
+/// Curated coding-ready model catalog across the 7 core providers
+/// (Gemini, OpenAI, Anthropic, Grok/xAI, NVIDIA NIM, Meta Llama API, DeepSeek)
+/// plus local/offline presets. Users can register additional models with `harness models add`.
 pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
     vec![
+        // Google Gemini
         CatalogEntry {
-            spec: "openai/<model>",
-            family: "OpenAI Chat",
-            notes: "Any OpenAI Chat/Reasoning model; auto-adapts max_completion_tokens & reasoning_effort",
-        },
-        CatalogEntry {
-            spec: "openai-responses/<model>",
-            family: "OpenAI Responses",
-            notes: "Responses API (/v1/responses), reasoning summaries, coding",
-        },
-        CatalogEntry {
-            spec: "anthropic/<model>",
-            family: "Anthropic Claude",
-            notes: "Ephemeral prompt caching, extended thinking + signatures, strict alternation",
-        },
-        CatalogEntry {
-            spec: "gemini/<model>",
+            spec: "gemini/gemini-3.5-flash",
+            provider: ProviderKind::Gemini,
             family: "Google Gemini",
-            notes: "1M context, thought signatures, schema sanitizer, auto thinkingBudget/Level",
+            context_window: 1_048_576,
+            notes: "Fast 1M-context coding & Code Mode flagship",
         },
         CatalogEntry {
-            spec: "nvidia/<org>/<model>",
+            spec: "gemini/gemini-3.5-flash-lite",
+            provider: ProviderKind::Gemini,
+            family: "Google Gemini",
+            context_window: 1_048_576,
+            notes: "Ultra-fast low-cost 1M-context coding model (6/6 eval verified)",
+        },
+        CatalogEntry {
+            spec: "gemini/gemini-3.1-pro-preview",
+            provider: ProviderKind::Gemini,
+            family: "Google Gemini",
+            context_window: 1_048_576,
+            notes: "Deep reasoning & complex multi-file engineering",
+        },
+        CatalogEntry {
+            spec: "gemini/gemini-4-neon",
+            provider: ProviderKind::Gemini,
+            family: "Google Gemini",
+            context_window: 1_048_576,
+            notes: "Next-gen Gemini 4 coding & reasoning",
+        },
+        CatalogEntry {
+            spec: "gemini/gemini-flash-latest",
+            provider: ProviderKind::Gemini,
+            family: "Google Gemini",
+            context_window: 1_048_576,
+            notes: "Rolling alias for latest Gemini Flash",
+        },
+        CatalogEntry {
+            spec: "gemini/gemini-pro-latest",
+            provider: ProviderKind::Gemini,
+            family: "Google Gemini",
+            context_window: 1_048_576,
+            notes: "Rolling alias for latest Gemini Pro",
+        },
+        // OpenAI
+        CatalogEntry {
+            spec: "openai/gpt-5",
+            provider: ProviderKind::OpenAi,
+            family: "OpenAI",
+            context_window: 200_000,
+            notes: "Flagship reasoning & coding (developer role + reasoning_effort)",
+        },
+        CatalogEntry {
+            spec: "openai/gpt-5-mini",
+            provider: ProviderKind::OpenAi,
+            family: "OpenAI",
+            context_window: 200_000,
+            notes: "Fast low-cost reasoning & tool execution",
+        },
+        CatalogEntry {
+            spec: "openai-responses/gpt-5-codex",
+            provider: ProviderKind::OpenAiResponses,
+            family: "OpenAI Responses",
+            context_window: 200_000,
+            notes: "Dedicated Codex model via /v1/responses API",
+        },
+        CatalogEntry {
+            spec: "openai/o3",
+            provider: ProviderKind::OpenAi,
+            family: "OpenAI",
+            context_window: 200_000,
+            notes: "High-depth planning & debugging reasoning model",
+        },
+        CatalogEntry {
+            spec: "openai/o4-mini",
+            provider: ProviderKind::OpenAi,
+            family: "OpenAI",
+            context_window: 200_000,
+            notes: "Fast reasoning model for CI and iteration",
+        },
+        CatalogEntry {
+            spec: "openai/gpt-4.1",
+            provider: ProviderKind::OpenAi,
+            family: "OpenAI",
+            context_window: 1_000_000,
+            notes: "1M-context coding & instruction following",
+        },
+        // Anthropic
+        CatalogEntry {
+            spec: "anthropic/claude-opus-4-6",
+            provider: ProviderKind::Anthropic,
+            family: "Anthropic Claude",
+            context_window: 200_000,
+            notes: "Frontier architecture, extended thinking & ephemeral prompt caching",
+        },
+        CatalogEntry {
+            spec: "anthropic/claude-sonnet-4-6",
+            provider: ProviderKind::Anthropic,
+            family: "Anthropic Claude",
+            context_window: 200_000,
+            notes: "Primary coding agent workhorse with prompt caching",
+        },
+        CatalogEntry {
+            spec: "anthropic/claude-haiku-4-5",
+            provider: ProviderKind::Anthropic,
+            family: "Anthropic Claude",
+            context_window: 200_000,
+            notes: "Fast subagent & context-compaction tier",
+        },
+        CatalogEntry {
+            spec: "anthropic/claude-sonnet-4-20250514",
+            provider: ProviderKind::Anthropic,
+            family: "Anthropic Claude",
+            context_window: 200_000,
+            notes: "Pinned Claude Sonnet 4 release snapshot",
+        },
+        // Grok (xAI)
+        CatalogEntry {
+            spec: "grok/grok-4",
+            provider: ProviderKind::Xai,
+            family: "Grok (xAI)",
+            context_window: 256_000,
+            notes: "Flagship xAI reasoning & coding model",
+        },
+        CatalogEntry {
+            spec: "grok/grok-code-fast-1",
+            provider: ProviderKind::Xai,
+            family: "Grok (xAI)",
+            context_window: 256_000,
+            notes: "Low-latency agentic coding model",
+        },
+        CatalogEntry {
+            spec: "grok/grok-3",
+            provider: ProviderKind::Xai,
+            family: "Grok (xAI)",
+            context_window: 131_072,
+            notes: "General engineering & tool calling",
+        },
+        CatalogEntry {
+            spec: "grok/grok-3-mini",
+            provider: ProviderKind::Xai,
+            family: "Grok (xAI)",
+            context_window: 131_072,
+            notes: "Fast reasoning model",
+        },
+        // NVIDIA NIM
+        CatalogEntry {
+            spec: "nvidia/qwen/qwen4-35b-a3b",
+            provider: ProviderKind::Nvidia,
             family: "NVIDIA NIM",
-            notes: "integrate.api.nvidia.com/v1, NVIDIA_API_KEY, preserves org/model IDs",
+            context_window: 1_048_576,
+            notes: "1M-context Qwen4 MoE on NVIDIA NIM (live verified)",
         },
         CatalogEntry {
-            spec: "deepseek/<model>",
+            spec: "nvidia/moonshotai/kimi-k3.1-pro",
+            provider: ProviderKind::Nvidia,
+            family: "NVIDIA NIM",
+            context_window: 1_048_576,
+            notes: "1M-context Kimi K3.1 Pro on NVIDIA NIM",
+        },
+        CatalogEntry {
+            spec: "nvidia/nemotron-3.5-lightning-30b-a3b",
+            provider: ProviderKind::Nvidia,
+            family: "NVIDIA NIM",
+            context_window: 131_072,
+            notes: "Fast NVIDIA Nemotron 3.5 MoE",
+        },
+        CatalogEntry {
+            spec: "nvidia/nemotron-3-ultra-550b-a55b",
+            provider: ProviderKind::Nvidia,
+            family: "NVIDIA NIM",
+            context_window: 131_072,
+            notes: "Flagship NVIDIA Nemotron Ultra reasoning model",
+        },
+        CatalogEntry {
+            spec: "nvidia/z-ai/glm-5.3-flash",
+            provider: ProviderKind::Nvidia,
+            family: "NVIDIA NIM",
+            context_window: 131_072,
+            notes: "Fast GLM-5.3 Flash hosted on NVIDIA NIM",
+        },
+        // Meta (Llama API)
+        CatalogEntry {
+            spec: "meta/Llama-4-Maverick-17B-128E-Instruct-FP8",
+            provider: ProviderKind::Meta,
+            family: "Meta Llama API",
+            context_window: 1_000_000,
+            notes: "Llama 4 Maverick MoE multimodal & coding via api.llama.com",
+        },
+        CatalogEntry {
+            spec: "meta/Llama-4-Scout-17B-16E-Instruct-FP8",
+            provider: ProviderKind::Meta,
+            family: "Meta Llama API",
+            context_window: 1_000_000,
+            notes: "Fast long-context Llama 4 Scout via api.llama.com",
+        },
+        CatalogEntry {
+            spec: "meta/Llama-3.3-70B-Instruct",
+            provider: ProviderKind::Meta,
+            family: "Meta Llama API",
+            context_window: 131_072,
+            notes: "Reliable 70B Llama 3.3 coding model",
+        },
+        // DeepSeek
+        CatalogEntry {
+            spec: "deepseek/deepseek-chat",
+            provider: ProviderKind::DeepSeek,
             family: "DeepSeek",
-            notes: "Reasoning content round-trip, auto XML fallback if needed",
+            context_window: 128_000,
+            notes: "DeepSeek V3 fast coding & tool calling",
         },
         CatalogEntry {
-            spec: "openrouter/<org>/<model>",
-            family: "OpenRouter",
-            notes: "Multi-slash model ID routing via OpenRouter",
+            spec: "deepseek/deepseek-reasoner",
+            provider: ProviderKind::DeepSeek,
+            family: "DeepSeek",
+            context_window: 128_000,
+            notes: "DeepSeek R1 with reasoning_content round-tripping",
         },
+        // Local & Offline
         CatalogEntry {
-            spec: "groq/<model>",
-            family: "Groq",
-            notes: "Fast OpenAI-compatible inference",
-        },
-        CatalogEntry {
-            spec: "together/<org>/<model>",
-            family: "Together AI",
-            notes: "Open-weight models via Together OpenAI-compatible endpoint",
-        },
-        CatalogEntry {
-            spec: "mistral/<model>",
-            family: "Mistral AI",
-            notes: "Mistral Chat & Codestral models",
-        },
-        CatalogEntry {
-            spec: "xai/<model>",
-            family: "xAI Grok",
-            notes: "xAI OpenAI-compatible endpoint",
-        },
-        CatalogEntry {
-            spec: "azure/<deployment>",
-            family: "Azure OpenAI",
-            notes: "Deployment URL + api-key header + reasoning_effort",
-        },
-        CatalogEntry {
-            spec: "bedrock/<model>",
-            family: "AWS Bedrock",
-            notes: "Gateway OpenAI-compatible endpoint (BEDROCK_BASE_URL)",
-        },
-        CatalogEntry {
-            spec: "fireworks/<model>",
-            family: "Fireworks AI",
-            notes: "Fast open-weight inference, multi-slash IDs",
-        },
-        CatalogEntry {
-            spec: "cerebras/<model>",
-            family: "Cerebras",
-            notes: "Ultra-low-latency wafer-scale inference",
-        },
-        CatalogEntry {
-            spec: "sambanova/<model>",
-            family: "SambaNova",
-            notes: "SambaNova Cloud OpenAI-compatible endpoint",
-        },
-        CatalogEntry {
-            spec: "perplexity/<model>",
-            family: "Perplexity",
-            notes: "Web-grounded Sonar models",
-        },
-        CatalogEntry {
-            spec: "cohere/<model>",
-            family: "Cohere",
-            notes: "Cohere OpenAI-compatible v1 endpoint",
-        },
-        CatalogEntry {
-            spec: "huggingface/<org>/<model>",
-            family: "HuggingFace Router",
-            notes: "HF Inference Router OpenAI-compatible endpoint",
-        },
-        CatalogEntry {
-            spec: "ollama/<model>:<tag>",
+            spec: "ollama/qwen2.5-coder:32b",
+            provider: ProviderKind::Ollama,
             family: "Ollama Local",
+            context_window: 128_000,
             notes: "Local NDJSON streaming, object tool arguments, auto XML fallback",
         },
         CatalogEntry {
-            spec: "compatible/<model>",
-            family: "OpenAI-Compatible",
-            notes: "Any custom vLLM / llama.cpp / LM Studio / SGLang endpoint",
-        },
-        CatalogEntry {
-            spec: "cmd://<command>",
-            family: "Local CLI Subprocess",
-            notes: "Stdin/stdout subprocess model using XML/ReAct tool calling",
-        },
-        CatalogEntry {
             spec: "mock://demo",
+            provider: ProviderKind::Mock,
             family: "Offline Mock",
-            notes: "Built-in offline coding agent demo & testing model",
+            context_window: 128_000,
+            notes: "Built-in offline coding agent demo & test model",
         },
     ]
 }
@@ -630,7 +681,7 @@ pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
             }
         }
         ProviderKind::DeepSeek => (0.55, 2.19),
-        ProviderKind::OpenAi | ProviderKind::OpenAiResponses | ProviderKind::AzureOpenAi => {
+        ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
             if m.starts_with("o3") || m.starts_with("o1") {
                 (10.0, 40.0)
             } else if m.contains("mini") || m.contains("nano") {
@@ -639,6 +690,14 @@ pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
                 (2.50, 10.0)
             }
         }
+        ProviderKind::Xai => {
+            if m.contains("mini") || m.contains("fast") {
+                (0.30, 0.50)
+            } else {
+                (3.0, 15.0)
+            }
+        }
+        ProviderKind::Meta | ProviderKind::Nvidia => (0.40, 1.20),
         _ => (1.0, 3.0),
     };
     (usage.input_tokens as f64 / 1_000_000.0) * in_per_m

@@ -1,5 +1,7 @@
 use crate::codemode::ExecutionMode;
-use crate::llm::capabilities::{SystemRoleMode, ToolCallMode};
+use crate::llm::capabilities::{
+    builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind, SystemRoleMode, ToolCallMode,
+};
 use crate::llm::ClientOptions;
 use crate::mcp::{McpClient, McpServerConfig};
 use crate::policy::PermissionMode;
@@ -27,8 +29,21 @@ pub struct ModelProfile {
     pub supports_temperature: Option<bool>,
     pub input_cost_per_m: Option<f64>,
     pub output_cost_per_m: Option<f64>,
+    pub notes: Option<String>,
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
+}
+
+/// Unified built-in + user-added model catalog row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogItem {
+    pub spec: String,
+    pub alias: Option<String>,
+    pub provider: ProviderKind,
+    pub family: String,
+    pub context_window: usize,
+    pub notes: String,
+    pub is_custom: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,6 +280,114 @@ impl HarnessConfig {
         out.push(workspace_root.join("harness.toml"));
         out.push(workspace_root.join(".env"));
         out
+    }
+
+    /// Returns the default user-level `harness.toml` path for saving custom models.
+    pub fn default_user_config_path(workspace_root: &Path, local: bool) -> PathBuf {
+        if local {
+            return workspace_root.join("harness.toml");
+        }
+        if let Some(conf_dir) = dirs::config_dir() {
+            conf_dir.join("coding-agent-harness").join("harness.toml")
+        } else {
+            workspace_root.join("harness.toml")
+        }
+    }
+
+    /// Returns all curated built-in models merged with user-added `[profiles.*]` models.
+    pub fn all_models(&self) -> Vec<CatalogItem> {
+        let mut items: Vec<CatalogItem> = builtin_model_catalog()
+            .into_iter()
+            .map(|e| CatalogItem {
+                spec: e.spec.to_string(),
+                alias: None,
+                provider: e.provider,
+                family: e.family.to_string(),
+                context_window: e.context_window,
+                notes: e.notes.to_string(),
+                is_custom: false,
+            })
+            .collect();
+
+        for (alias, prof) in &self.profiles {
+            let full_spec = match (&prof.provider, &prof.model) {
+                (Some(p), Some(m)) => format!("{p}/{m}"),
+                (None, Some(m)) => m.clone(),
+                _ => alias.clone(),
+            };
+            let parsed = ModelSpec::parse(&full_spec);
+            let caps = ModelCapabilities::infer(&parsed);
+            let ctx = prof.context_window.unwrap_or(caps.context_window);
+            let notes = prof.notes.clone().unwrap_or_else(|| {
+                if let Some(ref url) = prof.base_url {
+                    format!("Custom model ({url})")
+                } else {
+                    "User-added custom model".to_string()
+                }
+            });
+            items.push(CatalogItem {
+                spec: full_spec,
+                alias: Some(alias.clone()),
+                provider: parsed.provider,
+                family: format!("Custom ({})", parsed.provider),
+                context_window: ctx,
+                notes,
+                is_custom: true,
+            });
+        }
+        items
+    }
+
+    /// Persists a user-added model profile into the given `harness.toml` file without
+    /// overwriting unrelated settings in that file.
+    pub fn add_custom_model(path: &Path, alias: &str, profile: ModelProfile) -> Result<()> {
+        let mut doc: toml::Table = if path.is_file() {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("failed reading {}", path.display()))?;
+            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?
+        } else {
+            toml::Table::new()
+        };
+
+        let profiles_val = doc
+            .entry("profiles".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let profiles_tbl = profiles_val
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("[profiles] in {} is not a table", path.display()))?;
+        let serialized = toml::Value::try_from(profile)
+            .context("failed serializing custom model profile to TOML")?;
+        profiles_tbl.insert(alias.to_string(), serialized);
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let rendered = toml::to_string_pretty(&doc)?;
+        std::fs::write(path, rendered)
+            .with_context(|| format!("failed writing {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Removes a user-added model profile from `harness.toml`. Returns `true` if removed.
+    pub fn remove_custom_model(path: &Path, alias: &str) -> Result<bool> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        let mut doc: toml::Table =
+            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        let removed = doc
+            .get_mut("profiles")
+            .and_then(|v| v.as_table_mut())
+            .and_then(|t| t.remove(alias))
+            .is_some();
+        if removed {
+            let rendered = toml::to_string_pretty(&doc)?;
+            std::fs::write(path, rendered)
+                .with_context(|| format!("failed writing {}", path.display()))?;
+        }
+        Ok(removed)
     }
 }
 
