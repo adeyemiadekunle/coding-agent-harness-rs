@@ -107,16 +107,31 @@ impl ManagedTask {
         let start = Instant::now();
         let mut exited_code: Option<i32> = None;
         while start.elapsed() < Duration::from_millis(300) {
-            if let Ok(mut child) = self.child.lock() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    exited_code = status.code();
-                    break;
+            if exited_code.is_none() {
+                if let Ok(mut child) = self.child.lock() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        exited_code = status.code();
+                    }
                 }
+            }
+            #[cfg(unix)]
+            let group_alive = unsafe { libc::kill(-(self.pid as libc::pid_t), 0) == 0 };
+            #[cfg(not(unix))]
+            let group_alive = exited_code.is_none();
+
+            if exited_code.is_some() && !group_alive {
+                break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        if exited_code.is_none() {
+        #[cfg(unix)]
+        let needs_sigkill = exited_code.is_none()
+            || unsafe { libc::kill(-(self.pid as libc::pid_t), 0) == 0 };
+        #[cfg(not(unix))]
+        let needs_sigkill = exited_code.is_none();
+
+        if needs_sigkill {
             #[cfg(unix)]
             unsafe {
                 libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
@@ -192,10 +207,8 @@ impl BackgroundTaskManager {
             });
         }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed spawning background task '{trimmed}'"))?;
-        let pid = child.id();
+        // Prepare task ID, directory, and log file BEFORE spawning the child so setup
+        // failures can never leave behind an unmanaged orphan process.
         let now = epoch_secs();
         let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
         let id = format!("task-{now}-{seq}");
@@ -209,6 +222,11 @@ impl BackgroundTaskManager {
             .append(true)
             .open(&log_path)
             .with_context(|| format!("failed opening task log {}", log_path.display()))?;
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed spawning background task '{trimmed}'"))?;
+        let pid = child.id();
         let log_sink = Arc::new(Mutex::new(log_file));
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(RING_CAP)));
 
