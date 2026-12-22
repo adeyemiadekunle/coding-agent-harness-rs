@@ -62,3 +62,18 @@ api_key_env = "NVIDIA_API_KEY"
 # mode = "explore"
 # allowed_tools = ["read_file", "grep_search", "glob_files", "repo_map"]
 # max_steps = 8
+
+# Optional custom stdio LSP server overrides (built-ins auto-detect rust-analyzer, ts, pyright, gopls, clangd)
+# [[lsp_servers]]
+# language = "rust"
+# command = "rust-analyzer"
+# args = []
+# extensions = ["rs"]
+
+# Optional lifecycle hooks (`PreToolUse`, `PostToolUse`, `PrePrompt`, `TurnFinished`, `SessionStart`)
+# Exit 0 = allow (optional JSON stdout `{ "updatedInput": ..., "additionalContext": "..." }`); Exit 2 = block
+# [[hooks]]
+# event = "PreToolUse"
+# matcher = "bash"
+# command = "./scripts/check-safe-command.sh"
+# timeout_secs = 10

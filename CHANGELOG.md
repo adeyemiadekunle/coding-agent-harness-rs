@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Real-Repo Multi-File Eval Pack, Hidden Grading Tests & Leaderboard Export (`src/eval.rs`, `src/cli.rs`, `src/main.rs`)**:
+  - Added `--suite real-repo` (and `--suite all`) featuring 4 deterministic multi-file git repositories (`repo_rate_limiter_token_bucket`, `repo_http_router_params`, `repo_config_overlay_merge`, `repo_semver_range_matcher`) with **hidden post-run grading tests** applied only after the agent finishes.
+  - Added SWE-bench-compatible `.jsonl` / `.ndjson` eval suite loading alongside `.toml`.
+  - Added `--attempts <k>` Pass@k scoring, per-task `EvalTaskOutcome` telemetry, and `--report-md <path>` GitHub-Flavored Markdown leaderboard export.
 - **Managed Background Tasks (`src/tasks.rs`, `src/tools/task_tools.rs`, `src/tui.rs`)**:
   - Added `BackgroundTaskManager` supporting multiple concurrent sandboxed background shells with ring-buffered + `.harness/tasks/<id>.log` output and automatic process-group `SIGTERM` -> `SIGKILL` cleanup on drop/exit (zero orphan processes).
   - Added deferred tools `task_start`, `task_status`, `task_output`, `task_list`, and `task_stop`, plus a live `bg:N` badge in the TUI header bar and `HeadlessHarness::background_tasks()`.

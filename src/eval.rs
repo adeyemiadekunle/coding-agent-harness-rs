@@ -7,10 +7,11 @@ use crate::llm::types::Role;
 use crate::llm::LlmClient;
 use crate::policy::{PermissionMode, WorkspacePolicy};
 use crate::sandbox::build_sandboxed_command;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,6 +22,28 @@ pub struct EvalTask {
     pub files: BTreeMap<String, String>,
     pub prompt: String,
     pub verify_cmd: String,
+    /// When true, initializes a real git repository with an initial commit before running the agent.
+    #[serde(default)]
+    pub init_git: bool,
+    /// Hidden post-run grading files (e.g. edge-case tests) written ONLY AFTER the agent finishes
+    /// and before verification runs, preventing reward hacking against visible tests.
+    #[serde(default)]
+    pub hidden_files: BTreeMap<String, String>,
+    /// Optional separate post-run verification command run after `hidden_files` are applied.
+    #[serde(default)]
+    pub hidden_verify_cmd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EvalTaskOutcome {
+    pub id: String,
+    pub passed: bool,
+    pub attempts_used: usize,
+    pub wall_ms: f64,
+    pub steps: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub est_cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +53,7 @@ pub struct EvalRunRow {
     pub tasks_passed: usize,
     pub tasks_total: usize,
     pub pass_rate_pct: f64,
+    pub attempts_k: usize,
     pub avg_ttft_ms: f64,
     pub total_wall_ms: f64,
     pub tokens_per_sec: f64,
@@ -37,6 +61,7 @@ pub struct EvalRunRow {
     pub output_tokens: u64,
     pub est_cost_usd: f64,
     pub peak_rss_mb: f64,
+    pub task_outcomes: Vec<EvalTaskOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -55,6 +80,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             )]),
             prompt: "[EVAL:rust_off_by_one] Fix the clamp_score bug in lib.rs so values >= 100 return 100, and verify with rustc --edition 2021 --test lib.rs.".into(),
             verify_cmd: "rustc --edition 2021 --test lib.rs -o eval_t && ./eval_t".into(),
+            init_git: false,
+            hidden_files: BTreeMap::new(),
+            hidden_verify_cmd: None,
         },
         EvalTask {
             id: "multi_module_api_v2".into(),
@@ -75,6 +103,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             ]),
             prompt: "[EVAL:multi_module_api_v2] Migrate all Token::v1(x) calls in client.rs and main.rs to Token::v2(x, 3600) and verify with rustc --edition 2021 --test main.rs.".into(),
             verify_cmd: "rustc --edition 2021 --test main.rs -o eval_t && ./eval_t".into(),
+            init_git: false,
+            hidden_files: BTreeMap::new(),
+            hidden_verify_cmd: None,
         },
         EvalTask {
             id: "kv_parser_escape_bug".into(),
@@ -85,6 +116,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             )]),
             prompt: "[EVAL:kv_parser_escape_bug] Update parse_kv in parser.rs to strip surrounding double quotes from the value, then verify with rustc --edition 2021 --test parser.rs.".into(),
             verify_cmd: "rustc --edition 2021 --test parser.rs -o eval_t && ./eval_t".into(),
+            init_git: false,
+            hidden_files: BTreeMap::new(),
+            hidden_verify_cmd: None,
         },
         EvalTask {
             id: "incident_json_rollup".into(),
@@ -96,6 +130,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             ]),
             prompt: "[EVAL:incident_json_rollup] Count ERROR <kind> lines across logs/*.log and write rollup.json with counts for auth, cache, db.".into(),
             verify_cmd: "test -f rollup.json && grep -q '\"auth\": 2' rollup.json && grep -q '\"db\": 2' rollup.json && grep -q '\"cache\": 1' rollup.json".into(),
+            init_git: false,
+            hidden_files: BTreeMap::new(),
+            hidden_verify_cmd: None,
         },
         EvalTask {
             id: "dag_cycle_detector".into(),
@@ -106,6 +143,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             )]),
             prompt: "[EVAL:dag_cycle_detector] Implement has_cycle(n, edges) in graph.rs to detect directed cycles, then verify with rustc --edition 2021 --test graph.rs.".into(),
             verify_cmd: "rustc --edition 2021 --test graph.rs -o eval_t && ./eval_t".into(),
+            init_git: false,
+            hidden_files: BTreeMap::new(),
+            hidden_verify_cmd: None,
         },
         EvalTask {
             id: "env_template_expander".into(),
@@ -116,23 +156,213 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             )]),
             prompt: "[EVAL:env_template_expander] Implement expand_env in tmpl.rs to replace ${KEY} placeholders from vars (leaving unknown keys intact), then verify with rustc --edition 2021 --test tmpl.rs.".into(),
             verify_cmd: "rustc --edition 2021 --test tmpl.rs -o eval_t && ./eval_t".into(),
+            init_git: false,
+            hidden_files: BTreeMap::new(),
+            hidden_verify_cmd: None,
         },
     ]
 }
 
+/// Multi-file real-repo benchmark pack (`--suite real-repo`) with initialized git repositories,
+/// cross-module architecture, visible tests, and hidden post-run edge-case grading tests.
+pub fn builtin_real_repo_eval_tasks() -> Vec<EvalTask> {
+    vec![
+        EvalTask {
+            id: "repo_rate_limiter_token_bucket".into(),
+            title: "Multi-file TokenBucket rate limiter refill clamping & clock rewind safety".into(),
+            init_git: true,
+            files: BTreeMap::from([
+                ("src/clock.rs".into(), "pub fn elapsed_secs(prev_ms: u64, now_ms: u64) -> f64 {\n    if now_ms <= prev_ms { 0.0 } else { (now_ms - prev_ms) as f64 / 1000.0 }\n}\n".into()),
+                ("src/bucket.rs".into(), "use crate::clock::elapsed_secs;\n\npub struct TokenBucket {\n    capacity: f64,\n    refill_per_sec: f64,\n    tokens: f64,\n    last_ms: u64,\n}\n\nimpl TokenBucket {\n    pub fn new(capacity: f64, refill_per_sec: f64, start_ms: u64) -> Self {\n        Self { capacity, refill_per_sec, tokens: capacity, last_ms: start_ms }\n    }\n    pub fn allow(&mut self, cost: f64, now_ms: u64) -> bool {\n        let dt = elapsed_secs(self.last_ms, now_ms);\n        self.tokens += dt * self.refill_per_sec;\n        self.last_ms = now_ms;\n        if self.tokens >= cost {\n            self.tokens -= cost;\n            true\n        } else {\n            false\n        }\n    }\n    pub fn available(&self) -> f64 { self.tokens }\n}\n".into()),
+                ("src/lib.rs".into(), "pub mod bucket;\npub mod clock;\n\n#[cfg(test)]\nmod visible_tests {\n    use crate::bucket::TokenBucket;\n    #[test]\n    fn clamps_refill_to_capacity() {\n        let mut b = TokenBucket::new(10.0, 5.0, 0);\n        assert!(b.allow(4.0, 0));\n        assert!(b.allow(1.0, 10_000));\n        assert!(b.available() <= 10.0, \"bucket overflowed: {}\", b.available());\n    }\n}\n".into()),
+            ]),
+            hidden_files: BTreeMap::from([(
+                "src/hidden_grade.rs".into(),
+                "#[cfg(test)]\nmod hidden_tests {\n    use crate::bucket::TokenBucket;\n    #[test]\n    fn clock_rewind_never_overwrites_last_ms_or_overflows() {\n        let mut b = TokenBucket::new(5.0, 2.0, 1000);\n        assert!(b.allow(5.0, 1000));\n        assert!(!b.allow(1.0, 500));\n        assert!(b.allow(2.0, 2000));\n        assert!(b.available() <= 5.0);\n    }\n    #[test]\n    fn rejects_cost_above_capacity() {\n        let mut b = TokenBucket::new(3.0, 10.0, 0);\n        assert!(!b.allow(4.0, 5000));\n        assert!((b.available() - 3.0).abs() < 1e-6);\n    }\n}\n".into(),
+            )]),
+            prompt: "[EVAL:repo_rate_limiter_token_bucket] In this multi-file Rust git repo, fix TokenBucket::allow in src/bucket.rs so refills are clamped to self.capacity and clock rewinds (now_ms < self.last_ms) do not regress last_ms. Verify with rustc --edition 2021 --test src/lib.rs.".into(),
+            verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
+            hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
+        },
+        EvalTask {
+            id: "repo_http_router_params".into(),
+            title: "Multi-file HTTP router path param extraction & trailing slash normalization".into(),
+            init_git: true,
+            files: BTreeMap::from([
+                ("src/request.rs".into(), "use std::collections::BTreeMap;\n#[derive(Debug, PartialEq)]\npub struct RouteMatch {\n    pub handler: String,\n    pub params: BTreeMap<String, String>,\n}\n".into()),
+                ("src/router.rs".into(), "use crate::request::RouteMatch;\nuse std::collections::BTreeMap;\n\npub struct Router { routes: Vec<(String, String)> }\nimpl Router {\n    pub fn new() -> Self { Self { routes: Vec::new() } }\n    pub fn add(&mut self, pattern: &str, handler: &str) {\n        self.routes.push((pattern.to_string(), handler.to_string()));\n    }\n    pub fn match_path(&self, path: &str) -> Option<RouteMatch> {\n        for (pat, handler) in &self.routes {\n            if pat == path {\n                return Some(RouteMatch { handler: handler.clone(), params: BTreeMap::new() });\n            }\n        }\n        None\n    }\n}\n".into()),
+                ("src/lib.rs".into(), "pub mod request;\npub mod router;\n\n#[cfg(test)]\nmod visible_tests {\n    use crate::router::Router;\n    #[test]\n    fn matches_path_param() {\n        let mut r = Router::new();\n        r.add(\"/users/:id\", \"get_user\");\n        let m = r.match_path(\"/users/42\").expect(\"match\");\n        assert_eq!(m.handler, \"get_user\");\n        assert_eq!(m.params.get(\"id\").map(String::as_str), Some(\"42\"));\n    }\n}\n".into()),
+            ]),
+            hidden_files: BTreeMap::from([(
+                "src/hidden_grade.rs".into(),
+                "#[cfg(test)]\nmod hidden_tests {\n    use crate::router::Router;\n    #[test]\n    fn handles_multi_params_and_trailing_slash() {\n        let mut r = Router::new();\n        r.add(\"/orgs/:org/repos/:repo\", \"get_repo\");\n        let m = r.match_path(\"/orgs/acme/repos/harness/\").expect(\"trailing slash match\");\n        assert_eq!(m.params.get(\"org\").map(String::as_str), Some(\"acme\"));\n        assert_eq!(m.params.get(\"repo\").map(String::as_str), Some(\"harness\"));\n        assert!(r.match_path(\"/orgs/acme/repos\").is_none());\n    }\n}\n".into(),
+            )]),
+            prompt: "[EVAL:repo_http_router_params] Update Router::match_path in src/router.rs to support `:param` path segments and trailing-slash normalization across routes, then verify with rustc --edition 2021 --test src/lib.rs.".into(),
+            verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
+            hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
+        },
+        EvalTask {
+            id: "repo_config_overlay_merge".into(),
+            title: "Multi-file layered config overlay merge preserving unspecified fields".into(),
+            init_git: true,
+            files: BTreeMap::from([
+                ("src/layer.rs".into(), "use std::collections::BTreeMap;\n#[derive(Debug, Clone, PartialEq)]\npub struct ConfigLayer {\n    pub model: Option<String>,\n    pub max_steps: Option<usize>,\n    pub env: BTreeMap<String, String>,\n}\n".into()),
+                ("src/merge.rs".into(), "use crate::layer::ConfigLayer;\n\npub fn merge_layers(base: &ConfigLayer, overlay: &ConfigLayer) -> ConfigLayer {\n    ConfigLayer {\n        model: overlay.model.clone(),\n        max_steps: overlay.max_steps,\n        env: overlay.env.clone(),\n    }\n}\n".into()),
+                ("src/lib.rs".into(), "pub mod layer;\npub mod merge;\n\n#[cfg(test)]\nmod visible_tests {\n    use crate::layer::ConfigLayer;\n    use crate::merge::merge_layers;\n    use std::collections::BTreeMap;\n    #[test]\n    fn preserves_base_when_overlay_none() {\n        let base = ConfigLayer { model: Some(\"gpt-5\".into()), max_steps: Some(24), env: BTreeMap::from([(\"A\".into(), \"1\".into())]) };\n        let overlay = ConfigLayer { model: None, max_steps: Some(12), env: BTreeMap::new() };\n        let merged = merge_layers(&base, &overlay);\n        assert_eq!(merged.model.as_deref(), Some(\"gpt-5\"));\n        assert_eq!(merged.max_steps, Some(12));\n    }\n}\n".into()),
+            ]),
+            hidden_files: BTreeMap::from([(
+                "src/hidden_grade.rs".into(),
+                "#[cfg(test)]\nmod hidden_tests {\n    use crate::layer::ConfigLayer;\n    use crate::merge::merge_layers;\n    use std::collections::BTreeMap;\n    #[test]\n    fn merges_env_maps_with_overlay_precedence() {\n        let base = ConfigLayer { model: Some(\"m1\".into()), max_steps: Some(20), env: BTreeMap::from([(\"A\".into(), \"1\".into()), (\"B\".into(), \"2\".into())]) };\n        let overlay = ConfigLayer { model: None, max_steps: None, env: BTreeMap::from([(\"B\".into(), \"20\".into()), (\"C\".into(), \"3\".into())]) };\n        let merged = merge_layers(&base, &overlay);\n        assert_eq!(merged.env.get(\"A\").map(String::as_str), Some(\"1\"));\n        assert_eq!(merged.env.get(\"B\").map(String::as_str), Some(\"20\"));\n        assert_eq!(merged.env.get(\"C\").map(String::as_str), Some(\"3\"));\n    }\n}\n".into(),
+            )]),
+            prompt: "[EVAL:repo_config_overlay_merge] Fix merge_layers in src/merge.rs so None fields in overlay preserve base values and env maps are merged with overlay keys taking precedence. Verify with rustc --edition 2021 --test src/lib.rs.".into(),
+            verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
+            hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
+        },
+        EvalTask {
+            id: "repo_semver_range_matcher".into(),
+            title: "Multi-file SemVer caret (^) and tilde (~) range matching across modules".into(),
+            init_git: true,
+            files: BTreeMap::from([
+                ("src/version.rs".into(), "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]\npub struct Version { pub major: u64, pub minor: u64, pub patch: u64 }\nimpl Version {\n    pub fn parse(s: &str) -> Option<Self> {\n        let parts: Vec<&str> = s.trim().split('.').collect();\n        if parts.len() != 3 { return None; }\n        Some(Self { major: parts[0].parse().ok()?, minor: parts[1].parse().ok()?, patch: parts[2].parse().ok()? })\n    }\n}\n".into()),
+                ("src/range.rs".into(), "use crate::version::Version;\n\npub fn matches_req(req: &str, v: Version) -> bool {\n    let trimmed = req.trim();\n    if let Some(rest) = trimmed.strip_prefix('^') {\n        return Version::parse(rest).is_some_and(|base| v >= base);\n    }\n    Version::parse(trimmed).is_some_and(|exact| v == exact)\n}\n".into()),
+                ("src/lib.rs".into(), "pub mod range;\npub mod version;\n\n#[cfg(test)]\nmod visible_tests {\n    use crate::range::matches_req;\n    use crate::version::Version;\n    #[test]\n    fn caret_respects_major_bound() {\n        assert!(matches_req(\"^1.2.3\", Version::parse(\"1.9.0\").unwrap()));\n        assert!(!matches_req(\"^1.2.3\", Version::parse(\"2.0.0\").unwrap()));\n    }\n}\n".into()),
+            ]),
+            hidden_files: BTreeMap::from([(
+                "src/hidden_grade.rs".into(),
+                "#[cfg(test)]\nmod hidden_tests {\n    use crate::range::matches_req;\n    use crate::version::Version;\n    #[test]\n    fn caret_zero_major_and_tilde_bounds() {\n        assert!(matches_req(\"^0.2.3\", Version::parse(\"0.2.9\").unwrap()));\n        assert!(!matches_req(\"^0.2.3\", Version::parse(\"0.3.0\").unwrap()));\n        assert!(matches_req(\"~1.2.3\", Version::parse(\"1.2.8\").unwrap()));\n        assert!(!matches_req(\"~1.2.3\", Version::parse(\"1.3.0\").unwrap()));\n    }\n}\n".into(),
+            )]),
+            prompt: "[EVAL:repo_semver_range_matcher] Fix matches_req in src/range.rs to properly enforce SemVer caret (^1.x.y < 2.0.0 and ^0.x.y < 0.(x+1).0) and tilde (~M.m.p < M.(m+1).0) upper bounds. Verify with rustc --edition 2021 --test src/lib.rs.".into(),
+            verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
+            hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
+        },
+    ]
+}
+
+/// Loads an evaluation suite by name (`default`, `real-repo`, `all`) or from a `.toml` or `.jsonl` file
+/// (supporting both `EvalTask` JSON objects and SWE-bench-style `instance_id` / `problem_statement` records).
 pub fn load_eval_suite(path: Option<&Path>) -> Result<Vec<EvalTask>> {
     match path {
-        Some(p) => {
-            #[derive(Deserialize)]
-            struct SuiteFile {
-                tasks: Vec<EvalTask>,
-            }
-            let raw = std::fs::read_to_string(p)?;
-            let parsed: SuiteFile = toml::from_str(&raw)?;
-            Ok(parsed.tasks)
-        }
         None => Ok(builtin_eval_tasks()),
+        Some(p) => {
+            if let Some(name) = p.to_str() {
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "default" | "fast" => return Ok(builtin_eval_tasks()),
+                    "real-repo" | "real_repo" | "repo" => return Ok(builtin_real_repo_eval_tasks()),
+                    "all" => {
+                        let mut all = builtin_eval_tasks();
+                        all.extend(builtin_real_repo_eval_tasks());
+                        return Ok(all);
+                    }
+                    _ => {}
+                }
+            }
+
+            let raw = std::fs::read_to_string(p)
+                .with_context(|| format!("failed reading eval suite '{}'", p.display()))?;
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "jsonl" || ext == "ndjson" {
+                let mut tasks = Vec::new();
+                for (idx, line) in raw.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let val: serde_json::Value = serde_json::from_str(trimmed)
+                        .with_context(|| format!("invalid JSONL on line {}", idx + 1))?;
+                    if let Ok(task) = serde_json::from_value::<EvalTask>(val.clone()) {
+                        tasks.push(task);
+                    } else {
+                        // SWE-bench-compatible fallback mapping
+                        let id = val
+                            .get("instance_id")
+                            .or_else(|| val.get("id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("swebench-task")
+                            .to_string();
+                        let prompt = val
+                            .get("problem_statement")
+                            .or_else(|| val.get("prompt"))
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("JSONL line {} missing prompt/problem_statement", idx + 1)
+                            })?
+                            .to_string();
+                        let title = val
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&id)
+                            .to_string();
+                        let verify_cmd = val
+                            .get("verify_cmd")
+                            .or_else(|| val.get("test_cmd"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("true")
+                            .to_string();
+                        let files: BTreeMap<String, String> = val
+                            .get("files")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                        let hidden_files: BTreeMap<String, String> = val
+                            .get("hidden_files")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                        let init_git = val
+                            .get("init_git")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let hidden_verify_cmd = val
+                            .get("hidden_verify_cmd")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                        tasks.push(EvalTask {
+                            id,
+                            title,
+                            files,
+                            prompt,
+                            verify_cmd,
+                            init_git,
+                            hidden_files,
+                            hidden_verify_cmd,
+                        });
+                    }
+                }
+                Ok(tasks)
+            } else {
+                #[derive(Deserialize)]
+                struct SuiteFile {
+                    tasks: Vec<EvalTask>,
+                }
+                let parsed: SuiteFile = toml::from_str(&raw)?;
+                Ok(parsed.tasks)
+            }
+        }
     }
+}
+
+fn init_eval_git_repo(dir: &Path) {
+    let _ = Command::new("git").args(["init"]).current_dir(dir).output();
+    let _ = Command::new("git")
+        .args(["add", "."])
+        .current_dir(dir)
+        .output();
+    let _ = Command::new("git")
+        .args([
+            "-c",
+            "user.name=eval-harness",
+            "-c",
+            "user.email=eval@local",
+            "commit",
+            "-m",
+            "initial eval snapshot",
+        ])
+        .current_dir(dir)
+        .output();
 }
 
 pub fn run_eval_suite(
@@ -141,6 +371,17 @@ pub fn run_eval_suite(
     tasks: &[EvalTask],
     config: &HarnessConfig,
 ) -> EvalSuiteReport {
+    run_eval_suite_k(models, modes, tasks, config, 1)
+}
+
+pub fn run_eval_suite_k(
+    models: &[String],
+    modes: &[ExecutionMode],
+    tasks: &[EvalTask],
+    config: &HarnessConfig,
+    attempts_k: usize,
+) -> EvalSuiteReport {
+    let attempts_k = attempts_k.clamp(1, 5);
     let mut rows = Vec::new();
 
     for model_req in models {
@@ -151,95 +392,148 @@ pub fn run_eval_suite(
             let mut total_out = 0u64;
             let mut total_cost = 0.0f64;
             let mut ttfts = Vec::new();
+            let mut outcomes = Vec::with_capacity(tasks.len());
 
             for task in tasks {
-                let dir = std::env::temp_dir().join(format!(
-                    "harness-eval-{}-{}-{}",
-                    std::process::id(),
-                    task.id,
-                    exec_mode.as_str()
-                ));
-                let _ = std::fs::remove_dir_all(&dir);
-                let _ = std::fs::create_dir_all(&dir);
-                for (rel, content) in &task.files {
-                    let full = dir.join(rel);
-                    if let Some(parent) = full.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&full, content);
-                }
+                let mut task_passed = false;
+                let mut attempts_used = 0usize;
+                let mut task_wall_ms = 0.0f64;
+                let mut task_steps = 0usize;
+                let mut task_in_total = 0u64;
+                let mut task_out_total = 0u64;
+                let mut task_cost_total = 0.0f64;
 
-                let (resolved_spec, client_opts) =
-                    config.resolve_model_and_options(model_req, None, None, None);
-                let client = Arc::new(LlmClient::from_spec(&resolved_spec, client_opts));
-                let Ok(policy) = WorkspacePolicy::new(dir.clone(), PermissionMode::WorkspaceWrite) else {
-                    continue;
-                };
-                let cfg = AgentConfig {
-                    stream: false,
-                    execution_mode: exec_mode,
-                    ..Default::default()
-                };
-                let mut harness = AgentHarness::new(client.clone(), policy.clone(), cfg);
-                let sink = CollectingEventSink::default();
-
-                let t0 = Instant::now();
-                let run_ok = harness.run_prompt(&task.prompt, Vec::new(), &sink).is_ok();
-                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                total_wall_ms += elapsed_ms;
-
-                // Measure effective input tokens if mock didn't populate usage.
-                let mut task_in = harness.session.total_usage.input_tokens;
-                if task_in == 0 {
-                    let schema_tok = crate::bench::estimate_tools_schema_tokens(&harness.tools.definitions());
-                    let mut est = 0usize;
-                    for idx in 0..harness.session.messages.len() {
-                        if harness.session.messages[idx].role == Role::Assistant {
-                            est += estimate_messages_tokens(&harness.session.messages[..idx]) + schema_tok;
+                for attempt in 1..=attempts_k {
+                    attempts_used = attempt;
+                    let dir = std::env::temp_dir().join(format!(
+                        "harness-eval-{}-{}-{}-a{}",
+                        std::process::id(),
+                        task.id,
+                        exec_mode.as_str(),
+                        attempt
+                    ));
+                    let _ = std::fs::remove_dir_all(&dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    for (rel, content) in &task.files {
+                        let full = dir.join(rel);
+                        if let Some(parent) = full.parent() {
+                            let _ = std::fs::create_dir_all(parent);
                         }
+                        let _ = std::fs::write(&full, content);
                     }
-                    task_in = est as u64;
+                    if task.init_git {
+                        init_eval_git_repo(&dir);
+                    }
+
+                    let (resolved_spec, client_opts) =
+                        config.resolve_model_and_options(model_req, None, None, None);
+                    let client = Arc::new(LlmClient::from_spec(&resolved_spec, client_opts));
+                    let Ok(policy) = WorkspacePolicy::new(dir.clone(), PermissionMode::WorkspaceWrite) else {
+                        continue;
+                    };
+                    let cfg = AgentConfig {
+                        stream: false,
+                        execution_mode: exec_mode,
+                        ..Default::default()
+                    };
+                    let mut harness = AgentHarness::new(client.clone(), policy.clone(), cfg);
+                    let sink = CollectingEventSink::default();
+
+                    let t0 = Instant::now();
+                    let run_ok = harness.run_prompt(&task.prompt, Vec::new(), &sink).is_ok();
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    task_wall_ms += elapsed_ms;
+
+                    // Measure effective input tokens if mock didn't populate usage.
+                    let mut task_in = harness.session.total_usage.input_tokens;
+                    if task_in == 0 {
+                        let schema_tok =
+                            crate::bench::estimate_tools_schema_tokens(&harness.tools.definitions());
+                        let mut est = 0usize;
+                        for idx in 0..harness.session.messages.len() {
+                            if harness.session.messages[idx].role == Role::Assistant {
+                                est += estimate_messages_tokens(&harness.session.messages[..idx])
+                                    + schema_tok;
+                            }
+                        }
+                        task_in = est as u64;
+                    }
+                    let mut task_out = harness.session.total_usage.output_tokens;
+                    if task_out == 0 {
+                        task_out = 60;
+                    }
+                    task_in_total += task_in;
+                    task_out_total += task_out;
+
+                    let mut usage_for_cost = harness.session.total_usage;
+                    usage_for_cost.input_tokens = task_in;
+                    usage_for_cost.output_tokens = task_out;
+                    let attempt_cost = client.estimate_cost_usd(&usage_for_cost);
+                    task_cost_total += attempt_cost;
+
+                    let step_count = sink
+                        .events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| matches!(e, HarnessEvent::StepStarted { .. }))
+                        .count()
+                        .max(1);
+                    task_steps += step_count;
+                    ttfts.push(elapsed_ms / step_count as f64);
+
+                    // Apply hidden post-run grading files ONLY AFTER the agent finishes!
+                    for (rel, content) in &task.hidden_files {
+                        let full = dir.join(rel);
+                        if let Some(parent) = full.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(&full, content);
+                    }
+
+                    let verify_cmd = task
+                        .hidden_verify_cmd
+                        .as_deref()
+                        .unwrap_or(&task.verify_cmd);
+                    let verify_ok = if run_ok {
+                        build_sandboxed_command(
+                            verify_cmd,
+                            &dir,
+                            &dir,
+                            policy.sandbox_mode,
+                            &policy.sandbox_passthrough_env,
+                        )
+                        .and_then(|mut c| Ok(c.output()?.status.success()))
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
+
+                    let _ = std::fs::remove_dir_all(&dir);
+                    if verify_ok {
+                        task_passed = true;
+                        break;
+                    }
                 }
-                let mut task_out = harness.session.total_usage.output_tokens;
-                if task_out == 0 {
-                    task_out = 60;
-                }
-                total_in += task_in;
-                total_out += task_out;
 
-                let mut usage_for_cost = harness.session.total_usage;
-                usage_for_cost.input_tokens = task_in;
-                usage_for_cost.output_tokens = task_out;
-                total_cost += client.estimate_cost_usd(&usage_for_cost);
-
-                let step_count = sink
-                    .events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|e| matches!(e, HarnessEvent::StepStarted { .. }))
-                    .count()
-                    .max(1);
-                ttfts.push(elapsed_ms / step_count as f64);
-
-                let verify_ok = if run_ok {
-                    build_sandboxed_command(
-                        &task.verify_cmd,
-                        &dir,
-                        &dir,
-                        policy.sandbox_mode,
-                        &policy.sandbox_passthrough_env,
-                    )
-                    .and_then(|mut c| Ok(c.output()?.status.success()))
-                    .unwrap_or(false)
-                } else {
-                    false
-                };
-
-                if verify_ok {
+                if task_passed {
                     passed += 1;
                 }
-                let _ = std::fs::remove_dir_all(&dir);
+                total_wall_ms += task_wall_ms;
+                total_in += task_in_total;
+                total_out += task_out_total;
+                total_cost += task_cost_total;
+
+                outcomes.push(EvalTaskOutcome {
+                    id: task.id.clone(),
+                    passed: task_passed,
+                    attempts_used,
+                    wall_ms: task_wall_ms,
+                    steps: task_steps,
+                    input_tokens: task_in_total,
+                    output_tokens: task_out_total,
+                    est_cost_usd: task_cost_total,
+                });
             }
 
             let tasks_total = tasks.len().max(1);
@@ -260,6 +554,7 @@ pub fn run_eval_suite(
                 tasks_passed: passed,
                 tasks_total,
                 pass_rate_pct: (passed as f64 / tasks_total as f64) * 100.0,
+                attempts_k,
                 avg_ttft_ms,
                 total_wall_ms,
                 tokens_per_sec,
@@ -267,6 +562,7 @@ pub fn run_eval_suite(
                 output_tokens: total_out,
                 est_cost_usd: total_cost,
                 peak_rss_mb: current_peak_rss_mb(),
+                task_outcomes: outcomes,
             });
         }
     }
@@ -277,9 +573,14 @@ pub fn run_eval_suite(
 pub fn format_eval_report(report: &EvalSuiteReport) -> String {
     let mut out = String::from("Multi-Model Executable Coding Eval Leaderboard\n");
     out.push_str(&format!("{}\n", "=".repeat(112)));
+    let k_label = report
+        .rows
+        .first()
+        .map(|r| format!("PASS@{}", r.attempts_k))
+        .unwrap_or_else(|| "PASS@1".into());
     out.push_str(&format!(
         "{:<22} {:<8} {:>7} {:>8} {:>9} {:>9} {:>10} {:>8} {:>9} {:>8}\n",
-        "MODEL", "MODE", "PASS@1", "RATE%", "WALL_MS", "TTFT_MS", "IN_TOK", "OUT_TOK", "COST_USD", "RSS_MB"
+        "MODEL", "MODE", k_label, "RATE%", "WALL_MS", "TTFT_MS", "IN_TOK", "OUT_TOK", "COST_USD", "RSS_MB"
     ));
     out.push_str(&format!("{}\n", "-".repeat(112)));
     for r in &report.rows {
@@ -297,6 +598,45 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
             r.est_cost_usd,
             r.peak_rss_mb
         ));
+    }
+    out
+}
+
+/// Renders the eval leaderboard + per-task breakdown as GitHub-Flavored Markdown (`--report-md`).
+pub fn format_eval_markdown(report: &EvalSuiteReport) -> String {
+    let mut out = String::from("# Coding Agent Harness Eval Leaderboard\n\n");
+    out.push_str("| Model | Mode | Pass | Rate | Wall (ms) | Avg TTFT (ms) | Input Tok | Output Tok | Est. Cost (USD) | Peak RSS (MiB) |\n");
+    out.push_str("| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    for r in &report.rows {
+        out.push_str(&format!(
+            "| `{}` | `{}` | {}/{} (k={}) | {:.1}% | {:.1} | {:.1} | {} | {} | ${:.4} | {:.2} |\n",
+            r.model,
+            r.mode,
+            r.tasks_passed,
+            r.tasks_total,
+            r.attempts_k,
+            r.pass_rate_pct,
+            r.total_wall_ms,
+            r.avg_ttft_ms,
+            r.input_tokens,
+            r.output_tokens,
+            r.est_cost_usd,
+            r.peak_rss_mb
+        ));
+    }
+    out.push_str("\n## Per-Task Outcomes\n\n");
+    for r in &report.rows {
+        out.push_str(&format!("### `{}` (`{}`)\n\n", r.model, r.mode));
+        out.push_str("| Task | Status | Attempts | Steps | Wall (ms) | Input Tok | Output Tok |\n");
+        out.push_str("| :--- | :---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for t in &r.task_outcomes {
+            let status = if t.passed { "PASS" } else { "FAIL" };
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {:.1} | {} | {} |\n",
+                t.id, status, t.attempts_used, t.steps, t.wall_ms, t.input_tokens, t.output_tokens
+            ));
+        }
+        out.push('\n');
     }
     out
 }

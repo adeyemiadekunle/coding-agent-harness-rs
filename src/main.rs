@@ -145,6 +145,8 @@ fn main() -> Result<()> {
             models,
             modes,
             suite,
+            attempts,
+            report_md,
             json,
             assert_pass,
         }) => {
@@ -163,12 +165,17 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let tasks = coding_agent_harness::eval::load_eval_suite(suite.as_deref())?;
-            let report = coding_agent_harness::eval::run_eval_suite(
+            let report = coding_agent_harness::eval::run_eval_suite_k(
                 &model_list,
                 &mode_list,
                 &tasks,
                 &config,
+                *attempts,
             );
+            if let Some(md_path) = report_md {
+                let md = coding_agent_harness::eval::format_eval_markdown(&report);
+                std::fs::write(md_path, md)?;
+            }
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

@@ -460,5 +460,69 @@ return counts;
         };
     }
 
+    if prompt.contains("[EVAL:repo_rate_limiter_token_bucket]") {
+        let old_s = "        let dt = elapsed_secs(self.last_ms, now_ms);\n        self.tokens += dt * self.refill_per_sec;\n        self.last_ms = now_ms;";
+        let new_s = "        if now_ms > self.last_ms {\n            let dt = elapsed_secs(self.last_ms, now_ms);\n            self.tokens = (self.tokens + dt * self.refill_per_sec).min(self.capacity);\n            self.last_ms = now_ms;\n        }";
+        if has_codemode {
+            return match cur {
+                0 => tc("r1", "code_execute", json!({"code": format!("tools.edit_file({{ path: \"src/bucket.rs\", old_string: {}, new_string: {} }}); return \"fixed\";", serde_json::to_string(old_s).unwrap(), serde_json::to_string(new_s).unwrap())})),
+                _ => Message::assistant_text("Fixed TokenBucket clamping and clock rewind safety."),
+            };
+        }
+        return match cur {
+            0 => tc("c1", "read_file", json!({"path": "src/bucket.rs"})),
+            1 => tc("c2", "edit_file", json!({"path": "src/bucket.rs", "old_string": old_s, "new_string": new_s})),
+            _ => Message::assistant_text("Fixed TokenBucket clamping and clock rewind safety."),
+        };
+    }
+
+    if prompt.contains("[EVAL:repo_http_router_params]") {
+        let old_s = "    pub fn match_path(&self, path: &str) -> Option<RouteMatch> {\n        for (pat, handler) in &self.routes {\n            if pat == path {\n                return Some(RouteMatch { handler: handler.clone(), params: BTreeMap::new() });\n            }\n        }\n        None\n    }";
+        let new_s = "    pub fn match_path(&self, path: &str) -> Option<RouteMatch> {\n        fn norm(s: &str) -> Vec<&str> { s.trim_matches('/').split('/').filter(|x| !x.is_empty()).collect() }\n        let p_segs = norm(path);\n        for (pat, handler) in &self.routes {\n            let r_segs = norm(pat);\n            if r_segs.len() != p_segs.len() { continue; }\n            let mut params = BTreeMap::new();\n            let mut matched = true;\n            for (rs, ps) in r_segs.iter().zip(p_segs.iter()) {\n                if let Some(key) = rs.strip_prefix(':') {\n                    params.insert(key.to_string(), (*ps).to_string());\n                } else if rs != ps {\n                    matched = false;\n                    break;\n                }\n            }\n            if matched {\n                return Some(RouteMatch { handler: handler.clone(), params });\n            }\n        }\n        None\n    }";
+        if has_codemode {
+            return match cur {
+                0 => tc("r2", "code_execute", json!({"code": format!("tools.edit_file({{ path: \"src/router.rs\", old_string: {}, new_string: {} }}); return \"fixed\";", serde_json::to_string(old_s).unwrap(), serde_json::to_string(new_s).unwrap())})),
+                _ => Message::assistant_text("Implemented parameterized route matching with trailing slash normalization."),
+            };
+        }
+        return match cur {
+            0 => tc("c1", "read_file", json!({"path": "src/router.rs"})),
+            1 => tc("c2", "edit_file", json!({"path": "src/router.rs", "old_string": old_s, "new_string": new_s})),
+            _ => Message::assistant_text("Implemented parameterized route matching with trailing slash normalization."),
+        };
+    }
+
+    if prompt.contains("[EVAL:repo_config_overlay_merge]") {
+        let old_s = "pub fn merge_layers(base: &ConfigLayer, overlay: &ConfigLayer) -> ConfigLayer {\n    ConfigLayer {\n        model: overlay.model.clone(),\n        max_steps: overlay.max_steps,\n        env: overlay.env.clone(),\n    }\n}";
+        let new_s = "pub fn merge_layers(base: &ConfigLayer, overlay: &ConfigLayer) -> ConfigLayer {\n    let mut env = base.env.clone();\n    for (k, v) in &overlay.env {\n        env.insert(k.clone(), v.clone());\n    }\n    ConfigLayer {\n        model: overlay.model.clone().or_else(|| base.model.clone()),\n        max_steps: overlay.max_steps.or(base.max_steps),\n        env,\n    }\n}";
+        if has_codemode {
+            return match cur {
+                0 => tc("r3", "code_execute", json!({"code": format!("tools.edit_file({{ path: \"src/merge.rs\", old_string: {}, new_string: {} }}); return \"fixed\";", serde_json::to_string(old_s).unwrap(), serde_json::to_string(new_s).unwrap())})),
+                _ => Message::assistant_text("Fixed layered config merge precedence."),
+            };
+        }
+        return match cur {
+            0 => tc("c1", "read_file", json!({"path": "src/merge.rs"})),
+            1 => tc("c2", "edit_file", json!({"path": "src/merge.rs", "old_string": old_s, "new_string": new_s})),
+            _ => Message::assistant_text("Fixed layered config merge precedence."),
+        };
+    }
+
+    if prompt.contains("[EVAL:repo_semver_range_matcher]") {
+        let old_s = "pub fn matches_req(req: &str, v: Version) -> bool {\n    let trimmed = req.trim();\n    if let Some(rest) = trimmed.strip_prefix('^') {\n        return Version::parse(rest).is_some_and(|base| v >= base);\n    }\n    Version::parse(trimmed).is_some_and(|exact| v == exact)\n}";
+        let new_s = "pub fn matches_req(req: &str, v: Version) -> bool {\n    let trimmed = req.trim();\n    if let Some(rest) = trimmed.strip_prefix('^') {\n        return Version::parse(rest).is_some_and(|b| {\n            let upper = if b.major > 0 {\n                Version { major: b.major + 1, minor: 0, patch: 0 }\n            } else if b.minor > 0 {\n                Version { major: 0, minor: b.minor + 1, patch: 0 }\n            } else {\n                Version { major: 0, minor: 0, patch: b.patch + 1 }\n            };\n            v >= b && v < upper\n        });\n    }\n    if let Some(rest) = trimmed.strip_prefix('~') {\n        return Version::parse(rest).is_some_and(|b| {\n            let upper = Version { major: b.major, minor: b.minor + 1, patch: 0 };\n            v >= b && v < upper\n        });\n    }\n    Version::parse(trimmed).is_some_and(|exact| v == exact)\n}";
+        if has_codemode {
+            return match cur {
+                0 => tc("r4", "code_execute", json!({"code": format!("tools.edit_file({{ path: \"src/range.rs\", old_string: {}, new_string: {} }}); return \"fixed\";", serde_json::to_string(old_s).unwrap(), serde_json::to_string(new_s).unwrap())})),
+                _ => Message::assistant_text("Implemented SemVer caret and tilde range bounds."),
+            };
+        }
+        return match cur {
+            0 => tc("c1", "read_file", json!({"path": "src/range.rs"})),
+            1 => tc("c2", "edit_file", json!({"path": "src/range.rs", "old_string": old_s, "new_string": new_s})),
+            _ => Message::assistant_text("Implemented SemVer caret and tilde range bounds."),
+        };
+    }
+
     Message::assistant_text("Done.")
 }
