@@ -2,9 +2,10 @@ use crate::sandbox::SandboxMode;
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -62,6 +63,67 @@ impl ApprovalHandler for StdinApprovalHandler {
             return trimmed == "y" || trimmed == "yes";
         }
         false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AlwaysAllowCategory,
+    Deny,
+}
+
+pub struct ApprovalRequest {
+    pub action_summary: String,
+    pub reply_tx: mpsc::Sender<ApprovalDecision>,
+}
+
+/// Non-stdin channel-based approval handler used by interactive UIs (such as the `ratatui` TUI)
+/// to display a modal confirmation dialog without blocking or corrupting raw terminal mode.
+pub struct ChannelApprovalHandler {
+    req_tx: Mutex<mpsc::Sender<ApprovalRequest>>,
+    always_allowed: Mutex<HashSet<String>>,
+}
+
+impl ChannelApprovalHandler {
+    pub fn new(req_tx: mpsc::Sender<ApprovalRequest>) -> Self {
+        Self {
+            req_tx: Mutex::new(req_tx),
+            always_allowed: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn category_for_summary(summary: &str) -> String {
+        summary
+            .split_whitespace()
+            .next()
+            .unwrap_or("action")
+            .to_ascii_lowercase()
+    }
+}
+
+impl ApprovalHandler for ChannelApprovalHandler {
+    fn confirm(&self, action_summary: &str) -> bool {
+        let cat = Self::category_for_summary(action_summary);
+        if self.always_allowed.lock().unwrap().contains(&cat) {
+            return true;
+        }
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let req = ApprovalRequest {
+            action_summary: action_summary.to_string(),
+            reply_tx,
+        };
+        if self.req_tx.lock().unwrap().send(req).is_err() {
+            return false;
+        }
+        match reply_rx.recv() {
+            Ok(ApprovalDecision::AllowOnce) => true,
+            Ok(ApprovalDecision::AlwaysAllowCategory) => {
+                self.always_allowed.lock().unwrap().insert(cat);
+                true
+            }
+            Ok(ApprovalDecision::Deny) | Err(_) => false,
+        }
     }
 }
 

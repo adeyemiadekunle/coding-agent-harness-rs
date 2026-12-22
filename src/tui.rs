@@ -2,7 +2,7 @@ use crate::agent::{AgentHarness, EventSink, HarnessEvent};
 use crate::codemode::ExecutionMode;
 use crate::config::{CatalogItem, HarnessConfig, ModelProfile};
 use crate::llm::capabilities::ModelSpec;
-use crate::policy::PermissionMode;
+use crate::policy::{ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -17,6 +17,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -76,6 +77,7 @@ pub struct TuiApp {
     pub model_filter: String,
     pub model_picker_idx: usize,
     pub catalog: Vec<CatalogItem>,
+    pub pending_approval: Option<ApprovalRequest>,
     pub should_quit: bool,
 }
 
@@ -107,6 +109,7 @@ impl TuiApp {
             model_filter: String::new(),
             model_picker_idx: 0,
             catalog: config.all_models(),
+            pending_approval: None,
             should_quit: false,
         };
         app.chat.push(ChatEntry::System(format!(
@@ -505,6 +508,49 @@ impl TuiApp {
             );
             f.render_widget(list_widget, modal_chunks[1]);
         }
+
+        if let Some(ref req) = self.pending_approval {
+            let area = centered_rect(68, 34, f.area());
+            f.render_widget(Clear, area);
+            let cat = ChannelApprovalHandler::category_for_summary(&req.action_summary);
+            let lines = vec![
+                Line::from(Span::styled(
+                    "Interactive Approval Required",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    req.action_summary.clone(),
+                    Style::default().fg(Color::White),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(
+                        "[y] Allow once  ",
+                        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("[a] Always allow '{cat}'  "),
+                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "[n / Esc] Deny",
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+            ];
+            let popup = Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Yellow))
+                        .title(" Action Approval "),
+                )
+                .wrap(Wrap { trim: false });
+            f.render_widget(popup, area);
+        }
     }
 }
 
@@ -557,16 +603,26 @@ pub fn run_tui(
 
 fn run_tui_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    harness: AgentHarness,
+    mut harness: AgentHarness,
     config: &mut HarnessConfig,
     show_thinking: bool,
 ) -> Result<()> {
+    let (approval_tx, approval_rx) = mpsc::channel::<ApprovalRequest>();
+    harness.policy.approval = Arc::new(ChannelApprovalHandler::new(approval_tx));
     let mut app = TuiApp::from_harness(&harness, config, show_thinking);
     let mut harness_slot: Option<AgentHarness> = Some(harness);
     let mut worker_rx: Option<Receiver<WorkerMsg>> = None;
 
     loop {
         app.tick = app.tick.wrapping_add(1);
+
+        // Poll pending interactive approval requests from the worker thread without blocking.
+        if app.pending_approval.is_none() {
+            if let Ok(req) = approval_rx.try_recv() {
+                app.status_message = "Approval required — press [y] allow, [a] always, [n] deny".into();
+                app.pending_approval = Some(req);
+            }
+        }
 
         // Drain worker channel messages without blocking UI rendering.
         let mut finished = None;
@@ -640,7 +696,37 @@ fn handle_key(
     config: &mut HarnessConfig,
 ) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if let Some(req) = app.pending_approval.take() {
+            let _ = req.reply_tx.send(ApprovalDecision::Deny);
+        }
         app.should_quit = true;
+        return;
+    }
+
+    if app.pending_approval.is_some() {
+        let decision = match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                Some(ApprovalDecision::AllowOnce)
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                Some(ApprovalDecision::AlwaysAllowCategory)
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                Some(ApprovalDecision::Deny)
+            }
+            _ => None,
+        };
+        if let Some(dec) = decision {
+            if let Some(req) = app.pending_approval.take() {
+                let label = match dec {
+                    ApprovalDecision::AllowOnce => "Allowed once",
+                    ApprovalDecision::AlwaysAllowCategory => "Always allowed for session",
+                    ApprovalDecision::Deny => "Denied",
+                };
+                app.status_message = format!("Approval: {label}");
+                let _ = req.reply_tx.send(dec);
+            }
+        }
         return;
     }
 

@@ -259,9 +259,12 @@ pub struct AgentHarness {
     pub vm_state: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
     pub memory: Arc<MemoryStore>,
     pub lsp: Arc<crate::intel::lsp::LspManager>,
+    pub hooks: Arc<crate::hooks::HookRunner>,
+    pub audit: Arc<crate::hooks::AuditLogger>,
     pub subagent_presets: Vec<SubagentPreset>,
     pub harness_config: Option<Arc<crate::config::HarnessConfig>>,
     pub depth: usize,
+    session_start_fired: bool,
 }
 
 impl AgentHarness {
@@ -288,6 +291,8 @@ impl AgentHarness {
             policy.canonical_root.clone(),
             Vec::new(),
         ));
+        let hooks = Arc::new(crate::hooks::HookRunner::default());
+        let audit = Arc::new(crate::hooks::AuditLogger::new(&policy.canonical_root));
         let (tools, catalog) = ToolRegistry::for_mode(
             config.execution_mode,
             policy.mode == PermissionMode::ReadOnly,
@@ -308,10 +313,20 @@ impl AgentHarness {
             vm_state,
             memory,
             lsp,
+            hooks,
+            audit,
             subagent_presets: Vec::new(),
             harness_config: None,
             depth: 0,
+            session_start_fired: false,
         }
+    }
+
+    pub fn set_hooks(&mut self, hooks: Vec<crate::hooks::HookConfig>) {
+        self.hooks = Arc::new(crate::hooks::HookRunner::new(
+            hooks,
+            self.policy.sandbox_passthrough_env.clone(),
+        ));
     }
 
     pub fn set_harness_config(&mut self, cfg: crate::config::HarnessConfig) {
@@ -320,6 +335,9 @@ impl AgentHarness {
                 self.policy.canonical_root.clone(),
                 cfg.lsp_servers.clone(),
             ));
+        }
+        if !cfg.hooks.is_empty() {
+            self.set_hooks(cfg.hooks.clone());
         }
         self.harness_config = Some(Arc::new(cfg));
     }
@@ -416,6 +434,52 @@ impl AgentHarness {
         sink: &dyn EventSink,
     ) -> Result<String> {
         self.checkpoints.begin_turn();
+
+        if !self.session_start_fired {
+            self.session_start_fired = true;
+            let _ = self.hooks.run_event(
+                crate::hooks::HookEvent::SessionStart,
+                &self.policy.canonical_root,
+                &self.session.id,
+                None,
+                None,
+                None,
+                None,
+                Some(user_prompt),
+            );
+        }
+
+        let pre_prompt = self.hooks.run_event(
+            crate::hooks::HookEvent::PrePrompt,
+            &self.policy.canonical_root,
+            &self.session.id,
+            None,
+            None,
+            None,
+            None,
+            Some(user_prompt),
+        );
+        if !pre_prompt.allow {
+            let reason = pre_prompt
+                .block_reason
+                .unwrap_or_else(|| "blocked by PrePrompt hook".into());
+            self.audit.log(
+                &self.session.id,
+                "hook_block",
+                None,
+                None,
+                false,
+                true,
+                None,
+                Some(reason.clone()),
+            );
+            anyhow::bail!("PrePrompt hook blocked turn: {reason}");
+        }
+        let prompt_with_hook_ctx = match pre_prompt.additional_context {
+            Some(ctx) => format!("{user_prompt}\n\n<hook_context>\n{ctx}\n</hook_context>"),
+            None => user_prompt.to_string(),
+        };
+        let user_prompt = prompt_with_hook_ctx.as_str();
 
         let mut sys = build_system_prompt(
             &self.policy.workspace_root,
@@ -576,6 +640,16 @@ impl AgentHarness {
             steps: steps_taken,
             usage: self.session.total_usage,
         });
+        let _ = self.hooks.run_event(
+            crate::hooks::HookEvent::TurnFinished,
+            &self.policy.canonical_root,
+            &self.session.id,
+            None,
+            None,
+            Some(&final_text.chars().take(500).collect::<String>()),
+            Some(false),
+            Some(user_prompt),
+        );
         Ok(final_text)
     }
 
@@ -696,6 +770,8 @@ impl AgentHarness {
                 checkpoints: self.checkpoints.clone(),
                 memory: self.memory.clone(),
                 lsp: self.lsp.clone(),
+                hooks: self.hooks.clone(),
+                audit: self.audit.clone(),
                 extra_deferred_tools: self.extra_deferred_tools.clone(),
                 presets: self.subagent_presets.clone(),
                 harness_config: self.harness_config.clone(),
@@ -730,6 +806,7 @@ impl AgentHarness {
         }
 
         let all_read_only = calls.len() > 1
+            && self.hooks.is_empty()
             && self.client.capabilities.supports_parallel_tools
             && calls.iter().all(|tc| {
                 self.tools
@@ -758,6 +835,16 @@ impl AgentHarness {
             });
 
             for (tc, (out, dur)) in calls.iter().zip(results.iter()) {
+                self.audit.log(
+                    &self.session.id,
+                    "tool_call",
+                    Some(&tc.name),
+                    Some(tc.arguments.to_string()),
+                    true,
+                    out.is_error,
+                    Some(*dur),
+                    Some(out.content.chars().take(180).collect()),
+                );
                 sink.on_event(&HarnessEvent::ToolCallCompleted {
                     id: tc.id.clone(),
                     name: tc.name.clone(),
@@ -772,11 +859,69 @@ impl AgentHarness {
         let mut outputs = Vec::with_capacity(calls.len());
         for tc in calls {
             let start = Instant::now();
-            let out = match self.tools.get(&tc.name) {
-                Some(tool) => tool.execute(tc.arguments.clone(), &ctx),
-                None => ToolOutput::err(format!("unknown tool: {}", tc.name)),
+            let pre = self.hooks.run_event(
+                crate::hooks::HookEvent::PreToolUse,
+                &self.policy.canonical_root,
+                &self.session.id,
+                Some(&tc.name),
+                Some(tc.arguments.clone()),
+                None,
+                None,
+                None,
+            );
+            let mut out = if !pre.allow {
+                let reason = pre
+                    .block_reason
+                    .unwrap_or_else(|| "blocked by PreToolUse hook".into());
+                self.audit.log(
+                    &self.session.id,
+                    "hook_block",
+                    Some(&tc.name),
+                    Some(tc.arguments.to_string()),
+                    false,
+                    true,
+                    Some(start.elapsed().as_millis() as u64),
+                    Some(reason.clone()),
+                );
+                ToolOutput::err(format!("Blocked by PreToolUse hook: {reason}"))
+            } else {
+                let effective_args = pre.modified_args.unwrap_or_else(|| tc.arguments.clone());
+                let mut res = match self.tools.get(&tc.name) {
+                    Some(tool) => tool.execute(effective_args.clone(), &ctx),
+                    None => ToolOutput::err(format!("unknown tool: {}", tc.name)),
+                };
+                if let Some(extra_ctx) = pre.additional_context {
+                    res.content.push_str(&format!("\n\n[hook context]\n{extra_ctx}"));
+                }
+                let post = self.hooks.run_event(
+                    crate::hooks::HookEvent::PostToolUse,
+                    &self.policy.canonical_root,
+                    &self.session.id,
+                    Some(&tc.name),
+                    Some(effective_args.clone()),
+                    Some(&res.content.chars().take(500).collect::<String>()),
+                    Some(res.is_error),
+                    None,
+                );
+                if let Some(post_ctx) = post.additional_context {
+                    res.content.push_str(&format!("\n\n[post-hook context]\n{post_ctx}"));
+                }
+                self.audit.log(
+                    &self.session.id,
+                    "tool_call",
+                    Some(&tc.name),
+                    Some(effective_args.to_string()),
+                    true,
+                    res.is_error,
+                    Some(start.elapsed().as_millis() as u64),
+                    Some(res.content.chars().take(180).collect()),
+                );
+                res
             };
             let dur = start.elapsed().as_millis() as u64;
+            if out.content.is_empty() && !out.is_error {
+                out.content = "(ok)".into();
+            }
             sink.on_event(&HarnessEvent::ToolCallCompleted {
                 id: tc.id.clone(),
                 name: tc.name.clone(),
@@ -797,6 +942,8 @@ struct HarnessSubagentSpawner {
     checkpoints: Arc<CheckpointManager>,
     memory: Arc<MemoryStore>,
     lsp: Arc<crate::intel::lsp::LspManager>,
+    hooks: Arc<crate::hooks::HookRunner>,
+    audit: Arc<crate::hooks::AuditLogger>,
     extra_deferred_tools: Vec<Arc<dyn Tool>>,
     presets: Vec<SubagentPreset>,
     harness_config: Option<Arc<crate::config::HarnessConfig>>,
@@ -937,6 +1084,8 @@ impl SubagentRunner for HarnessSubagentSpawner {
             }
         }
         child.memory = self.memory.clone();
+        child.hooks = self.hooks.clone();
+        child.audit = self.audit.clone();
         child.subagent_presets = self.presets.clone();
         child.harness_config = self.harness_config.clone();
         child.depth = next_depth;
