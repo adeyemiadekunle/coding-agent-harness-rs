@@ -1241,3 +1241,35 @@ fn coding_suitability_filter_excludes_non_coding_modalities() {
     assert!(!is_coding_suitable_model("nvidia/nv-embedqa-mistral-7b-v2", None));
     assert!(!is_coding_suitable_model("gemini-robotics-er-2-preview", None));
 }
+
+#[test]
+fn text_only_compatible_model_omits_image_parts_safely() {
+    use coding_agent_harness::llm::capabilities::{ModelCapabilities, ModelSpec};
+    use coding_agent_harness::llm::normalize::prepare_request;
+
+    let spec = ModelSpec::parse("compatible/gemma-2-9b-it");
+    let caps = ModelCapabilities::infer(&spec);
+    assert!(!caps.supports_vision);
+
+    let req = CompletionRequest::new(
+        "gemma-2-9b-it",
+        vec![Message {
+            role: Role::User,
+            parts: vec![
+                ContentPart::text("Describe this"),
+                ContentPart::Image {
+                    media_type: "image/png".into(),
+                    data_base64: "AAAA".into(),
+                },
+            ],
+        }],
+    );
+    let prep = prepare_request(&req, &caps, false);
+    assert!(prep.request.messages[0]
+        .text_content()
+        .contains("Image omitted"));
+    assert!(!prep.request.messages[0]
+        .parts
+        .iter()
+        .any(|p| matches!(p, ContentPart::Image { .. })));
+}

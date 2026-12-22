@@ -422,7 +422,18 @@ impl ModelCapabilities {
                 supports_streaming: true,
                 supports_temperature: !is_r1_or_qwq && !is_openai_reasoning,
                 supports_thinking: true,
-                supports_vision: true,
+                supports_vision: m.contains("vision")
+                    || m.contains("vl")
+                    || m.contains("4o")
+                    || m.contains("gpt-5")
+                    || m.contains("claude")
+                    || m.contains("gemini")
+                    || m.contains("omni")
+                    || m.contains("pixtral")
+                    || m.contains("llava")
+                    || m.contains("llama-4")
+                    || m.contains("grok-3")
+                    || m.contains("grok-4"),
                 supports_parallel_tools: true,
                 strict_turn_alternation: is_gemma || m.contains("claude") || m.contains("gemini"),
                 is_reasoning_model: is_r1_or_qwq || is_openai_reasoning,
