@@ -1,9 +1,9 @@
-pub mod capabilities;
-pub mod normalize;
+pub use harness_core::capabilities;
+pub use harness_core::normalize;
 pub mod providers;
-pub mod react_xml;
+pub use harness_core::react_xml;
 pub mod transport;
-pub mod types;
+pub use harness_core::types;
 
 use capabilities::{
     estimate_cost_usd as default_estimate_cost_usd, ModelCapabilities, ModelSpec, ProviderKind,

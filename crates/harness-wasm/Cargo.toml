@@ -1,0 +1,18 @@
+[package]
+name = "harness-wasm"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/adeyemiadekunle/coding-agent-harness-rs"
+description = "WebAssembly (JS/TS) bindings for coding-agent-harness browser integration"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+harness-core = { path = "../harness-core" }
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2"

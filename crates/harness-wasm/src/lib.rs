@@ -1,0 +1,340 @@
+use harness_core::capabilities::{
+    builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind,
+};
+use harness_core::normalize::prepare_request;
+use harness_core::react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
+use harness_core::tool_search::PortableToolCatalog;
+use harness_core::types::{CompletionRequest, ToolDefinition};
+use harness_core::vm::{CodeModeVm, VmHost, VmLimits, VmToolOutput, VmToolSearchHit};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use wasm_bindgen::prelude::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomWasmModel {
+    alias: String,
+    spec: String,
+    provider: ProviderKind,
+    context_window: usize,
+    notes: String,
+}
+
+/// WebAssembly coding-agent harness instance for browser, Edge, and JS/TS apps.
+///
+/// Exposes:
+/// - Curated 7-provider model catalog + user custom model registration
+/// - Request normalization (`normalize_request`) for Gemini/OpenAI/Anthropic/Grok/NVIDIA/Meta/DeepSeek
+/// - Live `<think>` / `<tool_call>` / `<code_mode>` XML stream filtering & extraction
+/// - Inverted-index Okapi BM25 + Regex tool discovery (`register_tools`, `search_tools`)
+/// - Full TypeScript-tolerant `CodeModeVm` sandbox with JS callback tool execution (`execute_code`)
+#[wasm_bindgen]
+pub struct WasmHarness {
+    tool_defs: Vec<ToolDefinition>,
+    catalog: PortableToolCatalog,
+    vm_state: BTreeMap<String, Value>,
+    custom_models: Vec<CustomWasmModel>,
+    xml_filter: XmlStreamFilter,
+}
+
+impl Default for WasmHarness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+impl WasmHarness {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self {
+            tool_defs: Vec::new(),
+            catalog: PortableToolCatalog::default(),
+            vm_state: BTreeMap::new(),
+            custom_models: Vec::new(),
+            xml_filter: XmlStreamFilter::default(),
+        }
+    }
+
+    /// Returns JSON array of all curated + user-added models, optionally filtered by provider name.
+    pub fn list_models(&self, provider_filter: Option<String>) -> String {
+        let fk = provider_filter
+            .as_deref()
+            .and_then(ProviderKind::from_prefix);
+        let mut out: Vec<Value> = builtin_model_catalog()
+            .into_iter()
+            .filter(|e| fk.is_none_or(|p| e.provider == p))
+            .map(|e| {
+                json!({
+                    "spec": e.spec,
+                    "provider": e.provider.as_str(),
+                    "family": e.family,
+                    "context_window": e.context_window,
+                    "notes": e.notes,
+                    "is_custom": false,
+                })
+            })
+            .collect();
+        for c in &self.custom_models {
+            if fk.is_none_or(|p| c.provider == p) {
+                out.push(json!({
+                    "alias": c.alias,
+                    "spec": c.spec,
+                    "provider": c.provider.as_str(),
+                    "family": format!("Custom ({})", c.provider),
+                    "context_window": c.context_window,
+                    "notes": c.notes,
+                    "is_custom": true,
+                }));
+            }
+        }
+        serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Registers a custom user model alias in this WASM harness session.
+    pub fn add_custom_model(
+        &mut self,
+        alias: &str,
+        spec: &str,
+        context_window: Option<usize>,
+        notes: Option<String>,
+    ) -> Result<String, JsValue> {
+        let parsed = ModelSpec::parse(spec);
+        let caps = ModelCapabilities::infer(&parsed);
+        self.custom_models.retain(|m| m.alias != alias);
+        let entry = CustomWasmModel {
+            alias: alias.to_string(),
+            spec: parsed.canonical_id(),
+            provider: parsed.provider,
+            context_window: context_window.unwrap_or(caps.context_window),
+            notes: notes.unwrap_or_else(|| "User-added custom model".into()),
+        };
+        let rendered = serde_json::to_string(&entry)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.custom_models.push(entry);
+        Ok(rendered)
+    }
+
+    /// Inspects inferred behavioral capabilities for any `provider/model` spec.
+    pub fn inspect_model(&self, spec: &str) -> String {
+        let resolved = self
+            .custom_models
+            .iter()
+            .find(|c| c.alias == spec)
+            .map(|c| c.spec.as_str())
+            .unwrap_or(spec);
+        let parsed = ModelSpec::parse(resolved);
+        let caps = ModelCapabilities::infer(&parsed);
+        serde_json::to_string(&json!({
+            "spec": parsed.canonical_id(),
+            "provider": parsed.provider.as_str(),
+            "base_url": parsed.provider.default_base_url(),
+            "capabilities": caps,
+        }))
+        .unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Replaces the registered tool catalog from a JSON array of `ToolDefinition` objects.
+    pub fn register_tools(&mut self, tools_json: &str) -> Result<usize, JsValue> {
+        let defs: Vec<ToolDefinition> = serde_json::from_str(tools_json)
+            .map_err(|e| JsValue::from_str(&format!("invalid tools JSON: {e}")))?;
+        let count = defs.len();
+        self.tool_defs = defs.clone();
+        self.catalog = PortableToolCatalog::build(defs);
+        Ok(count)
+    }
+
+    /// Searches registered tools using Okapi BM25 or `regex:<pattern>`.
+    pub fn search_tools(&self, query: &str, limit: usize) -> String {
+        let hits = self.catalog.search(query, limit);
+        serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Normalizes a `CompletionRequest` JSON payload for any target `provider/model` spec.
+    pub fn normalize_request(
+        &self,
+        spec: &str,
+        request_json: &str,
+        force_xml_tools: bool,
+    ) -> Result<String, JsValue> {
+        let req: CompletionRequest = serde_json::from_str(request_json)
+            .map_err(|e| JsValue::from_str(&format!("invalid CompletionRequest JSON: {e}")))?;
+        let parsed = ModelSpec::parse(spec);
+        let caps = ModelCapabilities::infer(&parsed);
+        let prep = prepare_request(&req, &caps, force_xml_tools);
+        serde_json::to_string(&json!({
+            "system_prompt": prep.system_prompt,
+            "using_xml_tools": prep.using_xml_tools,
+            "request": prep.request,
+        }))
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Extracts `<think>`, `<tool_call>`, and `<code_mode>` blocks from raw model text.
+    pub fn extract_xml(
+        &self,
+        raw_text: &str,
+        known_tools_json: Option<String>,
+        parse_tool_calls: bool,
+    ) -> String {
+        let known: Option<BTreeSet<String>> = known_tools_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .map(|v| v.into_iter().collect());
+        let out = extract_thinking_and_tool_calls(raw_text, known.as_ref(), parse_tool_calls);
+        serde_json::to_string(&json!({
+            "visible_text": out.visible_text,
+            "thinking_blocks": out.thinking_blocks,
+            "tool_calls": out.tool_calls,
+        }))
+        .unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Feeds a streamed text delta through the live XML tag filter and returns JSON `StreamEvent[]`.
+    pub fn stream_filter_push(&mut self, chunk: &str) -> String {
+        let events = self.xml_filter.push(chunk);
+        serde_json::to_string(&events).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Flushes buffered state from the live XML stream filter and resets it.
+    pub fn stream_filter_finish(&mut self) -> String {
+        let events = self.xml_filter.finish();
+        self.xml_filter = XmlStreamFilter::default();
+        serde_json::to_string(&events).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Executes a TypeScript/JS Code Mode script in-browser inside `CodeModeVm`.
+    ///
+    /// `host_callback` is an optional JS function `(toolName: string, argsJson: string) => string`
+    /// returning either a raw string or JSON `{"is_error": bool, "content": string}`.
+    pub fn execute_code(
+        &mut self,
+        script: &str,
+        host_callback: Option<js_sys::Function>,
+        max_steps: Option<usize>,
+    ) -> Result<String, JsValue> {
+        struct JsVmHost<'a> {
+            catalog: &'a PortableToolCatalog,
+            state: &'a mut BTreeMap<String, Value>,
+            cb: Option<js_sys::Function>,
+        }
+
+        impl<'a> VmHost for JsVmHost<'a> {
+            fn call_tool(&mut self, name: &str, args: Value) -> anyhow::Result<VmToolOutput> {
+                let Some(ref func) = self.cb else {
+                    anyhow::bail!("no JS host_callback provided to handle tool '{name}'");
+                };
+                let args_str = serde_json::to_string(&args)?;
+                let res = func
+                    .call2(
+                        &JsValue::NULL,
+                        &JsValue::from_str(name),
+                        &JsValue::from_str(&args_str),
+                    )
+                    .map_err(|e| anyhow::anyhow!("JS tool callback error: {e:?}"))?;
+                let raw = res.as_string().unwrap_or_default();
+                if let Ok(parsed) = serde_json::from_str::<VmToolOutput>(&raw) {
+                    Ok(parsed)
+                } else {
+                    Ok(VmToolOutput {
+                        is_error: false,
+                        content: raw,
+                    })
+                }
+            }
+
+            fn search_tools(&self, query: &str, limit: usize) -> Vec<VmToolSearchHit> {
+                self.catalog.search(query, limit)
+            }
+
+            fn load_state(&self) -> BTreeMap<String, Value> {
+                self.state.clone()
+            }
+
+            fn save_state(&mut self, state: BTreeMap<String, Value>) {
+                *self.state = state;
+            }
+        }
+
+        let mut limits = VmLimits::default();
+        if let Some(ms) = max_steps {
+            limits.max_steps = ms;
+        }
+        let mut host = JsVmHost {
+            catalog: &self.catalog,
+            state: &mut self.vm_state,
+            cb: host_callback,
+        };
+        let report = CodeModeVm::execute(script, &mut host, limits)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&report).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Returns the persistent VM `state` object as JSON.
+    pub fn get_vm_state(&self) -> String {
+        serde_json::to_string(&self.vm_state).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_harness_lists_curated_models_and_adds_custom_model() {
+        let mut h = WasmHarness::new();
+        let all: Value = serde_json::from_str(&h.list_models(None)).unwrap();
+        assert!(all.as_array().unwrap().len() >= 20);
+
+        let gem: Value = serde_json::from_str(&h.list_models(Some("gemini".into()))).unwrap();
+        assert!(gem
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["provider"] == "gemini"));
+
+        let added = h
+            .add_custom_model("my-web-llm", "compatible/qwen3-32b", Some(65_536), None)
+            .unwrap();
+        assert!(added.contains("my-web-llm"));
+        let inspected: Value = serde_json::from_str(&h.inspect_model("my-web-llm")).unwrap();
+        assert_eq!(inspected["provider"], "compatible");
+    }
+
+    #[test]
+    fn wasm_harness_executes_codemode_and_bm25_search() {
+        let mut h = WasmHarness::new();
+        let tools_json = json!([
+            {
+                "name": "read_buffer",
+                "description": "Read active editor buffer in browser",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            },
+            {
+                "name": "search_docs",
+                "description": "Search API documentation",
+                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}
+            }
+        ])
+        .to_string();
+        assert_eq!(h.register_tools(&tools_json).unwrap(), 2);
+        let hits: Value = serde_json::from_str(&h.search_tools("editor buffer", 3)).unwrap();
+        assert_eq!(hits[0]["name"], "read_buffer");
+
+        let rep_json = h
+            .execute_code(
+                r#"
+let found = search_tools("editor buffer", 2);
+state.lastFound = found[0].name;
+return { top: found[0].name, count: [1, 2, 3].reduce((a, b) => a + b, 0) };
+"#,
+                None,
+                None,
+            )
+            .unwrap();
+        let rep: Value = serde_json::from_str(&rep_json).unwrap();
+        assert_eq!(rep["return_value"]["top"], "read_buffer");
+        assert_eq!(rep["return_value"]["count"], 6);
+        assert!(h.get_vm_state().contains("read_buffer"));
+    }
+}

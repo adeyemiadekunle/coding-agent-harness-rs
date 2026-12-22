@@ -1,6 +1,6 @@
-use crate::llm::capabilities::{ModelCapabilities, SystemRoleMode, ToolCallMode};
-use crate::llm::react_xml::{format_xml_tool_call, format_xml_tool_result, render_xml_tools_prompt};
-use crate::llm::types::{CompletionRequest, ContentPart, Message, Role, ToolChoice};
+use crate::capabilities::{ModelCapabilities, SystemRoleMode, ToolCallMode};
+use crate::react_xml::{format_xml_tool_call, format_xml_tool_result, render_xml_tools_prompt};
+use crate::types::{CompletionRequest, ContentPart, Message, Role, ToolChoice};
 
 /// A normalized request ready for a specific provider adapter.
 #[derive(Debug, Clone)]
@@ -164,8 +164,8 @@ pub fn prepare_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::capabilities::ModelSpec;
-    use crate::llm::types::{ToolCall, ToolDefinition};
+    use crate::capabilities::ModelSpec;
+    use crate::types::{ToolCall, ToolDefinition};
 
     #[test]
     fn merges_system_into_first_user_for_gemma() {

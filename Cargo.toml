@@ -1,10 +1,19 @@
+[workspace]
+members = [
+    ".",
+    "crates/harness-core",
+    "crates/harness-wasm",
+    "crates/harness-sdk",
+]
+resolver = "2"
+
 [package]
 name = "coding-agent-harness"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/adeyemiadekunle/coding-agent-harness-rs"
-description = "Universal Rust coding agent harness supporting all types of LLM models"
+description = "Universal Rust coding agent harness with Code Mode, TUI, WebAssembly core & Headless SDK"
 
 [[bin]]
 name = "harness"
@@ -18,8 +27,11 @@ path = "src/lib.rs"
 anyhow = "1"
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
 dirs = "7"
 glob = "0.3"
+harness-core = { path = "crates/harness-core" }
+ratatui = "0.29"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Coding Agent Harness — WebAssembly Playground</title>
+  <style>
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #0f111a; color: #e6edf3; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+    textarea, pre { width: 100%; background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 0.75rem; font-family: inherit; }
+    button { background: #238636; color: #fff; border: none; padding: 0.5rem 1rem; border-radius: 6px; cursor: pointer; font-weight: 600; margin-top: 0.5rem; }
+    h1 { color: #58a6ff; }
+  </style>
+</head>
+<body>
+  <h1>Coding Agent Harness (WebAssembly)</h1>
+  <p>Build the web bundle with: <code>wasm-pack build crates/harness-wasm --target web --out-dir web/pkg</code></p>
+  <textarea id="code" rows="8">const hits = search_tools("virtual file", 3);
+const data = tools.read_virtual_file({ path: "README.md" });
+return { matchedTool: hits[0]?.name, preview: data.content.slice(0, 80) };</textarea>
+  <button id="run">Run CodeModeVm in WASM</button>
+  <h3>Output</h3>
+  <pre id="out">Loading WebAssembly module...</pre>
+  <script type="module">
+    import init, { WasmHarness } from "./pkg/harness_wasm.js";
+    const out = document.getElementById("out");
+    await init();
+    const harness = new WasmHarness();
+    harness.register_tools(JSON.stringify([
+      { name: "read_virtual_file", description: "Read a virtual file in browser memory", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }
+    ]));
+    const vfs = { "README.md": "# Universal Rust Coding Agent Harness running natively in WebAssembly!" };
+    const hostCallback = (name, argsJson) => {
+      const args = JSON.parse(argsJson);
+      if (name === "read_virtual_file") {
+        return JSON.stringify({ is_error: false, content: vfs[args.path] ?? "not found" });
+      }
+      return JSON.stringify({ is_error: true, content: `unknown tool: ${name}` });
+    };
+    const run = () => {
+      try {
+        const res = JSON.parse(harness.execute_code(document.getElementById("code").value, hostCallback, 50000));
+        out.textContent = JSON.stringify(res, null, 2);
+      } catch (e) {
+        out.textContent = "Error: " + e;
+      }
+    };
+    document.getElementById("run").addEventListener("click", run);
+    run();
+  </script>
+</body>
+</html>

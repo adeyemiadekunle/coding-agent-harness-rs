@@ -16,15 +16,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: Check & Clippy
+      - name: Check & Clippy (Workspace)
         run: |
-          cargo check --all-targets
-          cargo clippy --all-targets -- -D warnings
+          cargo check --workspace --all-targets
+          cargo clippy --workspace --all-targets -- -D warnings
+      - name: WebAssembly Build (wasm32-unknown-unknown)
+        run: |
+          cargo check --target wasm32-unknown-unknown -p harness-core -p harness-wasm
+          cargo build --target wasm32-unknown-unknown --release -p harness-wasm
       - name: Docs
-        run: cargo doc --no-deps
-      - name: Test Suite
-        run: cargo test
+        run: cargo doc --workspace --no-deps
+      - name: Test Suite (Workspace)
+        run: cargo test --workspace
       - name: Code Mode Benchmarks & Evals
         run: |
           cargo run --release -- bench --assert-budgets

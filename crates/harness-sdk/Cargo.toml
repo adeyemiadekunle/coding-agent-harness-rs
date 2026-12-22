@@ -1,0 +1,17 @@
+[package]
+name = "harness-sdk"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/adeyemiadekunle/coding-agent-harness-rs"
+description = "Headless Rust SDK for embedding coding-agent-harness into services, CI pipelines, and custom apps"
+
+[dependencies]
+anyhow = "1"
+coding-agent-harness = { path = "../.." }
+harness-core = { path = "../harness-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -236,7 +236,8 @@ pub struct CompletionResponse {
 }
 
 /// Incremental streaming event emitted while receiving a response.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     TextDelta(String),
     ThinkingDelta(String),

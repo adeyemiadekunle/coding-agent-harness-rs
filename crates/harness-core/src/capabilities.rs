@@ -1,4 +1,4 @@
-use crate::llm::types::TokenUsage;
+use crate::types::TokenUsage;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 

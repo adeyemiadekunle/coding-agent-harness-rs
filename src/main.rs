@@ -10,6 +10,8 @@ use coding_agent_harness::llm::{has_provider_credentials, list_provider_models, 
 use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
 use coding_agent_harness::repl::run_repl;
 use coding_agent_harness::session::Session;
+use coding_agent_harness::tui::run_tui;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -264,8 +266,18 @@ fn main() -> Result<()> {
                 coding_agent_harness::server::serve_jsonrpc_stdio(&mut harness)?;
             }
         }
-        Some(Commands::Repl) | None => {
+        Some(Commands::Tui) => {
+            run_tui(harness, &mut config, cli.show_thinking)?;
+        }
+        Some(Commands::Repl) => {
             run_repl(&mut harness, &mut config, cli.show_thinking)?;
+        }
+        None => {
+            if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+                run_tui(harness, &mut config, cli.show_thinking)?;
+            } else {
+                run_repl(&mut harness, &mut config, cli.show_thinking)?;
+            }
         }
         _ => {}
     }

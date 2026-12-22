@@ -1,0 +1,1019 @@
+use crate::agent::{AgentHarness, EventSink, HarnessEvent};
+use crate::codemode::ExecutionMode;
+use crate::config::{CatalogItem, HarnessConfig, ModelProfile};
+use crate::llm::capabilities::ModelSpec;
+use crate::policy::PermissionMode;
+use anyhow::Result;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::{Frame, Terminal};
+use std::io;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub enum ChatEntry {
+    User(String),
+    Assistant(String),
+    Thinking(String),
+    System(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolLogEntry {
+    pub name: String,
+    pub status: String,
+    pub detail: String,
+    pub is_error: bool,
+}
+
+enum WorkerMsg {
+    Event(HarnessEvent),
+    Finished(Box<AgentHarness>, Result<String, String>),
+}
+
+struct ChannelEventSink(Sender<WorkerMsg>);
+
+impl EventSink for ChannelEventSink {
+    fn on_event(&self, event: &HarnessEvent) {
+        let _ = self.0.send(WorkerMsg::Event(event.clone()));
+    }
+}
+
+/// Pure, backend-agnostic TUI application state (renderable to `CrosstermBackend` or `TestBackend`).
+pub struct TuiApp {
+    pub active_model: String,
+    pub execution_mode: ExecutionMode,
+    pub permission_mode: PermissionMode,
+    pub workspace_display: String,
+    pub session_id: String,
+    pub show_thinking: bool,
+    pub busy: bool,
+    pub tick: usize,
+    pub input: String,
+    pub cursor: usize,
+    pub history: Vec<String>,
+    pub history_idx: Option<usize>,
+    pub chat: Vec<ChatEntry>,
+    pub streaming_text: String,
+    pub streaming_thinking: String,
+    pub tools_log: Vec<ToolLogEntry>,
+    pub scroll_from_bottom: u16,
+    pub total_in_tokens: u64,
+    pub total_out_tokens: u64,
+    pub total_cost_usd: f64,
+    pub status_message: String,
+    pub show_model_picker: bool,
+    pub model_filter: String,
+    pub model_picker_idx: usize,
+    pub catalog: Vec<CatalogItem>,
+    pub should_quit: bool,
+}
+
+impl TuiApp {
+    pub fn from_harness(harness: &AgentHarness, config: &HarnessConfig, show_thinking: bool) -> Self {
+        let mut app = Self {
+            active_model: harness.client.spec.canonical_id(),
+            execution_mode: harness.config.execution_mode,
+            permission_mode: harness.policy.mode,
+            workspace_display: harness.policy.canonical_root.display().to_string(),
+            session_id: harness.session.id.clone(),
+            show_thinking,
+            busy: false,
+            tick: 0,
+            input: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_idx: None,
+            chat: Vec::new(),
+            streaming_text: String::new(),
+            streaming_thinking: String::new(),
+            tools_log: Vec::new(),
+            scroll_from_bottom: 0,
+            total_in_tokens: harness.session.total_usage.input_tokens,
+            total_out_tokens: harness.session.total_usage.output_tokens,
+            total_cost_usd: harness
+                .client
+                .estimate_cost_usd(&harness.session.total_usage),
+            status_message: "Ready — F2/Ctrl+P: Model Picker | F3: Exec Mode | F4: Thinking | Ctrl+C: Quit".into(),
+            show_model_picker: false,
+            model_filter: String::new(),
+            model_picker_idx: 0,
+            catalog: config.all_models(),
+            should_quit: false,
+        };
+        app.chat.push(ChatEntry::System(format!(
+            "Universal Rust Coding Agent Harness TUI — model={} mode={} exec={}. Type a prompt or /help.",
+            app.active_model,
+            app.permission_mode.as_str(),
+            app.execution_mode.as_str()
+        )));
+        app
+    }
+
+    pub fn filtered_models(&self) -> Vec<&CatalogItem> {
+        let q = self.model_filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.catalog.iter().collect();
+        }
+        self.catalog
+            .iter()
+            .filter(|m| {
+                m.spec.to_ascii_lowercase().contains(&q)
+                    || m.family.to_ascii_lowercase().contains(&q)
+                    || m.notes.to_ascii_lowercase().contains(&q)
+                    || m.alias
+                        .as_deref()
+                        .is_some_and(|a| a.to_ascii_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    pub fn ingest_event(&mut self, ev: HarnessEvent) {
+        match ev {
+            HarnessEvent::StepStarted {
+                step,
+                max_steps,
+                model,
+            } => {
+                self.status_message = format!("Running step {step}/{max_steps} on {model}...");
+            }
+            HarnessEvent::TextDelta(t) => {
+                self.streaming_text.push_str(&t);
+            }
+            HarnessEvent::ThinkingDelta(th) => {
+                self.streaming_thinking.push_str(&th);
+            }
+            HarnessEvent::ToolCallRequested {
+                name, arguments, ..
+            } => {
+                let preview = serde_json::to_string(&arguments).unwrap_or_default();
+                let short = if preview.chars().count() > 64 {
+                    format!("{}...", preview.chars().take(64).collect::<String>())
+                } else {
+                    preview
+                };
+                self.tools_log.push(ToolLogEntry {
+                    name,
+                    status: "run".into(),
+                    detail: short,
+                    is_error: false,
+                });
+            }
+            HarnessEvent::ToolCallCompleted {
+                name,
+                is_error,
+                preview,
+                duration_ms,
+                ..
+            } => {
+                let tag = if is_error {
+                    format!("err {duration_ms}ms")
+                } else {
+                    format!("ok {duration_ms}ms")
+                };
+                if let Some(last) = self
+                    .tools_log
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t.name == name && t.status == "run")
+                {
+                    last.status = tag;
+                    last.is_error = is_error;
+                    last.detail = preview.lines().next().unwrap_or("").chars().take(72).collect();
+                } else {
+                    self.tools_log.push(ToolLogEntry {
+                        name,
+                        status: tag,
+                        detail: preview.lines().next().unwrap_or("").chars().take(72).collect(),
+                        is_error,
+                    });
+                }
+            }
+            HarnessEvent::FallbackActivated { reason } => {
+                self.chat.push(ChatEntry::System(format!(
+                    "Tool fallback activated: {reason}"
+                )));
+            }
+            HarnessEvent::ModelFailover { from, to, reason } => {
+                self.active_model = to.clone();
+                self.chat.push(ChatEntry::System(format!(
+                    "Failover: {from} -> {to} ({reason})"
+                )));
+            }
+            HarnessEvent::ContextCompacted {
+                before_est_tokens,
+                after_est_tokens,
+            } => {
+                self.chat.push(ChatEntry::System(format!(
+                    "Context compacted: ~{before_est_tokens} -> ~{after_est_tokens} tokens."
+                )));
+            }
+            HarnessEvent::TurnFinished { steps, usage } => {
+                if !self.streaming_thinking.is_empty() {
+                    let th = std::mem::take(&mut self.streaming_thinking);
+                    self.chat.push(ChatEntry::Thinking(th));
+                }
+                if !self.streaming_text.is_empty() {
+                    let txt = std::mem::take(&mut self.streaming_text);
+                    self.chat.push(ChatEntry::Assistant(txt));
+                }
+                self.total_in_tokens += usage.input_tokens;
+                self.total_out_tokens += usage.output_tokens;
+                self.status_message = format!(
+                    "Done ({steps} step(s), +{} in / +{} out tokens)",
+                    usage.input_tokens, usage.output_tokens
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub fn render(&self, f: &mut Frame) {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(8),
+                Constraint::Length(3),
+            ])
+            .split(f.area());
+
+        // 1. Header bar
+        let spinner = if self.busy {
+            const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+            format!(" [BUSY {}]", FRAMES[self.tick % FRAMES.len()])
+        } else {
+            " [IDLE]".to_string()
+        };
+        let header_line = Line::from(vec![
+            Span::styled(
+                " HARNESS TUI ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                &self.active_model,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  |  exec:"),
+            Span::styled(
+                self.execution_mode.as_str(),
+                Style::default().fg(Color::Green),
+            ),
+            Span::raw("  |  perm:"),
+            Span::styled(
+                self.permission_mode.as_str(),
+                Style::default().fg(Color::Magenta),
+            ),
+            Span::raw(format!(
+                "  |  tok:{}in/{}out (${:.4})",
+                self.total_in_tokens, self.total_out_tokens, self.total_cost_usd
+            )),
+            Span::styled(spinner, Style::default().fg(Color::Cyan)),
+        ]);
+        let header = Paragraph::new(header_line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" Session {} ", self.session_id)),
+        );
+        f.render_widget(header, chunks[0]);
+
+        // 2. Main split: Chat (68%) | Right sidebar (32%)
+        let main_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+            .split(chunks[1]);
+
+        let mut chat_lines: Vec<Line> = Vec::new();
+        for entry in &self.chat {
+            match entry {
+                ChatEntry::User(s) => {
+                    chat_lines.push(Line::from(Span::styled(
+                        format!("you> {s}"),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    chat_lines.push(Line::raw(""));
+                }
+                ChatEntry::Assistant(s) => {
+                    for line in s.lines() {
+                        chat_lines.push(Line::from(Span::styled(
+                            line.to_string(),
+                            Style::default().fg(Color::White),
+                        )));
+                    }
+                    chat_lines.push(Line::raw(""));
+                }
+                ChatEntry::Thinking(th) => {
+                    if self.show_thinking {
+                        for line in th.lines() {
+                            chat_lines.push(Line::from(Span::styled(
+                                format!("  [think] {line}"),
+                                Style::default()
+                                    .fg(Color::DarkGray)
+                                    .add_modifier(Modifier::ITALIC),
+                            )));
+                        }
+                        chat_lines.push(Line::raw(""));
+                    }
+                }
+                ChatEntry::System(s) => {
+                    chat_lines.push(Line::from(Span::styled(
+                        format!("[sys] {s}"),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                    chat_lines.push(Line::raw(""));
+                }
+                ChatEntry::Error(s) => {
+                    chat_lines.push(Line::from(Span::styled(
+                        format!("[err] {s}"),
+                        Style::default().fg(Color::Red),
+                    )));
+                    chat_lines.push(Line::raw(""));
+                }
+            }
+        }
+        if self.show_thinking && !self.streaming_thinking.is_empty() {
+            for line in self.streaming_thinking.lines() {
+                chat_lines.push(Line::from(Span::styled(
+                    format!("  [think] {line}"),
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                )));
+            }
+        }
+        if !self.streaming_text.is_empty() {
+            for line in self.streaming_text.lines() {
+                chat_lines.push(Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(Color::Green),
+                )));
+            }
+        }
+
+        let visible_h = main_cols[0].height.saturating_sub(2) as usize;
+        let total_lines = chat_lines.len();
+        let max_scroll = total_lines.saturating_sub(visible_h);
+        let scroll_y = max_scroll.saturating_sub(self.scroll_from_bottom as usize) as u16;
+        let chat_widget = Paragraph::new(chat_lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_y, 0))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Conversation (PgUp/PgDn scroll) "),
+            );
+        f.render_widget(chat_widget, main_cols[0]);
+
+        // Right sidebar: Tool/CodeMode Activity + Quick Help
+        let right_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+            .split(main_cols[1]);
+
+        let tool_items: Vec<ListItem> = self
+            .tools_log
+            .iter()
+            .rev()
+            .take(30)
+            .map(|t| {
+                let color = if t.is_error {
+                    Color::Red
+                } else if t.status == "run" {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                };
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(format!("[{}] ", t.status), Style::default().fg(color)),
+                        Span::styled(&t.name, Style::default().add_modifier(Modifier::BOLD)),
+                    ]),
+                    Line::from(Span::styled(
+                        format!("  {}", t.detail),
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                ])
+            })
+            .collect();
+        let tools_widget = List::new(tool_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Code Mode & Tools "),
+        );
+        f.render_widget(tools_widget, right_rows[0]);
+
+        let info_lines = vec![
+            Line::from(format!("Workspace: {}", self.workspace_display)),
+            Line::from(format!(
+                "Thinking:  {} (F4)",
+                if self.show_thinking { "shown" } else { "hidden" }
+            )),
+            Line::from("F2 / Ctrl+P : Model Picker"),
+            Line::from("F3          : Cycle Exec Mode"),
+            Line::from("/models add : Register custom model"),
+            Line::from("/undo /quit : Undo / Exit"),
+        ];
+        let info_widget = Paragraph::new(info_lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL).title(" Controls "));
+        f.render_widget(info_widget, right_rows[1]);
+
+        // 3. Bottom input bar
+        let input_title = format!(" {} ", self.status_message);
+        let input_widget = Paragraph::new(format!("> {}", self.input)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(if self.busy {
+                    Color::DarkGray
+                } else {
+                    Color::Cyan
+                }))
+                .title(input_title),
+        );
+        f.render_widget(input_widget, chunks[2]);
+
+        if !self.show_model_picker && !self.busy {
+            let cx = chunks[2].x + 3 + self.cursor as u16;
+            let cy = chunks[2].y + 1;
+            if cx < chunks[2].x + chunks[2].width.saturating_sub(1) {
+                f.set_cursor_position((cx, cy));
+            }
+        }
+
+        // 4. Optional Model Picker modal overlay
+        if self.show_model_picker {
+            let area = centered_rect(76, 70, f.area());
+            f.render_widget(Clear, area);
+            let modal_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(5)])
+                .split(area);
+
+            let filter_bar = Paragraph::new(format!("Filter: {}", self.model_filter)).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(" Select Model (Up/Down + Enter, Esc to close) "),
+            );
+            f.render_widget(filter_bar, modal_chunks[0]);
+
+            let filtered = self.filtered_models();
+            let list_items: Vec<ListItem> = filtered
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let label = match &item.alias {
+                        Some(a) => format!("{a} -> {}", item.spec),
+                        None => item.spec.clone(),
+                    };
+                    let selected = i == self.model_picker_idx;
+                    let prefix = if selected { "▶ " } else { "  " };
+                    let style = if selected {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    ListItem::new(Line::from(Span::styled(
+                        format!("{prefix}{:<44} {:<16} {}", label, item.family, item.notes),
+                        style,
+                    )))
+                })
+                .collect();
+            let list_widget = List::new(list_items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} model(s) ", filtered.len())),
+            );
+            f.render_widget(list_widget, modal_chunks[1]);
+        }
+    }
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
+}
+
+fn cycle_exec_mode(cur: ExecutionMode) -> ExecutionMode {
+    match cur {
+        ExecutionMode::Code => ExecutionMode::Hybrid,
+        ExecutionMode::Hybrid => ExecutionMode::Classic,
+        ExecutionMode::Classic => ExecutionMode::Code,
+    }
+}
+
+/// Launches the full-screen interactive `ratatui` + `crossterm` TUI.
+pub fn run_tui(
+    harness: AgentHarness,
+    config: &mut HarnessConfig,
+    show_thinking: bool,
+) -> Result<()> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let res = run_tui_loop(&mut terminal, harness, config, show_thinking);
+
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+    res
+}
+
+fn run_tui_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    harness: AgentHarness,
+    config: &mut HarnessConfig,
+    show_thinking: bool,
+) -> Result<()> {
+    let mut app = TuiApp::from_harness(&harness, config, show_thinking);
+    let mut harness_slot: Option<AgentHarness> = Some(harness);
+    let mut worker_rx: Option<Receiver<WorkerMsg>> = None;
+
+    loop {
+        app.tick = app.tick.wrapping_add(1);
+
+        // Drain worker channel messages without blocking UI rendering.
+        let mut finished = None;
+        if let Some(ref rx) = worker_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    WorkerMsg::Event(ev) => app.ingest_event(ev),
+                    WorkerMsg::Finished(h, res) => {
+                        finished = Some((h, res));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((h, res)) = finished {
+            app.busy = false;
+            app.active_model = h.client.spec.canonical_id();
+            app.total_in_tokens = h.session.total_usage.input_tokens;
+            app.total_out_tokens = h.session.total_usage.output_tokens;
+            app.total_cost_usd = h.client.estimate_cost_usd(&h.session.total_usage);
+            match res {
+                Ok(reply) => {
+                    if !app.streaming_text.is_empty() {
+                        let txt = std::mem::take(&mut app.streaming_text);
+                        app.chat.push(ChatEntry::Assistant(txt));
+                    } else if !reply.trim().is_empty()
+                        && !matches!(app.chat.last(), Some(ChatEntry::Assistant(last)) if last == &reply)
+                    {
+                        app.chat.push(ChatEntry::Assistant(reply));
+                    }
+                    let _ = h.session.save();
+                }
+                Err(err) => {
+                    app.streaming_text.clear();
+                    app.streaming_thinking.clear();
+                    app.chat.push(ChatEntry::Error(err));
+                    app.status_message = "Turn failed — see conversation pane".into();
+                }
+            }
+            harness_slot = Some(*h);
+            worker_rx = None;
+        }
+
+        terminal.draw(|f| app.render(f))?;
+
+        if app.should_quit {
+            break;
+        }
+
+        if event::poll(Duration::from_millis(33))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                handle_key(&mut app, key, &mut harness_slot, &mut worker_rx, config);
+            }
+        }
+    }
+
+    if let Some(h) = harness_slot {
+        let _ = h.session.save();
+    }
+    Ok(())
+}
+
+fn handle_key(
+    app: &mut TuiApp,
+    key: KeyEvent,
+    harness_slot: &mut Option<AgentHarness>,
+    worker_rx: &mut Option<Receiver<WorkerMsg>>,
+    config: &mut HarnessConfig,
+) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        app.should_quit = true;
+        return;
+    }
+
+    if app.show_model_picker {
+        match key.code {
+            KeyCode::Esc => {
+                app.show_model_picker = false;
+            }
+            KeyCode::Up => {
+                app.model_picker_idx = app.model_picker_idx.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let len = app.filtered_models().len();
+                if len > 0 && app.model_picker_idx + 1 < len {
+                    app.model_picker_idx += 1;
+                }
+            }
+            KeyCode::Backspace => {
+                app.model_filter.pop();
+                app.model_picker_idx = 0;
+            }
+            KeyCode::Char(c) => {
+                app.model_filter.push(c);
+                app.model_picker_idx = 0;
+            }
+            KeyCode::Enter => {
+                let chosen = app
+                    .filtered_models()
+                    .get(app.model_picker_idx)
+                    .map(|m| m.alias.clone().unwrap_or_else(|| m.spec.clone()));
+                app.show_model_picker = false;
+                if let (Some(target), Some(h)) = (chosen, harness_slot.as_mut()) {
+                    let (resolved, opts) =
+                        config.resolve_model_and_options(&target, None, None, None);
+                    match h.switch_model(&resolved, opts) {
+                        Ok(caps) => {
+                            app.active_model = h.client.spec.canonical_id();
+                            app.chat.push(ChatEntry::System(format!(
+                                "Switched model to {} (ctx={}, vision={})",
+                                app.active_model, caps.context_window, caps.supports_vision
+                            )));
+                            app.status_message = format!("Active model: {}", app.active_model);
+                        }
+                        Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::F(2) => {
+            if !app.busy {
+                app.catalog = config.all_models();
+                app.model_filter.clear();
+                app.model_picker_idx = 0;
+                app.show_model_picker = true;
+            }
+        }
+        KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if !app.busy {
+                app.catalog = config.all_models();
+                app.model_filter.clear();
+                app.model_picker_idx = 0;
+                app.show_model_picker = true;
+            }
+        }
+        KeyCode::F(3) => {
+            if let Some(h) = harness_slot.as_mut() {
+                let next = cycle_exec_mode(app.execution_mode);
+                h.set_execution_mode(next);
+                app.execution_mode = next;
+                app.status_message = format!("Execution mode set to {}", next.as_str());
+            }
+        }
+        KeyCode::F(4) => {
+            app.show_thinking = !app.show_thinking;
+            app.status_message = format!(
+                "Thinking display: {}",
+                if app.show_thinking { "ON" } else { "OFF" }
+            );
+        }
+        KeyCode::PageUp => {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(8);
+        }
+        KeyCode::PageDown => {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(8);
+        }
+        KeyCode::Up => {
+            if !app.history.is_empty() {
+                let idx = match app.history_idx {
+                    None => app.history.len() - 1,
+                    Some(i) => i.saturating_sub(1),
+                };
+                app.history_idx = Some(idx);
+                app.input = app.history[idx].clone();
+                app.cursor = app.input.len();
+            }
+        }
+        KeyCode::Down => {
+            if let Some(i) = app.history_idx {
+                if i + 1 < app.history.len() {
+                    let next = i + 1;
+                    app.history_idx = Some(next);
+                    app.input = app.history[next].clone();
+                    app.cursor = app.input.len();
+                } else {
+                    app.history_idx = None;
+                    app.input.clear();
+                    app.cursor = 0;
+                }
+            }
+        }
+        KeyCode::Left => {
+            app.cursor = app.cursor.saturating_sub(1);
+        }
+        KeyCode::Right => {
+            if app.cursor < app.input.len() {
+                app.cursor += 1;
+            }
+        }
+        KeyCode::Backspace => {
+            if app.cursor > 0 && app.cursor <= app.input.len() {
+                app.input.remove(app.cursor - 1);
+                app.cursor -= 1;
+            }
+        }
+        KeyCode::Char(c) if !app.busy => {
+            app.input.insert(app.cursor, c);
+            app.cursor += c.len_utf8();
+        }
+        KeyCode::Enter if !app.busy => {
+            let line = app.input.trim().to_string();
+            app.input.clear();
+            app.cursor = 0;
+            app.history_idx = None;
+            app.scroll_from_bottom = 0;
+            if line.is_empty() {
+                return;
+            }
+            app.history.push(line.clone());
+
+            if line.starts_with('/') {
+                handle_tui_slash(app, &line, harness_slot, config);
+                return;
+            }
+
+            if let Some(mut h) = harness_slot.take() {
+                app.chat.push(ChatEntry::User(line.clone()));
+                app.busy = true;
+                app.streaming_text.clear();
+                app.streaming_thinking.clear();
+                app.status_message = format!("Thinking with {}...", app.active_model);
+                let (tx, rx) = mpsc::channel();
+                *worker_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let sink = ChannelEventSink(tx.clone());
+                    let res = h
+                        .run_prompt(&line, Vec::new(), &sink)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(WorkerMsg::Finished(Box::new(h), res));
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_tui_slash(
+    app: &mut TuiApp,
+    line: &str,
+    harness_slot: &mut Option<AgentHarness>,
+    config: &mut HarnessConfig,
+) {
+    let mut parts = line.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let arg = parts.next().unwrap_or("").trim();
+
+    match cmd {
+        "/quit" | "/exit" => {
+            app.should_quit = true;
+        }
+        "/clear" => {
+            app.chat.clear();
+            app.tools_log.clear();
+            if let Some(h) = harness_slot.as_mut() {
+                h.session.messages.clear();
+            }
+            app.status_message = "Conversation cleared".into();
+        }
+        "/help" => {
+            app.chat.push(ChatEntry::System(
+                "Commands: /model <spec>, /models, /models add <alias> <provider/model> [base_url], /mode <read-only|workspace-write|yolo>, /exec-mode <code|hybrid|classic>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Model Picker), F3 (Cycle Exec Mode), F4 (Toggle Thinking).".into(),
+            ));
+        }
+        "/models" => {
+            let mut sub = arg.split_whitespace();
+            if sub.next() == Some("add") {
+                if let (Some(alias), Some(spec_str)) = (sub.next(), sub.next()) {
+                    let base_url = sub.next().map(ToString::to_string);
+                    let parsed = ModelSpec::parse(spec_str);
+                    let prof = ModelProfile {
+                        provider: Some(parsed.provider.as_str().to_string()),
+                        model: Some(parsed.model.clone()),
+                        base_url,
+                        ..Default::default()
+                    };
+                    let ws = harness_slot
+                        .as_ref()
+                        .map(|h| h.policy.canonical_root.clone())
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    let cfg_path = HarnessConfig::default_user_config_path(&ws, false);
+                    match HarnessConfig::add_custom_model(&cfg_path, alias, prof.clone()) {
+                        Ok(()) => {
+                            config.profiles.insert(alias.to_string(), prof);
+                            app.catalog = config.all_models();
+                            app.chat.push(ChatEntry::System(format!(
+                                "Added custom model `{alias}` -> `{}`",
+                                parsed.canonical_id()
+                            )));
+                        }
+                        Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
+                    }
+                } else {
+                    app.chat.push(ChatEntry::System(
+                        "Usage: /models add <alias> <provider/model> [base_url]".into(),
+                    ));
+                }
+            } else {
+                app.catalog = config.all_models();
+                app.model_filter.clear();
+                app.model_picker_idx = 0;
+                app.show_model_picker = true;
+            }
+        }
+        "/model" => {
+            if arg.is_empty() {
+                app.show_model_picker = true;
+            } else if let Some(h) = harness_slot.as_mut() {
+                let (resolved, opts) = config.resolve_model_and_options(arg, None, None, None);
+                match h.switch_model(&resolved, opts) {
+                    Ok(caps) => {
+                        app.active_model = h.client.spec.canonical_id();
+                        app.chat.push(ChatEntry::System(format!(
+                            "Switched model to {} (ctx={})",
+                            app.active_model, caps.context_window
+                        )));
+                    }
+                    Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
+                }
+            }
+        }
+        "/mode" => {
+            let m = match arg {
+                "read-only" => Some(PermissionMode::ReadOnly),
+                "workspace-write" | "workspace" => Some(PermissionMode::WorkspaceWrite),
+                "interactive" => Some(PermissionMode::Interactive),
+                "yolo" => Some(PermissionMode::Yolo),
+                _ => None,
+            };
+            if let (Some(mode), Some(h)) = (m, harness_slot.as_mut()) {
+                h.set_permission_mode(mode);
+                app.permission_mode = mode;
+                app.status_message = format!("Permission mode: {}", mode.as_str());
+            } else {
+                app.chat.push(ChatEntry::System(
+                    "Usage: /mode <read-only|workspace-write|interactive|yolo>".into(),
+                ));
+            }
+        }
+        "/exec-mode" => {
+            let em = match arg {
+                "code" => Some(ExecutionMode::Code),
+                "hybrid" => Some(ExecutionMode::Hybrid),
+                "classic" => Some(ExecutionMode::Classic),
+                _ => None,
+            };
+            if let (Some(mode), Some(h)) = (em, harness_slot.as_mut()) {
+                h.set_execution_mode(mode);
+                app.execution_mode = mode;
+                app.status_message = format!("Execution mode: {}", mode.as_str());
+            } else {
+                app.chat.push(ChatEntry::System(
+                    "Usage: /exec-mode <code|hybrid|classic>".into(),
+                ));
+            }
+        }
+        "/undo" => {
+            if let Some(h) = harness_slot.as_ref() {
+                match h.checkpoints.undo_last_turn() {
+                    Ok(paths) if paths.is_empty() => {
+                        app.chat.push(ChatEntry::System("Nothing to undo.".into()));
+                    }
+                    Ok(paths) => {
+                        app.chat.push(ChatEntry::System(format!(
+                            "Reverted {} file(s).",
+                            paths.len()
+                        )));
+                    }
+                    Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
+                }
+            }
+        }
+        _ => {
+            app.chat.push(ChatEntry::System(format!(
+                "Unknown command `{cmd}`. Type /help."
+            )));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::AgentConfig;
+    use crate::llm::types::TokenUsage;
+    use crate::llm::{ClientOptions, LlmClient};
+    use crate::policy::WorkspacePolicy;
+    use ratatui::backend::TestBackend;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    #[test]
+    fn tui_app_renders_split_panes_and_model_picker_on_test_backend() {
+        let tmp = TempDir::new().unwrap();
+        let client = Arc::new(LlmClient::from_spec("mock://echo", ClientOptions::default()));
+        let policy =
+            WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+        let harness = AgentHarness::new(client, policy, AgentConfig::default());
+        let cfg = HarnessConfig::default();
+
+        let mut app = TuiApp::from_harness(&harness, &cfg, true);
+        app.ingest_event(HarnessEvent::ToolCallRequested {
+            id: "t1".into(),
+            name: "code_execute".into(),
+            arguments: serde_json::json!({"code": "return 42;"}),
+        });
+        app.ingest_event(HarnessEvent::ToolCallCompleted {
+            id: "t1".into(),
+            name: "code_execute".into(),
+            is_error: false,
+            preview: "42".into(),
+            duration_ms: 2,
+        });
+        app.ingest_event(HarnessEvent::TextDelta("Result is 42.".into()));
+        app.ingest_event(HarnessEvent::TurnFinished {
+            steps: 1,
+            usage: TokenUsage {
+                input_tokens: 120,
+                output_tokens: 10,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+            },
+        });
+
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let rendered = format!("{:?}", terminal.backend().buffer());
+        assert!(rendered.contains("HARNESS TUI"));
+        assert!(rendered.contains("code_execute"));
+        assert!(rendered.contains("Result is 42."));
+
+        // Open model picker and filter to Gemini
+        app.show_model_picker = true;
+        app.model_filter = "gemini".into();
+        let filtered = app.filtered_models();
+        assert!(!filtered.is_empty());
+        assert!(filtered.iter().all(|m| m.spec.contains("gemini")));
+        terminal.draw(|f| app.render(f)).unwrap();
+    }
+}
