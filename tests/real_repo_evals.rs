@@ -61,4 +61,16 @@ fn load_eval_suite_supports_named_suites_and_swebench_jsonl() {
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].id, "demo__repo-1");
     assert!(loaded[0].init_git);
+
+    // Reject incomplete JSONL records missing verify_cmd or files (no silent bogus pass!)
+    let bad_jsonl = tmp.path().join("bad_swebench.jsonl");
+    std::fs::write(
+        &bad_jsonl,
+        r#"{"instance_id":"missing__verifier","problem_statement":"Fix something"}"#,
+    )
+    .unwrap();
+    assert!(
+        load_eval_suite(Some(&bad_jsonl)).is_err(),
+        "JSONL record missing verify_cmd/files must be rejected"
+    );
 }

@@ -300,13 +300,26 @@ pub fn load_eval_suite(path: Option<&Path>) -> Result<Vec<EvalTask>> {
                             .get("verify_cmd")
                             .or_else(|| val.get("test_cmd"))
                             .and_then(|v| v.as_str())
-                            .unwrap_or("true")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "JSONL line {} ('{id}') missing required non-empty `verify_cmd` or `test_cmd` verifier",
+                                    idx + 1
+                                )
+                            })?
                             .to_string();
                         let files: BTreeMap<String, String> = val
                             .get("files")
                             .cloned()
                             .and_then(|v| serde_json::from_value(v).ok())
                             .unwrap_or_default();
+                        if files.is_empty() {
+                            bail!(
+                                "JSONL line {} ('{id}') missing required non-empty `files` workspace map",
+                                idx + 1
+                            );
+                        }
                         let hidden_files: BTreeMap<String, String> = val
                             .get("hidden_files")
                             .cloned()
