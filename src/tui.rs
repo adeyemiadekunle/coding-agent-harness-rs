@@ -50,6 +50,15 @@ impl EventSink for ChannelEventSink {
     }
 }
 
+/// Entry displayed in the TUI `F3` Skills & Commands Palette.
+#[derive(Debug, Clone)]
+pub struct PaletteEntry {
+    pub slash: String,
+    pub kind: String,
+    pub source: String,
+    pub description: String,
+}
+
 /// Pure, backend-agnostic TUI application state (renderable to `CrosstermBackend` or `TestBackend`).
 pub struct TuiApp {
     pub active_model: String,
@@ -78,6 +87,10 @@ pub struct TuiApp {
     pub model_filter: String,
     pub model_picker_idx: usize,
     pub catalog: Vec<CatalogItem>,
+    pub show_command_palette: bool,
+    pub command_filter: String,
+    pub command_picker_idx: usize,
+    pub palette_entries: Vec<PaletteEntry>,
     pub pending_approval: Option<ApprovalRequest>,
     pub should_quit: bool,
 }
@@ -111,22 +124,63 @@ impl TuiApp {
             total_cost_usd: harness.session.total_cost_usd,
             running_bg_tasks: harness.tasks.running_count(),
             status_message:
-                "Ready — F2/Ctrl+P: Model Picker | F3: Exec Mode | F4: Thinking | Ctrl+C: Quit"
+                "Ready — F2/Ctrl+P: Models | F3/Ctrl+K: Skills & Commands | F4: Thinking | F5: Exec Mode | Ctrl+C: Quit"
                     .into(),
             show_model_picker: false,
             model_filter: String::new(),
             model_picker_idx: 0,
             catalog: config.all_models(),
+            show_command_palette: false,
+            command_filter: String::new(),
+            command_picker_idx: 0,
+            palette_entries: Self::build_palette_entries(harness),
             pending_approval: None,
             should_quit: false,
         };
         app.chat.push(ChatEntry::System(format!(
-            "Universal Rust Coding Agent Harness TUI — model={} mode={} exec={}. Type a prompt or /help.",
+            "Kestrel TUI — model={} mode={} exec={}. Type a prompt, /commands, or press F3 for Skills & Commands.",
             app.active_model,
             app.permission_mode.as_str(),
             app.execution_mode.as_str()
         )));
         app
+    }
+
+    pub fn build_palette_entries(harness: &AgentHarness) -> Vec<PaletteEntry> {
+        let mut out = Vec::new();
+        for c in harness.commands.list() {
+            out.push(PaletteEntry {
+                slash: format!("/{}", c.name),
+                kind: "cmd".into(),
+                source: c.source.label(),
+                description: c.description.clone(),
+            });
+        }
+        for s in harness.skills.list() {
+            out.push(PaletteEntry {
+                slash: format!("/{}", s.meta.name),
+                kind: "skill".into(),
+                source: s.source.label(),
+                description: s.meta.description.clone(),
+            });
+        }
+        out
+    }
+
+    pub fn filtered_palette(&self) -> Vec<&PaletteEntry> {
+        let q = self.command_filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.palette_entries.iter().collect();
+        }
+        self.palette_entries
+            .iter()
+            .filter(|e| {
+                e.slash.to_ascii_lowercase().contains(&q)
+                    || e.kind.to_ascii_lowercase().contains(&q)
+                    || e.source.to_ascii_lowercase().contains(&q)
+                    || e.description.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
     }
 
     pub fn filtered_models(&self) -> Vec<&CatalogItem> {
@@ -543,6 +597,52 @@ impl TuiApp {
             f.render_widget(list_widget, modal_chunks[1]);
         }
 
+        if self.show_command_palette {
+            let area = centered_rect(76, 68, f.area());
+            f.render_widget(Clear, area);
+            let modal_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(6)])
+                .split(area);
+
+            let filter_box = Paragraph::new(format!("Filter: {}", self.command_filter)).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Magenta))
+                    .title(
+                        " Skills & Commands Palette (F3 / Ctrl+K | Enter: Insert | Esc: Close) ",
+                    ),
+            );
+            f.render_widget(filter_box, modal_chunks[0]);
+
+            let filtered = self.filtered_palette();
+            let items: Vec<ListItem> = filtered
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let style = if i == self.command_picker_idx {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    let row = format!(
+                        "{:<22} [{:<5} | {:<18}] {}",
+                        e.slash, e.kind, e.source, e.description
+                    );
+                    ListItem::new(Line::from(Span::styled(row, style)))
+                })
+                .collect();
+            let list_widget = List::new(items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} skill(s) & command(s) ", filtered.len())),
+            );
+            f.render_widget(list_widget, modal_chunks[1]);
+        }
+
         if let Some(ref req) = self.pending_approval {
             let area = centered_rect(68, 34, f.area());
             f.render_widget(Clear, area);
@@ -815,6 +915,46 @@ fn handle_key(
         return;
     }
 
+    if app.show_command_palette {
+        match key.code {
+            KeyCode::Esc => {
+                app.show_command_palette = false;
+            }
+            KeyCode::Up => {
+                app.command_picker_idx = app.command_picker_idx.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let len = app.filtered_palette().len();
+                if len > 0 && app.command_picker_idx + 1 < len {
+                    app.command_picker_idx += 1;
+                }
+            }
+            KeyCode::Backspace => {
+                app.command_filter.pop();
+                app.command_picker_idx = 0;
+            }
+            KeyCode::Char(c) => {
+                app.command_filter.push(c);
+                app.command_picker_idx = 0;
+            }
+            KeyCode::Enter => {
+                let chosen = app
+                    .filtered_palette()
+                    .get(app.command_picker_idx)
+                    .map(|e| format!("{} ", e.slash));
+                app.show_command_palette = false;
+                if let Some(prefix) = chosen {
+                    app.input = prefix;
+                    app.cursor = app.input.len();
+                    app.status_message =
+                        "Command inserted — add optional arguments and press Enter".into();
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     match key.code {
         KeyCode::F(2) => {
             if !app.busy {
@@ -833,6 +973,26 @@ fn handle_key(
             }
         }
         KeyCode::F(3) => {
+            if !app.busy {
+                if let Some(h) = harness_slot.as_ref() {
+                    app.palette_entries = TuiApp::build_palette_entries(h);
+                }
+                app.command_filter.clear();
+                app.command_picker_idx = 0;
+                app.show_command_palette = true;
+            }
+        }
+        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if !app.busy {
+                if let Some(h) = harness_slot.as_ref() {
+                    app.palette_entries = TuiApp::build_palette_entries(h);
+                }
+                app.command_filter.clear();
+                app.command_picker_idx = 0;
+                app.show_command_palette = true;
+            }
+        }
+        KeyCode::F(5) => {
             if let Some(h) = harness_slot.as_mut() {
                 let next = cycle_exec_mode(app.execution_mode);
                 h.set_execution_mode(next);
@@ -907,12 +1067,9 @@ fn handle_key(
             }
             app.history.push(line.clone());
 
-            let effective_prompt = if line.starts_with('/') {
+            let prompt_to_run = if line.starts_with('/') {
                 match handle_tui_slash(app, &line, harness_slot, config) {
-                    Some((label, expanded)) => {
-                        app.status_message = format!("Running /{label}...");
-                        expanded
-                    }
+                    Some(expanded) => expanded,
                     None => return,
                 }
             } else {
@@ -930,7 +1087,7 @@ fn handle_key(
                 std::thread::spawn(move || {
                     let sink = ChannelEventSink(tx.clone());
                     let res = h
-                        .run_prompt(&effective_prompt, Vec::new(), &sink)
+                        .run_prompt(&prompt_to_run, Vec::new(), &sink)
                         .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(WorkerMsg::Finished(Box::new(h), res));
                 });
@@ -945,7 +1102,7 @@ fn handle_tui_slash(
     line: &str,
     harness_slot: &mut Option<AgentHarness>,
     config: &mut HarnessConfig,
-) -> Option<(String, String)> {
+) -> Option<String> {
     let mut parts = line.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
@@ -964,8 +1121,63 @@ fn handle_tui_slash(
         }
         "/help" => {
             app.chat.push(ChatEntry::System(
-                "Commands: /model <spec>, /models, /models add <alias> <provider/model> [base_url], /mode <read-only|workspace-write|yolo>, /exec-mode <code|hybrid|classic>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Model Picker), F3 (Cycle Exec Mode), F4 (Toggle Thinking).".into(),
+                "Commands: /model <spec>, /models, /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /exec-mode <mode>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking), F5 (Exec Mode).".into(),
             ));
+        }
+        "/skills" => {
+            if let Some(h) = harness_slot.as_ref() {
+                if h.skills.is_empty() {
+                    app.chat
+                        .push(ChatEntry::System("No SKILL.md skills discovered.".into()));
+                } else {
+                    let lines: Vec<String> = h
+                        .skills
+                        .list()
+                        .into_iter()
+                        .map(|s| {
+                            format!(
+                                "/{} [{}] — {}",
+                                s.meta.name,
+                                s.source.label(),
+                                s.meta.description
+                            )
+                        })
+                        .collect();
+                    app.chat.push(ChatEntry::System(lines.join("\n")));
+                }
+            }
+        }
+        "/plugins" => {
+            if let Some(h) = harness_slot.as_ref() {
+                if h.plugins.is_empty() {
+                    app.chat
+                        .push(ChatEntry::System("No plugins installed.".into()));
+                } else {
+                    let lines: Vec<String> = h
+                        .plugins
+                        .list()
+                        .into_iter()
+                        .map(|p| {
+                            format!(
+                                "{} v{} [{} | {}]",
+                                p.manifest.name,
+                                p.manifest.version,
+                                if p.enabled { "enabled" } else { "disabled" },
+                                p.trust.label()
+                            )
+                        })
+                        .collect();
+                    app.chat.push(ChatEntry::System(lines.join("\n")));
+                }
+            }
+        }
+        "/commands" => {
+            if let Some(h) = harness_slot.as_ref() {
+                app.palette_entries = TuiApp::build_palette_entries(h);
+            }
+            app.command_filter.clear();
+            app.command_picker_idx = 0;
+            app.show_command_palette = true;
         }
         "/models" => {
             let mut sub = arg.split_whitespace();
@@ -1077,12 +1289,13 @@ fn handle_tui_slash(
         }
         _ => {
             if let Some(h) = harness_slot.as_ref() {
-                if let Some(expanded) = h.plugins.expand_plugin_command(line) {
+                if let Some((resolved, expanded)) = h.commands.expand_slash_input(line, &h.skills) {
+                    app.status_message = format!("Running /{resolved}...");
                     return Some(expanded);
                 }
             }
             app.chat.push(ChatEntry::System(format!(
-                "Unknown command `{cmd}`. Type /help."
+                "Unknown command `{cmd}`. Type /help or press F3."
             )));
         }
     }
@@ -1151,5 +1364,16 @@ mod tests {
         assert!(!filtered.is_empty());
         assert!(filtered.iter().all(|m| m.spec.contains("gemini")));
         terminal.draw(|f| app.render(f)).unwrap();
+
+        // Open F3 Skills & Commands Palette and verify built-in starters render
+        app.show_model_picker = false;
+        app.show_command_palette = true;
+        app.command_filter = "review".into();
+        let pal = app.filtered_palette();
+        assert!(pal.iter().any(|e| e.slash == "/review"));
+        terminal.draw(|f| app.render(f)).unwrap();
+        let pal_rendered = format!("{:?}", terminal.backend().buffer());
+        assert!(pal_rendered.contains("Skills & Commands Palette"));
+        assert!(pal_rendered.contains("/review"));
     }
 }

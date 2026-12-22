@@ -3,6 +3,7 @@ use kestrel_core::capabilities::{
 };
 use kestrel_core::normalize::prepare_request;
 use kestrel_core::react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
+use kestrel_core::skills::{parse_skill_markdown, ParsedSkill, PortableSkillCatalog, SkillSummary};
 use kestrel_core::tool_search::PortableToolCatalog;
 use kestrel_core::types::{CompletionRequest, ToolDefinition};
 use kestrel_core::vm::{CodeModeVm, VmHost, VmLimits, VmToolOutput, VmToolSearchHit};
@@ -34,6 +35,8 @@ pub struct WasmHarness {
     catalog: PortableToolCatalog,
     vm_state: BTreeMap<String, Value>,
     custom_models: Vec<CustomWasmModel>,
+    skills: Vec<ParsedSkill>,
+    skill_catalog: PortableSkillCatalog,
     xml_filter: XmlStreamFilter,
 }
 
@@ -52,6 +55,8 @@ impl WasmHarness {
             catalog: PortableToolCatalog::default(),
             vm_state: BTreeMap::new(),
             custom_models: Vec::new(),
+            skills: Vec::new(),
+            skill_catalog: PortableSkillCatalog::default(),
             xml_filter: XmlStreamFilter::default(),
         }
     }
@@ -147,6 +152,51 @@ impl WasmHarness {
     /// Searches registered tools using Okapi BM25 or `regex:<pattern>`.
     pub fn search_tools(&self, query: &str, limit: usize) -> String {
         let hits = self.catalog.search(query, limit);
+        serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Parses and registers a `SKILL.md` document in browser/Edge memory, returning JSON `ParsedSkill`.
+    pub fn register_skill_markdown(
+        &mut self,
+        raw_markdown: &str,
+        fallback_name: &str,
+    ) -> Result<String, JsValue> {
+        let parsed = parse_skill_markdown(raw_markdown, fallback_name);
+        let key = parsed.frontmatter.name.to_ascii_lowercase();
+        self.skills
+            .retain(|s| s.frontmatter.name.to_ascii_lowercase() != key);
+        let rendered =
+            serde_json::to_string(&parsed).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.skills.push(parsed);
+        let summaries = self
+            .skills
+            .iter()
+            .map(|s| SkillSummary::from(&s.frontmatter))
+            .collect();
+        self.skill_catalog = PortableSkillCatalog::from_summaries(summaries);
+        Ok(rendered)
+    }
+
+    /// Returns JSON array of all registered skill summaries.
+    pub fn list_skills(&self) -> String {
+        serde_json::to_string(self.skill_catalog.entries()).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Renders the compact `<available_skills>` progressive-disclosure prompt section.
+    pub fn render_skills_prompt_index(&self) -> String {
+        self.skill_catalog.render_prompt_index().unwrap_or_default()
+    }
+
+    /// Matches registered skill triggers and globs against a prompt and JSON array of paths.
+    pub fn match_skill_triggers(&self, prompt: &str, paths_json: &str) -> String {
+        let paths: Vec<String> = serde_json::from_str(paths_json).unwrap_or_default();
+        let hits = self.skill_catalog.match_triggers(prompt, &paths);
+        serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Searches registered skills by query string, returning JSON summaries.
+    pub fn search_skills(&self, query: &str, limit: usize) -> String {
+        let hits = self.skill_catalog.search(query, limit);
         serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into())
     }
 
@@ -336,5 +386,21 @@ return { top: found[0].name, count: [1, 2, 3].reduce((a, b) => a + b, 0) };
         assert_eq!(rep["return_value"]["top"], "read_buffer");
         assert_eq!(rep["return_value"]["count"], 6);
         assert!(h.get_vm_state().contains("read_buffer"));
+    }
+
+    #[test]
+    fn wasm_harness_registers_and_matches_portable_skills() {
+        let mut h = WasmHarness::new();
+        let raw = "---\nname: web-perf\ndescription: Audit browser bundle performance\nglobs: [\"**/*.ts\"]\ntriggers: [lighthouse]\ntags: [perf, web]\n---\nAvoid layout thrashing.\n";
+        let reg = h.register_skill_markdown(raw, "fallback").unwrap();
+        assert!(reg.contains("web-perf"));
+        assert!(h.list_skills().contains("web-perf"));
+        assert!(h
+            .render_skills_prompt_index()
+            .contains("<available_skills>"));
+        assert!(h
+            .match_skill_triggers("check app", r#"["src/index.ts"]"#)
+            .contains("web-perf"));
+        assert!(h.search_skills("bundle", 5).contains("web-perf"));
     }
 }

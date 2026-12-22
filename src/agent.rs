@@ -268,6 +268,7 @@ pub struct AgentHarness {
     pub memory: Arc<MemoryStore>,
     pub skills: Arc<crate::skills::SkillManager>,
     pub plugins: Arc<crate::plugins::PluginManager>,
+    pub commands: Arc<crate::commands::CommandRegistry>,
     pub lsp: Arc<crate::intel::lsp::LspManager>,
     pub tasks: Arc<crate::tasks::BackgroundTaskManager>,
     pub hooks: Arc<crate::hooks::HookRunner>,
@@ -301,9 +302,14 @@ impl AgentHarness {
             &trust_store,
         ));
         let plugin_skill_dirs = plugins.enabled_skill_dirs();
+        let plugin_cmd_dirs = plugins.enabled_command_dirs();
         let skills = Arc::new(crate::skills::SkillManager::discover(
             &policy.canonical_root,
             &plugin_skill_dirs,
+        ));
+        let commands = Arc::new(crate::commands::CommandRegistry::discover(
+            &policy.canonical_root,
+            &plugin_cmd_dirs,
         ));
         let lsp = Arc::new(crate::intel::lsp::LspManager::new(
             policy.canonical_root.clone(),
@@ -335,6 +341,7 @@ impl AgentHarness {
             memory,
             skills,
             plugins,
+            commands,
             lsp,
             tasks,
             hooks,
@@ -354,9 +361,14 @@ impl AgentHarness {
 
     pub fn set_plugins(&mut self, plugins: Arc<crate::plugins::PluginManager>) {
         let skill_dirs = plugins.enabled_skill_dirs();
+        let cmd_dirs = plugins.enabled_command_dirs();
         self.skills = Arc::new(crate::skills::SkillManager::discover(
             &self.policy.canonical_root,
             &skill_dirs,
+        ));
+        self.commands = Arc::new(crate::commands::CommandRegistry::discover(
+            &self.policy.canonical_root,
+            &cmd_dirs,
         ));
         self.plugins = plugins;
     }
