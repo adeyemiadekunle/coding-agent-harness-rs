@@ -107,7 +107,11 @@ pub fn detect_installed_lsp_servers(custom: &[LspServerConfig]) -> Vec<(String, 
             .iter_mut()
             .find(|m| m.language.eq_ignore_ascii_case(&c.language))
         {
-            *slot = c.clone();
+            let mut updated = c.clone();
+            if updated.extensions.is_empty() {
+                updated.extensions = slot.extensions.clone();
+            }
+            *slot = updated;
         } else {
             merged.push(c.clone());
         }
@@ -121,19 +125,62 @@ pub fn detect_installed_lsp_servers(custom: &[LspServerConfig]) -> Vec<(String, 
         .collect()
 }
 
+fn percent_encode_path(path_str: &str) -> String {
+    let mut out = String::with_capacity(path_str.len());
+    for &b in path_str.as_bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn percent_decode_path(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub fn path_to_file_uri(path: &Path) -> String {
     let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let s = canon.to_string_lossy().replace('\\', "/");
-    if s.starts_with('/') {
-        format!("file://{s}")
+    let encoded = percent_encode_path(&s);
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        format!("file:///{s}")
+        format!("file:///{encoded}")
     }
 }
 
 pub fn file_uri_to_rel(uri: &str, workspace_root: &Path) -> String {
     let raw = uri.strip_prefix("file://").unwrap_or(uri);
-    let p = Path::new(raw);
+    let decoded = percent_decode_path(raw);
+    let p = Path::new(&decoded);
     let canon_root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
@@ -194,7 +241,7 @@ struct LspSession {
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
     diagnostics_by_uri: Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    opened_versions: Mutex<HashMap<String, i64>>,
+    opened_versions: Mutex<HashMap<String, (i64, String)>>,
     language_id: String,
     timeout: Duration,
 }
@@ -350,10 +397,16 @@ impl LspSession {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed reading file for LSP sync: {}", path.display()))?;
         let mut versions = self.opened_versions.lock().unwrap();
-        if let Some(ver) = versions.get_mut(&uri) {
+        if let Some((ver, prev_text)) = versions.get_mut(&uri) {
+            if *prev_text == text {
+                return Ok(uri);
+            }
             *ver += 1;
+            *prev_text = text.clone();
             let v = *ver;
             drop(versions);
+            // Clear stale cached push-diagnostics for the older document version.
+            self.diagnostics_by_uri.lock().unwrap().remove(&uri);
             self.notify(
                 "textDocument/didChange",
                 json!({
@@ -362,7 +415,7 @@ impl LspSession {
                 }),
             )?;
         } else {
-            versions.insert(uri.clone(), 1);
+            versions.insert(uri.clone(), (1, text.clone()));
             drop(versions);
             self.notify(
                 "textDocument/didOpen",
@@ -402,11 +455,14 @@ pub struct LspManager {
 impl LspManager {
     pub fn new(workspace_root: PathBuf, custom_servers: Vec<LspServerConfig>) -> Self {
         let mut merged = builtin_lsp_servers();
-        for c in custom_servers {
+        for mut c in custom_servers {
             if let Some(slot) = merged
                 .iter_mut()
                 .find(|m| m.language.eq_ignore_ascii_case(&c.language))
             {
+                if c.extensions.is_empty() {
+                    c.extensions = slot.extensions.clone();
+                }
                 *slot = c;
             } else {
                 merged.push(c);
