@@ -20,6 +20,8 @@ pub struct Session {
     pub messages: Vec<Message>,
     pub plan: Vec<PlanStep>,
     pub total_usage: TokenUsage,
+    #[serde(default)]
+    pub total_cost_usd: f64,
     pub turns_completed: usize,
     #[serde(default)]
     pub vm_state: BTreeMap<String, serde_json::Value>,
@@ -40,6 +42,7 @@ impl Session {
             messages: Vec::new(),
             plan: Vec::new(),
             total_usage: TokenUsage::default(),
+            total_cost_usd: 0.0,
             turns_completed: 0,
             vm_state: BTreeMap::new(),
         }

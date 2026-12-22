@@ -279,6 +279,69 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
     Ok(())
 }
 
+/// Dispatches a single JSON-RPC 2.0 request line in-process (for Headless SDK / embedding).
+pub fn handle_jsonrpc_line(harness: &mut AgentHarness, line: &str) -> Option<String> {
+    let msg: Value = serde_json::from_str(line.trim()).ok()?;
+    let req_id = msg.get("id").cloned()?;
+    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let resp = match method {
+        "harness.info" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "session_id": harness.session.id,
+                "model": harness.client.spec.canonical_id(),
+                "execution_mode": harness.config.execution_mode.as_str(),
+                "permission_mode": harness.policy.mode.as_str(),
+                "workspace": harness.policy.workspace_root,
+            }
+        }),
+        "session.prompt" => {
+            let prompt = params.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
+            let sink = crate::agent::CollectingEventSink::default();
+            match harness.run_prompt(prompt, Vec::new(), &sink) {
+                Ok(reply) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "reply": reply,
+                        "usage": harness.session.total_usage,
+                        "session_id": harness.session.id,
+                    }
+                }),
+                Err(e) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32000, "message": format!("{e:#}") }
+                }),
+            }
+        }
+        "codemode.exec" => {
+            let ctx = harness.make_tool_context();
+            let out = CodeExecuteTool.execute(params, &ctx);
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "content": out.content, "is_error": out.is_error }
+            })
+        }
+        "intel.repo_map" => {
+            let query = params.get("query").and_then(|s| s.as_str());
+            let max_tokens = params.get("max_tokens").and_then(|n| n.as_u64()).unwrap_or(1024) as usize;
+            let map = build_repo_map(&harness.policy.canonical_root, query, max_tokens);
+            json!({ "jsonrpc": "2.0", "id": req_id, "result": { "repo_map": map } })
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": -32601, "message": format!("method not found: {other}") }
+        }),
+    };
+    serde_json::to_string(&resp).ok()
+}
+
 /// Pure HTTP daemon request router (testable in-memory without binding sockets).
 pub fn handle_http_daemon_request(
     harness: &mut AgentHarness,

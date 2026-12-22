@@ -174,14 +174,14 @@ cargo run --offline -- models --live nvidia --all
 cargo run --offline -- demo
 ```
 
-### 2. Interactive Coding Agent REPL
+### 2. Interactive Coding Agent TUI & REPL
 
 ```bash
-# Start REPL with any model (Code Mode is enabled by default)
-cargo run -- --model anthropic/claude-sonnet-4-20250514
+# Start full-screen ratatui TUI (default on interactive TTY; press F2 / Ctrl+P for Model Picker)
+cargo run -- --model gemini/gemini-3.5-flash
 
-# Or use a local Ollama model with classic tool calling
-cargo run -- --model ollama/qwen2.5-coder:32b --execution-mode classic
+# Or launch the classic line-based REPL explicitly
+cargo run -- repl --model ollama/qwen2.5-coder:32b --execution-mode classic
 ```
 
 **REPL Slash Commands**:
@@ -286,23 +286,37 @@ curl -s http://127.0.0.1:7788/v1/codemode -d '{"code":"return tools.repo_map({ m
 curl -N -H "Accept: text/event-stream" http://127.0.0.1:7788/v1/prompt -d '{"prompt":"Check diagnostics"}'
 ```
 
-### 7. Embedding as a Rust SDK
+### 7. Embedding via Headless SDK (`harness-sdk`) & WebAssembly (`harness-wasm`)
 
+#### Rust Headless SDK (`crates/harness-sdk`)
 ```rust
-use coding_agent_harness::agent::{AgentConfig, AgentHarness, TerminalEventSink};
-use coding_agent_harness::llm::{ClientOptions, LlmClient};
-use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
-use coding_agent_harness::router::ModelRouter;
-use std::path::PathBuf;
-use std::sync::Arc;
+use harness_sdk::{ExecutionMode, HeadlessHarness, PermissionMode, ToolOutput};
+use serde_json::json;
 
-let executor = Arc::new(LlmClient::from_spec("anthropic/claude-sonnet-4-20250514", ClientOptions::default()));
-let fallback = Arc::new(LlmClient::from_spec("openai/gpt-4o", ClientOptions::default()));
-let router = ModelRouter::new(executor).with_fallbacks(vec![fallback]);
+let mut sdk = HeadlessHarness::builder(".")
+    .model("gemini/gemini-3.5-flash")
+    .execution_mode(ExecutionMode::Code)
+    .permission_mode(PermissionMode::WorkspaceWrite)
+    .register_fn_tool(
+        "ticket_lookup",
+        "Fetch internal ticket status",
+        json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+        true,
+        |args, _| ToolOutput::ok(format!("ticket {} = open", args["id"])),
+    )
+    .build()?;
 
-let policy = WorkspacePolicy::new(PathBuf::from("."), PermissionMode::WorkspaceWrite)?;
-let mut harness = AgentHarness::with_router(router, policy, AgentConfig::default());
-let reply = harness.run_prompt("Audit src/ for panics and fix them", vec![], &TerminalEventSink::new(false))?;
+let turn = sdk.prompt("Inspect Cargo.toml and summarize the workspace")?;
+println!("{} (cost=${:.4})", turn.reply, turn.estimated_cost_usd);
+```
+
+#### WebAssembly for Web (`crates/harness-wasm`)
+```bash
+# Compile portable core & WebAssembly bindings for browser/Edge runtimes
+cargo build --target wasm32-unknown-unknown --release -p harness-wasm
+
+# Or build a JS/TS ESM web bundle with wasm-pack (demo in crates/harness-wasm/web/index.html)
+wasm-pack build crates/harness-wasm --target web --out-dir web/pkg
 ```
 
 ### 8. Benchmarking (`harness bench`) & Multi-Model Evaluation (`harness eval`)

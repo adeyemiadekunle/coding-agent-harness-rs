@@ -1,0 +1,13 @@
+[package]
+name = "harness-core"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/adeyemiadekunle/coding-agent-harness-rs"
+description = "WASM-portable core for coding-agent-harness: provider capabilities, request normalization, XML streaming filter, BM25 tool search, and CodeModeVm"
+
+[dependencies]
+anyhow = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

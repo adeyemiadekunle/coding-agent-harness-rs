@@ -105,7 +105,10 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Start interactive coding agent REPL (default)
+    /// Start full-screen interactive coding agent TUI (default on TTY)
+    Tui,
+
+    /// Start classic line-based coding agent REPL
     Repl,
 
     /// Run a single coding prompt headlessly

@@ -1,4 +1,4 @@
-use crate::llm::types::{StreamEvent, ToolCall, ToolDefinition, ToolResultData};
+use crate::types::{StreamEvent, ToolCall, ToolDefinition, ToolResultData};
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;

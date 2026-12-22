@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Full-Screen Interactive TUI (`src/tui.rs`)**:
+  - Built a full-screen `ratatui` + `crossterm` TUI (default on interactive TTYs and via `harness tui`, with classic line-based `harness repl` preserved for pipes/scripts).
+  - Includes top status bar (active model, execution/permission mode, token & cost telemetry, live spinner), scrollable conversation/thinking pane, live Code Mode & Tool Activity sidebar, command history, slash commands, and an interactive searchable Model Picker modal (`F2` / `Ctrl+P`).
+- **WebAssembly Support (`crates/harness-core`, `crates/harness-wasm`)**:
+  - Split `harness-core` as a 100% `wasm32-unknown-unknown`-clean crate containing the provider capabilities, curated 7-provider model catalog, request normalizer, live `XmlStreamFilter`, inverted-index BM25 `PortableToolCatalog`, and full TypeScript-tolerant `CodeModeVm` behind a portable `VmHost` trait.
+  - Added `harness-wasm` (`wasm-bindgen` JS/TS `WasmHarness`) plus a browser playground at `crates/harness-wasm/web/index.html`, verified against `wasm32-unknown-unknown` in CI.
+- **Headless SDK (`crates/harness-sdk`)**:
+  - Added `HeadlessHarnessBuilder` and `HeadlessHarness` with closure-based `register_fn_tool`, streaming `prompt_with_callback`, structured `TurnResult` (reply, usage, cost, events), direct `execute_code`, `repo_map`, `undo`, and embedded JSON-RPC / HTTP+SSE handlers, plus `examples/headless_embed.rs`.
+
 ### Changed
 - **Streamlined 7 Core Providers + Curated Model Catalog + User Custom Model Management** (`src/llm/capabilities.rs`, `src/config.rs`, `src/cli.rs`, `src/main.rs`, `src/repl.rs`):
   - Focused first-class providers on **Gemini, OpenAI (`openai/` & `openai-responses/`), Anthropic, Grok/xAI (`grok/`), NVIDIA NIM (`nvidia/`), Meta Llama API (`meta/`), and DeepSeek (`deepseek/`)**, plus local/custom backends (`ollama/`, `compatible/`, `cmd://`, `mock://`).
