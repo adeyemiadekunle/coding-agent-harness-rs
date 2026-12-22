@@ -434,6 +434,28 @@ impl HarnessConfig {
         }
     }
 
+    /// Returns both primary (`kestrel.toml`) and legacy (`harness.toml`) config paths for
+    /// removing custom model aliases or tools so entries in loaded legacy files are cleaned up.
+    pub fn user_config_removal_paths(workspace_root: &Path, local: bool) -> Vec<PathBuf> {
+        if local {
+            return vec![
+                workspace_root.join("kestrel.toml"),
+                workspace_root.join("harness.toml"),
+            ];
+        }
+        if let Some(conf_dir) = dirs::config_dir() {
+            vec![
+                conf_dir.join("kestrel").join("kestrel.toml"),
+                conf_dir.join("coding-agent-harness").join("harness.toml"),
+            ]
+        } else {
+            vec![
+                workspace_root.join("kestrel.toml"),
+                workspace_root.join("harness.toml"),
+            ]
+        }
+    }
+
     /// Returns all curated built-in models merged with user-added `[profiles.*]` models.
     pub fn all_models(&self) -> Vec<CatalogItem> {
         let mut items: Vec<CatalogItem> = builtin_model_catalog()

@@ -81,7 +81,15 @@ pub struct MemoryStore {
 
 impl MemoryStore {
     pub fn new(workspace_root: &Path) -> Self {
-        let workspace_path = crate::config::workspace_data_dir(workspace_root).join("memory.json");
+        let primary_ws = workspace_root.join(".kestrel").join("memory.json");
+        let legacy_ws = workspace_root.join(".harness").join("memory.json");
+        let workspace_path = if primary_ws.is_file() {
+            primary_ws
+        } else if legacy_ws.is_file() {
+            legacy_ws
+        } else {
+            primary_ws
+        };
         let global_path = dirs::config_dir().map(|d| {
             let primary = d.join("kestrel").join("memory.json");
             if primary.is_file() {

@@ -384,16 +384,19 @@ fn cmd_models_action(action: &ModelAction, workspace: &Path) -> Result<()> {
             println!("Use it anytime with: kestrel -m {alias}");
         }
         ModelAction::Remove { alias, local } => {
-            let target_path = HarnessConfig::default_user_config_path(workspace, *local);
-            if HarnessConfig::remove_custom_model(&target_path, alias)? {
-                println!(
-                    "Removed custom model `{alias}` from {}",
-                    target_path.display()
-                );
-            } else {
+            let paths = HarnessConfig::user_config_removal_paths(workspace, *local);
+            let mut removed_any = false;
+            for path in &paths {
+                if HarnessConfig::remove_custom_model(path, alias)? {
+                    println!("Removed custom model `{alias}` from {}", path.display());
+                    removed_any = true;
+                }
+            }
+            if !removed_any {
+                let checked: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 println!(
                     "Custom model `{alias}` not found in {}",
-                    target_path.display()
+                    checked.join(" or ")
                 );
             }
         }
@@ -759,7 +762,7 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
                 );
             }
             println!(
-                "\nTip: Add your own tools with `harness tools add <name> --description \"...\" --command \"...\"` (or `--http-url`)."
+                "\nTip: Add your own tools with `kestrel tools add <name> --description \"...\" --command \"...\"` (or `--http-url`)."
             );
         }
         Some(ToolAction::Add {
@@ -799,11 +802,20 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
             println!("It is now automatically merged into the built-in ToolCatalog for Code Mode, Classic Mode, TUI, and SDK.");
         }
         Some(ToolAction::Remove { name, local }) => {
-            let target = HarnessConfig::default_user_config_path(workspace, *local);
-            if HarnessConfig::remove_custom_tool(&target, name)? {
-                println!("Removed custom tool `{name}` from {}", target.display());
-            } else {
-                println!("Custom tool `{name}` was not found in {}", target.display());
+            let paths = HarnessConfig::user_config_removal_paths(workspace, *local);
+            let mut removed_any = false;
+            for path in &paths {
+                if HarnessConfig::remove_custom_tool(path, name)? {
+                    println!("Removed custom tool `{name}` from {}", path.display());
+                    removed_any = true;
+                }
+            }
+            if !removed_any {
+                let checked: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                println!(
+                    "Custom tool `{name}` was not found in {}",
+                    checked.join(" or ")
+                );
             }
         }
     }

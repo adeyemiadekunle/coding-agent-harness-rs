@@ -549,4 +549,83 @@ fn kestrel_primary_and_legacy_harness_fallback_compatibility() {
     assert!(kestrel_env.status.success());
     assert!(String::from_utf8_lossy(&kestrel_env.stdout)
         .contains("Default Model: gemini/gemini-3.5-flash"));
+
+    // 5. Legacy `.harness/memory.json` stays visible even after `.kestrel/instructions.md` exists.
+    let mem_ws = TempDir::new().unwrap();
+    let legacy_store = MemoryStore::with_paths(mem_ws.path().join(".harness/memory.json"), None);
+    legacy_store
+        .save(
+            "legacy architecture preference",
+            Some("arch_pref".into()),
+            vec!["legacy".into()],
+            MemoryScope::Workspace,
+            5,
+        )
+        .unwrap();
+    std::fs::create_dir_all(mem_ws.path().join(".kestrel")).unwrap();
+    std::fs::write(
+        mem_ws.path().join(".kestrel/instructions.md"),
+        "Use Kestrel conventions.\n",
+    )
+    .unwrap();
+    let reopened = MemoryStore::new(mem_ws.path());
+    assert_eq!(
+        reopened.workspace_path(),
+        mem_ws.path().join(".harness/memory.json")
+    );
+    let hits = reopened.search(
+        "architecture preference",
+        Some(MemoryScope::Workspace),
+        &[],
+        5,
+    );
+    assert!(
+        hits.iter()
+            .any(|(e, _)| e.content.contains("legacy architecture preference")),
+        "legacy memory entry must remain searchable after .kestrel directory appears"
+    );
+
+    // 6. `kestrel models remove` and `kestrel tools remove` clean up aliases/tools in legacy `harness.toml`.
+    let rm_ws = TempDir::new().unwrap();
+    std::fs::write(
+        rm_ws.path().join("harness.toml"),
+        "[profiles.legacy_alias]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\n\n[[custom_tools]]\nname = \"legacy_tool\"\ndescription = \"legacy shell tool\"\ncommand = \"echo hi\"\n",
+    )
+    .unwrap();
+    let rm_model = Command::new(bin)
+        .args([
+            "--workspace",
+            rm_ws.path().to_str().unwrap(),
+            "models",
+            "remove",
+            "legacy_alias",
+            "--local",
+        ])
+        .output()
+        .unwrap();
+    assert!(rm_model.status.success());
+    assert!(
+        String::from_utf8_lossy(&rm_model.stdout).contains("Removed custom model `legacy_alias`")
+    );
+
+    let rm_tool = Command::new(bin)
+        .args([
+            "--workspace",
+            rm_ws.path().to_str().unwrap(),
+            "tools",
+            "remove",
+            "legacy_tool",
+            "--local",
+        ])
+        .output()
+        .unwrap();
+    assert!(rm_tool.status.success());
+    assert!(String::from_utf8_lossy(&rm_tool.stdout).contains("Removed custom tool `legacy_tool`"));
+
+    let reloaded = kestrel::config::HarnessConfig::load(None, rm_ws.path()).unwrap();
+    assert!(!reloaded.profiles.contains_key("legacy_alias"));
+    assert!(reloaded
+        .custom_tools
+        .iter()
+        .all(|t| t.name != "legacy_tool"));
 }
