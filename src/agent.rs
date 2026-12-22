@@ -10,10 +10,11 @@ use crate::llm::types::{
     CompletionRequest, ContentPart, Message, Role, StreamEvent, TokenUsage, ToolCall, ToolChoice,
 };
 use crate::llm::{ClientOptions, LlmClient};
+use crate::memory::MemoryStore;
 use crate::policy::{PermissionMode, WorkspacePolicy};
 use crate::router::{ModelRole, ModelRouter};
 use crate::session::{PlanStep, Session};
-use crate::tools::subagent_tool::SubagentRunner;
+use crate::tools::subagent_tool::{SubagentPreset, SubagentRunner, SubagentSpec};
 use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -256,6 +257,8 @@ pub struct AgentHarness {
     pub config: AgentConfig,
     pub plan: Arc<Mutex<Vec<PlanStep>>>,
     pub vm_state: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
+    pub memory: Arc<MemoryStore>,
+    pub subagent_presets: Vec<SubagentPreset>,
     pub depth: usize,
 }
 
@@ -278,6 +281,7 @@ impl AgentHarness {
         let checkpoints = Arc::new(CheckpointManager::new());
         let plan = Arc::new(Mutex::new(Vec::new()));
         let vm_state = Arc::new(Mutex::new(BTreeMap::new()));
+        let memory = Arc::new(MemoryStore::new(&policy.canonical_root));
         let (tools, catalog) = ToolRegistry::for_mode(
             config.execution_mode,
             policy.mode == PermissionMode::ReadOnly,
@@ -296,8 +300,22 @@ impl AgentHarness {
             config,
             plan,
             vm_state,
+            memory,
+            subagent_presets: Vec::new(),
             depth: 0,
         }
+    }
+
+    pub fn set_subagent_presets(&mut self, presets: Vec<SubagentPreset>) {
+        self.subagent_presets = presets;
+    }
+
+    pub fn add_extra_tool(&mut self, tool: Arc<dyn Tool>) {
+        let mut extra = self.extra_deferred_tools.clone();
+        let name = tool.definition().name;
+        extra.retain(|t| t.definition().name != name);
+        extra.push(tool);
+        self.set_extra_deferred_tools(extra);
     }
 
     pub fn set_extra_deferred_tools(&mut self, extra: Vec<Arc<dyn Tool>>) {
@@ -397,6 +415,9 @@ impl AgentHarness {
                 &self.catalog,
                 self.config.execution_mode,
             ));
+            if let Some(mem_block) = self.memory.render_recall_prompt(user_prompt, 6) {
+                sys.push_str(&mem_block);
+            }
             self.session.messages.insert(0, Message::system(sys));
         }
 
@@ -654,7 +675,9 @@ impl AgentHarness {
                 fast_client: self.router.fast_client().clone(),
                 policy: self.policy.clone(),
                 checkpoints: self.checkpoints.clone(),
+                memory: self.memory.clone(),
                 extra_deferred_tools: self.extra_deferred_tools.clone(),
+                presets: self.subagent_presets.clone(),
                 config: self.config.clone(),
             }))
         } else {
@@ -668,6 +691,7 @@ impl AgentHarness {
             subagent_runner: runner,
             catalog: Some(self.catalog.clone()),
             vm_state: self.vm_state.clone(),
+            memory: self.memory.clone(),
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
         }
@@ -749,47 +773,134 @@ struct HarnessSubagentSpawner {
     fast_client: Arc<LlmClient>,
     policy: WorkspacePolicy,
     checkpoints: Arc<CheckpointManager>,
+    memory: Arc<MemoryStore>,
     extra_deferred_tools: Vec<Arc<dyn Tool>>,
+    presets: Vec<SubagentPreset>,
     config: AgentConfig,
 }
 
+impl HarnessSubagentSpawner {
+    fn resolve_spec(&self, raw: &SubagentSpec) -> SubagentSpec {
+        let Some(ref preset_name) = raw.preset else {
+            return raw.clone();
+        };
+        let Some(p) = self
+            .presets
+            .iter()
+            .find(|pr| pr.name.eq_ignore_ascii_case(preset_name))
+        else {
+            return raw.clone();
+        };
+        SubagentSpec {
+            prompt: raw.prompt.clone(),
+            preset: raw.preset.clone(),
+            role: raw
+                .role
+                .clone()
+                .or_else(|| p.role.clone())
+                .or_else(|| Some(p.name.clone())),
+            system_prompt: raw.system_prompt.clone().or_else(|| p.system_prompt.clone()),
+            mode: if raw.mode != "explore" {
+                raw.mode.clone()
+            } else {
+                p.mode.clone()
+            },
+            model: raw.model.clone().or_else(|| p.model.clone()),
+            allowed_tools: if raw.allowed_tools.is_empty() {
+                p.allowed_tools.clone()
+            } else {
+                raw.allowed_tools.clone()
+            },
+            max_steps: raw.max_steps.or(p.max_steps),
+        }
+    }
+}
+
 impl SubagentRunner for HarnessSubagentSpawner {
-    fn run_subagent(
-        &self,
-        prompt: &str,
-        mode: &str,
-        model_override: Option<&str>,
-        next_depth: usize,
-    ) -> Result<String> {
-        let child_client = match model_override {
-            Some(spec) => Arc::new(LlmClient::from_spec(spec, ClientOptions::default())),
-            None if mode == "explore" => self.fast_client.clone(),
+    fn run_subagent(&self, raw_spec: &SubagentSpec, next_depth: usize) -> Result<String> {
+        let spec = self.resolve_spec(raw_spec);
+        let is_explore = spec.mode.eq_ignore_ascii_case("explore");
+        let child_client = match spec.model.as_deref() {
+            Some(m) => Arc::new(LlmClient::from_spec(m, ClientOptions::default())),
+            None if is_explore => self.fast_client.clone(),
             None => self.client.clone(),
         };
         let mut child_policy = self.policy.clone();
-        if mode == "explore" {
+        if is_explore {
             child_policy.mode = PermissionMode::ReadOnly;
         }
         let mut child_cfg = self.config.clone();
         child_cfg.stream = false;
-        child_cfg.max_steps = child_cfg.max_steps.min(12);
+        child_cfg.max_steps = spec.max_steps.unwrap_or(12).clamp(1, 20);
+
+        let mut custom_instr = Vec::new();
+        if let Some(ref base) = self.config.extra_instructions {
+            custom_instr.push(base.clone());
+        }
+        if let Some(ref role) = spec.role {
+            custom_instr.push(format!("Dynamic Subagent Role: {role}"));
+        }
+        if let Some(ref sp) = spec.system_prompt {
+            custom_instr.push(sp.clone());
+        }
+        if !custom_instr.is_empty() {
+            child_cfg.extra_instructions = Some(custom_instr.join("\n\n"));
+        }
 
         let mut child = AgentHarness::new(child_client, child_policy, child_cfg);
         child.checkpoints = self.checkpoints.clone();
+        child.memory = self.memory.clone();
+        child.subagent_presets = self.presets.clone();
         child.depth = next_depth;
-        if !self.extra_deferred_tools.is_empty() || mode == "explore" || next_depth >= child.config.max_subagent_depth {
-            child.extra_deferred_tools = self.extra_deferred_tools.clone();
-            let (t, c) = ToolRegistry::for_mode(
-                child.config.execution_mode,
-                mode == "explore",
-                next_depth < child.config.max_subagent_depth && mode != "explore",
-                self.extra_deferred_tools.clone(),
-            );
-            child.tools = t;
-            child.catalog = c;
-        }
+        child.extra_deferred_tools = self.extra_deferred_tools.clone();
+
+        let allow_opt = if spec.allowed_tools.is_empty() {
+            None
+        } else {
+            Some(spec.allowed_tools.as_slice())
+        };
+        let (t, c) = ToolRegistry::for_mode_filtered(
+            child.config.execution_mode,
+            is_explore,
+            next_depth < child.config.max_subagent_depth && !is_explore,
+            self.extra_deferred_tools.clone(),
+            allow_opt,
+        );
+        child.tools = t;
+        child.catalog = c;
 
         let sink = CollectingEventSink::default();
-        child.run_prompt(prompt, Vec::new(), &sink)
+        child.run_prompt(&spec.prompt, Vec::new(), &sink)
+    }
+
+    fn run_subagents_parallel(
+        &self,
+        specs: &[SubagentSpec],
+        next_depth: usize,
+    ) -> Vec<Result<String>> {
+        let resolved: Vec<SubagentSpec> = specs.iter().map(|s| self.resolve_spec(s)).collect();
+        let all_read_only = resolved
+            .iter()
+            .all(|s| s.mode.eq_ignore_ascii_case("explore"));
+        if all_read_only && resolved.len() > 1 {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = resolved
+                    .iter()
+                    .map(|spec| s.spawn(move || self.run_subagent(spec, next_depth)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("subagent thread panicked")))
+                    })
+                    .collect()
+            })
+        } else {
+            resolved
+                .iter()
+                .map(|spec| self.run_subagent(spec, next_depth))
+                .collect()
+        }
     }
 }

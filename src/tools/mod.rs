@@ -1,5 +1,7 @@
 pub mod bash_tool;
+pub mod custom_tools;
 pub mod fs_tools;
+pub mod memory_tools;
 pub mod plan_tool;
 pub mod search_tools;
 pub mod subagent_tool;
@@ -52,6 +54,7 @@ pub struct ToolContext {
     pub subagent_runner: Option<Arc<dyn subagent_tool::SubagentRunner>>,
     pub catalog: Option<Arc<ToolCatalog>>,
     pub vm_state: Arc<Mutex<BTreeMap<String, Value>>>,
+    pub memory: Arc<crate::memory::MemoryStore>,
     pub depth: usize,
     pub max_depth: usize,
 }
@@ -107,6 +110,18 @@ impl ToolRegistry {
         include_subagent: bool,
         extra_deferred_tools: Vec<Arc<dyn Tool>>,
     ) -> (Self, Arc<ToolCatalog>) {
+        Self::for_mode_filtered(exec_mode, read_only, include_subagent, extra_deferred_tools, None)
+    }
+
+    /// Builds `ToolRegistry` and `ToolCatalog` with an optional dynamic `allowed_tools` allowlist
+    /// (used by specialized dynamic subagents).
+    pub fn for_mode_filtered(
+        exec_mode: ExecutionMode,
+        read_only: bool,
+        include_subagent: bool,
+        extra_deferred_tools: Vec<Arc<dyn Tool>>,
+        allowed_tools: Option<&[String]>,
+    ) -> (Self, Arc<ToolCatalog>) {
         let mut host_entries: Vec<(Arc<dyn Tool>, bool)> = vec![
             (Arc::new(fs_tools::ReadFileTool), false),
             (Arc::new(search_tools::ListDirTool), false),
@@ -114,6 +129,7 @@ impl ToolRegistry {
             (Arc::new(search_tools::GrepSearchTool), false),
             (Arc::new(RepoMapTool), false),
             (Arc::new(DiagnosticsTool), false),
+            (Arc::new(memory_tools::MemorySearchTool), false),
         ];
         if !read_only {
             host_entries.push((Arc::new(fs_tools::WriteFileTool), false));
@@ -121,12 +137,24 @@ impl ToolRegistry {
             host_entries.push((Arc::new(fs_tools::ApplyPatchTool), false));
             host_entries.push((Arc::new(bash_tool::BashTool), false));
             host_entries.push((Arc::new(plan_tool::TaskPlanTool), false));
+            host_entries.push((Arc::new(memory_tools::MemorySaveTool), false));
+            host_entries.push((Arc::new(memory_tools::MemoryDeleteTool), false));
             if include_subagent {
                 host_entries.push((Arc::new(subagent_tool::SubagentTool), false));
+                host_entries.push((Arc::new(subagent_tool::ParallelSubagentsTool), false));
             }
         }
         for extra in extra_deferred_tools {
             host_entries.push((extra, true));
+        }
+
+        if let Some(allow) = allowed_tools {
+            if !allow.is_empty() {
+                host_entries.retain(|(t, _)| {
+                    let name = t.definition().name;
+                    allow.iter().any(|a| a.eq_ignore_ascii_case(&name))
+                });
+            }
         }
 
         let catalog = Arc::new(ToolCatalog::build(host_entries.clone()));
@@ -140,11 +168,16 @@ impl ToolRegistry {
             ExecutionMode::Hybrid => {
                 visible.register(Arc::new(ToolSearchTool));
                 visible.register(Arc::new(CodeExecuteTool));
-                visible.register(Arc::new(fs_tools::ReadFileTool));
-                visible.register(Arc::new(RepoMapTool));
-                if !read_only {
-                    visible.register(Arc::new(fs_tools::EditFileTool));
-                    visible.register(Arc::new(bash_tool::BashTool));
+                for (tool, defer) in &host_entries {
+                    if !defer {
+                        let name = tool.definition().name;
+                        if matches!(
+                            name.as_str(),
+                            "read_file" | "repo_map" | "edit_file" | "bash"
+                        ) {
+                            visible.register(tool.clone());
+                        }
+                    }
                 }
             }
             ExecutionMode::Classic => {

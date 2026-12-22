@@ -35,6 +35,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         subagent_runner: None,
         catalog: Some(catalog),
         vm_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        memory: Arc::new(coding_agent_harness::memory::MemoryStore::new(dir.path())),
         depth: 0,
         max_depth: 1,
     }

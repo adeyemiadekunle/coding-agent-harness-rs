@@ -1,11 +1,11 @@
 # Universal Rust Coding Agent Harness (`coding-agent-harness`)
 
-A fast, zero-bloat coding agent harness written from scratch in Rust that supports **all types of LLM models**, **TypeScript-tolerant Code Mode** (`tool_search` + `code_execute` + persistent `state` + atomic rollback), **MCP Client & Server**, **Role-Based Multi-Model Routing & Failover**, **Codebase Intelligence (`repo_map` + `diagnostics`)**, **Secret-Scrubbing OS Sandboxing**, **Headless Daemon (`stdio` / `mcp` / `http`+SSE)**, and **Speed/Eval Benchmarking (`harness bench` & `harness eval`)**.
+A fast, zero-bloat coding agent harness written from scratch in Rust that supports **all types of LLM models**, **TypeScript-tolerant Code Mode** (`tool_search` + `code_execute` + persistent `state` + atomic rollback), **Durable Cross-Session Memory**, **Dynamic & Parallel Subagents**, **User Declarative Custom Tools**, **MCP Client & Server**, **Role-Based Multi-Model Routing & Failover**, **Codebase Intelligence (`repo_map` + `diagnostics`)**, **Secret-Scrubbing OS Sandboxing**, **Full-Screen TUI + Headless Daemon + Rust SDK + WebAssembly (`wasm32`)**, and **Speed/Eval Benchmarking (`harness bench` & `harness eval`)**.
 
 - **Cold Harness Init**: `237 µs` (`--release`)
 - **Peak RSS Footprint**: `16.95 MiB` (benchmark suite) / `6.38 MiB` (`eval`)
 - **Code Mode Efficiency**: **98.6% input token reduction** and **15.70x projected E2E speedup** vs. Classic JSON tool-calling
-- **Tests**: 31/31 offline unit & integration tests passing with zero external network dependencies
+- **Tests**: 53/53 offline workspace unit & integration tests passing with zero external network dependencies
 
 ---
 
@@ -25,7 +25,7 @@ A fast, zero-bloat coding agent harness written from scratch in Rust that suppor
 |                                 AGENT CORE & MULTI-MODEL ROUTER                                   |
 |  AgentHarness (Step Loop, Parallel Read-Only Tools, Retry/Loop-Breaker, EventSink)                |
 |  ModelRouter  (Planner Tier -> Executor Tier -> Fast Tier [Compaction/Explore] + Failover Chain)  |
-|  Session & Context (JSON Persistence, Turn-Safe Compaction)  |  CheckpointManager (Savepoints)    |
+|  Session & Context (JSON Persistence, Compaction) | Durable MemoryStore | CheckpointManager       |
 +---------------------------------------------------------------------------------------------------+
          |                                                                     |
          v (LLM Turns)                                                         v (Tool / Code Exec)
@@ -40,10 +40,10 @@ A fast, zero-bloat coding agent harness written from scratch in Rust that suppor
 |  Provider Adapters:                               |   |    parallel(), persistent `state`,        |
 |   - OpenAI Chat & Compatible (DeepSeek/Groq/vLLM) |   |    Fuel/Timeout Guards, Atomic Savepoint) |
 |   - OpenAI Responses (/v1/responses)              |   |                                           |
-|   - Anthropic Messages (Thinking + Signatures)    |   |  12 Built-in Tools:                       |
+|   - Anthropic Messages (Thinking + Signatures)    |   |  16 Built-in Tools + User Custom Tools:   |
 |   - Google Gemini (Schema Sanitizer + Signatures) |   |   fs/patch, list/glob/grep, bash, plan,   |
-|   - Ollama Native (NDJSON)                        |   |   subagent, repo_map, diagnostics         |
-|   - Command (`cmd://`) & Offline Mock (`mock://`) |   |                                           |
+|   - Ollama Native (NDJSON)                        |   |   dynamic/parallel subagents, memory_*,   |
+|   - Command (`cmd://`) & Offline Mock (`mock://`) |   |   repo_map, diagnostics, [[custom_tools]] |
 |                                                   |   |  McpClient Bridge (stdio / HTTP MCP)      |
 |  Hybrid Transport (TcpStream http + curl https)   |   |  WorkspacePolicy + SandboxMode            |
 +---------------------------------------------------+   +-------------------------------------------+
@@ -107,8 +107,9 @@ sequenceDiagram
 
 | Path | Responsibility |
 | :--- | :--- |
-| [src/main.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/main.rs) | CLI entrypoint dispatching `repl`, `run`, `models`, `doctor`, `demo`, `sessions`, `bench`, `exec-code`, `serve`, and `eval` |
-| [src/agent.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/agent.rs) | Core `AgentHarness` loop, `HarnessEvent` stream, parallel read-only tools, loop-breaker, retries, and subagent spawner |
+| [src/main.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/main.rs) | CLI entrypoint dispatching `tui`, `repl`, `run`, `models`, `memory`, `tools`, `doctor`, `demo`, `sessions`, `bench`, `exec-code`, `serve`, and `eval` |
+| [src/agent.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/agent.rs) | Core `AgentHarness` loop, `HarnessEvent` stream, durable memory recall injection, parallel read-only tools, loop-breaker, retries, and dynamic/parallel subagent spawner |
+| [src/memory.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/memory.rs) | Atomic cross-session `MemoryStore` (`<workspace>/.harness/memory.json` + global config) with BM25 + importance recall |
 | [src/router.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/router.rs) | `ModelRouter` (`Planner` / `Executor` / `Fast`) and automatic failover across fallback models |
 | [src/codemode/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/codemode/mod.rs) | `ExecutionMode`, `ToolCatalog` Okapi BM25/Regex search, `CodeExecuteTool`, and TypeScript-tolerant `CodeModeVm` |
 | [src/intel/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/intel/mod.rs) | Multi-language reference-ranked `repo_map` and compiler `diagnostics` primitive |
@@ -118,7 +119,7 @@ sequenceDiagram
 | [src/policy.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/policy.rs) | Workspace path confinement and `read-only` / `workspace-write` / `interactive` / `yolo` permission enforcement |
 | [src/checkpoint.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/checkpoint.rs) | Turn checkpoints (`/diff`, `/undo`) and nested transactional savepoints (`atomic`, `dry_run`) |
 | [src/llm/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/llm/mod.rs) | Canonical message types, capability inference, request normalization, XML/CodeMode extractor, transport, and 6 provider adapters |
-| [src/tools/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/tools/mod.rs) | `Tool` trait, `ToolRegistry`, and built-in coding tools (`read_file`, `write_file`, `edit_file`, `apply_patch`, `list_dir`, `glob_files`, `grep_search`, `bash`, `task_plan`, `subagent`) |
+| [src/tools/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/tools/mod.rs) | `Tool` trait, `ToolRegistry`, built-in coding/memory/dynamic-subagent tools, and declarative user `[[custom_tools]]` (`custom_tools.rs`) |
 | [src/bench.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/bench.rs) & [src/eval.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/eval.rs) | Paradigm & Rust micro-benchmark profiler (`harness bench`) and executable coding eval matrix (`harness eval`) |
 | [tests/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/tests/mcp_router_server_eval.rs) | Offline test suites: `universal_models`, `agent_harness_e2e`, `codemode_and_bench`, and `mcp_router_server_eval` |
 
@@ -153,8 +154,8 @@ Pass any model via `--model <spec>` or `HARNESS_MODEL`. The harness infers wire 
 # Build optimized release binary (target/release/harness)
 cargo build --release
 
-# Run all 38 unit & integration tests offline
-cargo test --offline
+# Run all 53 workspace unit & integration tests offline
+cargo test --offline --workspace
 
 # Check environment keys, config paths, and workspace status
 cargo run --offline -- doctor
@@ -286,7 +287,63 @@ curl -s http://127.0.0.1:7788/v1/codemode -d '{"code":"return tools.repo_map({ m
 curl -N -H "Accept: text/event-stream" http://127.0.0.1:7788/v1/prompt -d '{"prompt":"Check diagnostics"}'
 ```
 
-### 7. Embedding via Headless SDK (`harness-sdk`) & WebAssembly (`harness-wasm`)
+### 7. Durable Cross-Session Memory, Dynamic Subagents & Custom Tools
+
+#### Durable Cross-Session Memory (`harness memory`)
+Memories are atomically persisted to `<workspace>/.harness/memory.json` (project scope) and `~/.config/coding-agent-harness/memory.json` (global scope), indexed with BM25 + importance, and automatically recalled into each new session's system prompt:
+
+```bash
+# Save, search, list, and delete durable memories from the CLI
+cargo run --offline -- memory save "Always run cargo test --offline before opening a PR" --key pr_rule --tag rust --importance 5
+cargo run --offline -- memory search "cargo test"
+cargo run --offline -- memory list
+cargo run --offline -- memory delete pr_rule
+```
+
+Agents can also manage memory autonomously via built-in `memory_save`, `memory_search`, and `memory_delete` tools.
+
+#### Dynamic & Parallel Subagents
+Spawn specialized subagents dynamically at runtime with custom `role`, `system_prompt`, `allowed_tools`, `model`, `max_steps`, or reusable `[[subagents]]` presets from `harness.toml`, or fan out concurrently with `subagents_parallel`:
+
+```ts
+// Inside code_execute
+const audit = tools.subagent({
+  role: "Security Auditor",
+  system_prompt: "Check auth handlers strictly for injection and bypasses.",
+  mode: "explore",
+  allowed_tools: ["read_file", "grep_search"],
+  prompt: "Audit src/auth/"
+});
+
+const reports = tools.subagents_parallel({
+  tasks: [
+    { role: "API Reviewer", mode: "explore", prompt: "Review public API surface" },
+    { role: "Perf Reviewer", mode: "explore", prompt: "Identify hot allocations" }
+  ]
+});
+```
+
+#### Adding User Custom Tools (`harness tools`)
+Extend the built-in toolset with sandboxed shell commands (`{{arg}}` single-quote escaped + `HARNESS_TOOL_ARGS_JSON` / `HARNESS_ARG_*`) or HTTP(S) webhooks — merged automatically into `ToolCatalog`:
+
+```bash
+# List all built-in + custom tools
+cargo run --offline -- tools
+
+# Register a shell tool or HTTP webhook tool in harness.toml
+cargo run --offline -- tools add deploy_preview \
+  --description "Deploy a preview branch" \
+  --command "./scripts/deploy.sh {{branch}}" --local
+
+cargo run --offline -- tools add jira_lookup \
+  --description "Fetch Jira issue JSON" \
+  --http-url "https://jira.example.com/rest/api/3/issue/{{key}}" \
+  --http-method GET --read-only
+
+cargo run --offline -- tools remove deploy_preview --local
+```
+
+### 8. Embedding via Headless SDK (`harness-sdk`) & WebAssembly (`harness-wasm`)
 
 #### Rust Headless SDK (`crates/harness-sdk`)
 ```rust
@@ -319,7 +376,7 @@ cargo build --target wasm32-unknown-unknown --release -p harness-wasm
 wasm-pack build crates/harness-wasm --target web --out-dir web/pkg
 ```
 
-### 8. Benchmarking (`harness bench`) & Multi-Model Evaluation (`harness eval`)
+### 9. Benchmarking (`harness bench`) & Multi-Model Evaluation (`harness eval`)
 
 ```bash
 # Run Paradigm A/B/C (classic vs hybrid vs code, 9 workload rows) + 7 Rust engine micro-benchmarks
@@ -335,7 +392,7 @@ Observed `--release` benchmark & eval highlights:
 - **6-Task Executable Eval**: `6/6 (100.0%)` Pass@1 in both `code` (`12,245` input tokens) and `classic` (`34,586` input tokens)
 - **Micro-Benchmarks**: `codemode_vm_parse_and_exec` (`7 µs` p50), `ts_codemode_vm_typed_script` (`42 µs` p50), `repo_map_index_50_files` (`450 µs` p50), `tool_search_bm25_1000_tools` (`23 µs` p50 / `45 µs` p95), `sse_stream_parser_1000_ev` (`91 µs` p50).
 
-### 9. Configuration & Project Instructions
+### 10. Configuration & Project Instructions
 
 Config files load in priority order:
 1. Built-in defaults

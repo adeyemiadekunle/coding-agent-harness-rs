@@ -729,6 +729,7 @@ fn run_micro_benchmarks(iterations: usize) -> Vec<LatencyStats> {
         subagent_runner: None,
         catalog: Some(catalog),
         vm_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        memory: Arc::new(crate::memory::MemoryStore::new(dir.path())),
         depth: 0,
         max_depth: 1,
     };
@@ -831,6 +832,7 @@ return `sum=${sum}`;
         subagent_runner: None,
         catalog: Some(grep_cat),
         vm_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        memory: Arc::new(crate::memory::MemoryStore::new(grep_dir.path())),
         depth: 0,
         max_depth: 1,
     };

@@ -38,3 +38,27 @@ thinking_budget_tokens = 4096
 provider = "nvidia"
 model = "nvidia/llama-3.1-nemotron-ultra-253b-v1"
 api_key_env = "NVIDIA_API_KEY"
+
+# Optional declarative user custom tools merged alongside built-in tools
+# (also manageable via `harness tools add` / `harness tools remove`)
+# [[custom_tools]]
+# name = "deploy_preview"
+# description = "Deploy a preview branch and return its preview URL"
+# command = "./scripts/deploy-preview.sh {{branch}}"
+# read_only = false
+#
+# [[custom_tools]]
+# name = "jira_lookup"
+# description = "Fetch issue details from Jira via HTTP webhook"
+# http_url = "https://jira.example.com/rest/api/3/issue/{{key}}"
+# http_method = "GET"
+# read_only = true
+
+# Optional reusable dynamic subagent presets (`subagent({ preset: "security-auditor", prompt: "..." })`)
+# [[subagents]]
+# name = "security-auditor"
+# role = "Security Auditor"
+# system_prompt = "Audit diffs strictly for auth bypasses, injection flaws, and secret leaks."
+# mode = "explore"
+# allowed_tools = ["read_file", "grep_search", "glob_files", "repo_map"]
+# max_steps = 8

@@ -9,6 +9,7 @@ pub mod eval;
 pub mod intel;
 pub mod llm;
 pub mod mcp;
+pub mod memory;
 pub mod policy;
 pub mod repl;
 pub mod router;
