@@ -299,8 +299,17 @@ pub struct AuditEntry {
 
 impl AuditLogger {
     pub fn new(workspace_root: &Path) -> Self {
+        let primary = workspace_root.join(".kestrel").join("audit.jsonl");
+        let legacy = workspace_root.join(".harness").join("audit.jsonl");
+        let path = if primary.is_file() {
+            primary
+        } else if legacy.is_file() {
+            legacy
+        } else {
+            primary
+        };
         Self {
-            path: crate::config::workspace_data_dir(workspace_root).join("audit.jsonl"),
+            path,
             lock: Mutex::new(()),
         }
     }
