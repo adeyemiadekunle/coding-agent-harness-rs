@@ -224,9 +224,12 @@ fn run_hook_command(
         return (1, String::new(), "failed spawning hook command".into());
     };
 
+    let start = Instant::now();
+    let payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
     if let Some(mut stdin) = child.stdin.take() {
-        let bytes = serde_json::to_vec(payload).unwrap_or_default();
-        let _ = stdin.write_all(&bytes);
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload_bytes);
+        });
     }
 
     let stdout_pipe = child.stdout.take();
@@ -246,7 +249,6 @@ fn run_hook_command(
         buf
     });
 
-    let start = Instant::now();
     let status_code = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st.code().unwrap_or(1),
