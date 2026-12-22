@@ -83,7 +83,11 @@ impl Tool for CodeExecuteTool {
                     report.tool_calls_executed, report.steps_executed, report.elapsed_us
                 ));
 
-                ToolOutput::ok(truncate_output(&sections.join("\n\n"), max_output_bytes, 300))
+                ToolOutput::ok(truncate_output(
+                    &sections.join("\n\n"),
+                    max_output_bytes,
+                    300,
+                ))
             }
             Err(err) => {
                 let rollback_note = if use_savepoint {

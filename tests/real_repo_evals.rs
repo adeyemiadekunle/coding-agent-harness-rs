@@ -11,7 +11,9 @@ use tempfile::TempDir;
 fn real_repo_eval_pack_runs_hidden_grading_tests_and_exports_markdown() {
     let tasks = builtin_real_repo_eval_tasks();
     assert_eq!(tasks.len(), 4);
-    assert!(tasks.iter().all(|t| t.init_git && !t.hidden_files.is_empty()));
+    assert!(tasks
+        .iter()
+        .all(|t| t.init_git && !t.hidden_files.is_empty()));
 
     let cfg = HarnessConfig::default();
     let report = run_eval_suite_k(

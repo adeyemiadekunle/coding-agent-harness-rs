@@ -128,8 +128,8 @@ pub fn detect_installed_lsp_servers(custom: &[LspServerConfig]) -> Vec<(String, 
 fn percent_encode_path(path_str: &str) -> String {
     let mut out = String::with_capacity(path_str.len());
     for &b in path_str.as_bytes() {
-        let safe = b.is_ascii_alphanumeric()
-            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        let safe =
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
         if safe {
             out.push(b as char);
         } else {
@@ -666,9 +666,11 @@ fn extract_hover_text(val: &Value) -> String {
         let parts: Vec<String> = arr
             .iter()
             .filter_map(|item| {
-                item.as_str()
-                    .map(ToString::to_string)
-                    .or_else(|| item.get("value").and_then(|v| v.as_str()).map(ToString::to_string))
+                item.as_str().map(ToString::to_string).or_else(|| {
+                    item.get("value")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                })
             })
             .collect();
         if !parts.is_empty() {
@@ -787,9 +789,9 @@ impl Tool for LspDefinitionTool {
         };
 
         match ctx.lsp.definition(&path, line, col) {
-            Ok(locs) => ToolOutput::ok(
-                serde_json::to_string_pretty(&locs).unwrap_or_else(|_| "[]".into()),
-            ),
+            Ok(locs) => {
+                ToolOutput::ok(serde_json::to_string_pretty(&locs).unwrap_or_else(|_| "[]".into()))
+            }
             Err(e) => {
                 let fallback = build_repo_map(&ctx.policy.canonical_root, None, 400);
                 ToolOutput::ok(
@@ -944,9 +946,9 @@ impl Tool for LspSymbolsTool {
         };
 
         match ctx.lsp.document_symbols(&path) {
-            Ok(syms) => ToolOutput::ok(
-                serde_json::to_string_pretty(&syms).unwrap_or_else(|_| "[]".into()),
-            ),
+            Ok(syms) => {
+                ToolOutput::ok(serde_json::to_string_pretty(&syms).unwrap_or_else(|_| "[]".into()))
+            }
             Err(e) => {
                 let fallback = build_repo_map(&ctx.policy.canonical_root, None, 400);
                 ToolOutput::ok(
@@ -994,9 +996,9 @@ impl Tool for LspDiagnosticsTool {
         };
 
         match ctx.lsp.diagnostics(&path) {
-            Ok(diags) => ToolOutput::ok(
-                serde_json::to_string_pretty(&diags).unwrap_or_else(|_| "[]".into()),
-            ),
+            Ok(diags) => {
+                ToolOutput::ok(serde_json::to_string_pretty(&diags).unwrap_or_else(|_| "[]".into()))
+            }
             Err(e) => {
                 let fallback = match run_workspace_diagnostics(&ctx.policy, None) {
                     Ok(report) => serde_json::to_value(&report).unwrap_or(Value::Null),

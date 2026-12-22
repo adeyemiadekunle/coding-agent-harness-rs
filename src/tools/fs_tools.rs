@@ -144,7 +144,10 @@ impl Tool for WriteFileTool {
             Ok(p) => p,
             Err(e) => return ToolOutput::err(e.to_string()),
         };
-        if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(path.clone())) {
+        if let Err(e) = ctx
+            .policy
+            .check_action(&ActionKind::WriteFile(path.clone()))
+        {
             return ToolOutput::err(e.to_string());
         }
         if let Err(e) = ctx.checkpoints.record_before_write(&path) {
@@ -207,7 +210,10 @@ impl Tool for EditFileTool {
             Ok(p) => p,
             Err(e) => return ToolOutput::err(e.to_string()),
         };
-        if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(path.clone())) {
+        if let Err(e) = ctx
+            .policy
+            .check_action(&ActionKind::WriteFile(path.clone()))
+        {
             return ToolOutput::err(e.to_string());
         }
         let original = match std::fs::read_to_string(&path) {
@@ -230,9 +236,7 @@ impl Tool for EditFileTool {
             } else {
                 format!("\nNear matches for first line:\n{}", hints.join("\n"))
             };
-            return ToolOutput::err(format!(
-                "old_string not found in {raw_path}.{hint_msg}"
-            ));
+            return ToolOutput::err(format!("old_string not found in {raw_path}.{hint_msg}"));
         }
         if count > 1 && !replace_all {
             return ToolOutput::err(format!(
@@ -301,9 +305,7 @@ fn apply_structured_patch(patch: &str, ctx: &ToolContext) -> ToolOutput {
             let raw_path = raw_path.trim();
             i += 1;
             let mut content = String::new();
-            while i < lines.len()
-                && !lines[i].starts_with("*** ")
-            {
+            while i < lines.len() && !lines[i].starts_with("*** ") {
                 let body_line = lines[i].strip_prefix('+').unwrap_or(lines[i]);
                 content.push_str(body_line);
                 content.push('\n');
@@ -313,7 +315,10 @@ fn apply_structured_patch(patch: &str, ctx: &ToolContext) -> ToolOutput {
                 Ok(p) => p,
                 Err(e) => return ToolOutput::err(e.to_string()),
             };
-            if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(path.clone())) {
+            if let Err(e) = ctx
+                .policy
+                .check_action(&ActionKind::WriteFile(path.clone()))
+            {
                 return ToolOutput::err(e.to_string());
             }
             if let Err(e) = ctx.checkpoints.record_before_write(&path) {
@@ -335,7 +340,10 @@ fn apply_structured_patch(patch: &str, ctx: &ToolContext) -> ToolOutput {
                 Ok(p) => p,
                 Err(e) => return ToolOutput::err(e.to_string()),
             };
-            if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(path.clone())) {
+            if let Err(e) = ctx
+                .policy
+                .check_action(&ActionKind::WriteFile(path.clone()))
+            {
                 return ToolOutput::err(e.to_string());
             }
             if let Err(e) = ctx.checkpoints.record_before_write(&path) {
@@ -354,7 +362,10 @@ fn apply_structured_patch(patch: &str, ctx: &ToolContext) -> ToolOutput {
                 Ok(p) => p,
                 Err(e) => return ToolOutput::err(e.to_string()),
             };
-            if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(path.clone())) {
+            if let Err(e) = ctx
+                .policy
+                .check_action(&ActionKind::WriteFile(path.clone()))
+            {
                 return ToolOutput::err(e.to_string());
             }
             let mut content = match std::fs::read_to_string(&path) {
@@ -436,7 +447,10 @@ fn apply_unified_diff(patch: &str, ctx: &ToolContext) -> ToolOutput {
                 Ok(p) => p,
                 Err(e) => return ToolOutput::err(e.to_string()),
             };
-            if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(path.clone())) {
+            if let Err(e) = ctx
+                .policy
+                .check_action(&ActionKind::WriteFile(path.clone()))
+            {
                 return ToolOutput::err(e.to_string());
             }
             if let Err(e) = ctx.checkpoints.record_before_write(&path) {

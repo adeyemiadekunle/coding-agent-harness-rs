@@ -131,7 +131,9 @@ impl EventSink for TerminalEventSink {
                 }
                 eprintln!("\x1b[33m[fallback]\x1b[0m {reason}");
             }
-            HarnessEvent::ToolCallRequested { name, arguments, .. } => {
+            HarnessEvent::ToolCallRequested {
+                name, arguments, ..
+            } => {
                 if st.in_thinking {
                     eprintln!("\x1b[0m");
                     st.in_thinking = false;
@@ -153,7 +155,13 @@ impl EventSink for TerminalEventSink {
             } => {
                 let color = if *is_error { "\x1b[31m" } else { "\x1b[32m" };
                 let status = if *is_error { "err" } else { "ok" };
-                let first_line = preview.lines().next().unwrap_or("").chars().take(120).collect::<String>();
+                let first_line = preview
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect::<String>();
                 eprintln!("  {color}[{status} {duration_ms}ms]\x1b[0m {name}: {first_line}");
             }
             HarnessEvent::ContextCompacted {
@@ -269,19 +277,11 @@ pub struct AgentHarness {
 }
 
 impl AgentHarness {
-    pub fn new(
-        client: Arc<LlmClient>,
-        policy: WorkspacePolicy,
-        config: AgentConfig,
-    ) -> Self {
+    pub fn new(client: Arc<LlmClient>, policy: WorkspacePolicy, config: AgentConfig) -> Self {
         Self::with_router(ModelRouter::new(client), policy, config)
     }
 
-    pub fn with_router(
-        router: ModelRouter,
-        policy: WorkspacePolicy,
-        config: AgentConfig,
-    ) -> Self {
+    pub fn with_router(router: ModelRouter, policy: WorkspacePolicy, config: AgentConfig) -> Self {
         let client = router.executor.clone();
         let session = Session::new(client.spec.canonical_id(), policy.workspace_root.clone());
         let checkpoints = Arc::new(CheckpointManager::new());
@@ -385,7 +385,11 @@ impl AgentHarness {
         }
     }
 
-    pub fn switch_model(&mut self, new_model_spec: &str, opts: ClientOptions) -> Result<ModelCapabilities> {
+    pub fn switch_model(
+        &mut self,
+        new_model_spec: &str,
+        opts: ClientOptions,
+    ) -> Result<ModelCapabilities> {
         let new_client = Arc::new(LlmClient::from_spec(new_model_spec, opts));
         let caps = new_client.capabilities.clone();
         self.session.model_spec = new_client.spec.canonical_id();
@@ -524,7 +528,14 @@ impl AgentHarness {
                 self.session.total_cost_usd += planner.estimate_cost_usd(&plan_resp.usage);
                 let plan_txt = plan_resp.message.text_content();
                 if !plan_txt.trim().is_empty() {
-                    let preview: String = plan_txt.lines().take(2).collect::<Vec<_>>().join(" ").chars().take(120).collect();
+                    let preview: String = plan_txt
+                        .lines()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(120)
+                        .collect();
                     sink.on_event(&HarnessEvent::ArchitectPlanGenerated {
                         model: planner.spec.canonical_id(),
                         plan_preview: preview,
@@ -583,7 +594,8 @@ impl AgentHarness {
 
             self.session.total_usage.accumulate(&resp.usage);
             self.session.total_cost_usd += step_cost_usd;
-            let tool_calls: Vec<ToolCall> = resp.message.tool_calls().into_iter().cloned().collect();
+            let tool_calls: Vec<ToolCall> =
+                resp.message.tool_calls().into_iter().cloned().collect();
             let text = resp.message.text_content();
             self.session.messages.push(resp.message);
 
@@ -675,11 +687,8 @@ impl AgentHarness {
             return Ok(());
         }
 
-        let compacted = compact_conversation(
-            Some(self.router.fast_client()),
-            &self.session.messages,
-            6,
-        )?;
+        let compacted =
+            compact_conversation(Some(self.router.fast_client()), &self.session.messages, 6)?;
         let after = estimate_messages_tokens(&compacted);
         self.session.messages = compacted;
         sink.on_event(&HarnessEvent::ContextCompacted {
@@ -815,11 +824,9 @@ impl AgentHarness {
         let all_read_only = calls.len() > 1
             && self.hooks.is_empty()
             && self.client.capabilities.supports_parallel_tools
-            && calls.iter().all(|tc| {
-                self.tools
-                    .get(&tc.name)
-                    .is_some_and(|t| t.is_read_only())
-            });
+            && calls
+                .iter()
+                .all(|tc| self.tools.get(&tc.name).is_some_and(|t| t.is_read_only()));
 
         if all_read_only {
             let results: Vec<(ToolOutput, u64)> = std::thread::scope(|s| {
@@ -898,7 +905,8 @@ impl AgentHarness {
                     None => ToolOutput::err(format!("unknown tool: {}", tc.name)),
                 };
                 if let Some(extra_ctx) = pre.additional_context {
-                    res.content.push_str(&format!("\n\n[hook context]\n{extra_ctx}"));
+                    res.content
+                        .push_str(&format!("\n\n[hook context]\n{extra_ctx}"));
                 }
                 let post = self.hooks.run_event(
                     crate::hooks::HookEvent::PostToolUse,
@@ -911,7 +919,8 @@ impl AgentHarness {
                     None,
                 );
                 if let Some(post_ctx) = post.additional_context {
-                    res.content.push_str(&format!("\n\n[post-hook context]\n{post_ctx}"));
+                    res.content
+                        .push_str(&format!("\n\n[post-hook context]\n{post_ctx}"));
                 }
                 self.audit.log(
                     &self.session.id,
@@ -978,7 +987,10 @@ impl HarnessSubagentSpawner {
                 .clone()
                 .or_else(|| p.role.clone())
                 .or_else(|| Some(p.name.clone())),
-            system_prompt: raw.system_prompt.clone().or_else(|| p.system_prompt.clone()),
+            system_prompt: raw
+                .system_prompt
+                .clone()
+                .or_else(|| p.system_prompt.clone()),
             mode: if raw.mode != "explore" {
                 raw.mode.clone()
             } else {
@@ -1128,9 +1140,14 @@ impl SubagentRunner for HarnessSubagentSpawner {
             );
             let _ = crate::worktree::WorktreeManager::commit_all_if_dirty(&wt.path, &commit_msg);
             if spec.auto_merge {
-                if let Err(e) = self.policy.check_action(&crate::policy::ActionKind::WriteFile(
-                    self.policy.canonical_root.join(format!(".harness/worktrees/{}", wt.id)),
-                )) {
+                if let Err(e) = self
+                    .policy
+                    .check_action(&crate::policy::ActionKind::WriteFile(
+                        self.policy
+                            .canonical_root
+                            .join(format!(".harness/worktrees/{}", wt.id)),
+                    ))
+                {
                     report.push_str(&format!(
                         "\n\n<worktree_result>\nAuto-merge requires approval and was skipped (worktree preserved at {} on branch '{}'): {e}\n</worktree_result>",
                         wt.path.display(),
@@ -1145,7 +1162,9 @@ impl SubagentRunner for HarnessSubagentSpawner {
                         Ok(outcome) => {
                             let json_out = serde_json::to_string_pretty(&outcome)
                                 .unwrap_or_else(|_| outcome.summary.clone());
-                            report.push_str(&format!("\n\n<worktree_result>\n{json_out}\n</worktree_result>"));
+                            report.push_str(&format!(
+                                "\n\n<worktree_result>\n{json_out}\n</worktree_result>"
+                            ));
                         }
                         Err(e) => {
                             report.push_str(&format!(
@@ -1157,8 +1176,9 @@ impl SubagentRunner for HarnessSubagentSpawner {
                     }
                 }
             } else {
-                let diff = crate::worktree::WorktreeManager::diff(&self.policy.canonical_root, &wt.id)
-                    .unwrap_or_default();
+                let diff =
+                    crate::worktree::WorktreeManager::diff(&self.policy.canonical_root, &wt.id)
+                        .unwrap_or_default();
                 let summary = serde_json::json!({
                     "id": wt.id,
                     "branch": wt.branch,

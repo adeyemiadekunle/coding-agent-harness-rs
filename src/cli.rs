@@ -52,7 +52,12 @@ pub struct Cli {
     pub mode: Option<PermissionMode>,
 
     /// Tool execution paradigm (code = Code Mode, hybrid, classic)
-    #[arg(long = "execution-mode", alias = "exec-mode", value_enum, global = true)]
+    #[arg(
+        long = "execution-mode",
+        alias = "exec-mode",
+        value_enum,
+        global = true
+    )]
     pub execution_mode: Option<ExecutionMode>,
 
     /// Sandbox mode for child shell commands

@@ -50,7 +50,8 @@ pub fn run_workspace_diagnostics(
     } else if root.join("tsconfig.json").is_file() {
         "npx tsc --noEmit --pretty false".to_string()
     } else {
-        "python3 -m py_compile $(find . -maxdepth 3 -name '*.py' 2>/dev/null) 2>&1 || true".to_string()
+        "python3 -m py_compile $(find . -maxdepth 3 -name '*.py' 2>/dev/null) 2>&1 || true"
+            .to_string()
     };
 
     let mut command = build_sandboxed_command(
@@ -60,7 +61,10 @@ pub fn run_workspace_diagnostics(
         policy.sandbox_mode,
         &policy.sandbox_passthrough_env,
     )?;
-    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
@@ -93,7 +97,11 @@ pub fn run_workspace_diagnostics(
                 }
             }
         };
-        let combined = format!("{}\n{}", out_h.join().unwrap_or_default(), err_h.join().unwrap_or_default());
+        let combined = format!(
+            "{}\n{}",
+            out_h.join().unwrap_or_default(),
+            err_h.join().unwrap_or_default()
+        );
         (st.is_some_and(|x| x.success()), combined)
     });
 
@@ -103,7 +111,11 @@ pub fn run_workspace_diagnostics(
 
     for line in combined.lines() {
         if let Some(caps) = diag_re().captures(line.trim()) {
-            let sev = caps.get(4).map(|m| m.as_str()).unwrap_or("error").to_string();
+            let sev = caps
+                .get(4)
+                .map(|m| m.as_str())
+                .unwrap_or("error")
+                .to_string();
             if sev == "error" {
                 error_count += 1;
             } else if sev == "warning" {
@@ -111,8 +123,14 @@ pub fn run_workspace_diagnostics(
             }
             diagnostics.push(DiagnosticEntry {
                 file: caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string(),
-                line: caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0),
-                col: caps.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(0),
+                line: caps
+                    .get(2)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0),
+                col: caps
+                    .get(3)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0),
                 severity: sev,
                 message: caps.get(5).map(|m| m.as_str()).unwrap_or("").to_string(),
             });

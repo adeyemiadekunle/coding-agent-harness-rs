@@ -37,12 +37,18 @@ pub struct FileSymbols {
 
 fn is_ignored(entry: &DirEntry) -> bool {
     let name = entry.file_name().to_string_lossy();
-    name == ".git" || name == "target" || name == "node_modules" || (entry.depth() > 0 && name.starts_with('.'))
+    name == ".git"
+        || name == "target"
+        || name == "node_modules"
+        || (entry.depth() > 0 && name.starts_with('.'))
 }
 
 fn is_supported_ext(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "hpp" | "java")
     )
 }
@@ -175,14 +181,20 @@ pub fn build_repo_map(root: &Path, query: Option<&str>, max_tokens: usize) -> St
         .map(|(i, (rel, _, syms))| {
             let mut score = syms.len() as f64 * 0.25;
             for (_, _, name) in syms {
-                let refs = ref_counts.get(name.as_str()).copied().unwrap_or(1).saturating_sub(1);
+                let refs = ref_counts
+                    .get(name.as_str())
+                    .copied()
+                    .unwrap_or(1)
+                    .saturating_sub(1);
                 score += refs as f64 * 1.5;
             }
             if !query_terms.is_empty() {
                 let rel_l = rel.to_ascii_lowercase();
                 for qt in &query_terms {
                     if rel_l.contains(qt)
-                        || syms.iter().any(|(_, _, n)| n.to_ascii_lowercase().contains(qt))
+                        || syms
+                            .iter()
+                            .any(|(_, _, n)| n.to_ascii_lowercase().contains(qt))
                         || word_sets[i].iter().any(|w| w.eq_ignore_ascii_case(qt))
                     {
                         score += 5.0;
@@ -211,7 +223,10 @@ pub fn build_repo_map(root: &Path, query: Option<&str>, max_tokens: usize) -> St
             block.push_str(&format!("  L{line}: {} {name}\n", kind.tag()));
         }
         if fsym.symbols.len() > 20 {
-            block.push_str(&format!("  ... (+{} more symbols)\n", fsym.symbols.len() - 20));
+            block.push_str(&format!(
+                "  ... (+{} more symbols)\n",
+                fsym.symbols.len() - 20
+            ));
         }
         if out.len() + block.len() > max_bytes {
             break;
@@ -232,7 +247,9 @@ impl Tool for RepoMapTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "repo_map".into(),
-            description: "Build a reference-ranked, token-budgeted structural symbol map of the repository.".into(),
+            description:
+                "Build a reference-ranked, token-budgeted structural symbol map of the repository."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

@@ -154,10 +154,7 @@ fn parallel_worktree_workers_edit_concurrently_and_auto_merge() {
                 .first()
                 .and_then(|m| m["content"].as_str())
                 .unwrap_or("");
-            let last_role = msgs
-                .last()
-                .and_then(|m| m["role"].as_str())
-                .unwrap_or("");
+            let last_role = msgs.last().and_then(|m| m["role"].as_str()).unwrap_or("");
 
             // Child worktree worker turns
             if sys.contains("Dynamic Subagent Role:") {
@@ -285,8 +282,14 @@ return tools.subagents_parallel({
         .run_prompt("Run two parallel worktree workers", Vec::new(), &sink)
         .unwrap();
 
-    assert!(reply.contains("Wrote alpha.txt"), "missing alpha report: {reply}");
-    assert!(reply.contains("Wrote beta.txt"), "missing beta report: {reply}");
+    assert!(
+        reply.contains("Wrote alpha.txt"),
+        "missing alpha report: {reply}"
+    );
+    assert!(
+        reply.contains("Wrote beta.txt"),
+        "missing beta report: {reply}"
+    );
     assert_eq!(
         std::fs::read_to_string(repo.path().join("alpha.txt")).unwrap(),
         "created by alpha worker\n"

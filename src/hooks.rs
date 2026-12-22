@@ -152,8 +152,13 @@ impl HookRunner {
                 "prompt": prompt,
             });
             let timeout = Duration::from_secs(hook.timeout_secs.unwrap_or(15).clamp(1, 120));
-            let (code, stdout, stderr) =
-                run_hook_command(&hook.command, workspace_root, &self.passthrough_env, &payload, timeout);
+            let (code, stdout, stderr) = run_hook_command(
+                &hook.command,
+                workspace_root,
+                &self.passthrough_env,
+                &payload,
+                timeout,
+            );
 
             if code == 2 {
                 let reason = if !stderr.trim().is_empty() {

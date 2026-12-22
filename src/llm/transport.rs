@@ -125,7 +125,9 @@ impl HttpTransport for DefaultHttpTransport {
         } else if url.starts_with("https://") {
             send_https_curl(method, url, headers, body, timeout_secs, on_chunk)
         } else {
-            Err(LlmError::Transport(format!("unsupported URL scheme: {url}")))
+            Err(LlmError::Transport(format!(
+                "unsupported URL scheme: {url}"
+            )))
         }
     }
 }
@@ -245,16 +247,16 @@ fn send_http_plain(
     Ok((status, resp_headers))
 }
 
-fn read_http_headers<R: BufRead>(
-    reader: &mut R,
-) -> Result<(u16, Vec<(String, String)>), LlmError> {
+fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<(u16, Vec<(String, String)>), LlmError> {
     loop {
         let mut status_line = String::new();
         let n = reader
             .read_line(&mut status_line)
             .map_err(|e| LlmError::Transport(format!("failed reading HTTP status line: {e}")))?;
         if n == 0 {
-            return Err(LlmError::Transport("unexpected EOF before HTTP status line".into()));
+            return Err(LlmError::Transport(
+                "unexpected EOF before HTTP status line".into(),
+            ));
         }
         let trimmed = status_line.trim();
         if trimmed.is_empty() {
@@ -281,7 +283,10 @@ fn read_http_headers<R: BufRead>(
         }
 
         // Skip informational 1xx or proxy CONNECT 200 headers.
-        if (100..200).contains(&status) || trimmed.to_ascii_lowercase().contains("connection established")
+        if (100..200).contains(&status)
+            || trimmed
+                .to_ascii_lowercase()
+                .contains("connection established")
         {
             continue;
         }
@@ -308,8 +313,9 @@ fn stream_http_body<R: BufRead>(
             if size_hex.is_empty() {
                 continue;
             }
-            let chunk_len = usize::from_str_radix(size_hex, 16)
-                .map_err(|e| LlmError::Transport(format!("invalid chunk size '{size_hex}': {e}")))?;
+            let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|e| {
+                LlmError::Transport(format!("invalid chunk size '{size_hex}': {e}"))
+            })?;
             if chunk_len == 0 {
                 // Consume trailing headers/CRLF.
                 let mut trailer = String::new();
@@ -414,14 +420,18 @@ fn send_https_curl(
                 .write(true)
                 .mode(0o600)
                 .open(&path)
-                .map_err(|e| LlmError::Transport(format!("failed creating temp request file: {e}")))?;
-            f.write_all(b)
-                .map_err(|e| LlmError::Transport(format!("failed writing temp request file: {e}")))?;
+                .map_err(|e| {
+                    LlmError::Transport(format!("failed creating temp request file: {e}"))
+                })?;
+            f.write_all(b).map_err(|e| {
+                LlmError::Transport(format!("failed writing temp request file: {e}"))
+            })?;
         }
         #[cfg(not(unix))]
         {
-            std::fs::write(&path, b)
-                .map_err(|e| LlmError::Transport(format!("failed writing temp request file: {e}")))?;
+            std::fs::write(&path, b).map_err(|e| {
+                LlmError::Transport(format!("failed writing temp request file: {e}"))
+            })?;
         }
         config.push_str(&format!(
             "data-binary = \"@{}\"\n",
@@ -469,7 +479,9 @@ fn send_https_curl(
             }
             let _ = child.wait();
             drop(temp_guard);
-            return Err(LlmError::Transport(format!("{e}; curl stderr: {stderr_msg}")));
+            return Err(LlmError::Transport(format!(
+                "{e}; curl stderr: {stderr_msg}"
+            )));
         }
     };
 

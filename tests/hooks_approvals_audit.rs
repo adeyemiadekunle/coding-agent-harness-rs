@@ -185,7 +185,10 @@ fn pre_and_post_hooks_modify_args_and_inject_context() {
     let sink = CollectingEventSink::default();
     let _ = harness.run_prompt("Read file", Vec::new(), &sink).unwrap();
     let tool_res = observed.lock().unwrap().clone();
-    assert!(tool_res.contains("REWRITTEN_TARGET_CONTENT"), "got: {tool_res}");
+    assert!(
+        tool_res.contains("REWRITTEN_TARGET_CONTENT"),
+        "got: {tool_res}"
+    );
     assert!(tool_res.contains("pre-ctx-ok"), "got: {tool_res}");
     assert!(tool_res.contains("post-ctx-ok"), "got: {tool_res}");
 
@@ -229,7 +232,10 @@ fn channel_approval_handler_and_tui_modal_render_cleanly() {
 
     // 2. Render TUI Approval Modal on TestBackend to verify layout never panics.
     let tmp = TempDir::new().unwrap();
-    let client = Arc::new(LlmClient::from_spec("mock://echo", ClientOptions::default()));
+    let client = Arc::new(LlmClient::from_spec(
+        "mock://echo",
+        ClientOptions::default(),
+    ));
     let policy =
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::Interactive).unwrap();
     let harness = AgentHarness::new(client, policy, AgentConfig::default());
@@ -246,11 +252,7 @@ fn channel_approval_handler_and_tui_modal_render_cleanly() {
     terminal.draw(|f| app.render(f)).unwrap();
     let buf = terminal.backend().buffer();
     let rendered: String = (0..30)
-        .map(|y| {
-            (0..100)
-                .map(|x| buf[(x, y)].symbol())
-                .collect::<String>()
-        })
+        .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
     assert!(rendered.contains("Interactive Approval Required"));

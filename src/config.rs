@@ -184,8 +184,8 @@ impl HarnessConfig {
     fn merge_file(&mut self, path: &Path) -> Result<()> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed reading config file {}", path.display()))?;
-        let parsed: PartialHarnessConfig = toml::from_str(&raw)
-            .with_context(|| format!("invalid TOML in {}", path.display()))?;
+        let parsed: PartialHarnessConfig =
+            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
         if let Some(m) = parsed.default_model {
             self.default_model = m;
         }
@@ -224,7 +224,8 @@ impl HarnessConfig {
         }
         self.mcp_servers.extend(parsed.mcp_servers);
         for ct in parsed.custom_tools {
-            self.custom_tools.retain(|existing| existing.name != ct.name);
+            self.custom_tools
+                .retain(|existing| existing.name != ct.name);
             self.custom_tools.push(ct);
         }
         for sa in parsed.subagents {
@@ -265,8 +266,8 @@ impl HarnessConfig {
             .as_array_mut()
             .ok_or_else(|| anyhow::anyhow!("custom_tools in {} is not an array", path.display()))?;
         arr.retain(|item| item.get("name").and_then(|v| v.as_str()) != Some(tool.name.as_str()));
-        let serialized = toml::Value::try_from(tool)
-            .context("failed serializing custom tool to TOML")?;
+        let serialized =
+            toml::Value::try_from(tool).context("failed serializing custom tool to TOML")?;
         arr.push(serialized);
 
         if let Some(parent) = path.parent() {
@@ -286,7 +287,8 @@ impl HarnessConfig {
             .with_context(|| format!("failed reading {}", path.display()))?;
         let mut doc: toml::Table =
             toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
-        let removed = if let Some(arr) = doc.get_mut("custom_tools").and_then(|v| v.as_array_mut()) {
+        let removed = if let Some(arr) = doc.get_mut("custom_tools").and_then(|v| v.as_array_mut())
+        {
             let before = arr.len();
             arr.retain(|item| item.get("name").and_then(|v| v.as_str()) != Some(name));
             arr.len() != before
@@ -339,9 +341,11 @@ impl HarnessConfig {
                 (None, Some(m)) => m.clone(),
                 _ => requested.to_string(),
             };
-            let api_key = cli_api_key
-                .or_else(|| prof.api_key.clone())
-                .or_else(|| prof.api_key_env.as_deref().and_then(crate::llm::get_env_var));
+            let api_key = cli_api_key.or_else(|| prof.api_key.clone()).or_else(|| {
+                prof.api_key_env
+                    .as_deref()
+                    .and_then(crate::llm::get_env_var)
+            });
             let opts = ClientOptions {
                 base_url: cli_base_url.or_else(|| prof.base_url.clone()),
                 api_key,
@@ -520,7 +524,10 @@ mod tests {
         assert_eq!(cfg.default_mode, PermissionMode::ReadOnly);
 
         let (_, opts) = cfg.resolve_model_and_options("corp", None, None, None);
-        assert_eq!(opts.extra_headers.get("X-Org").map(String::as_str), Some("acme"));
+        assert_eq!(
+            opts.extra_headers.get("X-Org").map(String::as_str),
+            Some("acme")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -534,9 +541,18 @@ UNQUOTED=plain_val # inline comment
 EMPTY=
 "#;
         let parsed = crate::llm::parse_dotenv(raw);
-        assert_eq!(parsed.get("NVIDIA_API_KEY").map(String::as_str), Some("nvapi-abc123"));
-        assert_eq!(parsed.get("SINGLE").map(String::as_str), Some("hello world # not a comment"));
-        assert_eq!(parsed.get("UNQUOTED").map(String::as_str), Some("plain_val"));
+        assert_eq!(
+            parsed.get("NVIDIA_API_KEY").map(String::as_str),
+            Some("nvapi-abc123")
+        );
+        assert_eq!(
+            parsed.get("SINGLE").map(String::as_str),
+            Some("hello world # not a comment")
+        );
+        assert_eq!(
+            parsed.get("UNQUOTED").map(String::as_str),
+            Some("plain_val")
+        );
         assert!(!parsed.contains_key("EMPTY"));
     }
 }

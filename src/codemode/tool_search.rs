@@ -144,7 +144,10 @@ impl ToolCatalog {
                 let idf_val = idf.get(term).copied().unwrap_or(0.0);
                 let weight = idf_val * ((tf * (k1 + 1.0)) / (tf + norm));
                 if weight > 0.0 {
-                    postings.entry(term.clone()).or_default().push((doc_idx, weight));
+                    postings
+                        .entry(term.clone())
+                        .or_default()
+                        .push((doc_idx, weight));
                 }
             }
         }
@@ -213,8 +216,12 @@ impl ToolCatalog {
                     })
                     .collect();
                 hits.sort_by(|a, b| {
-                    b.1.total_cmp(&a.1)
-                        .then_with(|| self.entries[a.0].definition.name.cmp(&self.entries[b.0].definition.name))
+                    b.1.total_cmp(&a.1).then_with(|| {
+                        self.entries[a.0]
+                            .definition
+                            .name
+                            .cmp(&self.entries[b.0].definition.name)
+                    })
                 });
                 hits.truncate(limit);
                 return hits
@@ -261,9 +268,12 @@ impl ToolCatalog {
         }
 
         touched.sort_by(|&a, &b| {
-            scores[b]
-                .total_cmp(&scores[a])
-                .then_with(|| self.entries[a].definition.name.cmp(&self.entries[b].definition.name))
+            scores[b].total_cmp(&scores[a]).then_with(|| {
+                self.entries[a]
+                    .definition
+                    .name
+                    .cmp(&self.entries[b].definition.name)
+            })
         });
         touched.truncate(limit);
 

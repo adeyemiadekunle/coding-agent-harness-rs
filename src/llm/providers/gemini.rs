@@ -22,7 +22,11 @@ pub struct GeminiProvider {
 }
 
 impl GeminiProvider {
-    pub fn new(base_url: String, api_key: Option<String>, transport: Arc<dyn HttpTransport>) -> Self {
+    pub fn new(
+        base_url: String,
+        api_key: Option<String>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
@@ -48,7 +52,12 @@ impl GeminiProvider {
         }
     }
 
-    fn build_payload(&self, prep: &PreparedRequest, caps: &ModelCapabilities, thinking_mode: u8) -> Value {
+    fn build_payload(
+        &self,
+        prep: &PreparedRequest,
+        caps: &ModelCapabilities,
+        thinking_mode: u8,
+    ) -> Value {
         let req = &prep.request;
         let mut contents: Vec<Value> = Vec::new();
 
@@ -362,7 +371,8 @@ impl GeminiProvider {
                     .and_then(|p| p.as_array())
                 {
                     for p in cand_parts {
-                        let is_thought = p.get("thought").and_then(|t| t.as_bool()).unwrap_or(false);
+                        let is_thought =
+                            p.get("thought").and_then(|t| t.as_bool()).unwrap_or(false);
                         let sig = p
                             .get("thoughtSignature")
                             .and_then(|s| s.as_str())

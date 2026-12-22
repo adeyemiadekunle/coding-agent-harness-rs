@@ -83,7 +83,11 @@ pub struct TuiApp {
 }
 
 impl TuiApp {
-    pub fn from_harness(harness: &AgentHarness, config: &HarnessConfig, show_thinking: bool) -> Self {
+    pub fn from_harness(
+        harness: &AgentHarness,
+        config: &HarnessConfig,
+        show_thinking: bool,
+    ) -> Self {
         let mut app = Self {
             active_model: harness.client.spec.canonical_id(),
             execution_mode: harness.config.execution_mode,
@@ -106,7 +110,9 @@ impl TuiApp {
             total_out_tokens: harness.session.total_usage.output_tokens,
             total_cost_usd: harness.session.total_cost_usd,
             running_bg_tasks: harness.tasks.running_count(),
-            status_message: "Ready — F2/Ctrl+P: Model Picker | F3: Exec Mode | F4: Thinking | Ctrl+C: Quit".into(),
+            status_message:
+                "Ready — F2/Ctrl+P: Model Picker | F3: Exec Mode | F4: Thinking | Ctrl+C: Quit"
+                    .into(),
             show_model_picker: false,
             model_filter: String::new(),
             model_picker_idx: 0,
@@ -192,12 +198,24 @@ impl TuiApp {
                 {
                     last.status = tag;
                     last.is_error = is_error;
-                    last.detail = preview.lines().next().unwrap_or("").chars().take(72).collect();
+                    last.detail = preview
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(72)
+                        .collect();
                 } else {
                     self.tools_log.push(ToolLogEntry {
                         name,
                         status: tag,
-                        detail: preview.lines().next().unwrap_or("").chars().take(72).collect(),
+                        detail: preview
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(72)
+                            .collect(),
                         is_error,
                     });
                 }
@@ -437,7 +455,11 @@ impl TuiApp {
             Line::from(format!("Workspace: {}", self.workspace_display)),
             Line::from(format!(
                 "Thinking:  {} (F4)",
-                if self.show_thinking { "shown" } else { "hidden" }
+                if self.show_thinking {
+                    "shown"
+                } else {
+                    "hidden"
+                }
             )),
             Line::from("F2 / Ctrl+P : Model Picker"),
             Line::from("F3          : Cycle Exec Mode"),
@@ -541,11 +563,15 @@ impl TuiApp {
                 Line::from(vec![
                     Span::styled(
                         "[y] Allow once  ",
-                        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         format!("[a] Always allow '{cat}'  "),
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         "[n / Esc] Deny",
@@ -631,7 +657,8 @@ fn run_tui_loop(
         // Poll pending interactive approval requests from the worker thread without blocking.
         if app.pending_approval.is_none() {
             if let Ok(req) = approval_rx.try_recv() {
-                app.status_message = "Approval required — press [y] allow, [a] always, [n] deny".into();
+                app.status_message =
+                    "Approval required — press [y] allow, [a] always, [n] deny".into();
                 app.pending_approval = Some(req);
             }
         }
@@ -721,12 +748,8 @@ fn handle_key(
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 Some(ApprovalDecision::AllowOnce)
             }
-            KeyCode::Char('a') | KeyCode::Char('A') => {
-                Some(ApprovalDecision::AlwaysAllowCategory)
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                Some(ApprovalDecision::Deny)
-            }
+            KeyCode::Char('a') | KeyCode::Char('A') => Some(ApprovalDecision::AlwaysAllowCategory),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(ApprovalDecision::Deny),
             _ => None,
         };
         if let Some(dec) = decision {
@@ -1067,7 +1090,10 @@ mod tests {
     #[test]
     fn tui_app_renders_split_panes_and_model_picker_on_test_backend() {
         let tmp = TempDir::new().unwrap();
-        let client = Arc::new(LlmClient::from_spec("mock://echo", ClientOptions::default()));
+        let client = Arc::new(LlmClient::from_spec(
+            "mock://echo",
+            ClientOptions::default(),
+        ));
         let policy =
             WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
         let harness = AgentHarness::new(client, policy, AgentConfig::default());

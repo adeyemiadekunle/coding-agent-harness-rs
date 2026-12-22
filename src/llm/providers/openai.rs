@@ -80,9 +80,7 @@ impl OpenAiChatProvider {
             match msg.role {
                 Role::System => {
                     let role_str = match caps.system_role_mode {
-                        SystemRoleMode::Developer
-                            if (flags & ADAPT_DEMOTE_DEVELOPER_ROLE) == 0 =>
-                        {
+                        SystemRoleMode::Developer if (flags & ADAPT_DEMOTE_DEVELOPER_ROLE) == 0 => {
                             "developer"
                         }
                         _ => "system",
@@ -249,7 +247,11 @@ impl OpenAiChatProvider {
         Value::Object(body)
     }
 
-    fn parse_non_streaming(&self, body: &[u8], model: &str) -> Result<CompletionResponse, LlmError> {
+    fn parse_non_streaming(
+        &self,
+        body: &[u8],
+        model: &str,
+    ) -> Result<CompletionResponse, LlmError> {
         let v: Value = serde_json::from_slice(body)
             .map_err(|e| LlmError::Parse(format!("invalid OpenAI JSON response: {e}")))?;
 
@@ -380,9 +382,7 @@ impl LlmProvider for OpenAiChatProvider {
             let flags = self.adaptations.load(Ordering::Relaxed);
             match self.execute_once(prep, caps, flags, &mut on_event) {
                 Ok(resp) => return Ok(resp),
-                Err(LlmError::HttpStatus { status, body })
-                    if matches!(status, 400 | 422) =>
-                {
+                Err(LlmError::HttpStatus { status, body }) if matches!(status, 400 | 422) => {
                     let new_bits = detect_openai_param_adaptation(&body);
                     if (new_bits & !flags) != 0 {
                         self.adaptations.fetch_or(new_bits, Ordering::Relaxed);
@@ -492,7 +492,8 @@ impl OpenAiChatProvider {
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
                         for tc in tcs {
-                            let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                            let idx =
+                                tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
                             let entry = tool_acc.entry(idx).or_insert_with(|| {
                                 (format!("call_{}", idx + 1), String::new(), String::new())
                             });

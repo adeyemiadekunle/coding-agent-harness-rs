@@ -85,7 +85,10 @@ impl HttpTransport for RecordingTransport {
                 .unwrap_or_default(),
         });
         on_chunk(self.response_body.as_bytes())?;
-        Ok((200, vec![("content-type".into(), "application/json".into())]))
+        Ok((
+            200,
+            vec![("content-type".into(), "application/json".into())],
+        ))
     }
 }
 
@@ -104,8 +107,8 @@ fn recording_client(reply: &str) -> (Arc<LlmClient>, Arc<Mutex<Vec<CapturedHttpR
 #[test]
 fn durable_memory_auto_recalls_across_separate_agent_sessions() {
     let tmp = TempDir::new().unwrap();
-    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite)
-        .unwrap();
+    let policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let mem_path = tmp.path().join(".harness").join("memory.json");
 
     // Session 1: save a durable workspace memory through Code Mode (`memory_save` + `memory_search`).
@@ -159,7 +162,11 @@ return { saved, found };
     harness2.memory = Arc::new(MemoryStore::with_paths(mem_path.clone(), None));
     let sink = CollectingEventSink::default();
     let reply = harness2
-        .run_prompt("How should we handle git branches and rust tests?", Vec::new(), &sink)
+        .run_prompt(
+            "How should we handle git branches and rust tests?",
+            Vec::new(),
+            &sink,
+        )
         .unwrap();
     assert!(reply.contains("Understood"));
 
@@ -181,7 +188,11 @@ return { saved, found };
         json!({ "code": r#"return tools.memory_delete({ id_or_key: "git_workflow" });"# }),
         &ctx,
     );
-    assert!(!del_out.is_error, "memory_delete failed: {}", del_out.content);
+    assert!(
+        !del_out.is_error,
+        "memory_delete failed: {}",
+        del_out.content
+    );
 
     let (client3, requests3) = recording_client("No memories left.");
     let mut harness3 = AgentHarness::new(client3, policy, cfg);
@@ -198,9 +209,13 @@ return { saved, found };
 #[test]
 fn dynamic_subagent_custom_role_preset_tool_filter_and_parallel_fanout() {
     let tmp = TempDir::new().unwrap();
-    std::fs::write(tmp.path().join("auth.rs"), "pub fn verify() -> bool { true }\n").unwrap();
-    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite)
-        .unwrap();
+    std::fs::write(
+        tmp.path().join("auth.rs"),
+        "pub fn verify() -> bool { true }\n",
+    )
+    .unwrap();
+    let policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
 
     // 1. Verify ToolRegistry::for_mode_filtered enforces dynamic allowed_tools restriction.
     let (_, filtered_cat) = ToolRegistry::for_mode_filtered(
@@ -368,8 +383,8 @@ return { single, parallel };
             ..Default::default()
         },
     ));
-    let policy2 = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite)
-        .unwrap();
+    let policy2 =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let mut parent = AgentHarness::new(
         client,
         policy2,
@@ -495,7 +510,8 @@ return { tool: hits[0].name, safe: safe.content, hasReadme: readme.includes("bui
     assert!(out.content.contains("\"hasReadme\": true"));
     // Single-quote escaping must preserve literal string and NEVER execute `echo PWNED`!
     assert!(
-        out.content.contains("tpl=ada'; echo PWNED #|env=ada'; echo PWNED #"),
+        out.content
+            .contains("tpl=ada'; echo PWNED #|env=ada'; echo PWNED #"),
         "expected safely escaped literal output, got:\n{}",
         out.content
     );
@@ -520,7 +536,11 @@ return { tool: hits[0].name, safe: safe.content, hasReadme: readme.includes("bui
         Arc::new(http_transport),
     );
     let http_out = http_tool.execute(json!({ "id": "ENG-99", "status": "done" }), &ctx);
-    assert!(!http_out.is_error, "http custom tool error: {}", http_out.content);
+    assert!(
+        !http_out.is_error,
+        "http custom tool error: {}",
+        http_out.content
+    );
     assert!(http_out.content.contains("ENG-99"));
 
     let recorded = http_reqs.lock().unwrap();
@@ -539,7 +559,10 @@ return { tool: hits[0].name, safe: safe.content, hasReadme: readme.includes("bui
     assert!(reloaded.custom_tools.is_empty());
 
     // Quick sanity check on MemoryScope::parse
-    assert_eq!(MemoryScope::parse("workspace"), Some(MemoryScope::Workspace));
+    assert_eq!(
+        MemoryScope::parse("workspace"),
+        Some(MemoryScope::Workspace)
+    );
     assert_eq!(MemoryScope::parse("global"), Some(MemoryScope::Global));
 }
 
@@ -588,7 +611,8 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         "non-read-only custom tool must be excluded from read-only catalog"
     );
 
-    let ro_policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
+    let ro_policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
     let ro_ctx = ToolContext {
         policy: ro_policy,
         checkpoints: Arc::new(CheckpointManager::new()),
@@ -616,12 +640,8 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         "non-read-only custom tool must be rejected at execution under ReadOnly policy"
     );
 
-    let (classic_visible, _) = ToolRegistry::for_mode(
-        ExecutionMode::Classic,
-        false,
-        false,
-        vec![ro_tool, rw_tool],
-    );
+    let (classic_visible, _) =
+        ToolRegistry::for_mode(ExecutionMode::Classic, false, false, vec![ro_tool, rw_tool]);
     assert!(
         classic_visible.get("ro_check").is_some() && classic_visible.get("rw_deploy").is_some(),
         "Classic mode must expose custom tools directly"
@@ -647,7 +667,9 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
     let sink = CollectingEventSink::default();
 
     // Turn 1: no memory yet
-    let _ = harness.run_prompt("Initial greeting", Vec::new(), &sink).unwrap();
+    let _ = harness
+        .run_prompt("Initial greeting", Vec::new(), &sink)
+        .unwrap();
     // Save a memory mid-session
     harness
         .memory

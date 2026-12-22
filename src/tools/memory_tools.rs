@@ -28,7 +28,10 @@ impl Tool for MemorySaveTool {
         let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
             return ToolOutput::err("missing required argument: content");
         };
-        let key = args.get("key").and_then(|v| v.as_str()).map(ToString::to_string);
+        let key = args
+            .get("key")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
         let tags: Vec<String> = args
             .get("tags")
             .and_then(|v| v.as_array())
@@ -43,15 +46,10 @@ impl Tool for MemorySaveTool {
             .and_then(|v| v.as_str())
             .and_then(MemoryScope::parse)
             .unwrap_or(MemoryScope::Workspace);
-        let importance = args
-            .get("importance")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(3) as u8;
+        let importance = args.get("importance").and_then(|v| v.as_u64()).unwrap_or(3) as u8;
 
         match ctx.memory.save(content, key, tags, scope, importance) {
-            Ok(entry) => ToolOutput::ok(
-                serde_json::to_string_pretty(&entry).unwrap_or(entry.id),
-            ),
+            Ok(entry) => ToolOutput::ok(serde_json::to_string_pretty(&entry).unwrap_or(entry.id)),
             Err(e) => ToolOutput::err(format!("memory_save failed: {e}")),
         }
     }
