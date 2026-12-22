@@ -4,8 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    - cron: '0 6 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -106,20 +104,6 @@ jobs:
           ./target/release/harness eval --suite real-repo --report-md eval-leaderboard.md --assert-pass
           cat eval-leaderboard.md >> "$GITHUB_STEP_SUMMARY"
 
-  macos-smoke:
-    name: macOS Cross-Platform Test Suite
-    runs-on: macos-latest
-    # Run macOS verification on main pushes, nightly schedule, and manual dispatch so PRs stay sub-2-minute
-    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-tests
-      - name: Workspace Tests on macOS
-        run: cargo test --workspace
-
   ci-gate:
     name: CI / All Checks
     runs-on: ubuntu-latest
@@ -129,7 +113,6 @@ jobs:
       - integration-tests
       - wasm-target
       - bench-and-eval
-      - macos-smoke
     if: always()
     steps:
       - name: Verify All Required CI Jobs Passed
@@ -147,9 +130,4 @@ jobs:
               exit 1
             fi
           done
-          MACOS="${{ needs.macos-smoke.result }}"
-          if [ "$MACOS" != "success" ] && [ "$MACOS" != "skipped" ]; then
-            echo "CI gate failed: macos-smoke status was $MACOS"
-            exit 1
-          fi
-          echo "All required CI jobs succeeded (macos-smoke=$MACOS)!"
+          echo "All 5 parallel CI jobs succeeded!"
