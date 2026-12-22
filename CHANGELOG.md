@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Isolated Git Worktrees & Parallel Write Subagents (`src/worktree.rs`, `src/tools/worktree_tools.rs`, `harness worktree`)**:
+  - Added `WorktreeManager` managing ephemeral isolated worktrees under `<workspace>/.harness/worktrees/<id>` on branches `harness/<id>` (automatically excluded via `.git/info/exclude` so parent `git status` stays clean).
+  - Added built-in `worktree_list`, `worktree_diff`, `worktree_create`, `worktree_merge`, and `worktree_remove` tools plus `harness worktree` CLI subcommands and `HeadlessHarness` SDK methods.
+  - Added `isolation: "worktree"` and opt-in `auto_merge: bool` to `subagent` and `subagents_parallel` so multiple write-capable `worker` subagents execute concurrently on OS threads, serializing conflict-free merges and cleanly aborting & preserving branches on merge conflicts.
 - **Durable Cross-Session Memory (`src/memory.rs`, `src/tools/memory_tools.rs`, `harness memory`)**:
   - Added atomic JSON-backed durable storage at workspace scope (`<workspace>/.harness/memory.json`) and global scope (`~/.config/coding-agent-harness/memory.json`) with key-based upsert, tags, and importance (`1..5`).
   - Added Okapi BM25 + importance recall with automatic top-memory injection into `AgentHarness` system prompts across sessions.

@@ -821,6 +821,8 @@ impl HarnessSubagentSpawner {
                 raw.allowed_tools.clone()
             },
             max_steps: raw.max_steps.or(p.max_steps),
+            isolation: raw.isolation.clone().or_else(|| p.isolation.clone()),
+            auto_merge: raw.auto_merge || p.auto_merge,
         }
     }
 }
@@ -829,6 +831,11 @@ impl SubagentRunner for HarnessSubagentSpawner {
     fn run_subagent(&self, raw_spec: &SubagentSpec, next_depth: usize) -> Result<String> {
         let spec = self.resolve_spec(raw_spec);
         let is_explore = spec.mode.eq_ignore_ascii_case("explore");
+        let use_worktree = spec
+            .isolation
+            .as_deref()
+            .is_some_and(|i| i.eq_ignore_ascii_case("worktree"));
+
         let child_client = match spec.model.as_deref() {
             Some(m) => {
                 let (resolved, opts) = match self.harness_config.as_ref() {
@@ -840,7 +847,27 @@ impl SubagentRunner for HarnessSubagentSpawner {
             None if is_explore => self.fast_client.clone(),
             None => self.client.clone(),
         };
-        let mut child_policy = self.policy.clone();
+
+        let created_worktree = if use_worktree {
+            Some(crate::worktree::WorktreeManager::create(
+                &self.policy.canonical_root,
+                spec.role.as_deref().or(spec.preset.as_deref()),
+                None,
+            )?)
+        } else {
+            None
+        };
+
+        let mut child_policy = if let Some(ref wt) = created_worktree {
+            let mut p = WorkspacePolicy::new(wt.path.clone(), self.policy.mode)?;
+            p.allow_shell_in_workspace = self.policy.allow_shell_in_workspace;
+            p.sandbox_mode = self.policy.sandbox_mode;
+            p.sandbox_passthrough_env = self.policy.sandbox_passthrough_env.clone();
+            p.approval = self.policy.approval.clone();
+            p
+        } else {
+            self.policy.clone()
+        };
         if is_explore {
             child_policy.mode = PermissionMode::ReadOnly;
         }
@@ -855,6 +882,13 @@ impl SubagentRunner for HarnessSubagentSpawner {
         if let Some(ref role) = spec.role {
             custom_instr.push(format!("Dynamic Subagent Role: {role}"));
         }
+        if let Some(ref wt) = created_worktree {
+            custom_instr.push(format!(
+                "Isolated Git Worktree: branch '{}' at '{}'. Edit and test freely; changes stay isolated from the parent workspace.",
+                wt.branch,
+                wt.path.display()
+            ));
+        }
         if let Some(ref sp) = spec.system_prompt {
             custom_instr.push(sp.clone());
         }
@@ -863,7 +897,9 @@ impl SubagentRunner for HarnessSubagentSpawner {
         }
 
         let mut child = AgentHarness::new(child_client, child_policy, child_cfg);
-        child.checkpoints = self.checkpoints.clone();
+        if created_worktree.is_none() {
+            child.checkpoints = self.checkpoints.clone();
+        }
         child.memory = self.memory.clone();
         child.subagent_presets = self.presets.clone();
         child.harness_config = self.harness_config.clone();
@@ -886,7 +922,55 @@ impl SubagentRunner for HarnessSubagentSpawner {
         child.catalog = c;
 
         let sink = CollectingEventSink::default();
-        child.run_prompt(&spec.prompt, Vec::new(), &sink)
+        let mut report = child.run_prompt(&spec.prompt, Vec::new(), &sink)?;
+
+        if let Some(wt) = created_worktree {
+            let commit_msg = format!(
+                "harness subagent ({})",
+                spec.role
+                    .as_deref()
+                    .or(spec.preset.as_deref())
+                    .unwrap_or(&wt.id)
+            );
+            let _ = crate::worktree::WorktreeManager::commit_all_if_dirty(&wt.path, &commit_msg);
+            if spec.auto_merge {
+                match crate::worktree::WorktreeManager::merge_into_workspace(
+                    &self.policy.canonical_root,
+                    &wt.id,
+                    true,
+                ) {
+                    Ok(outcome) => {
+                        let json_out = serde_json::to_string_pretty(&outcome)
+                            .unwrap_or_else(|_| outcome.summary.clone());
+                        report.push_str(&format!("\n\n<worktree_result>\n{json_out}\n</worktree_result>"));
+                    }
+                    Err(e) => {
+                        report.push_str(&format!(
+                            "\n\n<worktree_result>\nAuto-merge failed (worktree preserved at {} on branch '{}'): {e}\n</worktree_result>",
+                            wt.path.display(),
+                            wt.branch
+                        ));
+                    }
+                }
+            } else {
+                let diff = crate::worktree::WorktreeManager::diff(&self.policy.canonical_root, &wt.id)
+                    .unwrap_or_default();
+                let summary = serde_json::json!({
+                    "id": wt.id,
+                    "branch": wt.branch,
+                    "path": wt.path,
+                    "merged": false,
+                    "note": "Worktree preserved; call worktree_diff or worktree_merge to integrate."
+                });
+                report.push_str(&format!(
+                    "\n\n<worktree_result>\n{}\n\n{}\n</worktree_result>",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default(),
+                    crate::tools::truncate_output(&diff, 4000, 120)
+                ));
+            }
+        }
+
+        Ok(report)
     }
 
     fn run_subagents_parallel(
@@ -895,10 +979,13 @@ impl SubagentRunner for HarnessSubagentSpawner {
         next_depth: usize,
     ) -> Vec<Result<String>> {
         let resolved: Vec<SubagentSpec> = specs.iter().map(|s| self.resolve_spec(s)).collect();
-        let all_read_only = resolved
-            .iter()
-            .all(|s| s.mode.eq_ignore_ascii_case("explore"));
-        if all_read_only && resolved.len() > 1 {
+        let can_run_concurrently = resolved.iter().all(|s| {
+            s.mode.eq_ignore_ascii_case("explore")
+                || s.isolation
+                    .as_deref()
+                    .is_some_and(|i| i.eq_ignore_ascii_case("worktree"))
+        });
+        if can_run_concurrently && resolved.len() > 1 {
             std::thread::scope(|s| {
                 let handles: Vec<_> = resolved
                     .iter()

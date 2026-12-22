@@ -237,6 +237,12 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<ToolAction>,
     },
+
+    /// Manage isolated harness git worktrees (.harness/worktrees/)
+    Worktree {
+        #[command(subcommand)]
+        action: Option<WorktreeAction>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -373,5 +379,41 @@ pub enum ToolAction {
         /// Remove from workspace `./harness.toml` instead of user config
         #[arg(long)]
         local: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreeAction {
+    /// List active harness-managed git worktrees
+    List,
+    /// Create a new isolated git worktree under .harness/worktrees/
+    Create {
+        /// Optional short label for the worktree ID & branch name
+        #[arg(long)]
+        label: Option<String>,
+        /// Base git ref/branch/commit (default HEAD)
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Show diff of a worktree relative to HEAD
+    Diff {
+        /// Worktree ID (wt-...) or branch name (harness/wt-...)
+        id: String,
+    },
+    /// Merge a worktree branch back into the workspace (aborts cleanly on conflict)
+    Merge {
+        /// Worktree ID (wt-...) or branch name (harness/wt-...)
+        id: String,
+        /// Keep the worktree and branch after a clean merge
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Remove a harness worktree and delete its ephemeral branch
+    Remove {
+        /// Worktree ID (wt-...) or branch name (harness/wt-...)
+        id: String,
+        /// Do not force removal if worktree has uncommitted changes
+        #[arg(long)]
+        no_force: bool,
     },
 }

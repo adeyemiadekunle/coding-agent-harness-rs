@@ -19,6 +19,7 @@ pub use coding_agent_harness::sandbox::SandboxMode;
 pub use coding_agent_harness::tools::custom_tools::CustomToolConfig;
 pub use coding_agent_harness::tools::subagent_tool::{SubagentPreset, SubagentSpec};
 pub use coding_agent_harness::tools::{Tool, ToolContext, ToolOutput};
+pub use coding_agent_harness::worktree::{WorktreeInfo, WorktreeManager, WorktreeMergeOutcome};
 use coding_agent_harness::codemode::tool::CodeExecuteTool;
 use coding_agent_harness::intel::repo_map::build_repo_map;
 use coding_agent_harness::server::{handle_http_daemon_request, handle_jsonrpc_line};
@@ -410,6 +411,38 @@ impl HeadlessHarness {
         self.inner.memory.delete(id_or_key, scope)
     }
 
+    pub fn worktree_list(&self) -> Result<Vec<WorktreeInfo>> {
+        WorktreeManager::list(&self.inner.policy.canonical_root)
+    }
+
+    pub fn worktree_create(
+        &self,
+        label: Option<&str>,
+        base_ref: Option<&str>,
+    ) -> Result<WorktreeInfo> {
+        WorktreeManager::create(&self.inner.policy.canonical_root, label, base_ref)
+    }
+
+    pub fn worktree_diff(&self, id_or_branch: &str) -> Result<String> {
+        WorktreeManager::diff(&self.inner.policy.canonical_root, id_or_branch)
+    }
+
+    pub fn worktree_merge(
+        &self,
+        id_or_branch: &str,
+        cleanup_on_success: bool,
+    ) -> Result<WorktreeMergeOutcome> {
+        WorktreeManager::merge_into_workspace(
+            &self.inner.policy.canonical_root,
+            id_or_branch,
+            cleanup_on_success,
+        )
+    }
+
+    pub fn worktree_remove(&self, id_or_branch: &str, force: bool) -> Result<()> {
+        WorktreeManager::remove(&self.inner.policy.canonical_root, id_or_branch, force)
+    }
+
     /// Runs a single prompt turn and returns the reply, usage, cost, and captured events.
     pub fn prompt(&mut self, instruction: &str) -> Result<TurnResult> {
         let sink = CollectingEventSink::default();
@@ -572,6 +605,7 @@ return { ticket: ticket.content, hasText: file.includes("rust sdk ready") };
                 model: None,
                 allowed_tools: vec!["read_file".into()],
                 max_steps: Some(4),
+                ..Default::default()
             })
             .build()
             .unwrap();

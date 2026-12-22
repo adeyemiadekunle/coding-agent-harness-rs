@@ -20,6 +20,10 @@ pub struct SubagentPreset {
     pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub max_steps: Option<usize>,
+    #[serde(default)]
+    pub isolation: Option<String>,
+    #[serde(default)]
+    pub auto_merge: bool,
 }
 
 fn default_subagent_mode() -> String {
@@ -27,7 +31,7 @@ fn default_subagent_mode() -> String {
 }
 
 /// Fully dynamic runtime subagent specification.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SubagentSpec {
     pub prompt: String,
     #[serde(default)]
@@ -44,6 +48,10 @@ pub struct SubagentSpec {
     pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub max_steps: Option<usize>,
+    #[serde(default)]
+    pub isolation: Option<String>,
+    #[serde(default)]
+    pub auto_merge: bool,
 }
 
 /// Abstraction implemented by `AgentHarness` so `SubagentTool` & `ParallelSubagentsTool`
@@ -105,6 +113,14 @@ fn parse_subagent_spec(args: &Value) -> Result<SubagentSpec, String> {
         .get("max_steps")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
+    let isolation = args
+        .get("isolation")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let auto_merge = args
+        .get("auto_merge")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     Ok(SubagentSpec {
         prompt,
@@ -115,6 +131,8 @@ fn parse_subagent_spec(args: &Value) -> Result<SubagentSpec, String> {
         model,
         allowed_tools,
         max_steps,
+        isolation,
+        auto_merge,
     })
 }
 
@@ -135,7 +153,9 @@ impl Tool for SubagentTool {
                     "mode": { "type": "string", "enum": ["explore", "worker"], "description": "Child permission scope (default 'explore')" },
                     "model": { "type": "string", "description": "Optional model spec or alias override" },
                     "allowed_tools": { "type": "array", "items": { "type": "string" }, "description": "Optional tool name allowlist restricting the child agent's tools" },
-                    "max_steps": { "type": "integer", "description": "Optional max step budget for this child (1..20)" }
+                    "max_steps": { "type": "integer", "description": "Optional max step budget for this child (1..20)" },
+                    "isolation": { "type": "string", "enum": ["none", "worktree"], "description": "Set 'worktree' to run the child inside an isolated ephemeral git worktree (.harness/worktrees/<id>)" },
+                    "auto_merge": { "type": "boolean", "description": "When isolation='worktree', automatically merge back if conflict-free (preserves branch on conflict; default false)" }
                 },
                 "required": ["prompt"]
             }),
@@ -170,13 +190,13 @@ impl Tool for ParallelSubagentsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "subagents_parallel".into(),
-            description: "Spawn multiple dynamic subagents in parallel (up to 6 tasks; read-only 'explore' subagents execute concurrently on OS threads) and return all structured reports.".into(),
+            description: "Spawn multiple dynamic subagents in parallel (up to 6 tasks; read-only 'explore' subagents and worktree-isolated 'worker' subagents execute concurrently on OS threads) and return all structured reports.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "tasks": {
                         "type": "array",
-                        "description": "List of subagent task specs ({ prompt, role?, system_prompt?, preset?, mode?, model?, allowed_tools?, max_steps? })",
+                        "description": "List of subagent task specs ({ prompt, role?, system_prompt?, preset?, mode?, model?, allowed_tools?, max_steps?, isolation?, auto_merge? })",
                         "items": { "type": "object" }
                     }
                 },
