@@ -267,6 +267,7 @@ pub struct AgentHarness {
     pub vm_state: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
     pub memory: Arc<MemoryStore>,
     pub skills: Arc<crate::skills::SkillManager>,
+    pub plugins: Arc<crate::plugins::PluginManager>,
     pub lsp: Arc<crate::intel::lsp::LspManager>,
     pub tasks: Arc<crate::tasks::BackgroundTaskManager>,
     pub hooks: Arc<crate::hooks::HookRunner>,
@@ -291,9 +292,18 @@ impl AgentHarness {
         let plan = Arc::new(Mutex::new(Vec::new()));
         let vm_state = Arc::new(Mutex::new(BTreeMap::new()));
         let memory = Arc::new(MemoryStore::new(&policy.canonical_root));
-        let skills = Arc::new(crate::skills::SkillManager::discover(
+        let trust_store = crate::plugins::TrustedPluginsStore::new(
+            crate::plugins::TrustedPluginsStore::default_path(),
+        );
+        let plugins = Arc::new(crate::plugins::PluginManager::discover(
             &policy.canonical_root,
             &[],
+            &trust_store,
+        ));
+        let plugin_skill_dirs = plugins.enabled_skill_dirs();
+        let skills = Arc::new(crate::skills::SkillManager::discover(
+            &policy.canonical_root,
+            &plugin_skill_dirs,
         ));
         let lsp = Arc::new(crate::intel::lsp::LspManager::new(
             policy.canonical_root.clone(),
@@ -324,6 +334,7 @@ impl AgentHarness {
             vm_state,
             memory,
             skills,
+            plugins,
             lsp,
             tasks,
             hooks,
@@ -339,6 +350,15 @@ impl AgentHarness {
 
     pub fn set_skills(&mut self, skills: Arc<crate::skills::SkillManager>) {
         self.skills = skills;
+    }
+
+    pub fn set_plugins(&mut self, plugins: Arc<crate::plugins::PluginManager>) {
+        let skill_dirs = plugins.enabled_skill_dirs();
+        self.skills = Arc::new(crate::skills::SkillManager::discover(
+            &self.policy.canonical_root,
+            &skill_dirs,
+        ));
+        self.plugins = plugins;
     }
 
     pub fn set_hooks(&mut self, hooks: Vec<crate::hooks::HookConfig>) {

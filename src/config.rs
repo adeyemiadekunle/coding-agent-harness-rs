@@ -81,6 +81,8 @@ pub struct HarnessConfig {
     #[serde(default)]
     pub hooks: Vec<HookConfig>,
     #[serde(default)]
+    pub plugin_catalogs: Vec<String>,
+    #[serde(default)]
     pub profiles: BTreeMap<String, ModelProfile>,
 }
 
@@ -113,6 +115,7 @@ impl Default for HarnessConfig {
             subagents: Vec::new(),
             lsp_servers: Vec::new(),
             hooks: Vec::new(),
+            plugin_catalogs: Vec::new(),
             profiles: BTreeMap::new(),
         }
     }
@@ -141,6 +144,8 @@ struct PartialHarnessConfig {
     lsp_servers: Vec<LspServerConfig>,
     #[serde(default)]
     hooks: Vec<HookConfig>,
+    #[serde(default)]
+    plugin_catalogs: Vec<String>,
     #[serde(default)]
     profiles: BTreeMap<String, ModelProfile>,
 }
@@ -268,6 +273,11 @@ impl HarnessConfig {
             self.lsp_servers.push(ls);
         }
         self.hooks.extend(parsed.hooks);
+        for cat in parsed.plugin_catalogs {
+            if !self.plugin_catalogs.contains(&cat) {
+                self.plugin_catalogs.push(cat);
+            }
+        }
         Ok(())
     }
 

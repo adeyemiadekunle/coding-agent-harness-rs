@@ -3,7 +3,7 @@ use base64::Engine;
 use clap::Parser;
 use kestrel::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
 use kestrel::cli::{
-    Cli, Commands, MemoryAction, ModelAction, SkillAction, ToolAction, WorktreeAction,
+    Cli, Commands, MemoryAction, ModelAction, PluginAction, SkillAction, ToolAction, WorktreeAction,
 };
 use kestrel::config::{HarnessConfig, ModelProfile};
 use kestrel::llm::capabilities::{ModelSpec, ProviderKind};
@@ -29,6 +29,11 @@ fn main() -> Result<()> {
         None => std::env::current_dir().context("failed to read current directory")?,
     };
     let mut config = HarnessConfig::load(cli.config.as_deref(), &workspace)?;
+    let trust_store = kestrel::plugins::TrustedPluginsStore::new(
+        kestrel::plugins::TrustedPluginsStore::default_path(),
+    );
+    let plugins_mgr = kestrel::plugins::PluginManager::discover(&workspace, &[], &trust_store);
+    plugins_mgr.apply_to_config(&mut config);
 
     match &cli.command {
         Some(Commands::Models {
@@ -125,7 +130,10 @@ fn main() -> Result<()> {
                 tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
                     workspace.clone(),
                 )),
-                skills: Arc::new(kestrel::skills::SkillManager::discover(&workspace, &[])),
+                skills: Arc::new(kestrel::skills::SkillManager::discover(
+                    &workspace,
+                    &plugins_mgr.enabled_skill_dirs(),
+                )),
                 depth: 0,
                 max_depth: 1,
             };
@@ -201,7 +209,11 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some(Commands::Skill { action }) => {
-            cmd_skill(action.as_ref(), &workspace)?;
+            cmd_skill(action.as_ref(), &workspace, &plugins_mgr)?;
+            return Ok(());
+        }
+        Some(Commands::Plugin { action }) => {
+            cmd_plugin(action.as_ref(), &workspace, &config, &trust_store)?;
             return Ok(());
         }
         _ => {}
@@ -587,7 +599,11 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
             }
         );
     }
-    let skills = kestrel::skills::SkillManager::discover(workspace, &[]);
+    let trust_store = kestrel::plugins::TrustedPluginsStore::new(
+        kestrel::plugins::TrustedPluginsStore::default_path(),
+    );
+    let plugins = kestrel::plugins::PluginManager::discover(workspace, &[], &trust_store);
+    let skills = kestrel::skills::SkillManager::discover(workspace, &plugins.enabled_skill_dirs());
     println!("\nDiscovered Skills (SKILL.md): {}", skills.len());
     for sk in skills.list().into_iter().take(12) {
         println!(
@@ -595,6 +611,18 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
             sanitize_terminal_inline(&sk.meta.name),
             sanitize_terminal_inline(&sk.source.label()),
             sanitize_terminal_inline(&sk.meta.description)
+        );
+    }
+    println!("\nDiscovered Plugins: {}", plugins.len());
+    for pl in plugins.list().into_iter().take(12) {
+        let state = if pl.enabled { "enabled" } else { "disabled" };
+        println!(
+            "  {:<24} v{:<8} [{:<9} | {:<8} | {}]",
+            pl.manifest.name,
+            pl.manifest.version,
+            pl.scope.label(),
+            state,
+            pl.trust.label()
         );
     }
 }
@@ -907,10 +935,15 @@ fn cmd_worktree(action: Option<&WorktreeAction>, workspace: &Path) -> Result<()>
     Ok(())
 }
 
-fn cmd_skill(action: Option<&SkillAction>, workspace: &Path) -> Result<()> {
+fn cmd_skill(
+    action: Option<&SkillAction>,
+    workspace: &Path,
+    plugins: &kestrel::plugins::PluginManager,
+) -> Result<()> {
+    let extra_dirs = plugins.enabled_skill_dirs();
     match action {
         None | Some(SkillAction::List) => {
-            let mgr = kestrel::skills::SkillManager::discover(workspace, &[]);
+            let mgr = kestrel::skills::SkillManager::discover(workspace, &extra_dirs);
             if mgr.is_empty() {
                 println!(
                     "No SKILL.md skills discovered. Create one with `kestrel skill new <name>`."
@@ -939,7 +972,7 @@ fn cmd_skill(action: Option<&SkillAction>, workspace: &Path) -> Result<()> {
             }
         }
         Some(SkillAction::Show { name }) => {
-            let mgr = kestrel::skills::SkillManager::discover(workspace, &[]);
+            let mgr = kestrel::skills::SkillManager::discover(workspace, &extra_dirs);
             let Some(sk) = mgr.get(name) else {
                 anyhow::bail!("skill '{name}' not found");
             };
@@ -994,6 +1027,162 @@ fn cmd_skill(action: Option<&SkillAction>, workspace: &Path) -> Result<()> {
             };
             let created = kestrel::skills::SkillManager::scaffold_skill(&base, name, description)?;
             println!("Created skill `{name}` at {}", created.display());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_plugin(
+    action: Option<&PluginAction>,
+    workspace: &Path,
+    config: &HarnessConfig,
+    trust_store: &kestrel::plugins::TrustedPluginsStore,
+) -> Result<()> {
+    use kestrel::plugins::{PluginManager, PluginStateStore};
+
+    let target_paths = |global: bool| -> (PathBuf, PathBuf, PathBuf) {
+        if global {
+            let base = dirs::config_dir()
+                .unwrap_or_else(|| workspace.to_path_buf())
+                .join("kestrel");
+            (
+                base.join("plugins"),
+                base.join("plugins-lock.json"),
+                base.join("plugins-state.json"),
+            )
+        } else {
+            let base = workspace.join(".kestrel");
+            (
+                base.join("plugins"),
+                base.join("plugins-lock.json"),
+                base.join("plugins-state.json"),
+            )
+        }
+    };
+
+    match action {
+        None | Some(PluginAction::List) => {
+            let mgr = PluginManager::discover(workspace, &[], trust_store);
+            if mgr.is_empty() {
+                println!(
+                    "No plugins installed. Install with `kestrel plugin install <path|git-url>` or scaffold with `kestrel plugin new <name>`."
+                );
+                return Ok(());
+            }
+            println!(
+                "{:<22} {:<8} {:<10} {:<9} {:<12} {:<20} DESCRIPTION",
+                "PLUGIN", "VER", "SCOPE", "STATE", "TRUST", "CAPABILITIES"
+            );
+            println!("{}", "-".repeat(112));
+            for pl in mgr.list() {
+                let state = if pl.enabled { "enabled" } else { "disabled" };
+                let mut caps = pl.manifest.capability_labels();
+                if pl.skills_path.is_some() {
+                    caps.push("skills".into());
+                }
+                if pl.commands_path.is_some() {
+                    caps.push("cmds".into());
+                }
+                let caps_str: String = caps.join(",").chars().take(19).collect();
+                println!(
+                    "{:<22} {:<8} {:<10} {:<9} {:<12} {:<20} {}",
+                    pl.manifest.name,
+                    pl.manifest.version,
+                    pl.scope.label(),
+                    state,
+                    pl.trust.label(),
+                    caps_str,
+                    pl.manifest.description
+                );
+            }
+        }
+        Some(PluginAction::Search { query, catalogs }) => {
+            let mut sources = config.plugin_catalogs.clone();
+            sources.extend(catalogs.iter().cloned());
+            if sources.is_empty() {
+                println!(
+                    "No plugin catalogs configured. Pass `--catalog <path-or-url>` or add `plugin_catalogs = [...]` in kestrel.toml."
+                );
+                return Ok(());
+            }
+            let hits = PluginManager::search_catalogs(&sources, query)?;
+            if hits.is_empty() {
+                println!("No catalog plugins matched '{query}'.");
+            } else {
+                println!("{:<22} {:<8} {:<40} DESCRIPTION", "PLUGIN", "VER", "SOURCE");
+                println!("{}", "-".repeat(104));
+                for h in hits {
+                    println!(
+                        "{:<22} {:<8} {:<40} {}",
+                        h.name,
+                        h.version.as_deref().unwrap_or("-"),
+                        h.source,
+                        h.description
+                    );
+                }
+            }
+        }
+        Some(PluginAction::Install {
+            source,
+            global,
+            trust,
+        }) => {
+            let (root, lock, _) = target_paths(*global);
+            let rec = PluginManager::install(&root, &lock, source, trust_store, *trust)?;
+            println!(
+                "Installed plugin `{}` v{} to {} [trust: {}]",
+                rec.manifest.name,
+                rec.manifest.version,
+                rec.root_dir.display(),
+                rec.trust.label()
+            );
+            if rec.manifest.has_executable_capabilities() && !rec.trust.allows_executable() {
+                println!(
+                    "Note: `{}` declares executable capabilities ({}). Inspect {} and run `kestrel plugin trust {}` to activate them.",
+                    rec.manifest.name,
+                    rec.manifest.capability_labels().join(", "),
+                    rec.manifest_path.display(),
+                    rec.manifest.name
+                );
+            }
+        }
+        Some(PluginAction::Remove { name, global }) => {
+            let (root, lock, _) = target_paths(*global);
+            if PluginManager::remove(&root, &lock, trust_store, name)? {
+                println!("Removed plugin `{name}` from {}", root.display());
+            } else {
+                println!("Plugin `{name}` not found in {}", root.display());
+            }
+        }
+        Some(PluginAction::Enable { name, global }) => {
+            let (_, _, state_path) = target_paths(*global);
+            PluginStateStore::new(state_path).set_enabled(name, true)?;
+            println!("Enabled plugin `{name}`.");
+        }
+        Some(PluginAction::Disable { name, global }) => {
+            let (_, _, state_path) = target_paths(*global);
+            PluginStateStore::new(state_path).set_enabled(name, false)?;
+            println!("Disabled plugin `{name}`.");
+        }
+        Some(PluginAction::Trust { name }) => {
+            let mgr = PluginManager::discover(workspace, &[], trust_store);
+            let Some(rec) = mgr.get(name) else {
+                anyhow::bail!("plugin '{name}' not found");
+            };
+            trust_store.trust(&rec.manifest.name, &rec.manifest_path, &rec.manifest_sha256)?;
+            println!(
+                "Trusted plugin `{}` (SHA-256: {}).",
+                rec.manifest.name, rec.manifest_sha256
+            );
+        }
+        Some(PluginAction::New {
+            name,
+            description,
+            global,
+        }) => {
+            let (root, _, _) = target_paths(*global);
+            let created = PluginManager::scaffold_plugin(&root, name, description)?;
+            println!("Scaffolded plugin `{name}` at {}", created.display());
         }
     }
     Ok(())

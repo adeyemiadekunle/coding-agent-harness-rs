@@ -262,6 +262,12 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<SkillAction>,
     },
+
+    /// Manage unified Kestrel plugins (skills, commands, tools, hooks, subagents, MCP, LSP)
+    Plugin {
+        #[command(subcommand)]
+        action: Option<PluginAction>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -454,6 +460,72 @@ pub enum SkillAction {
         #[arg(long, default_value = "")]
         description: String,
         /// Create in ~/.config/kestrel/skills/ instead of workspace .kestrel/skills/
+        #[arg(long)]
+        global: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginAction {
+    /// List all discovered plugins with scope, enabled state, capabilities, and SHA-256 trust status
+    List,
+    /// Search configured static JSON/TOML plugin catalogs
+    Search {
+        /// Optional search query
+        #[arg(default_value = "")]
+        query: String,
+        /// Additional catalog file path or URL to search
+        #[arg(long = "catalog")]
+        catalogs: Vec<String>,
+    },
+    /// Install a plugin from a local directory or Git URL (supports @ref and #subdir)
+    Install {
+        /// Local directory path or Git URL (e.g. `./my-plugin`, `https://github.com/org/repo@v1#sub`)
+        source: String,
+        /// Install into user ~/.config/kestrel/plugins/ instead of workspace .kestrel/plugins/
+        #[arg(long)]
+        global: bool,
+        /// Trust executable capabilities (tools, hooks, MCP, LSP) immediately upon install
+        #[arg(long)]
+        trust: bool,
+    },
+    /// Remove an installed plugin
+    Remove {
+        /// Plugin name to remove
+        name: String,
+        /// Remove from user ~/.config/kestrel/plugins/ instead of workspace .kestrel/plugins/
+        #[arg(long)]
+        global: bool,
+    },
+    /// Enable a disabled plugin
+    Enable {
+        /// Plugin name
+        name: String,
+        /// Modify user plugin state instead of workspace state
+        #[arg(long)]
+        global: bool,
+    },
+    /// Disable a plugin without removing it
+    Disable {
+        /// Plugin name
+        name: String,
+        /// Modify user plugin state instead of workspace state
+        #[arg(long)]
+        global: bool,
+    },
+    /// Explicitly trust a plugin's current kestrel-plugin.toml SHA-256 digest for executable capabilities
+    Trust {
+        /// Plugin name to trust
+        name: String,
+    },
+    /// Scaffold a new plugin bundle directory with kestrel-plugin.toml, skill, and command
+    New {
+        /// Plugin name
+        name: String,
+        /// Short description
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Create in ~/.config/kestrel/plugins/ instead of workspace .kestrel/plugins/
         #[arg(long)]
         global: bool,
     },
