@@ -349,7 +349,7 @@ impl HeadlessHarness {
         let reply = self.inner.run_prompt(instruction, Vec::new(), &sink)?;
         let events = sink.events.lock().unwrap().clone();
         let usage = self.inner.session.total_usage;
-        let cost = self.inner.client.estimate_cost_usd(&usage);
+        let cost = self.inner.session.total_cost_usd;
         Ok(TurnResult {
             reply,
             model: self.inner.client.spec.canonical_id(),
@@ -369,7 +369,7 @@ impl HeadlessHarness {
         let sink = CallbackSink(on_event);
         let reply = self.inner.run_prompt(instruction, Vec::new(), &sink)?;
         let usage = self.inner.session.total_usage;
-        let cost = self.inner.client.estimate_cost_usd(&usage);
+        let cost = self.inner.session.total_cost_usd;
         Ok(TurnResult {
             reply,
             model: self.inner.client.spec.canonical_id(),

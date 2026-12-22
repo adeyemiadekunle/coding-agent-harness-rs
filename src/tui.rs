@@ -101,9 +101,7 @@ impl TuiApp {
             scroll_from_bottom: 0,
             total_in_tokens: harness.session.total_usage.input_tokens,
             total_out_tokens: harness.session.total_usage.output_tokens,
-            total_cost_usd: harness
-                .client
-                .estimate_cost_usd(&harness.session.total_usage),
+            total_cost_usd: harness.session.total_cost_usd,
             status_message: "Ready — F2/Ctrl+P: Model Picker | F3: Exec Mode | F4: Thinking | Ctrl+C: Quit".into(),
             show_model_picker: false,
             model_filter: String::new(),
@@ -588,7 +586,7 @@ fn run_tui_loop(
             app.active_model = h.client.spec.canonical_id();
             app.total_in_tokens = h.session.total_usage.input_tokens;
             app.total_out_tokens = h.session.total_usage.output_tokens;
-            app.total_cost_usd = h.client.estimate_cost_usd(&h.session.total_usage);
+            app.total_cost_usd = h.session.total_cost_usd;
             match res {
                 Ok(reply) => {
                     if !app.streaming_text.is_empty() {

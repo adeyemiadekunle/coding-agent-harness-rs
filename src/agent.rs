@@ -412,6 +412,7 @@ impl AgentHarness {
             plan_req.max_tokens = Some(512);
             if let Ok((plan_resp, _)) = planner.complete(&plan_req, None) {
                 self.session.total_usage.accumulate(&plan_resp.usage);
+                self.session.total_cost_usd += planner.estimate_cost_usd(&plan_resp.usage);
                 let plan_txt = plan_resp.message.text_content();
                 if !plan_txt.trim().is_empty() {
                     let preview: String = plan_txt.lines().take(2).collect::<Vec<_>>().join(" ").chars().take(120).collect();
@@ -464,7 +465,7 @@ impl AgentHarness {
             req.stream = self.config.stream && self.client.capabilities.supports_streaming;
             req.thinking_budget_tokens = self.config.thinking_budget_tokens;
 
-            let (resp, used_fallback) = self.call_with_retries(&req, sink)?;
+            let (resp, used_fallback, step_cost_usd) = self.call_with_retries(&req, sink)?;
             if used_fallback {
                 sink.on_event(&HarnessEvent::FallbackActivated {
                     reason: "Model rejected native `tools`; switched automatically to XML/ReAct tool mode.".into(),
@@ -472,6 +473,7 @@ impl AgentHarness {
             }
 
             self.session.total_usage.accumulate(&resp.usage);
+            self.session.total_cost_usd += step_cost_usd;
             let tool_calls: Vec<ToolCall> = resp.message.tool_calls().into_iter().cloned().collect();
             let text = resp.message.text_content();
             self.session.messages.push(resp.message);
@@ -572,7 +574,7 @@ impl AgentHarness {
         &self,
         req: &CompletionRequest,
         sink: &dyn EventSink,
-    ) -> Result<(crate::llm::types::CompletionResponse, bool)> {
+    ) -> Result<(crate::llm::types::CompletionResponse, bool, f64)> {
         let mut attempt = 0usize;
         loop {
             let mut stream_cb = |ev: StreamEvent| match ev {
@@ -594,14 +596,24 @@ impl AgentHarness {
 
             match res {
                 Ok((resp, used_xml, failover)) => {
-                    if let Some((from, to)) = failover {
+                    let step_cost_usd = if let Some((ref from, ref to)) = failover {
+                        let cost = self
+                            .router
+                            .fallbacks
+                            .iter()
+                            .find(|c| c.spec.canonical_id() == *to)
+                            .unwrap_or(&self.client)
+                            .estimate_cost_usd(&resp.usage);
                         sink.on_event(&HarnessEvent::ModelFailover {
-                            from,
-                            to,
+                            from: from.clone(),
+                            to: to.clone(),
                             reason: "primary executor failed; switched to fallback".into(),
                         });
-                    }
-                    return Ok((resp, used_xml));
+                        cost
+                    } else {
+                        self.client.estimate_cost_usd(&resp.usage)
+                    };
+                    return Ok((resp, used_xml, step_cost_usd));
                 }
                 Err(err) => {
                     let retry_ms = match &err {
