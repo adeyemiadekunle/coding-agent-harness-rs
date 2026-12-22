@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Lazy On-Demand LSP Code Intelligence (`src/intel/lsp.rs`)**:
+  - Added zero-cold-start stdio JSON-RPC `LspManager` auto-detecting `rust-analyzer`, `typescript-language-server`, `pyright-langserver`, `gopls`, and `clangd`, plus `[[lsp_servers]]` overrides in `harness.toml`.
+  - Added read-only deferred tools `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, and `lsp_diagnostics` with automatic `didOpen`/`didChange` document synchronization, server-to-client request handling, `publishDiagnostics` collection, and graceful fallback to `repo_map` / `diagnostics` when a language server binary is not installed.
+  - Updated `harness doctor` to report detected language servers.
 - **Isolated Git Worktrees & Parallel Write Subagents (`src/worktree.rs`, `src/tools/worktree_tools.rs`, `harness worktree`)**:
   - Added `WorktreeManager` managing ephemeral isolated worktrees under `<workspace>/.harness/worktrees/<id>` on branches `harness/<id>` (automatically excluded via `.git/info/exclude` so parent `git status` stays clean).
   - Added built-in `worktree_list`, `worktree_diff`, `worktree_create`, `worktree_merge`, and `worktree_remove` tools plus `harness worktree` CLI subcommands and `HeadlessHarness` SDK methods.

@@ -119,6 +119,10 @@ fn durable_memory_auto_recalls_across_separate_agent_sessions() {
         catalog: Some(catalog),
         vm_state: Arc::new(Mutex::new(BTreeMap::new())),
         memory: store1,
+        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+            tmp.path().to_path_buf(),
+            Vec::new(),
+        )),
         depth: 0,
         max_depth: 1,
     };
@@ -461,6 +465,10 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
             tmp.path().join(".harness/memory.json"),
             None,
         )),
+        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+            tmp.path().to_path_buf(),
+            Vec::new(),
+        )),
         depth: 0,
         max_depth: 1,
     };
@@ -585,6 +593,10 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         memory: Arc::new(MemoryStore::with_paths(
             tmp.path().join(".harness/memory.json"),
             None,
+        )),
+        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+            tmp.path().to_path_buf(),
+            Vec::new(),
         )),
         depth: 0,
         max_depth: 1,

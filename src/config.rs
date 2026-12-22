@@ -1,4 +1,5 @@
 use crate::codemode::ExecutionMode;
+use crate::intel::lsp::LspServerConfig;
 use crate::llm::capabilities::{
     builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind, SystemRoleMode, ToolCallMode,
 };
@@ -75,6 +76,8 @@ pub struct HarnessConfig {
     #[serde(default)]
     pub subagents: Vec<SubagentPreset>,
     #[serde(default)]
+    pub lsp_servers: Vec<LspServerConfig>,
+    #[serde(default)]
     pub profiles: BTreeMap<String, ModelProfile>,
 }
 
@@ -105,6 +108,7 @@ impl Default for HarnessConfig {
             mcp_servers: Vec::new(),
             custom_tools: Vec::new(),
             subagents: Vec::new(),
+            lsp_servers: Vec::new(),
             profiles: BTreeMap::new(),
         }
     }
@@ -129,6 +133,8 @@ struct PartialHarnessConfig {
     custom_tools: Vec<CustomToolConfig>,
     #[serde(default)]
     subagents: Vec<SubagentPreset>,
+    #[serde(default)]
+    lsp_servers: Vec<LspServerConfig>,
     #[serde(default)]
     profiles: BTreeMap<String, ModelProfile>,
 }
@@ -218,6 +224,11 @@ impl HarnessConfig {
         for sa in parsed.subagents {
             self.subagents.retain(|existing| existing.name != sa.name);
             self.subagents.push(sa);
+        }
+        for ls in parsed.lsp_servers {
+            self.lsp_servers
+                .retain(|existing| !existing.language.eq_ignore_ascii_case(&ls.language));
+            self.lsp_servers.push(ls);
         }
         Ok(())
     }
