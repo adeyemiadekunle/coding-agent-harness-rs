@@ -343,6 +343,9 @@ fn agent_preserves_extra_deferred_tools_across_mode_switches() {
                 parameters: json!({"type": "object"}),
             }
         }
+        fn is_read_only(&self) -> bool {
+            true
+        }
         fn execute(&self, _args: Value, _ctx: &ToolContext) -> coding_agent_harness::tools::ToolOutput {
             coding_agent_harness::tools::ToolOutput::ok("probe_ok")
         }

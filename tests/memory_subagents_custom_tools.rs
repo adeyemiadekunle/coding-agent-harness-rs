@@ -526,3 +526,163 @@ return { tool: hits[0].name, safe: safe.content, hasReadme: readme.includes("bui
     assert_eq!(MemoryScope::parse("workspace"), Some(MemoryScope::Workspace));
     assert_eq!(MemoryScope::parse("global"), Some(MemoryScope::Global));
 }
+
+#[test]
+fn codex_review_regressions_readonly_classic_refresh_and_alias() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Write-capable custom tools are excluded from read-only catalogs AND blocked at execution,
+    //    while read-only custom tools stay available, AND Classic mode exposes custom tools directly.
+    let ro_tool = CustomToolConfig {
+        name: "ro_check".into(),
+        description: "Read-only check".into(),
+        command: Some("echo ok".into()),
+        http_url: None,
+        http_method: None,
+        headers: BTreeMap::new(),
+        parameters: None,
+        read_only: true,
+        expose_directly: false,
+    }
+    .build_tool()
+    .unwrap();
+    let rw_tool = CustomToolConfig {
+        name: "rw_deploy".into(),
+        description: "Mutating deploy".into(),
+        command: Some("echo mutated".into()),
+        http_url: None,
+        http_method: None,
+        headers: BTreeMap::new(),
+        parameters: None,
+        read_only: false,
+        expose_directly: false,
+    }
+    .build_tool()
+    .unwrap();
+
+    let (_, ro_catalog) = ToolRegistry::for_mode(
+        ExecutionMode::Code,
+        true,
+        false,
+        vec![ro_tool.clone(), rw_tool.clone()],
+    );
+    assert!(ro_catalog.get("ro_check").is_some());
+    assert!(
+        ro_catalog.get("rw_deploy").is_none(),
+        "non-read-only custom tool must be excluded from read-only catalog"
+    );
+
+    let ro_policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
+    let ro_ctx = ToolContext {
+        policy: ro_policy,
+        checkpoints: Arc::new(CheckpointManager::new()),
+        plan: Arc::new(Mutex::new(Vec::new())),
+        subagent_runner: None,
+        catalog: Some(ro_catalog),
+        vm_state: Arc::new(Mutex::new(BTreeMap::new())),
+        memory: Arc::new(MemoryStore::with_paths(
+            tmp.path().join(".harness/memory.json"),
+            None,
+        )),
+        depth: 0,
+        max_depth: 1,
+    };
+    let blocked = rw_tool.execute(json!({}), &ro_ctx);
+    assert!(
+        blocked.is_error && blocked.content.contains("read-only"),
+        "non-read-only custom tool must be rejected at execution under ReadOnly policy"
+    );
+
+    let (classic_visible, _) = ToolRegistry::for_mode(
+        ExecutionMode::Classic,
+        false,
+        false,
+        vec![ro_tool, rw_tool],
+    );
+    assert!(
+        classic_visible.get("ro_check").is_some() && classic_visible.get("rw_deploy").is_some(),
+        "Classic mode must expose custom tools directly"
+    );
+
+    // 2. Durable-memory recall refreshes on later prompts within the same AgentHarness session.
+    let (client, requests) = recording_client("Ack.");
+    let policy =
+        WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let mut harness = AgentHarness::new(
+        client,
+        policy.clone(),
+        AgentConfig {
+            stream: false,
+            execution_mode: ExecutionMode::Code,
+            ..Default::default()
+        },
+    );
+    harness.memory = Arc::new(MemoryStore::with_paths(
+        tmp.path().join(".harness/mem-refresh.json"),
+        None,
+    ));
+    let sink = CollectingEventSink::default();
+
+    // Turn 1: no memory yet
+    let _ = harness.run_prompt("Initial greeting", Vec::new(), &sink).unwrap();
+    // Save a memory mid-session
+    harness
+        .memory
+        .save(
+            "Database migrations must use sqlx offline mode",
+            Some("db_rule".into()),
+            vec!["db".into()],
+            MemoryScope::Workspace,
+            5,
+        )
+        .unwrap();
+    // Turn 2 on the SAME harness: system prompt must now include the new memory!
+    let _ = harness
+        .run_prompt("How should we run database migrations?", Vec::new(), &sink)
+        .unwrap();
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let p1: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    let p2: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert!(!p1["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("sqlx offline mode"));
+    assert!(p2["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("sqlx offline mode"));
+
+    // 3. Subagent `model` alias resolves via loaded HarnessConfig `[profiles.<alias>]`.
+    let mut cfg = HarnessConfig::default();
+    cfg.profiles.insert(
+        "fast-alias".into(),
+        coding_agent_harness::config::ModelProfile {
+            provider: Some("mock".into()),
+            model: Some("echo".into()),
+            ..Default::default()
+        },
+    );
+    harness.set_harness_config(cfg);
+    let ctx = harness.make_tool_context();
+    let runner = ctx.subagent_runner.as_ref().expect("subagent runner");
+    let reply = runner
+        .run_subagent(
+            &coding_agent_harness::tools::subagent_tool::SubagentSpec {
+                prompt: "Hello via alias".into(),
+                preset: None,
+                role: Some("Alias Tester".into()),
+                system_prompt: None,
+                mode: "explore".into(),
+                model: Some("fast-alias".into()),
+                allowed_tools: vec![],
+                max_steps: Some(2),
+            },
+            1,
+        )
+        .unwrap();
+    assert!(
+        reply.contains("Echo: Hello via alias"),
+        "expected subagent alias to resolve to mock://echo, got: {reply}"
+    );
+}

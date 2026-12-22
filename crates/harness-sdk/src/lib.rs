@@ -302,6 +302,7 @@ impl HeadlessHarnessBuilder {
         };
 
         let mut harness = AgentHarness::with_router(router, policy, agent_cfg);
+        harness.set_harness_config(config.clone());
         let mut presets = config.subagents.clone();
         presets.extend(self.subagent_presets);
         if !presets.is_empty() {

@@ -106,6 +106,12 @@ impl Tool for DeclarativeUserTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        if !self.cfg.read_only && ctx.policy.mode == crate::policy::PermissionMode::ReadOnly {
+            return ToolOutput::err(format!(
+                "custom tool '{}' is not marked read_only and is blocked in read-only mode",
+                self.cfg.name
+            ));
+        }
         if let Some(ref url_tmpl) = self.cfg.http_url {
             let url = interpolate_template(url_tmpl, &args, false);
             let method = self

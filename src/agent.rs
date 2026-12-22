@@ -259,6 +259,7 @@ pub struct AgentHarness {
     pub vm_state: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
     pub memory: Arc<MemoryStore>,
     pub subagent_presets: Vec<SubagentPreset>,
+    pub harness_config: Option<Arc<crate::config::HarnessConfig>>,
     pub depth: usize,
 }
 
@@ -302,8 +303,13 @@ impl AgentHarness {
             vm_state,
             memory,
             subagent_presets: Vec::new(),
+            harness_config: None,
             depth: 0,
         }
+    }
+
+    pub fn set_harness_config(&mut self, cfg: crate::config::HarnessConfig) {
+        self.harness_config = Some(Arc::new(cfg));
     }
 
     pub fn set_subagent_presets(&mut self, presets: Vec<SubagentPreset>) {
@@ -399,25 +405,26 @@ impl AgentHarness {
     ) -> Result<String> {
         self.checkpoints.begin_turn();
 
-        if self.session.messages.is_empty()
-            || !self
-                .session
-                .messages
-                .first()
-                .is_some_and(|m| m.role == Role::System)
+        let mut sys = build_system_prompt(
+            &self.policy.workspace_root,
+            self.policy.mode,
+            self.config.extra_instructions.as_deref(),
+        );
+        sys.push_str(&render_codemode_system_section(
+            &self.catalog,
+            self.config.execution_mode,
+        ));
+        if let Some(mem_block) = self.memory.render_recall_prompt(user_prompt, 6) {
+            sys.push_str(&mem_block);
+        }
+        if self
+            .session
+            .messages
+            .first()
+            .is_some_and(|m| m.role == Role::System)
         {
-            let mut sys = build_system_prompt(
-                &self.policy.workspace_root,
-                self.policy.mode,
-                self.config.extra_instructions.as_deref(),
-            );
-            sys.push_str(&render_codemode_system_section(
-                &self.catalog,
-                self.config.execution_mode,
-            ));
-            if let Some(mem_block) = self.memory.render_recall_prompt(user_prompt, 6) {
-                sys.push_str(&mem_block);
-            }
+            self.session.messages[0] = Message::system(sys);
+        } else {
             self.session.messages.insert(0, Message::system(sys));
         }
 
@@ -678,6 +685,7 @@ impl AgentHarness {
                 memory: self.memory.clone(),
                 extra_deferred_tools: self.extra_deferred_tools.clone(),
                 presets: self.subagent_presets.clone(),
+                harness_config: self.harness_config.clone(),
                 config: self.config.clone(),
             }))
         } else {
@@ -776,6 +784,7 @@ struct HarnessSubagentSpawner {
     memory: Arc<MemoryStore>,
     extra_deferred_tools: Vec<Arc<dyn Tool>>,
     presets: Vec<SubagentPreset>,
+    harness_config: Option<Arc<crate::config::HarnessConfig>>,
     config: AgentConfig,
 }
 
@@ -821,7 +830,13 @@ impl SubagentRunner for HarnessSubagentSpawner {
         let spec = self.resolve_spec(raw_spec);
         let is_explore = spec.mode.eq_ignore_ascii_case("explore");
         let child_client = match spec.model.as_deref() {
-            Some(m) => Arc::new(LlmClient::from_spec(m, ClientOptions::default())),
+            Some(m) => {
+                let (resolved, opts) = match self.harness_config.as_ref() {
+                    Some(cfg) => cfg.resolve_model_and_options(m, None, None, None),
+                    None => (m.to_string(), ClientOptions::default()),
+                };
+                Arc::new(LlmClient::from_spec(&resolved, opts))
+            }
             None if is_explore => self.fast_client.clone(),
             None => self.client.clone(),
         };
@@ -851,6 +866,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
         child.checkpoints = self.checkpoints.clone();
         child.memory = self.memory.clone();
         child.subagent_presets = self.presets.clone();
+        child.harness_config = self.harness_config.clone();
         child.depth = next_depth;
         child.extra_deferred_tools = self.extra_deferred_tools.clone();
 

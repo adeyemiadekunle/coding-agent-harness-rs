@@ -242,6 +242,7 @@ fn main() -> Result<()> {
     };
 
     let mut harness = AgentHarness::with_router(router, policy, agent_cfg);
+    harness.set_harness_config(config.clone());
     if !config.subagents.is_empty() {
         harness.set_subagent_presets(config.subagents.clone());
     }

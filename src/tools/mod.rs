@@ -145,6 +145,9 @@ impl ToolRegistry {
             }
         }
         for extra in extra_deferred_tools {
+            if read_only && !extra.is_read_only() {
+                continue;
+            }
             host_entries.push((extra, true));
         }
 
@@ -181,10 +184,8 @@ impl ToolRegistry {
                 }
             }
             ExecutionMode::Classic => {
-                for (tool, defer) in host_entries {
-                    if !defer {
-                        visible.register(tool);
-                    }
+                for (tool, _defer) in host_entries {
+                    visible.register(tool);
                 }
             }
         }
