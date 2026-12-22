@@ -179,11 +179,21 @@ fn handle_slash_command(
                 }
                 Some("remove") => {
                     if let Some(alias) = parts.next() {
-                        let cfg_path = HarnessConfig::default_user_config_path(
+                        let mut paths = HarnessConfig::user_config_removal_paths(
                             &harness.policy.canonical_root,
                             false,
                         );
-                        if HarnessConfig::remove_custom_model(&cfg_path, alias)? {
+                        paths.extend(HarnessConfig::user_config_removal_paths(
+                            &harness.policy.canonical_root,
+                            true,
+                        ));
+                        let mut removed_any = false;
+                        for cfg_path in &paths {
+                            if HarnessConfig::remove_custom_model(cfg_path, alias)? {
+                                removed_any = true;
+                            }
+                        }
+                        if removed_any {
                             config.profiles.remove(alias);
                             println!("Removed custom model `{alias}`.");
                         } else {

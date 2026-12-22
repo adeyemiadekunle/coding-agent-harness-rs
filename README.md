@@ -107,21 +107,21 @@ sequenceDiagram
 
 | Path | Responsibility |
 | :--- | :--- |
-| [src/main.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/main.rs) | CLI entrypoint dispatching `tui`, `repl`, `run`, `models`, `memory`, `tools`, `doctor`, `demo`, `sessions`, `bench`, `exec-code`, `serve`, and `eval` |
-| [src/agent.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/agent.rs) | Core `AgentHarness` loop, `HarnessEvent` stream, durable memory recall injection, parallel read-only tools, loop-breaker, retries, and dynamic/parallel subagent spawner |
-| [src/memory.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/memory.rs) | Atomic cross-session `MemoryStore` (`<workspace>/.kestrel/memory.json` + global config, with legacy `.harness` fallback) with BM25 + importance recall |
-| [src/router.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/router.rs) | `ModelRouter` (`Planner` / `Executor` / `Fast`) and automatic failover across fallback models |
-| [src/codemode/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/codemode/mod.rs) | `ExecutionMode`, `ToolCatalog` Okapi BM25/Regex search, `CodeExecuteTool`, and TypeScript-tolerant `CodeModeVm` |
-| [src/intel/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/intel/mod.rs) | Multi-language reference-ranked `repo_map` and compiler `diagnostics` primitive |
-| [src/mcp/mod.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/mcp/mod.rs) | `McpClient` (`stdio` and `HTTP`) bridging external MCP servers into `ToolCatalog` |
-| [src/server.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/server.rs) | `kestrel serve` implementations (`serve_mcp_stdio`, `serve_jsonrpc_stdio`, `handle_http_daemon_request` / `serve_http`) |
-| [src/sandbox.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/sandbox.rs) | Secret env scrubbing + OS kernel sandboxing (`sandbox-exec` / `bwrap`) with nested-sandbox detection |
-| [src/policy.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/policy.rs) | Workspace path confinement and `read-only` / `workspace-write` / `interactive` / `yolo` permission enforcement |
-| [src/checkpoint.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/checkpoint.rs) | Turn checkpoints (`/diff`, `/undo`) and nested transactional savepoints (`atomic`, `dry_run`) |
-| [src/llm/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/llm/mod.rs) | Canonical message types, capability inference, request normalization, XML/CodeMode extractor, transport, and 6 provider adapters |
-| [src/tools/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/tools/mod.rs) | `Tool` trait, `ToolRegistry`, built-in coding/memory/dynamic-subagent tools, and declarative user `[[custom_tools]]` (`custom_tools.rs`) |
-| [src/bench.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/bench.rs) & [src/eval.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/eval.rs) | Paradigm & Rust micro-benchmark profiler (`kestrel bench`) and executable coding eval matrix (`kestrel eval`) |
-| [tests/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/tests/mcp_router_server_eval.rs) | Offline test suites: `universal_models`, `agent_harness_e2e`, `codemode_and_bench`, and `mcp_router_server_eval` |
+| [src/main.rs](src/main.rs) | CLI entrypoint dispatching `tui`, `repl`, `run`, `models`, `memory`, `tools`, `doctor`, `demo`, `sessions`, `bench`, `exec-code`, `serve`, and `eval` |
+| [src/agent.rs](src/agent.rs) | Core `AgentHarness` loop, `HarnessEvent` stream, durable memory recall injection, parallel read-only tools, loop-breaker, retries, and dynamic/parallel subagent spawner |
+| [src/memory.rs](src/memory.rs) | Atomic cross-session `MemoryStore` (`<workspace>/.kestrel/memory.json` + global config, with legacy `.harness` fallback) with BM25 + importance recall |
+| [src/router.rs](src/router.rs) | `ModelRouter` (`Planner` / `Executor` / `Fast`) and automatic failover across fallback models |
+| [src/codemode/](src/codemode/mod.rs) | `ExecutionMode`, `ToolCatalog` Okapi BM25/Regex search, `CodeExecuteTool`, and TypeScript-tolerant `CodeModeVm` |
+| [src/intel/](src/intel/mod.rs) | Multi-language reference-ranked `repo_map` and compiler `diagnostics` primitive |
+| [src/mcp/mod.rs](src/mcp/mod.rs) | `McpClient` (`stdio` and `HTTP`) bridging external MCP servers into `ToolCatalog` |
+| [src/server.rs](src/server.rs) | `kestrel serve` implementations (`serve_mcp_stdio`, `serve_jsonrpc_stdio`, `handle_http_daemon_request` / `serve_http`) |
+| [src/sandbox.rs](src/sandbox.rs) | Secret env scrubbing + OS kernel sandboxing (`sandbox-exec` / `bwrap`) with nested-sandbox detection |
+| [src/policy.rs](src/policy.rs) | Workspace path confinement and `read-only` / `workspace-write` / `interactive` / `yolo` permission enforcement |
+| [src/checkpoint.rs](src/checkpoint.rs) | Turn checkpoints (`/diff`, `/undo`) and nested transactional savepoints (`atomic`, `dry_run`) |
+| [src/llm/](src/llm/mod.rs) | Canonical message types, capability inference, request normalization, XML/CodeMode extractor, transport, and 6 provider adapters |
+| [src/tools/](src/tools/mod.rs) | `Tool` trait, `ToolRegistry`, built-in coding/memory/dynamic-subagent tools, and declarative user `[[custom_tools]]` (`custom_tools.rs`) |
+| [src/bench.rs](src/bench.rs) & [src/eval.rs](src/eval.rs) | Paradigm & Rust micro-benchmark profiler (`kestrel bench`) and executable coding eval matrix (`kestrel eval`) |
+| [tests/](tests/mcp_router_server_eval.rs) | Offline test suites: `universal_models`, `agent_harness_e2e`, `codemode_and_bench`, and `mcp_router_server_eval` |
 
 ---
 
@@ -257,7 +257,7 @@ cargo run -- \
 
 ### 6. Connecting External MCP Servers & Running Headless Daemons (`kestrel serve`)
 
-Add external MCP servers in `kestrel.toml` (see [kestrel.example.toml](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/kestrel.example.toml)):
+Add external MCP servers in `kestrel.toml` (see [kestrel.example.toml](kestrel.example.toml)):
 
 ```toml
 [[mcp_servers]]
@@ -409,4 +409,4 @@ Config files load in priority order (with automatic backward-compatible fallback
 4. `--config <PATH>`
 5. Environment variables (`KESTREL_MODEL`, `KESTREL_BASE_URL`, `KESTREL_API_KEY`, fallback `HARNESS_*`, provider keys — auto-loaded from `.env` if not already exported) and CLI flags
 
-Workspace rule files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`) are automatically discovered and injected into the system prompt. See [kestrel.example.toml](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/kestrel.example.toml) and [CHANGELOG.md](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/CHANGELOG.md).
+Workspace rule files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`) are automatically discovered and injected into the system prompt. See [kestrel.example.toml](kestrel.example.toml) and [CHANGELOG.md](CHANGELOG.md).
