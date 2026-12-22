@@ -12,6 +12,10 @@ use crate::codemode::tool::CodeExecuteTool;
 use crate::codemode::tool_search::{ToolCatalog, ToolSearchTool};
 use crate::codemode::ExecutionMode;
 use crate::intel::diagnostics::DiagnosticsTool;
+use crate::intel::lsp::{
+    LspDefinitionTool, LspDiagnosticsTool, LspHoverTool, LspManager, LspReferencesTool,
+    LspSymbolsTool,
+};
 use crate::intel::repo_map::RepoMapTool;
 use crate::llm::types::{ContentPart, ToolDefinition};
 use crate::policy::WorkspacePolicy;
@@ -56,6 +60,7 @@ pub struct ToolContext {
     pub catalog: Option<Arc<ToolCatalog>>,
     pub vm_state: Arc<Mutex<BTreeMap<String, Value>>>,
     pub memory: Arc<crate::memory::MemoryStore>,
+    pub lsp: Arc<LspManager>,
     pub depth: usize,
     pub max_depth: usize,
 }
@@ -133,6 +138,11 @@ impl ToolRegistry {
             (Arc::new(memory_tools::MemorySearchTool), false),
             (Arc::new(worktree_tools::WorktreeListTool), false),
             (Arc::new(worktree_tools::WorktreeDiffTool), false),
+            (Arc::new(LspDefinitionTool), true),
+            (Arc::new(LspReferencesTool), true),
+            (Arc::new(LspHoverTool), true),
+            (Arc::new(LspSymbolsTool), true),
+            (Arc::new(LspDiagnosticsTool), true),
         ];
         if !read_only {
             host_entries.push((Arc::new(fs_tools::WriteFileTool), false));

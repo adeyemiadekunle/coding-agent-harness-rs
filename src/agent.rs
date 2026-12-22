@@ -258,6 +258,7 @@ pub struct AgentHarness {
     pub plan: Arc<Mutex<Vec<PlanStep>>>,
     pub vm_state: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
     pub memory: Arc<MemoryStore>,
+    pub lsp: Arc<crate::intel::lsp::LspManager>,
     pub subagent_presets: Vec<SubagentPreset>,
     pub harness_config: Option<Arc<crate::config::HarnessConfig>>,
     pub depth: usize,
@@ -283,6 +284,10 @@ impl AgentHarness {
         let plan = Arc::new(Mutex::new(Vec::new()));
         let vm_state = Arc::new(Mutex::new(BTreeMap::new()));
         let memory = Arc::new(MemoryStore::new(&policy.canonical_root));
+        let lsp = Arc::new(crate::intel::lsp::LspManager::new(
+            policy.canonical_root.clone(),
+            Vec::new(),
+        ));
         let (tools, catalog) = ToolRegistry::for_mode(
             config.execution_mode,
             policy.mode == PermissionMode::ReadOnly,
@@ -302,6 +307,7 @@ impl AgentHarness {
             plan,
             vm_state,
             memory,
+            lsp,
             subagent_presets: Vec::new(),
             harness_config: None,
             depth: 0,
@@ -309,6 +315,12 @@ impl AgentHarness {
     }
 
     pub fn set_harness_config(&mut self, cfg: crate::config::HarnessConfig) {
+        if !cfg.lsp_servers.is_empty() {
+            self.lsp = Arc::new(crate::intel::lsp::LspManager::new(
+                self.policy.canonical_root.clone(),
+                cfg.lsp_servers.clone(),
+            ));
+        }
         self.harness_config = Some(Arc::new(cfg));
     }
 
@@ -683,6 +695,7 @@ impl AgentHarness {
                 policy: self.policy.clone(),
                 checkpoints: self.checkpoints.clone(),
                 memory: self.memory.clone(),
+                lsp: self.lsp.clone(),
                 extra_deferred_tools: self.extra_deferred_tools.clone(),
                 presets: self.subagent_presets.clone(),
                 harness_config: self.harness_config.clone(),
@@ -700,6 +713,7 @@ impl AgentHarness {
             catalog: Some(self.catalog.clone()),
             vm_state: self.vm_state.clone(),
             memory: self.memory.clone(),
+            lsp: self.lsp.clone(),
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
         }
@@ -782,6 +796,7 @@ struct HarnessSubagentSpawner {
     policy: WorkspacePolicy,
     checkpoints: Arc<CheckpointManager>,
     memory: Arc<MemoryStore>,
+    lsp: Arc<crate::intel::lsp::LspManager>,
     extra_deferred_tools: Vec<Arc<dyn Tool>>,
     presets: Vec<SubagentPreset>,
     harness_config: Option<Arc<crate::config::HarnessConfig>>,
@@ -912,6 +927,14 @@ impl SubagentRunner for HarnessSubagentSpawner {
         let mut child = AgentHarness::new(child_client, child_policy, child_cfg);
         if created_worktree.is_none() {
             child.checkpoints = self.checkpoints.clone();
+            child.lsp = self.lsp.clone();
+        } else if let Some(ref hcfg) = self.harness_config {
+            if !hcfg.lsp_servers.is_empty() {
+                child.lsp = Arc::new(crate::intel::lsp::LspManager::new(
+                    child.policy.canonical_root.clone(),
+                    hcfg.lsp_servers.clone(),
+                ));
+            }
         }
         child.memory = self.memory.clone();
         child.subagent_presets = self.presets.clone();

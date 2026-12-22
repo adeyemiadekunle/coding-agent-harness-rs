@@ -117,6 +117,10 @@ fn main() -> Result<()> {
                 catalog: Some(catalog),
                 vm_state: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
                 memory: Arc::new(MemoryStore::new(&workspace)),
+                lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+                    workspace.clone(),
+                    config.lsp_servers.clone(),
+                )),
                 depth: 0,
                 max_depth: 1,
             };
@@ -533,6 +537,15 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
         "OLLAMA_HOST",
         if ollama_present { "set" } else { "not set" }
     );
+    println!("\nDetected Language Servers (lazy on-demand LSP):");
+    for (lang, cmd, installed) in
+        coding_agent_harness::intel::lsp::detect_installed_lsp_servers(&config.lsp_servers)
+    {
+        println!(
+            "  {lang:<14} {cmd:<30} {}",
+            if installed { "installed" } else { "not found (fallback ready)" }
+        );
+    }
 }
 
 fn cmd_demo() -> Result<()> {

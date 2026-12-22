@@ -1,0 +1,961 @@
+use crate::intel::diagnostics::run_workspace_diagnostics;
+use crate::intel::repo_map::build_repo_map;
+use crate::llm::types::ToolDefinition;
+use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+/// Declarative override or addition for a stdio Language Server (`[[lsp_servers]]` in `harness.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LspServerConfig {
+    pub language: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+}
+
+/// Built-in default stdio language server specifications. Servers are ONLY spawned lazily
+/// on the first LSP request for a matching file extension (zero cold-start cost).
+pub fn builtin_lsp_servers() -> Vec<LspServerConfig> {
+    vec![
+        LspServerConfig {
+            language: "rust".into(),
+            command: "rust-analyzer".into(),
+            args: vec![],
+            extensions: vec!["rs".into()],
+        },
+        LspServerConfig {
+            language: "typescript".into(),
+            command: "typescript-language-server".into(),
+            args: vec!["--stdio".into()],
+            extensions: vec![
+                "ts".into(),
+                "tsx".into(),
+                "js".into(),
+                "jsx".into(),
+                "mjs".into(),
+                "cjs".into(),
+            ],
+        },
+        LspServerConfig {
+            language: "python".into(),
+            command: "pyright-langserver".into(),
+            args: vec!["--stdio".into()],
+            extensions: vec!["py".into()],
+        },
+        LspServerConfig {
+            language: "go".into(),
+            command: "gopls".into(),
+            args: vec![],
+            extensions: vec!["go".into()],
+        },
+        LspServerConfig {
+            language: "c".into(),
+            command: "clangd".into(),
+            args: vec![],
+            extensions: vec![
+                "c".into(),
+                "h".into(),
+                "cpp".into(),
+                "hpp".into(),
+                "cc".into(),
+                "cxx".into(),
+            ],
+        },
+    ]
+}
+
+/// Checks whether a binary exists on `PATH` (or as a direct executable path).
+pub fn binary_exists(cmd: &str) -> bool {
+    let p = Path::new(cmd);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(cmd);
+            if candidate.is_file() {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join(format!("{cmd}.exe"));
+                if exe.is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `(language, command, installed)` status for all configured + built-in LSP servers.
+pub fn detect_installed_lsp_servers(custom: &[LspServerConfig]) -> Vec<(String, String, bool)> {
+    let mut merged = builtin_lsp_servers();
+    for c in custom {
+        if let Some(slot) = merged
+            .iter_mut()
+            .find(|m| m.language.eq_ignore_ascii_case(&c.language))
+        {
+            *slot = c.clone();
+        } else {
+            merged.push(c.clone());
+        }
+    }
+    merged
+        .into_iter()
+        .map(|s| {
+            let ok = binary_exists(&s.command);
+            (s.language, s.command, ok)
+        })
+        .collect()
+}
+
+pub fn path_to_file_uri(path: &Path) -> String {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let s = canon.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
+
+pub fn file_uri_to_rel(uri: &str, workspace_root: &Path) -> String {
+    let raw = uri.strip_prefix("file://").unwrap_or(uri);
+    let p = Path::new(raw);
+    let canon_root = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    p.strip_prefix(&canon_root)
+        .or_else(|_| p.strip_prefix(workspace_root))
+        .unwrap_or(p)
+        .display()
+        .to_string()
+}
+
+fn write_lsp_message(stdin: &mut ChildStdin, payload: &Value) -> Result<()> {
+    let body = serde_json::to_vec(payload)?;
+    write!(stdin, "Content-Length: {}\r\n\r\n", body.len())?;
+    stdin.write_all(&body)?;
+    stdin.flush()?;
+    Ok(())
+}
+
+fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>> {
+    let mut content_length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if content_length.is_some() {
+                break;
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+            if let Ok(len) = rest.trim().parse::<usize>() {
+                content_length = Some(len);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("content-length:") {
+            if let Ok(len) = rest.trim().parse::<usize>() {
+                content_length = Some(len);
+            }
+        }
+    }
+
+    let len = content_length.unwrap_or(0);
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    let parsed: Value = serde_json::from_slice(&buf)?;
+    Ok(Some(parsed))
+}
+
+struct LspSession {
+    child: Mutex<Child>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    next_id: AtomicU64,
+    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
+    diagnostics_by_uri: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    opened_versions: Mutex<HashMap<String, i64>>,
+    language_id: String,
+    timeout: Duration,
+}
+
+impl LspSession {
+    fn start(cfg: &LspServerConfig, workspace_root: &Path, timeout: Duration) -> Result<Self> {
+        let mut cmd = Command::new(&cfg.command);
+        cmd.args(&cfg.args)
+            .current_dir(workspace_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed spawning LSP server '{}'", cfg.command))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("LSP server stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("LSP server stdout unavailable"))?;
+
+        let stdin_arc = Arc::new(Mutex::new(stdin));
+        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let diagnostics_by_uri: Arc<Mutex<HashMap<String, Vec<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let reader_pending = pending.clone();
+        let reader_diags = diagnostics_by_uri.clone();
+        let reader_stdin = stdin_arc.clone();
+
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some(msg)) = read_lsp_message(&mut reader) {
+                let has_id = msg.get("id").is_some();
+                let has_method = msg.get("method").and_then(|v| v.as_str()).is_some();
+
+                if has_id && !has_method {
+                    // Response to our request
+                    if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
+                        if let Some(tx) = reader_pending.lock().unwrap().remove(&id) {
+                            let _ = tx.send(msg);
+                        }
+                    }
+                } else if has_id && has_method {
+                    // Server-to-client request (e.g., workspace/configuration, client/registerCapability):
+                    // reply cleanly with null so servers like rust-analyzer never stall.
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": Value::Null
+                    });
+                    if let Ok(mut s) = reader_stdin.lock() {
+                        let _ = write_lsp_message(&mut s, &resp);
+                    }
+                } else if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
+                    if method == "textDocument/publishDiagnostics" {
+                        if let Some(params) = msg.get("params") {
+                            if let (Some(uri), Some(diags)) = (
+                                params.get("uri").and_then(|v| v.as_str()),
+                                params.get("diagnostics").and_then(|v| v.as_array()),
+                            ) {
+                                reader_diags
+                                    .lock()
+                                    .unwrap()
+                                    .insert(uri.to_string(), diags.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let session = Self {
+            child: Mutex::new(child),
+            stdin: stdin_arc,
+            next_id: AtomicU64::new(1),
+            pending,
+            diagnostics_by_uri,
+            opened_versions: Mutex::new(HashMap::new()),
+            language_id: cfg.language.clone(),
+            timeout,
+        };
+
+        let root_uri = path_to_file_uri(workspace_root);
+        let init_params = json!({
+            "processId": std::process::id(),
+            "rootUri": root_uri,
+            "capabilities": {
+                "textDocument": {
+                    "definition": { "linkSupport": true },
+                    "references": {},
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                    "publishDiagnostics": {}
+                }
+            }
+        });
+        let _ = session.request("initialize", init_params)?;
+        session.notify("initialized", json!({}))?;
+        Ok(session)
+    }
+
+    fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        {
+            let mut s = self.stdin.lock().unwrap();
+            if let Err(e) = write_lsp_message(&mut s, &payload) {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(e);
+            }
+        }
+
+        let resp = match rx.recv_timeout(self.timeout) {
+            Ok(v) => v,
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                bail!("LSP request '{method}' timed out after {:?}", self.timeout);
+            }
+        };
+
+        if let Some(err) = resp.get("error") {
+            bail!("LSP '{method}' error: {err}");
+        }
+        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let mut s = self.stdin.lock().unwrap();
+        write_lsp_message(&mut s, &payload)
+    }
+
+    fn sync_document(&self, path: &Path) -> Result<String> {
+        let uri = path_to_file_uri(path);
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed reading file for LSP sync: {}", path.display()))?;
+        let mut versions = self.opened_versions.lock().unwrap();
+        if let Some(ver) = versions.get_mut(&uri) {
+            *ver += 1;
+            let v = *ver;
+            drop(versions);
+            self.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri, "version": v },
+                    "contentChanges": [{ "text": text }]
+                }),
+            )?;
+        } else {
+            versions.insert(uri.clone(), 1);
+            drop(versions);
+            self.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": self.language_id,
+                        "version": 1,
+                        "text": text
+                    }
+                }),
+            )?;
+        }
+        Ok(uri)
+    }
+}
+
+impl Drop for LspSession {
+    fn drop(&mut self) {
+        let _ = self.notify("exit", Value::Null);
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Lazy on-demand LSP manager. Constructing `LspManager` spawns zero processes;
+/// language servers are launched only on the first LSP query for a matching extension.
+pub struct LspManager {
+    workspace_root: PathBuf,
+    configs: Vec<LspServerConfig>,
+    sessions: Mutex<HashMap<String, Arc<LspSession>>>,
+    timeout: Duration,
+}
+
+impl LspManager {
+    pub fn new(workspace_root: PathBuf, custom_servers: Vec<LspServerConfig>) -> Self {
+        let mut merged = builtin_lsp_servers();
+        for c in custom_servers {
+            if let Some(slot) = merged
+                .iter_mut()
+                .find(|m| m.language.eq_ignore_ascii_case(&c.language))
+            {
+                *slot = c;
+            } else {
+                merged.push(c);
+            }
+        }
+        Self {
+            workspace_root,
+            configs: merged,
+            sessions: Mutex::new(HashMap::new()),
+            timeout: Duration::from_secs(15),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn config_for_path(&self, path: &Path) -> Option<&LspServerConfig> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())?;
+        self.configs
+            .iter()
+            .find(|c| c.extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext)))
+    }
+
+    fn session_for_path(&self, path: &Path) -> Result<Arc<LspSession>> {
+        let cfg = self.config_for_path(path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no LSP server configured for file extension of '{}'",
+                path.display()
+            )
+        })?;
+
+        let lang_key = cfg.language.to_ascii_lowercase();
+        if let Some(existing) = self.sessions.lock().unwrap().get(&lang_key) {
+            return Ok(existing.clone());
+        }
+
+        if !binary_exists(&cfg.command) {
+            bail!(
+                "LSP server '{}' for language '{}' is not installed on PATH",
+                cfg.command,
+                cfg.language
+            );
+        }
+
+        let started = Arc::new(LspSession::start(cfg, &self.workspace_root, self.timeout)?);
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(lang_key, started.clone());
+        Ok(started)
+    }
+
+    pub fn definition(&self, path: &Path, line_1based: u64, col_1based: u64) -> Result<Value> {
+        let sess = self.session_for_path(path)?;
+        let uri = sess.sync_document(path)?;
+        let res = sess.request(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": {
+                    "line": line_1based.saturating_sub(1),
+                    "character": col_1based.saturating_sub(1)
+                }
+            }),
+        )?;
+        Ok(format_locations(&res, &self.workspace_root))
+    }
+
+    pub fn references(
+        &self,
+        path: &Path,
+        line_1based: u64,
+        col_1based: u64,
+        include_declaration: bool,
+    ) -> Result<Value> {
+        let sess = self.session_for_path(path)?;
+        let uri = sess.sync_document(path)?;
+        let res = sess.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": {
+                    "line": line_1based.saturating_sub(1),
+                    "character": col_1based.saturating_sub(1)
+                },
+                "context": { "includeDeclaration": include_declaration }
+            }),
+        )?;
+        Ok(format_locations(&res, &self.workspace_root))
+    }
+
+    pub fn hover(&self, path: &Path, line_1based: u64, col_1based: u64) -> Result<String> {
+        let sess = self.session_for_path(path)?;
+        let uri = sess.sync_document(path)?;
+        let res = sess.request(
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": {
+                    "line": line_1based.saturating_sub(1),
+                    "character": col_1based.saturating_sub(1)
+                }
+            }),
+        )?;
+        Ok(extract_hover_text(&res))
+    }
+
+    pub fn document_symbols(&self, path: &Path) -> Result<Value> {
+        let sess = self.session_for_path(path)?;
+        let uri = sess.sync_document(path)?;
+        let res = sess.request(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": uri } }),
+        )?;
+        Ok(format_symbols(&res, &self.workspace_root))
+    }
+
+    pub fn diagnostics(&self, path: &Path) -> Result<Value> {
+        let sess = self.session_for_path(path)?;
+        let uri = sess.sync_document(path)?;
+
+        // Try LSP 3.17 pull diagnostics first; fall back to cached publishDiagnostics notifications.
+        if let Ok(pull) = sess.request(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": uri } }),
+        ) {
+            if let Some(items) = pull.get("items").and_then(|v| v.as_array()) {
+                return Ok(format_diagnostics(items, &uri, &self.workspace_root));
+            }
+        }
+
+        // Brief wait (up to 300ms) for async publishDiagnostics after didOpen/didChange.
+        for _ in 0..6 {
+            if let Some(items) = sess.diagnostics_by_uri.lock().unwrap().get(&uri) {
+                return Ok(format_diagnostics(items, &uri, &self.workspace_root));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let items = sess
+            .diagnostics_by_uri
+            .lock()
+            .unwrap()
+            .get(&uri)
+            .cloned()
+            .unwrap_or_default();
+        Ok(format_diagnostics(&items, &uri, &self.workspace_root))
+    }
+}
+
+fn format_locations(val: &Value, root: &Path) -> Value {
+    let mut out = Vec::new();
+    let push_loc = |item: &Value, out: &mut Vec<Value>| {
+        let uri = item
+            .get("uri")
+            .or_else(|| item.get("targetUri"))
+            .and_then(|v| v.as_str());
+        let range = item
+            .get("range")
+            .or_else(|| item.get("targetSelectionRange"))
+            .or_else(|| item.get("targetRange"));
+        if let (Some(u), Some(r)) = (uri, range) {
+            let line = r["start"]["line"].as_u64().unwrap_or(0) + 1;
+            let col = r["start"]["character"].as_u64().unwrap_or(0) + 1;
+            out.push(json!({
+                "path": file_uri_to_rel(u, root),
+                "line": line,
+                "column": col
+            }));
+        }
+    };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            push_loc(item, &mut out);
+        }
+    } else if val.is_object() {
+        push_loc(val, &mut out);
+    }
+    Value::Array(out)
+}
+
+fn extract_hover_text(val: &Value) -> String {
+    if val.is_null() {
+        return "(no hover info)".into();
+    }
+    let Some(contents) = val.get("contents") else {
+        return "(no hover info)".into();
+    };
+    if let Some(s) = contents.as_str() {
+        return s.to_string();
+    }
+    if let Some(v) = contents.get("value").and_then(|v| v.as_str()) {
+        return v.to_string();
+    }
+    if let Some(arr) = contents.as_array() {
+        let parts: Vec<String> = arr
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| item.get("value").and_then(|v| v.as_str()).map(ToString::to_string))
+            })
+            .collect();
+        if !parts.is_empty() {
+            return parts.join("\n\n");
+        }
+    }
+    contents.to_string()
+}
+
+fn format_symbols(val: &Value, root: &Path) -> Value {
+    let mut out = Vec::new();
+    fn visit(items: &[Value], root: &Path, prefix: &str, out: &mut Vec<Value>) {
+        for item in items {
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let full = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}::{name}")
+            };
+            let line = item
+                .get("selectionRange")
+                .or_else(|| item.get("range"))
+                .or_else(|| item.get("location").and_then(|l| l.get("range")))
+                .and_then(|r| r["start"]["line"].as_u64())
+                .map(|l| l + 1)
+                .unwrap_or(1);
+            let path = item
+                .get("location")
+                .and_then(|l| l.get("uri"))
+                .and_then(|u| u.as_str())
+                .map(|u| file_uri_to_rel(u, root));
+            let mut obj = json!({
+                "name": full,
+                "kind": item.get("kind").cloned().unwrap_or(Value::Null),
+                "line": line
+            });
+            if let Some(p) = path {
+                obj["path"] = Value::String(p);
+            }
+            out.push(obj);
+            if let Some(children) = item.get("children").and_then(|v| v.as_array()) {
+                visit(children, root, &full, out);
+            }
+        }
+    }
+    if let Some(arr) = val.as_array() {
+        visit(arr, root, "", &mut out);
+    }
+    Value::Array(out)
+}
+
+fn format_diagnostics(items: &[Value], uri: &str, root: &Path) -> Value {
+    let rel = file_uri_to_rel(uri, root);
+    let formatted: Vec<Value> = items
+        .iter()
+        .map(|d| {
+            let sev = match d.get("severity").and_then(|v| v.as_u64()) {
+                Some(1) => "error",
+                Some(2) => "warning",
+                Some(3) => "info",
+                Some(4) => "hint",
+                _ => "unknown",
+            };
+            let line = d["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
+            let col = d["range"]["start"]["character"].as_u64().unwrap_or(0) + 1;
+            json!({
+                "path": rel,
+                "line": line,
+                "column": col,
+                "severity": sev,
+                "message": d.get("message").and_then(|v| v.as_str()).unwrap_or("")
+            })
+        })
+        .collect();
+    Value::Array(formatted)
+}
+
+// ============================================================================
+// Built-in Deferred LSP Tools (Read-Only, Zero Cold-Start Overhead)
+// ============================================================================
+
+pub struct LspDefinitionTool;
+
+impl Tool for LspDefinitionTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "lsp_definition".into(),
+            description: "Go to definition of a symbol at a 1-indexed file line & column using a lazy stdio Language Server (falls back gracefully if unavailable).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace-relative file path" },
+                    "line": { "type": "integer", "description": "1-indexed line number" },
+                    "column": { "type": "integer", "description": "1-indexed column number (default 1)" }
+                },
+                "required": ["path", "line"]
+            }),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+            return ToolOutput::err("missing required argument: path");
+        };
+        let Some(line) = args.get("line").and_then(|v| v.as_u64()) else {
+            return ToolOutput::err("missing required argument: line");
+        };
+        let col = args.get("column").and_then(|v| v.as_u64()).unwrap_or(1);
+        let path = match ctx.policy.resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::err(e.to_string()),
+        };
+
+        match ctx.lsp.definition(&path, line, col) {
+            Ok(locs) => ToolOutput::ok(
+                serde_json::to_string_pretty(&locs).unwrap_or_else(|_| "[]".into()),
+            ),
+            Err(e) => {
+                let fallback = build_repo_map(&ctx.policy.canonical_root, None, 400);
+                ToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({
+                        "lsp_available": false,
+                        "reason": e.to_string(),
+                        "fallback": "repo_map",
+                        "repo_map": fallback
+                    }))
+                    .unwrap_or_else(|_| e.to_string()),
+                )
+            }
+        }
+    }
+}
+
+pub struct LspReferencesTool;
+
+impl Tool for LspReferencesTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "lsp_references".into(),
+            description: "Find all references to a symbol at a 1-indexed file line & column via stdio LSP (falls back gracefully if unavailable).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace-relative file path" },
+                    "line": { "type": "integer", "description": "1-indexed line number" },
+                    "column": { "type": "integer", "description": "1-indexed column number (default 1)" },
+                    "include_declaration": { "type": "boolean", "description": "Include declaration site (default true)" }
+                },
+                "required": ["path", "line"]
+            }),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+            return ToolOutput::err("missing required argument: path");
+        };
+        let Some(line) = args.get("line").and_then(|v| v.as_u64()) else {
+            return ToolOutput::err("missing required argument: line");
+        };
+        let col = args.get("column").and_then(|v| v.as_u64()).unwrap_or(1);
+        let incl = args
+            .get("include_declaration")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let path = match ctx.policy.resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::err(e.to_string()),
+        };
+
+        match ctx.lsp.references(&path, line, col, incl) {
+            Ok(locs) => ToolOutput::ok(
+                serde_json::to_string_pretty(&locs).unwrap_or_else(|_| "[]".into()),
+            ),
+            Err(e) => ToolOutput::ok(
+                serde_json::to_string_pretty(&json!({
+                    "lsp_available": false,
+                    "reason": e.to_string(),
+                    "hint": "Use `grep_search` or `repo_map` to locate references when no LSP server is installed."
+                }))
+                .unwrap_or_else(|_| e.to_string()),
+            ),
+        }
+    }
+}
+
+pub struct LspHoverTool;
+
+impl Tool for LspHoverTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "lsp_hover".into(),
+            description: "Retrieve type signature and documentation hover info for a symbol at a 1-indexed file line & column via stdio LSP.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace-relative file path" },
+                    "line": { "type": "integer", "description": "1-indexed line number" },
+                    "column": { "type": "integer", "description": "1-indexed column number (default 1)" }
+                },
+                "required": ["path", "line"]
+            }),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+            return ToolOutput::err("missing required argument: path");
+        };
+        let Some(line) = args.get("line").and_then(|v| v.as_u64()) else {
+            return ToolOutput::err("missing required argument: line");
+        };
+        let col = args.get("column").and_then(|v| v.as_u64()).unwrap_or(1);
+        let path = match ctx.policy.resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::err(e.to_string()),
+        };
+
+        match ctx.lsp.hover(&path, line, col) {
+            Ok(txt) => ToolOutput::ok(truncate_output(&txt, 16_000, 200)),
+            Err(e) => ToolOutput::ok(
+                serde_json::to_string_pretty(&json!({
+                    "lsp_available": false,
+                    "reason": e.to_string(),
+                    "hint": "Use `read_file` to inspect the definition directly."
+                }))
+                .unwrap_or_else(|_| e.to_string()),
+            ),
+        }
+    }
+}
+
+pub struct LspSymbolsTool;
+
+impl Tool for LspSymbolsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "lsp_symbols".into(),
+            description: "List hierarchical document symbols (functions, structs, traits, methods) in a file via stdio LSP (falls back to repo_map if unavailable).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace-relative file path" }
+                },
+                "required": ["path"]
+            }),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+            return ToolOutput::err("missing required argument: path");
+        };
+        let path = match ctx.policy.resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::err(e.to_string()),
+        };
+
+        match ctx.lsp.document_symbols(&path) {
+            Ok(syms) => ToolOutput::ok(
+                serde_json::to_string_pretty(&syms).unwrap_or_else(|_| "[]".into()),
+            ),
+            Err(e) => {
+                let fallback = build_repo_map(&ctx.policy.canonical_root, None, 400);
+                ToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({
+                        "lsp_available": false,
+                        "reason": e.to_string(),
+                        "fallback": "repo_map",
+                        "repo_map": fallback
+                    }))
+                    .unwrap_or_else(|_| e.to_string()),
+                )
+            }
+        }
+    }
+}
+
+pub struct LspDiagnosticsTool;
+
+impl Tool for LspDiagnosticsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "lsp_diagnostics".into(),
+            description: "Fetch live language-server diagnostics (errors/warnings) for a file via stdio LSP (falls back to compiler `diagnostics` tool if unavailable).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace-relative file path" }
+                },
+                "required": ["path"]
+            }),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+            return ToolOutput::err("missing required argument: path");
+        };
+        let path = match ctx.policy.resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::err(e.to_string()),
+        };
+
+        match ctx.lsp.diagnostics(&path) {
+            Ok(diags) => ToolOutput::ok(
+                serde_json::to_string_pretty(&diags).unwrap_or_else(|_| "[]".into()),
+            ),
+            Err(e) => {
+                let fallback = match run_workspace_diagnostics(&ctx.policy, None) {
+                    Ok(report) => serde_json::to_value(&report).unwrap_or(Value::Null),
+                    Err(err) => Value::String(err.to_string()),
+                };
+                ToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({
+                        "lsp_available": false,
+                        "reason": e.to_string(),
+                        "fallback": "diagnostics",
+                        "diagnostics": fallback
+                    }))
+                    .unwrap_or_else(|_| e.to_string()),
+                )
+            }
+        }
+    }
+}

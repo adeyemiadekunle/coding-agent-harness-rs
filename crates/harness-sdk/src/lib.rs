@@ -12,6 +12,7 @@ pub use coding_agent_harness::llm::capabilities::{
 };
 pub use coding_agent_harness::llm::types::{ContentPart, TokenUsage, ToolDefinition};
 pub use coding_agent_harness::llm::{list_provider_models, ClientOptions, LlmClient, RemoteModelInfo};
+pub use coding_agent_harness::intel::lsp::{LspManager, LspServerConfig};
 pub use coding_agent_harness::memory::{MemoryEntry, MemoryScope, MemoryStore};
 pub use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
 pub use coding_agent_harness::router::ModelRouter;

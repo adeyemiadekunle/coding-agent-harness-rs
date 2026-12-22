@@ -67,6 +67,10 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         catalog: Some(catalog),
         vm_state: Arc::new(Mutex::new(BTreeMap::new())),
         memory: Arc::new(coding_agent_harness::memory::MemoryStore::new(dir.path())),
+        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+            dir.path().to_path_buf(),
+            Vec::new(),
+        )),
         depth: 0,
         max_depth: 1,
     }
@@ -259,6 +263,10 @@ fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
         catalog: Some(cat),
         vm_state: Arc::new(Mutex::new(BTreeMap::new())),
         memory: Arc::new(coding_agent_harness::memory::MemoryStore::new(tmp.path())),
+        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+            tmp.path().to_path_buf(),
+            Vec::new(),
+        )),
         depth: 0,
         max_depth: 1,
     };
