@@ -15,7 +15,7 @@ pub fn run_repl(
     show_thinking: bool,
 ) -> Result<()> {
     println!(
-        "\x1b[1mcoding-agent-harness\x1b[0m | model: \x1b[36m{}\x1b[0m | mode: \x1b[33m{}\x1b[0m | exec: \x1b[35m{}\x1b[0m | workspace: {}",
+        "\x1b[1mkestrel\x1b[0m | model: \x1b[36m{}\x1b[0m | mode: \x1b[33m{}\x1b[0m | exec: \x1b[35m{}\x1b[0m | workspace: {}",
         harness.client.spec.canonical_id(),
         harness.policy.mode.as_str(),
         harness.config.execution_mode.as_str(),
@@ -83,7 +83,7 @@ fn handle_slash_command(
                  /undo                 Revert file edits from last turn\n\
                  /compact              Compact conversation history\n\
                  /tokens               Show token usage & context estimate\n\
-                 /save                 Save session to .harness/sessions/\n\
+                 /save                 Save session to .kestrel/sessions/\n\
                  /sessions             List saved sessions\n\
                  /clear                Clear conversation messages\n\
                  /quit | /exit         Exit REPL"
@@ -179,11 +179,21 @@ fn handle_slash_command(
                 }
                 Some("remove") => {
                     if let Some(alias) = parts.next() {
-                        let cfg_path = HarnessConfig::default_user_config_path(
+                        let mut paths = HarnessConfig::user_config_removal_paths(
                             &harness.policy.canonical_root,
                             false,
                         );
-                        if HarnessConfig::remove_custom_model(&cfg_path, alias)? {
+                        paths.extend(HarnessConfig::user_config_removal_paths(
+                            &harness.policy.canonical_root,
+                            true,
+                        ));
+                        let mut removed_any = false;
+                        for cfg_path in &paths {
+                            if HarnessConfig::remove_custom_model(cfg_path, alias)? {
+                                removed_any = true;
+                            }
+                        }
+                        if removed_any {
                             config.profiles.remove(alias);
                             println!("Removed custom model `{alias}`.");
                         } else {

@@ -1,16 +1,16 @@
-use coding_agent_harness::agent::{AgentConfig, AgentHarness, CollectingEventSink};
-use coding_agent_harness::checkpoint::CheckpointManager;
-use coding_agent_harness::codemode::tool::CodeExecuteTool;
-use coding_agent_harness::codemode::ExecutionMode;
-use coding_agent_harness::config::HarnessConfig;
-use coding_agent_harness::llm::transport::{HttpTransport, LlmError};
-use coding_agent_harness::llm::{ClientOptions, LlmClient};
-use coding_agent_harness::memory::{MemoryScope, MemoryStore};
-use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
-use coding_agent_harness::sandbox::SandboxMode;
-use coding_agent_harness::tools::custom_tools::{CustomToolConfig, DeclarativeUserTool};
-use coding_agent_harness::tools::subagent_tool::SubagentPreset;
-use coding_agent_harness::tools::{Tool, ToolContext, ToolRegistry};
+use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
+use kestrel::checkpoint::CheckpointManager;
+use kestrel::codemode::tool::CodeExecuteTool;
+use kestrel::codemode::ExecutionMode;
+use kestrel::config::HarnessConfig;
+use kestrel::llm::transport::{HttpTransport, LlmError};
+use kestrel::llm::{ClientOptions, LlmClient};
+use kestrel::memory::{MemoryScope, MemoryStore};
+use kestrel::policy::{PermissionMode, WorkspacePolicy};
+use kestrel::sandbox::SandboxMode;
+use kestrel::tools::custom_tools::{CustomToolConfig, DeclarativeUserTool};
+use kestrel::tools::subagent_tool::SubagentPreset;
+use kestrel::tools::{Tool, ToolContext, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -122,11 +122,11 @@ fn durable_memory_auto_recalls_across_separate_agent_sessions() {
         catalog: Some(catalog),
         vm_state: Arc::new(Mutex::new(BTreeMap::new())),
         memory: store1,
-        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+        lsp: Arc::new(kestrel::intel::lsp::LspManager::new(
             tmp.path().to_path_buf(),
             Vec::new(),
         )),
-        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+        tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
         depth: 0,
@@ -483,11 +483,11 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
             tmp.path().join(".harness/memory.json"),
             None,
         )),
-        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+        lsp: Arc::new(kestrel::intel::lsp::LspManager::new(
             tmp.path().to_path_buf(),
             Vec::new(),
         )),
-        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+        tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
         depth: 0,
@@ -624,11 +624,11 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
             tmp.path().join(".harness/memory.json"),
             None,
         )),
-        lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+        lsp: Arc::new(kestrel::intel::lsp::LspManager::new(
             tmp.path().to_path_buf(),
             Vec::new(),
         )),
-        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+        tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
         depth: 0,
@@ -702,7 +702,7 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
     let mut cfg = HarnessConfig::default();
     cfg.profiles.insert(
         "fast-alias".into(),
-        coding_agent_harness::config::ModelProfile {
+        kestrel::config::ModelProfile {
             provider: Some("mock".into()),
             model: Some("echo".into()),
             ..Default::default()
@@ -713,7 +713,7 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
     let runner = ctx.subagent_runner.as_ref().expect("subagent runner");
     let reply = runner
         .run_subagent(
-            &coding_agent_harness::tools::subagent_tool::SubagentSpec {
+            &kestrel::tools::subagent_tool::SubagentSpec {
                 prompt: "Hello via alias".into(),
                 preset: None,
                 role: Some("Alias Tester".into()),

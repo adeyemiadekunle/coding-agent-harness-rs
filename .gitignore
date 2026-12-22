@@ -1,5 +1,7 @@
 /target/
+/.kestrel/
 /.harness/
+/kestrel.toml
 /harness.toml
 .DS_Store
 *.swp

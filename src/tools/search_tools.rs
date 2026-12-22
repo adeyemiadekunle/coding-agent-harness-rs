@@ -7,7 +7,12 @@ use walkdir::{DirEntry, WalkDir};
 
 fn is_ignored_dir(entry: &DirEntry, include_hidden: bool) -> bool {
     let name = entry.file_name().to_string_lossy();
-    if name == ".git" || name == ".harness" || name == "target" || name == "node_modules" {
+    if name == ".git"
+        || name == ".kestrel"
+        || name == ".harness"
+        || name == "target"
+        || name == "node_modules"
+    {
         return true;
     }
     if !include_hidden && entry.depth() > 0 && name.starts_with('.') {

@@ -48,6 +48,7 @@ pub fn is_secret_env_var(key: &str) -> bool {
             | "GROK_API_KEY"
             | "META_API_KEY"
             | "LLAMA_API_KEY"
+            | "KESTREL_API_KEY"
             | "HARNESS_API_KEY"
             | "NVIDIA_API_KEY"
             | "NGC_API_KEY"

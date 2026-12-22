@@ -1,0 +1,47 @@
+{
+  "name": "@kestrel-code/wasm",
+  "version": "0.6.0",
+  "description": "WebAssembly bindings for Kestrel — portable Code Mode VM, Okapi BM25 tool search, and universal LLM normalizer for browsers and Edge runtimes",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./kestrel_wasm.js",
+  "module": "./kestrel_wasm.js",
+  "types": "./kestrel_wasm.d.ts",
+  "exports": {
+    ".": {
+      "types": "./kestrel_wasm.d.ts",
+      "import": "./kestrel_wasm.js",
+      "default": "./kestrel_wasm.js"
+    },
+    "./kestrel_wasm_bg.wasm": "./kestrel_wasm_bg.wasm"
+  },
+  "files": [
+    "kestrel_wasm.js",
+    "kestrel_wasm.d.ts",
+    "kestrel_wasm_bg.wasm",
+    "kestrel_wasm_bg.wasm.d.ts",
+    "web/index.html",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "kestrel",
+    "coding-agent",
+    "llm",
+    "code-mode",
+    "wasm",
+    "webassembly",
+    "bm25",
+    "ai-agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/adeyemiadekunle/coding-agent-harness-rs.git",
+    "directory": "crates/kestrel-wasm"
+  },
+  "homepage": "https://github.com/adeyemiadekunle/coding-agent-harness-rs#readme",
+  "bugs": {
+    "url": "https://github.com/adeyemiadekunle/coding-agent-harness-rs/issues"
+  }
+}

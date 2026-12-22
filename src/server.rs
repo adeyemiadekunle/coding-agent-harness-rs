@@ -59,7 +59,7 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
                     "serverInfo": {
-                        "name": "coding-agent-harness",
+                        "name": "kestrel",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }
@@ -511,7 +511,7 @@ pub fn handle_http_daemon_request(
 pub fn serve_http(addr: &str, harness: &mut AgentHarness) -> Result<()> {
     let listener =
         TcpListener::bind(addr).with_context(|| format!("failed binding HTTP daemon on {addr}"))?;
-    eprintln!("coding-agent-harness HTTP daemon listening on http://{addr}");
+    eprintln!("kestrel HTTP daemon listening on http://{addr}");
 
     for stream in listener.incoming().flatten() {
         let mut reader = BufReader::new(stream.try_clone()?);

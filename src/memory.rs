@@ -27,7 +27,7 @@ impl MemoryScope {
     /// Parses a scope string (`workspace`/`project`/`local` or `global`/`user`).
     ///
     /// ```rust
-    /// use coding_agent_harness::memory::MemoryScope;
+    /// use kestrel::memory::MemoryScope;
     ///
     /// assert_eq!(MemoryScope::parse("workspace"), Some(MemoryScope::Workspace));
     /// assert_eq!(MemoryScope::parse("global"), Some(MemoryScope::Global));
@@ -71,7 +71,8 @@ struct MemoryFile {
 }
 
 /// Durable cross-session memory store backed by atomic JSON files in
-/// `<workspace>/.harness/memory.json` and `~/.config/coding-agent-harness/memory.json`.
+/// `<workspace>/.kestrel/memory.json` and `~/.config/kestrel/memory.json`
+/// (with automatic read/write fallback to legacy `.harness` / `coding-agent-harness` stores).
 pub struct MemoryStore {
     workspace_path: PathBuf,
     global_path: Option<PathBuf>,
@@ -80,9 +81,26 @@ pub struct MemoryStore {
 
 impl MemoryStore {
     pub fn new(workspace_root: &Path) -> Self {
-        let workspace_path = workspace_root.join(".harness").join("memory.json");
-        let global_path =
-            dirs::config_dir().map(|d| d.join("coding-agent-harness").join("memory.json"));
+        let primary_ws = workspace_root.join(".kestrel").join("memory.json");
+        let legacy_ws = workspace_root.join(".harness").join("memory.json");
+        let workspace_path = if primary_ws.is_file() {
+            primary_ws
+        } else if legacy_ws.is_file() {
+            legacy_ws
+        } else {
+            primary_ws
+        };
+        let global_path = dirs::config_dir().map(|d| {
+            let primary = d.join("kestrel").join("memory.json");
+            if primary.is_file() {
+                return primary;
+            }
+            let legacy = d.join("coding-agent-harness").join("memory.json");
+            if legacy.is_file() {
+                return legacy;
+            }
+            primary
+        });
         Self {
             workspace_path,
             global_path,

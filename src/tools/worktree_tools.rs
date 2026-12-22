@@ -131,11 +131,12 @@ impl Tool for WorktreeMergeTool {
         else {
             return ToolOutput::err("missing required argument: id");
         };
-        if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(
-            ctx.policy
-                .canonical_root
-                .join(format!(".harness/worktrees/{id}")),
-        )) {
+        let target_path = WorktreeManager::resolve(&ctx.policy.canonical_root, id)
+            .map(|wt| wt.path)
+            .unwrap_or_else(|_| {
+                WorktreeManager::worktrees_dir(&ctx.policy.canonical_root).join(id)
+            });
+        if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(target_path)) {
             return ToolOutput::err(format!("worktree_merge denied: {e}"));
         }
         let cleanup = args
@@ -185,11 +186,12 @@ impl Tool for WorktreeRemoveTool {
         else {
             return ToolOutput::err("missing required argument: id");
         };
-        if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(
-            ctx.policy
-                .canonical_root
-                .join(format!(".harness/worktrees/{id}")),
-        )) {
+        let target_path = WorktreeManager::resolve(&ctx.policy.canonical_root, id)
+            .map(|wt| wt.path)
+            .unwrap_or_else(|_| {
+                WorktreeManager::worktrees_dir(&ctx.policy.canonical_root).join(id)
+            });
+        if let Err(e) = ctx.policy.check_action(&ActionKind::WriteFile(target_path)) {
             return ToolOutput::err(format!("worktree_remove denied: {e}"));
         }
         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(true);

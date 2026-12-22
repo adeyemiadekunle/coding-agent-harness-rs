@@ -1,6 +1,6 @@
-use coding_agent_harness::codemode::ExecutionMode;
-use coding_agent_harness::config::HarnessConfig;
-use coding_agent_harness::eval::{
+use kestrel::codemode::ExecutionMode;
+use kestrel::config::HarnessConfig;
+use kestrel::eval::{
     assert_eval_passed, builtin_real_repo_eval_tasks, format_eval_markdown, load_eval_suite,
     run_eval_suite_k,
 };

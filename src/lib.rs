@@ -21,3 +21,8 @@ pub mod tasks;
 pub mod tools;
 pub mod tui;
 pub mod worktree;
+
+/// Idiomatic Kestrel alias for [`agent::AgentHarness`].
+pub type KestrelAgent = agent::AgentHarness;
+/// Idiomatic Kestrel alias for [`config::HarnessConfig`].
+pub type KestrelConfig = config::HarnessConfig;

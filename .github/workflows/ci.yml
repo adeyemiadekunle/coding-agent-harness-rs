@@ -75,11 +75,11 @@ jobs:
         with:
           key: wasm32
       - name: Check Portable Core & WASM Bindings
-        run: cargo check --target wasm32-unknown-unknown -p harness-core -p harness-wasm
+        run: cargo check --target wasm32-unknown-unknown -p kestrel-core -p kestrel-wasm
       - name: Build Release WASM Bundle & Assert Size Budget (< 3.5 MiB)
         run: |
-          cargo build --target wasm32-unknown-unknown --release -p harness-wasm
-          WASM_PATH="target/wasm32-unknown-unknown/release/harness_wasm.wasm"
+          cargo build --target wasm32-unknown-unknown --release -p kestrel-wasm
+          WASM_PATH="target/wasm32-unknown-unknown/release/kestrel_wasm.wasm"
           SIZE=$(stat -c%s "$WASM_PATH")
           echo "WASM bundle size: ${SIZE} bytes"
           test "$SIZE" -le 3670016
@@ -94,14 +94,14 @@ jobs:
         with:
           key: bench-eval-release
       - name: Build Release Binary Once
-        run: cargo build --release --bin harness
+        run: cargo build --release --bin kestrel
       - name: Code Mode Benchmarks & SLO Budgets
-        run: ./target/release/harness bench --assert-budgets
+        run: ./target/release/kestrel bench --assert-budgets
       - name: Default 6-Task Executable Eval
-        run: ./target/release/harness eval --assert-pass
+        run: ./target/release/kestrel eval --assert-pass
       - name: Real-Repo 4-Task Eval (Hidden Grading Tests) & Summary
         run: |
-          ./target/release/harness eval --suite real-repo --report-md eval-leaderboard.md --assert-pass
+          ./target/release/kestrel eval --suite real-repo --report-md eval-leaderboard.md --assert-pass
           cat eval-leaderboard.md >> "$GITHUB_STEP_SUMMARY"
 
   ci-gate:

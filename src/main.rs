@@ -1,24 +1,20 @@
 use anyhow::{Context, Result};
 use base64::Engine;
 use clap::Parser;
-use coding_agent_harness::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
-use coding_agent_harness::cli::{
-    Cli, Commands, MemoryAction, ModelAction, ToolAction, WorktreeAction,
-};
-use coding_agent_harness::config::{HarnessConfig, ModelProfile};
-use coding_agent_harness::llm::capabilities::{ModelSpec, ProviderKind};
-use coding_agent_harness::llm::types::ContentPart;
-use coding_agent_harness::llm::{
-    has_provider_credentials, list_provider_models, ClientOptions, LlmClient,
-};
-use coding_agent_harness::memory::{MemoryScope, MemoryStore};
-use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
-use coding_agent_harness::repl::run_repl;
-use coding_agent_harness::session::Session;
-use coding_agent_harness::tools::custom_tools::CustomToolConfig;
-use coding_agent_harness::tools::ToolRegistry;
-use coding_agent_harness::tui::run_tui;
-use coding_agent_harness::worktree::WorktreeManager;
+use kestrel::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
+use kestrel::cli::{Cli, Commands, MemoryAction, ModelAction, ToolAction, WorktreeAction};
+use kestrel::config::{HarnessConfig, ModelProfile};
+use kestrel::llm::capabilities::{ModelSpec, ProviderKind};
+use kestrel::llm::types::ContentPart;
+use kestrel::llm::{has_provider_credentials, list_provider_models, ClientOptions, LlmClient};
+use kestrel::memory::{MemoryScope, MemoryStore};
+use kestrel::policy::{PermissionMode, WorkspacePolicy};
+use kestrel::repl::run_repl;
+use kestrel::session::Session;
+use kestrel::tools::custom_tools::CustomToolConfig;
+use kestrel::tools::ToolRegistry;
+use kestrel::tui::run_tui;
+use kestrel::worktree::WorktreeManager;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -82,21 +78,14 @@ fn main() -> Result<()> {
             sim_tps,
             assert_budgets,
         }) => {
-            let report = coding_agent_harness::bench::run_benchmark_suite(
-                *iterations,
-                *sim_ttft_ms,
-                *sim_tps,
-            );
+            let report = kestrel::bench::run_benchmark_suite(*iterations, *sim_ttft_ms, *sim_tps);
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!(
-                    "{}",
-                    coding_agent_harness::bench::format_benchmark_report(&report)
-                );
+                println!("{}", kestrel::bench::format_benchmark_report(&report));
             }
             if *assert_budgets {
-                coding_agent_harness::bench::assert_slo_budgets(&report)?;
+                kestrel::bench::assert_slo_budgets(&report)?;
             }
             return Ok(());
         }
@@ -111,15 +100,15 @@ fn main() -> Result<()> {
             let mut policy = WorkspacePolicy::new(workspace.clone(), mode)?;
             policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
             policy.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
-            let checkpoints = Arc::new(coding_agent_harness::checkpoint::CheckpointManager::new());
+            let checkpoints = Arc::new(kestrel::checkpoint::CheckpointManager::new());
             let plan = Arc::new(std::sync::Mutex::new(Vec::new()));
             let (_, catalog) = ToolRegistry::for_mode(
-                coding_agent_harness::codemode::ExecutionMode::Code,
+                kestrel::codemode::ExecutionMode::Code,
                 mode == PermissionMode::ReadOnly,
                 false,
                 config.build_custom_tools(),
             );
-            let ctx = coding_agent_harness::tools::ToolContext {
+            let ctx = kestrel::tools::ToolContext {
                 policy,
                 checkpoints,
                 plan,
@@ -127,18 +116,18 @@ fn main() -> Result<()> {
                 catalog: Some(catalog),
                 vm_state: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
                 memory: Arc::new(MemoryStore::new(&workspace)),
-                lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
+                lsp: Arc::new(kestrel::intel::lsp::LspManager::new(
                     workspace.clone(),
                     config.lsp_servers.clone(),
                 )),
-                tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+                tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
                     workspace.clone(),
                 )),
                 depth: 0,
                 max_depth: 1,
             };
-            let tool = coding_agent_harness::codemode::tool::CodeExecuteTool;
-            let out = coding_agent_harness::tools::Tool::execute(
+            let tool = kestrel::codemode::tool::CodeExecuteTool;
+            let out = kestrel::tools::Tool::execute(
                 &tool,
                 serde_json::json!({ "code": code, "atomic": true, "dry_run": dry_run }),
                 &ctx,
@@ -165,17 +154,17 @@ fn main() -> Result<()> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let mode_list: Vec<coding_agent_harness::codemode::ExecutionMode> = modes
+            let mode_list: Vec<kestrel::codemode::ExecutionMode> = modes
                 .split(',')
                 .filter_map(|s| match s.trim().to_ascii_lowercase().as_str() {
-                    "code" => Some(coding_agent_harness::codemode::ExecutionMode::Code),
-                    "hybrid" => Some(coding_agent_harness::codemode::ExecutionMode::Hybrid),
-                    "classic" => Some(coding_agent_harness::codemode::ExecutionMode::Classic),
+                    "code" => Some(kestrel::codemode::ExecutionMode::Code),
+                    "hybrid" => Some(kestrel::codemode::ExecutionMode::Hybrid),
+                    "classic" => Some(kestrel::codemode::ExecutionMode::Classic),
                     _ => None,
                 })
                 .collect();
-            let tasks = coding_agent_harness::eval::load_eval_suite(suite.as_deref())?;
-            let report = coding_agent_harness::eval::run_eval_suite_k(
+            let tasks = kestrel::eval::load_eval_suite(suite.as_deref())?;
+            let report = kestrel::eval::run_eval_suite_k(
                 &model_list,
                 &mode_list,
                 &tasks,
@@ -183,19 +172,16 @@ fn main() -> Result<()> {
                 *attempts,
             );
             if let Some(md_path) = report_md {
-                let md = coding_agent_harness::eval::format_eval_markdown(&report);
+                let md = kestrel::eval::format_eval_markdown(&report);
                 std::fs::write(md_path, md)?;
             }
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!(
-                    "{}",
-                    coding_agent_harness::eval::format_eval_report(&report)
-                );
+                println!("{}", kestrel::eval::format_eval_report(&report));
             }
             if *assert_pass {
-                coding_agent_harness::eval::assert_eval_passed(&report)?;
+                kestrel::eval::assert_eval_passed(&report)?;
             }
             return Ok(());
         }
@@ -227,7 +213,7 @@ fn main() -> Result<()> {
     );
 
     let client = Arc::new(LlmClient::from_spec(&resolved_spec, client_opts));
-    let mut router = coding_agent_harness::router::ModelRouter::new(client);
+    let mut router = kestrel::router::ModelRouter::new(client);
     if let Some(pm) = cli
         .planner_model
         .as_deref()
@@ -312,11 +298,11 @@ fn main() -> Result<()> {
             http,
         }) => {
             if let Some(addr) = http {
-                coding_agent_harness::server::serve_http(&addr, &mut harness)?;
+                kestrel::server::serve_http(&addr, &mut harness)?;
             } else if mcp {
-                coding_agent_harness::server::serve_mcp_stdio(&mut harness)?;
+                kestrel::server::serve_mcp_stdio(&mut harness)?;
             } else {
-                coding_agent_harness::server::serve_jsonrpc_stdio(&mut harness)?;
+                kestrel::server::serve_jsonrpc_stdio(&mut harness)?;
             }
         }
         Some(Commands::Tui) => {
@@ -395,19 +381,22 @@ fn cmd_models_action(action: &ModelAction, workspace: &Path) -> Result<()> {
                 parsed.canonical_id(),
                 target_path.display()
             );
-            println!("Use it anytime with: harness -m {alias}");
+            println!("Use it anytime with: kestrel -m {alias}");
         }
         ModelAction::Remove { alias, local } => {
-            let target_path = HarnessConfig::default_user_config_path(workspace, *local);
-            if HarnessConfig::remove_custom_model(&target_path, alias)? {
-                println!(
-                    "Removed custom model `{alias}` from {}",
-                    target_path.display()
-                );
-            } else {
+            let paths = HarnessConfig::user_config_removal_paths(workspace, *local);
+            let mut removed_any = false;
+            for path in &paths {
+                if HarnessConfig::remove_custom_model(path, alias)? {
+                    println!("Removed custom model `{alias}` from {}", path.display());
+                    removed_any = true;
+                }
+            }
+            if !removed_any {
+                let checked: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 println!(
                     "Custom model `{alias}` not found in {}",
-                    target_path.display()
+                    checked.join(" or ")
                 );
             }
         }
@@ -437,7 +426,7 @@ fn cmd_models(
         };
 
         if targets.is_empty() {
-            println!("No provider credentials detected in environment. Set e.g. GEMINI_API_KEY, NVIDIA_API_KEY, OPENAI_API_KEY, or pass `harness models --live <provider>`.");
+            println!("No provider credentials detected in environment. Set e.g. GEMINI_API_KEY, NVIDIA_API_KEY, OPENAI_API_KEY, or pass `kestrel models --live <provider>`.");
             return;
         }
 
@@ -527,7 +516,7 @@ fn cmd_models(
     }
 
     let filter_kind = provider_filter.and_then(ProviderKind::from_prefix);
-    println!("Supported Model Catalog (add custom models with `harness models add <alias> --spec <provider/model>`):\n");
+    println!("Supported Model Catalog (add custom models with `kestrel models add <alias> --spec <provider/model>`):\n");
     println!(
         "{:<46} {:<18} {:>9}  NOTES",
         "MODEL SPEC / ALIAS", "FAMILY", "CONTEXT"
@@ -552,8 +541,8 @@ fn cmd_models(
 }
 
 fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
-    println!("Coding Agent Harness Doctor");
-    println!("===========================");
+    println!("Kestrel Doctor (v{})", env!("CARGO_PKG_VERSION"));
+    println!("=======================");
     println!("Workspace:     {}", workspace.display());
     println!("Default Model: {}", config.default_model);
     println!("Default Mode:  {}", config.default_mode.as_str());
@@ -567,12 +556,12 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
     for provider in ProviderKind::all() {
         for &var in provider.env_api_key_vars() {
             if seen.insert(var) {
-                let present = coding_agent_harness::llm::get_env_var(var).is_some();
+                let present = kestrel::llm::get_env_var(var).is_some();
                 println!("  {var:<26} {}", if present { "set" } else { "not set" });
             }
         }
     }
-    let ollama_present = coding_agent_harness::llm::get_env_var("OLLAMA_HOST").is_some();
+    let ollama_present = kestrel::llm::get_env_var("OLLAMA_HOST").is_some();
     println!(
         "  {:<26} {}",
         "OLLAMA_HOST",
@@ -580,7 +569,7 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
     );
     println!("\nDetected Language Servers (lazy on-demand LSP):");
     for (lang, cmd, installed) in
-        coding_agent_harness::intel::lsp::detect_installed_lsp_servers(&config.lsp_servers)
+        kestrel::intel::lsp::detect_installed_lsp_servers(&config.lsp_servers)
     {
         println!(
             "  {lang:<14} {cmd:<30} {}",
@@ -710,10 +699,7 @@ fn cmd_memory(action: Option<&MemoryAction>, workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-fn print_memory_entries(
-    entries: &[coding_agent_harness::memory::MemoryEntry],
-    store: &MemoryStore,
-) {
+fn print_memory_entries(entries: &[kestrel::memory::MemoryEntry], store: &MemoryStore) {
     println!("Workspace store: {}", store.workspace_path().display());
     if let Some(gp) = store.global_path() {
         println!("Global store:    {}", gp.display());
@@ -755,12 +741,8 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
                 .iter()
                 .map(|c| (c.name.as_str(), c.kind_label()))
                 .collect();
-            let (_, catalog) = ToolRegistry::for_mode(
-                coding_agent_harness::codemode::ExecutionMode::Code,
-                false,
-                true,
-                custom,
-            );
+            let (_, catalog) =
+                ToolRegistry::for_mode(kestrel::codemode::ExecutionMode::Code, false, true, custom);
             println!("{:<24} {:<14} {:<6} DESCRIPTION", "TOOL", "SOURCE", "RO");
             println!("{}", "-".repeat(96));
             for entry in catalog.entries() {
@@ -780,7 +762,7 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
                 );
             }
             println!(
-                "\nTip: Add your own tools with `harness tools add <name> --description \"...\" --command \"...\"` (or `--http-url`)."
+                "\nTip: Add your own tools with `kestrel tools add <name> --description \"...\" --command \"...\"` (or `--http-url`)."
             );
         }
         Some(ToolAction::Add {
@@ -820,11 +802,20 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
             println!("It is now automatically merged into the built-in ToolCatalog for Code Mode, Classic Mode, TUI, and SDK.");
         }
         Some(ToolAction::Remove { name, local }) => {
-            let target = HarnessConfig::default_user_config_path(workspace, *local);
-            if HarnessConfig::remove_custom_tool(&target, name)? {
-                println!("Removed custom tool `{name}` from {}", target.display());
-            } else {
-                println!("Custom tool `{name}` was not found in {}", target.display());
+            let paths = HarnessConfig::user_config_removal_paths(workspace, *local);
+            let mut removed_any = false;
+            for path in &paths {
+                if HarnessConfig::remove_custom_tool(path, name)? {
+                    println!("Removed custom tool `{name}` from {}", path.display());
+                    removed_any = true;
+                }
+            }
+            if !removed_any {
+                let checked: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                println!(
+                    "Custom tool `{name}` was not found in {}",
+                    checked.join(" or ")
+                );
             }
         }
     }

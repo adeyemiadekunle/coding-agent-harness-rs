@@ -30,13 +30,23 @@ pub struct WorktreeMergeOutcome {
     pub diff: String,
 }
 
-/// Manages ephemeral isolated Git worktrees under `<workspace>/.harness/worktrees/<id>`
-/// on branches `harness/<id>`, enabling conflict-safe parallel write subagents.
+/// Manages ephemeral isolated Git worktrees under `<workspace>/.kestrel/worktrees/<id>`
+/// (or legacy `.harness/worktrees/<id>`) on branches `kestrel/<id>`, enabling conflict-safe
+/// parallel write subagents.
 pub struct WorktreeManager;
 
 impl WorktreeManager {
     pub fn worktrees_dir(workspace_root: &Path) -> PathBuf {
-        workspace_root.join(".harness").join("worktrees")
+        crate::config::workspace_data_dir(workspace_root).join("worktrees")
+    }
+
+    /// Returns both primary (`.kestrel/worktrees`) and legacy (`.harness/worktrees`) roots so
+    /// active legacy worktrees remain discoverable after a workspace switches to `.kestrel`.
+    pub fn managed_worktrees_dirs(workspace_root: &Path) -> [PathBuf; 2] {
+        [
+            workspace_root.join(".kestrel").join("worktrees"),
+            workspace_root.join(".harness").join("worktrees"),
+        ]
     }
 
     pub fn is_git_repo(workspace_root: &Path) -> bool {
@@ -77,9 +87,9 @@ impl WorktreeManager {
         }
     }
 
-    /// Ensures the workspace's `.harness/` directory is listed in the repo's local `.git/info/exclude`
-    /// (anchored relative to the Git toplevel, including nested workspaces) so ephemeral worktrees
-    /// never show up as untracked files in `git status`.
+    /// Ensures the workspace's `.kestrel/` (and legacy `.harness/`) directories are listed in the
+    /// repo's local `.git/info/exclude` (anchored relative to the Git toplevel, including nested
+    /// workspaces) so ephemeral worktrees never show up as untracked files in `git status`.
     fn ensure_local_git_exclude(workspace_root: &Path) {
         if let Ok((true, git_dir_raw, _)) =
             Self::git_run(workspace_root, &["rev-parse", "--git-common-dir"])
@@ -98,21 +108,30 @@ impl WorktreeManager {
             if let Some(parent) = exclude_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let pattern = match Self::repo_relative_subdir(workspace_root) {
-                Some(rel) => format!("/{}/.harness/", rel.to_string_lossy().replace('\\', "/")),
-                None => "/.harness/".to_string(),
-            };
-            let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
-            let already = existing.lines().any(|l| {
-                l.trim() == pattern || (pattern == "/.harness/" && l.trim() == ".harness/")
-            });
-            if !already {
-                let mut updated = existing;
-                if !updated.is_empty() && !updated.ends_with('\n') {
+            let rel_opt = Self::repo_relative_subdir(workspace_root);
+            let mut updated = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+            let mut changed = false;
+            for dir_name in [".kestrel", ".harness"] {
+                let pattern = match &rel_opt {
+                    Some(rel) => {
+                        format!("/{}/{dir_name}/", rel.to_string_lossy().replace('\\', "/"))
+                    }
+                    None => format!("/{dir_name}/"),
+                };
+                let unanchored = format!("{dir_name}/");
+                let already = updated
+                    .lines()
+                    .any(|l| l.trim() == pattern || (rel_opt.is_none() && l.trim() == unanchored));
+                if !already {
+                    if !updated.is_empty() && !updated.ends_with('\n') {
+                        updated.push('\n');
+                    }
+                    updated.push_str(&pattern);
                     updated.push('\n');
+                    changed = true;
                 }
-                updated.push_str(&pattern);
-                updated.push('\n');
+            }
+            if changed {
                 let _ = std::fs::write(&exclude_path, updated);
             }
         }
@@ -180,7 +199,7 @@ impl WorktreeManager {
             .map(|s| format!("-{s}"))
             .unwrap_or_default();
         let id = format!("wt-{now}-{pid}-{seq}{suffix}");
-        let branch = format!("harness/{id}");
+        let branch = format!("kestrel/{id}");
         let wt_path = wt_dir.join(&id);
         let wt_path_str = wt_path.to_string_lossy().to_string();
 
@@ -208,7 +227,8 @@ impl WorktreeManager {
         })
     }
 
-    /// Lists all harness-managed worktrees under `<workspace>/.harness/worktrees/`.
+    /// Lists all managed worktrees under both `<workspace>/.kestrel/worktrees/` and legacy
+    /// `<workspace>/.harness/worktrees/` so in-flight legacy worktrees remain discoverable.
     pub fn list(workspace_root: &Path) -> Result<Vec<WorktreeInfo>> {
         let canon_root = workspace_root
             .canonicalize()
@@ -216,10 +236,13 @@ impl WorktreeManager {
         if !Self::is_git_repo(&canon_root) {
             return Ok(Vec::new());
         }
-        let managed_prefix = Self::worktrees_dir(&canon_root);
-        let managed_prefix_canon = managed_prefix
+        let [kestrel_dir, legacy_dir] = Self::managed_worktrees_dirs(&canon_root);
+        let kestrel_dir_canon = kestrel_dir
             .canonicalize()
-            .unwrap_or_else(|_| managed_prefix.clone());
+            .unwrap_or_else(|_| kestrel_dir.clone());
+        let legacy_dir_canon = legacy_dir
+            .canonicalize()
+            .unwrap_or_else(|_| legacy_dir.clone());
 
         let (ok, stdout, stderr) =
             Self::git_run(&canon_root, &["worktree", "list", "--porcelain"])?;
@@ -238,14 +261,20 @@ impl WorktreeManager {
                      out: &mut Vec<WorktreeInfo>| {
             if let Some(p) = cur_path.take() {
                 let cp = p.canonicalize().unwrap_or(p);
-                if cp.starts_with(&managed_prefix_canon) || cp.starts_with(&managed_prefix) {
+                let in_kestrel = cp.starts_with(&kestrel_dir_canon) || cp.starts_with(&kestrel_dir);
+                let in_legacy = cp.starts_with(&legacy_dir_canon) || cp.starts_with(&legacy_dir);
+                if in_kestrel || in_legacy {
                     let id = cp
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("unknown")
                         .to_string();
                     let branch = if cur_branch.is_empty() {
-                        format!("harness/{id}")
+                        if in_legacy {
+                            format!("harness/{id}")
+                        } else {
+                            format!("kestrel/{id}")
+                        }
                     } else {
                         cur_branch.clone()
                     };
@@ -308,9 +337,9 @@ impl WorktreeManager {
             wt_path,
             &[
                 "-c",
-                "user.name=coding-agent-harness",
+                "user.name=kestrel",
                 "-c",
-                "user.email=harness@local",
+                "user.email=kestrel@local",
                 "commit",
                 "-m",
                 message,
@@ -430,9 +459,9 @@ impl WorktreeManager {
             &canon_root,
             &[
                 "-c",
-                "user.name=coding-agent-harness",
+                "user.name=kestrel",
                 "-c",
-                "user.email=harness@local",
+                "user.email=kestrel@local",
                 "merge",
                 "--no-ff",
                 "--no-edit",

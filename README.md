@@ -1,11 +1,33 @@
-# Universal Rust Coding Agent Harness (`coding-agent-harness`)
+# Kestrel (`kestrel`)
 
-A fast, zero-bloat coding agent harness written from scratch in Rust that supports **all types of LLM models**, **TypeScript-tolerant Code Mode** (`tool_search` + `code_execute` + persistent `state` + atomic rollback), **Durable Cross-Session Memory**, **Dynamic & Parallel Subagents**, **User Declarative Custom Tools**, **MCP Client & Server**, **Role-Based Multi-Model Routing & Failover**, **Codebase Intelligence (`repo_map` + `diagnostics`)**, **Secret-Scrubbing OS Sandboxing**, **Full-Screen TUI + Headless Daemon + Rust SDK + WebAssembly (`wasm32`)**, and **Speed/Eval Benchmarking (`harness bench` & `harness eval`)**.
+A fast, zero-bloat coding agent harness written from scratch in Rust that supports **all types of LLM models**, **TypeScript-tolerant Code Mode** (`tool_search` + `code_execute` + persistent `state` + atomic rollback), **Durable Cross-Session Memory**, **Dynamic & Parallel Subagents**, **User Declarative Custom Tools**, **Isolated Git Worktrees**, **Lazy On-Demand LSP Intelligence**, **Lifecycle Hooks & Audit Trail**, **Managed Background Tasks**, **MCP Client & Server**, **Role-Based Multi-Model Routing & Failover**, **Secret-Scrubbing OS Sandboxing**, **Full-Screen TUI + Headless Daemon + Rust SDK (`kestrel-sdk`) + WebAssembly (`kestrel-wasm`)**, and **Speed/Eval Benchmarking (`kestrel bench` & `kestrel eval`)**.
 
-- **Cold Harness Init**: `237 µs` (`--release`)
+- **Cold Engine Init**: `237 µs` (`--release`)
 - **Peak RSS Footprint**: `16.95 MiB` (benchmark suite) / `6.38 MiB` (`eval`)
 - **Code Mode Efficiency**: **98.6% input token reduction** and **15.70x projected E2E speedup** vs. Classic JSON tool-calling
-- **Tests**: 77/77 offline workspace unit, integration, security, CLI & doc-tests passing with zero external network dependencies
+- **Tests**: 78+ offline workspace unit, integration, security, CLI & doc-tests passing with zero external network dependencies
+
+---
+
+## Quick Install
+
+```bash
+# 1. One-line SHA-256 verified installer (macOS ARM64/Intel & Linux x86_64)
+curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/coding-agent-harness-rs/main/scripts/install.sh | sh
+
+# 2. Homebrew (macOS & Linux — prebuilt binaries on v0.6.0+ tags, or --HEAD from main)
+brew install adeyemiadekunle/coding-agent-harness-rs/kestrel
+# Or build from main prior to a tagged release:
+brew install --HEAD adeyemiadekunle/coding-agent-harness-rs/kestrel
+
+# 3. Cargo / crates.io (all platforms, from source)
+cargo install kestrel
+
+# 4. WebAssembly / npm (browsers & Edge runtimes)
+npm install @kestrel-code/wasm
+```
+
+Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `kestrel-wasm`) plus `SHA256SUMS.txt` are published automatically on every `v*.*.*` tag via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ---
 
@@ -16,8 +38,8 @@ A fast, zero-bloat coding agent harness written from scratch in Rust that suppor
 ```text
 +---------------------------------------------------------------------------------------------------+
 |                                       INTERFACES LAYER                                            |
-|  Interactive REPL (`harness`)  |  Headless CLI (`run`, `exec-code`, `bench`, `eval`, `demo`)      |
-|  Daemon (`harness serve --stdio | --mcp | --http 127.0.0.1:7788`)  |  Embeddable Rust SDK          |
+|  Interactive TUI / REPL (`kestrel`) | Headless CLI (`run`, `exec-code`, `bench`, `eval`, `demo`)  |
+|  Daemon (`kestrel serve --stdio | --mcp | --http 127.0.0.1:7788`)  |  Rust SDK (`kestrel-sdk`)     |
 +---------------------------------------------------------------------------------------------------+
                                                  |
                                                  v
@@ -107,27 +129,27 @@ sequenceDiagram
 
 | Path | Responsibility |
 | :--- | :--- |
-| [src/main.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/main.rs) | CLI entrypoint dispatching `tui`, `repl`, `run`, `models`, `memory`, `tools`, `doctor`, `demo`, `sessions`, `bench`, `exec-code`, `serve`, and `eval` |
-| [src/agent.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/agent.rs) | Core `AgentHarness` loop, `HarnessEvent` stream, durable memory recall injection, parallel read-only tools, loop-breaker, retries, and dynamic/parallel subagent spawner |
-| [src/memory.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/memory.rs) | Atomic cross-session `MemoryStore` (`<workspace>/.harness/memory.json` + global config) with BM25 + importance recall |
-| [src/router.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/router.rs) | `ModelRouter` (`Planner` / `Executor` / `Fast`) and automatic failover across fallback models |
-| [src/codemode/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/codemode/mod.rs) | `ExecutionMode`, `ToolCatalog` Okapi BM25/Regex search, `CodeExecuteTool`, and TypeScript-tolerant `CodeModeVm` |
-| [src/intel/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/intel/mod.rs) | Multi-language reference-ranked `repo_map` and compiler `diagnostics` primitive |
-| [src/mcp/mod.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/mcp/mod.rs) | `McpClient` (`stdio` and `HTTP`) bridging external MCP servers into `ToolCatalog` |
-| [src/server.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/server.rs) | `harness serve` implementations (`serve_mcp_stdio`, `serve_jsonrpc_stdio`, `handle_http_daemon_request` / `serve_http`) |
-| [src/sandbox.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/sandbox.rs) | Secret env scrubbing + OS kernel sandboxing (`sandbox-exec` / `bwrap`) with nested-sandbox detection |
-| [src/policy.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/policy.rs) | Workspace path confinement and `read-only` / `workspace-write` / `interactive` / `yolo` permission enforcement |
-| [src/checkpoint.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/checkpoint.rs) | Turn checkpoints (`/diff`, `/undo`) and nested transactional savepoints (`atomic`, `dry_run`) |
-| [src/llm/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/llm/mod.rs) | Canonical message types, capability inference, request normalization, XML/CodeMode extractor, transport, and 6 provider adapters |
-| [src/tools/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/tools/mod.rs) | `Tool` trait, `ToolRegistry`, built-in coding/memory/dynamic-subagent tools, and declarative user `[[custom_tools]]` (`custom_tools.rs`) |
-| [src/bench.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/bench.rs) & [src/eval.rs](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/src/eval.rs) | Paradigm & Rust micro-benchmark profiler (`harness bench`) and executable coding eval matrix (`harness eval`) |
-| [tests/](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/tests/mcp_router_server_eval.rs) | Offline test suites: `universal_models`, `agent_harness_e2e`, `codemode_and_bench`, and `mcp_router_server_eval` |
+| [src/main.rs](src/main.rs) | CLI entrypoint dispatching `tui`, `repl`, `run`, `models`, `memory`, `tools`, `doctor`, `demo`, `sessions`, `bench`, `exec-code`, `serve`, and `eval` |
+| [src/agent.rs](src/agent.rs) | Core `AgentHarness` loop, `HarnessEvent` stream, durable memory recall injection, parallel read-only tools, loop-breaker, retries, and dynamic/parallel subagent spawner |
+| [src/memory.rs](src/memory.rs) | Atomic cross-session `MemoryStore` (`<workspace>/.kestrel/memory.json` + global config, with legacy `.harness` fallback) with BM25 + importance recall |
+| [src/router.rs](src/router.rs) | `ModelRouter` (`Planner` / `Executor` / `Fast`) and automatic failover across fallback models |
+| [src/codemode/](src/codemode/mod.rs) | `ExecutionMode`, `ToolCatalog` Okapi BM25/Regex search, `CodeExecuteTool`, and TypeScript-tolerant `CodeModeVm` |
+| [src/intel/](src/intel/mod.rs) | Multi-language reference-ranked `repo_map` and compiler `diagnostics` primitive |
+| [src/mcp/mod.rs](src/mcp/mod.rs) | `McpClient` (`stdio` and `HTTP`) bridging external MCP servers into `ToolCatalog` |
+| [src/server.rs](src/server.rs) | `kestrel serve` implementations (`serve_mcp_stdio`, `serve_jsonrpc_stdio`, `handle_http_daemon_request` / `serve_http`) |
+| [src/sandbox.rs](src/sandbox.rs) | Secret env scrubbing + OS kernel sandboxing (`sandbox-exec` / `bwrap`) with nested-sandbox detection |
+| [src/policy.rs](src/policy.rs) | Workspace path confinement and `read-only` / `workspace-write` / `interactive` / `yolo` permission enforcement |
+| [src/checkpoint.rs](src/checkpoint.rs) | Turn checkpoints (`/diff`, `/undo`) and nested transactional savepoints (`atomic`, `dry_run`) |
+| [src/llm/](src/llm/mod.rs) | Canonical message types, capability inference, request normalization, XML/CodeMode extractor, transport, and 6 provider adapters |
+| [src/tools/](src/tools/mod.rs) | `Tool` trait, `ToolRegistry`, built-in coding/memory/dynamic-subagent tools, and declarative user `[[custom_tools]]` (`custom_tools.rs`) |
+| [src/bench.rs](src/bench.rs) & [src/eval.rs](src/eval.rs) | Paradigm & Rust micro-benchmark profiler (`kestrel bench`) and executable coding eval matrix (`kestrel eval`) |
+| [tests/](tests/mcp_router_server_eval.rs) | Offline test suites: `universal_models`, `agent_harness_e2e`, `codemode_and_bench`, and `mcp_router_server_eval` |
 
 ---
 
 ## Universal LLM Model Support
 
-Pass any model via `--model <spec>` or `HARNESS_MODEL`. The harness infers wire protocol and behavioral constraints automatically:
+Pass any model via `--model <spec>` or `KESTREL_MODEL` (with automatic fallback to legacy `HARNESS_MODEL`). Kestrel infers wire protocol and behavioral constraints automatically:
 
 | Model Spec Example | Wire Protocol | Auth Env Var(s) | Automatic Behavioral Adaptations |
 | :--- | :--- | :--- | :--- |
@@ -140,7 +162,7 @@ Pass any model via `--model <spec>` or `HARNESS_MODEL`. The harness infers wire 
 | `meta/Llama-4-Maverick-17B-128E-Instruct-FP8` | Meta Llama API | `META_API_KEY` / `LLAMA_API_KEY` | `api.llama.com/compat/v1`, 1M context multimodal & coding |
 | `deepseek/deepseek-reasoner` | DeepSeek | `DEEPSEEK_API_KEY` | `reasoning_content` round-tripping, auto XML fallback if needed |
 | `ollama/qwen2.5-coder:32b` | Ollama Local | *(none; `OLLAMA_HOST`)* | NDJSON streaming, object `arguments`, auto XML fallback |
-| `compatible/<model>` *(or custom alias)* | OpenAI-Compatible | `OPENAI_API_KEY` / `LLM_API_KEY` | Any user-added endpoint via `harness models add` or `[profiles.*]` |
+| `compatible/<model>` *(or custom alias)* | OpenAI-Compatible | `OPENAI_API_KEY` / `LLM_API_KEY` | Any user-added endpoint via `kestrel models add` or `[profiles.*]` |
 | `cmd://<command>` | Local Subprocess | *(none)* | Stdin/stdout execution using XML/CodeMode tool extraction |
 | `mock://demo` / `mock://eval-solver` | Offline Mock | *(none)* | Built-in offline coding demo & 6-task eval solver |
 
@@ -151,10 +173,10 @@ Pass any model via `--model <spec>` or `HARNESS_MODEL`. The harness infers wire 
 ### 1. Build, Inspect, and Run the Offline Demo
 
 ```bash
-# Build optimized release binary (target/release/harness)
+# Build optimized release binary (target/release/kestrel)
 cargo build --release
 
-# Run all 77 workspace unit, integration & doc-tests offline
+# Run all workspace unit, integration, security & doc-tests offline
 cargo test --offline --workspace
 
 # Check environment keys, config paths, and workspace status
@@ -201,10 +223,10 @@ cargo run -- repl --model ollama/qwen2.5-coder:32b --execution-mode classic
 | `/undo` | Revert all file edits/creations from the last turn |
 | `/compact` | Compact older conversation turns into a structured summary |
 | `/tokens` | Show token usage and context window estimate |
-| `/save` / `/sessions` | Save current session or list saved sessions in `.harness/sessions/` |
+| `/save` / `/sessions` | Save current session or list saved sessions in `.kestrel/sessions/` |
 | `/clear` / `/quit` | Clear history or exit REPL |
 
-### 3. Headless CLI Automation (`harness run`)
+### 3. Headless CLI Automation (`kestrel run`)
 
 ```bash
 # Execute a task headlessly and save the session
@@ -219,7 +241,7 @@ cargo run -- --model anthropic/claude-sonnet-4-20250514 \
 cargo run -- --resume sess-1700000000-12345
 ```
 
-### 4. Direct Code Mode Scripting (`harness exec-code`)
+### 4. Direct Code Mode Scripting (`kestrel exec-code`)
 
 Run TypeScript-tolerant Code Mode scripts directly against your workspace with automatic atomic rollback (`atomic: true`) or diff preview (`--dry-run`):
 
@@ -255,9 +277,9 @@ cargo run -- \
   run "Migrate the database pool to async and verify all tests"
 ```
 
-### 6. Connecting External MCP Servers & Running Headless Daemons (`harness serve`)
+### 6. Connecting External MCP Servers & Running Headless Daemons (`kestrel serve`)
 
-Add external MCP servers in `harness.toml` (see [harness.example.toml](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/harness.example.toml)):
+Add external MCP servers in `kestrel.toml` (see [kestrel.example.toml](kestrel.example.toml)):
 
 ```toml
 [[mcp_servers]]
@@ -266,7 +288,7 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 ```
 
-Expose `coding-agent-harness` itself as a daemon:
+Expose `kestrel` itself as a daemon:
 
 ```bash
 # 1. MCP 2024-11-05 stdio server (exposes code_execute, tool_search, repo_map, diagnostics, agent_prompt)
@@ -279,7 +301,7 @@ cargo run --offline -- serve --stdio
 cargo run --offline -- serve --http 127.0.0.1:7788
 ```
 
-Example HTTP requests against `harness serve --http 127.0.0.1:7788`:
+Example HTTP requests against `kestrel serve --http 127.0.0.1:7788`:
 
 ```bash
 curl -s http://127.0.0.1:7788/health
@@ -289,8 +311,8 @@ curl -N -H "Accept: text/event-stream" http://127.0.0.1:7788/v1/prompt -d '{"pro
 
 ### 7. Durable Cross-Session Memory, Dynamic Subagents & Custom Tools
 
-#### Durable Cross-Session Memory (`harness memory`)
-Memories are atomically persisted to `<workspace>/.harness/memory.json` (project scope) and `~/.config/coding-agent-harness/memory.json` (global scope), indexed with BM25 + importance, and automatically recalled into each new session's system prompt:
+#### Durable Cross-Session Memory (`kestrel memory`)
+Memories are atomically persisted to `<workspace>/.kestrel/memory.json` (project scope) and `~/.config/kestrel/memory.json` (global scope, automatically falling back to legacy `.harness` / `coding-agent-harness` stores), indexed with BM25 + importance, and automatically recalled into each new session's system prompt:
 
 ```bash
 # Save, search, list, and delete durable memories from the CLI
@@ -303,7 +325,7 @@ cargo run --offline -- memory delete pr_rule
 Agents can also manage memory autonomously via built-in `memory_save`, `memory_search`, and `memory_delete` tools.
 
 #### Dynamic & Parallel Subagents
-Spawn specialized subagents dynamically at runtime with custom `role`, `system_prompt`, `allowed_tools`, `model`, `max_steps`, or reusable `[[subagents]]` presets from `harness.toml`, or fan out concurrently with `subagents_parallel`:
+Spawn specialized subagents dynamically at runtime with custom `role`, `system_prompt`, `allowed_tools`, `model`, `max_steps`, or reusable `[[subagents]]` presets from `kestrel.toml`, or fan out concurrently with `subagents_parallel`:
 
 ```ts
 // Inside code_execute
@@ -323,14 +345,14 @@ const reports = tools.subagents_parallel({
 });
 ```
 
-#### Adding User Custom Tools (`harness tools`)
-Extend the built-in toolset with sandboxed shell commands (`{{arg}}` single-quote escaped + `HARNESS_TOOL_ARGS_JSON` / `HARNESS_ARG_*`) or HTTP(S) webhooks — merged automatically into `ToolCatalog`:
+#### Adding User Custom Tools (`kestrel tools`)
+Extend the built-in toolset with sandboxed shell commands (`{{arg}}` single-quote escaped + `KESTREL_TOOL_ARGS_JSON` / `KESTREL_ARG_*`, plus legacy `HARNESS_*` compatibility) or HTTP(S) webhooks — merged automatically into `ToolCatalog`:
 
 ```bash
 # List all built-in + custom tools
 cargo run --offline -- tools
 
-# Register a shell tool or HTTP webhook tool in harness.toml
+# Register a shell tool or HTTP webhook tool in kestrel.toml
 cargo run --offline -- tools add deploy_preview \
   --description "Deploy a preview branch" \
   --command "./scripts/deploy.sh {{branch}}" --local
@@ -343,14 +365,14 @@ cargo run --offline -- tools add jira_lookup \
 cargo run --offline -- tools remove deploy_preview --local
 ```
 
-### 8. Embedding via Headless SDK (`harness-sdk`) & WebAssembly (`harness-wasm`)
+### 8. Embedding via Headless SDK (`kestrel-sdk`) & WebAssembly (`kestrel-wasm`)
 
-#### Rust Headless SDK (`crates/harness-sdk`)
+#### Rust Headless SDK (`crates/kestrel-sdk`)
 ```rust
-use harness_sdk::{ExecutionMode, HeadlessHarness, PermissionMode, ToolOutput};
+use kestrel_sdk::{ExecutionMode, KestrelClient, PermissionMode, ToolOutput};
 use serde_json::json;
 
-let mut sdk = HeadlessHarness::builder(".")
+let mut sdk = KestrelClient::builder(".")
     .model("gemini/gemini-3.5-flash")
     .execution_mode(ExecutionMode::Code)
     .permission_mode(PermissionMode::WorkspaceWrite)
@@ -367,23 +389,23 @@ let turn = sdk.prompt("Inspect Cargo.toml and summarize the workspace")?;
 println!("{} (cost=${:.4})", turn.reply, turn.estimated_cost_usd);
 ```
 
-#### WebAssembly for Web (`crates/harness-wasm`)
+#### WebAssembly for Web (`crates/kestrel-wasm`)
 ```bash
 # Compile portable core & WebAssembly bindings for browser/Edge runtimes
-cargo build --target wasm32-unknown-unknown --release -p harness-wasm
+cargo build --target wasm32-unknown-unknown --release -p kestrel-wasm
 
-# Or build a JS/TS ESM web bundle with wasm-pack (demo in crates/harness-wasm/web/index.html)
-wasm-pack build crates/harness-wasm --target web --out-dir web/pkg
+# Or build a JS/TS ESM web bundle with wasm-pack (demo in crates/kestrel-wasm/web/index.html)
+wasm-pack build crates/kestrel-wasm --target web --out-dir web/pkg
 ```
 
 ### 9. Production Capabilities: Git Worktrees, Lazy LSP, Lifecycle Hooks & Background Tasks
 
-- **Isolated Git Worktrees & Parallel Write Workers**: Manage ephemeral branches under `.harness/worktrees/<id>` with `harness worktree list|create|diff|merge|remove`, or spawn concurrent write workers via `subagents_parallel({ tasks: [{ role: "API", mode: "worker", isolation: "worktree", auto_merge: true, prompt: "..." }] })` (conflict-free auto-merge; preserves branch & conflict diff on conflict).
+- **Isolated Git Worktrees & Parallel Write Workers**: Manage ephemeral branches under `.kestrel/worktrees/<id>` with `kestrel worktree list|create|diff|merge|remove`, or spawn concurrent write workers via `subagents_parallel({ tasks: [{ role: "API", mode: "worker", isolation: "worktree", auto_merge: true, prompt: "..." }] })` (conflict-free auto-merge; preserves branch & conflict diff on conflict).
 - **Lazy On-Demand LSP Intelligence**: Zero-cold-start stdio JSON-RPC `LspManager` auto-detects `rust-analyzer`, `typescript-language-server`, `pyright-langserver`, `gopls`, and `clangd` (plus `[[lsp_servers]]` overrides) and exposes read-only deferred tools `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, and `lsp_diagnostics` with graceful fallback.
-- **Lifecycle Hooks, TUI Approval Modal & Audit Trail**: Configure `[[hooks]]` (`PreToolUse`, `PostToolUse`, `PrePrompt`, `TurnFinished`, `SessionStart`) with JSON stdin, exit-`2` blocking, and optional stdout `updatedInput`/`additionalContext` rewriting; interactive TUI confirmation modal (`[y]` Allow once / `[a]` Always allow / `[n]` Deny); and structured `.harness/audit.jsonl`.
-- **Managed Background Tasks**: Run concurrent sandboxed background shells via `task_start`, `task_status`, `task_output`, `task_list`, and `task_stop` with ring-buffered + `.harness/tasks/<id>.log` capture, TUI `bg:N` header badge, and automatic `SIGTERM`→`SIGKILL` process-group cleanup on exit.
+- **Lifecycle Hooks, TUI Approval Modal & Audit Trail**: Configure `[[hooks]]` (`PreToolUse`, `PostToolUse`, `PrePrompt`, `TurnFinished`, `SessionStart`) with JSON stdin, exit-`2` blocking, and optional stdout `updatedInput`/`additionalContext` rewriting; interactive TUI confirmation modal (`[y]` Allow once / `[a]` Always allow / `[n]` Deny); and structured `.kestrel/audit.jsonl`.
+- **Managed Background Tasks**: Run concurrent sandboxed background shells via `task_start`, `task_status`, `task_output`, `task_list`, and `task_stop` with ring-buffered + `.kestrel/tasks/<id>.log` capture, TUI `bg:N` header badge, and automatic `SIGTERM`→`SIGKILL` process-group cleanup on exit.
 
-### 10. Benchmarking (`harness bench`) & Multi-Model Evaluation (`harness eval`)
+### 10. Benchmarking (`kestrel bench`) & Multi-Model Evaluation (`kestrel eval`)
 
 ```bash
 # Run Paradigm A/B/C (classic vs hybrid vs code, 9 workload rows) + 7 Rust engine micro-benchmarks
@@ -402,11 +424,11 @@ Observed `--release` benchmark & eval highlights:
 
 ### 11. Configuration & Project Instructions
 
-Config files load in priority order:
+Config files load in priority order (with automatic backward-compatible fallback to legacy `harness.toml`, `~/.config/coding-agent-harness/`, `.harness/`, and `HARNESS_*` environment variables):
 1. Built-in defaults
-2. `~/.config/coding-agent-harness/harness.toml`
-3. `./harness.toml`
+2. `~/.config/coding-agent-harness/harness.toml` (legacy) -> `~/.config/kestrel/kestrel.toml`
+3. `./harness.toml` (legacy) -> `./kestrel.toml`
 4. `--config <PATH>`
-5. Environment variables (`HARNESS_MODEL`, `HARNESS_BASE_URL`, `HARNESS_API_KEY`, provider keys — auto-loaded from `.env` if not already exported) and CLI flags
+5. Environment variables (`KESTREL_MODEL`, `KESTREL_BASE_URL`, `KESTREL_API_KEY`, fallback `HARNESS_*`, provider keys — auto-loaded from `.env` if not already exported) and CLI flags
 
-Workspace rule files (`AGENTS.md`, `CLAUDE.md`, `.harness/instructions.md`) are automatically discovered and injected into the system prompt. See [harness.example.toml](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/harness.example.toml) and [CHANGELOG.md](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/CHANGELOG.md).
+Workspace rule files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`) are automatically discovered and injected into the system prompt. See [kestrel.example.toml](kestrel.example.toml) and [CHANGELOG.md](CHANGELOG.md).

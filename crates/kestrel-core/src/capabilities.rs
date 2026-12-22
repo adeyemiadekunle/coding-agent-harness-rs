@@ -152,7 +152,7 @@ impl ModelSpec {
     /// Parses a provider-qualified or bare model string into a [`ModelSpec`].
     ///
     /// ```rust
-    /// use harness_core::capabilities::{ModelSpec, ProviderKind};
+    /// use kestrel_core::capabilities::{ModelSpec, ProviderKind};
     ///
     /// let spec = ModelSpec::parse("gemini/gemini-3.5-flash");
     /// assert_eq!(spec.provider, ProviderKind::Gemini);

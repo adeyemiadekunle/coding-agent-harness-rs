@@ -1,4 +1,4 @@
-use harness_sdk::{ExecutionMode, HeadlessHarness, PermissionMode, ToolOutput};
+use kestrel_sdk::{ExecutionMode, HeadlessHarness, PermissionMode, ToolOutput};
 use serde_json::json;
 
 fn main() -> anyhow::Result<()> {

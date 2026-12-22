@@ -1,4 +1,4 @@
-# Example configuration for coding-agent-harness
+# Example configuration for Kestrel (`kestrel.toml` or `~/.config/kestrel/kestrel.toml`)
 default_model = "openai/gpt-4o"
 default_mode = "workspace-write"
 default_execution_mode = "code"
@@ -40,7 +40,7 @@ model = "nvidia/llama-3.1-nemotron-ultra-253b-v1"
 api_key_env = "NVIDIA_API_KEY"
 
 # Optional declarative user custom tools merged alongside built-in tools
-# (also manageable via `harness tools add` / `harness tools remove`)
+# (also manageable via `kestrel tools add` / `kestrel tools remove`)
 # [[custom_tools]]
 # name = "deploy_preview"
 # description = "Deploy a preview branch and return its preview URL"

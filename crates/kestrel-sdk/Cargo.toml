@@ -1,0 +1,19 @@
+[package]
+name = "kestrel-sdk"
+version = "0.6.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/adeyemiadekunle/coding-agent-harness-rs"
+description = "Headless Rust SDK for embedding Kestrel into services, CI pipelines, and custom developer tools"
+keywords = ["ai", "coding-agent", "llm", "sdk", "codemode"]
+categories = ["development-tools", "api-bindings"]
+
+[dependencies]
+anyhow = "1"
+kestrel = { version = "0.6.0", path = "../.." }
+kestrel-core = { version = "0.6.0", path = "../kestrel-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

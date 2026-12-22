@@ -1,10 +1,10 @@
-use coding_agent_harness::agent::{AgentConfig, AgentHarness, CollectingEventSink};
-use coding_agent_harness::codemode::ExecutionMode;
-use coding_agent_harness::llm::transport::{HttpTransport, LlmError};
-use coding_agent_harness::llm::{ClientOptions, LlmClient};
-use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
-use coding_agent_harness::tools::ToolRegistry;
-use coding_agent_harness::worktree::WorktreeManager;
+use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
+use kestrel::codemode::ExecutionMode;
+use kestrel::llm::transport::{HttpTransport, LlmError};
+use kestrel::llm::{ClientOptions, LlmClient};
+use kestrel::policy::{PermissionMode, WorkspacePolicy};
+use kestrel::tools::ToolRegistry;
+use kestrel::worktree::WorktreeManager;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
@@ -57,11 +57,11 @@ fn worktree_lifecycle_create_diff_merge_and_remove() {
 
     let wt = WorktreeManager::create(repo.path(), Some("feature-alpha"), None).unwrap();
     assert!(wt.id.contains("feature-alpha"));
-    assert!(wt.branch.starts_with("harness/"));
+    assert!(wt.branch.starts_with("kestrel/"));
     assert!(wt.path.is_dir());
     assert!(
         git_status_clean(repo.path()),
-        "parent repo git status must stay clean (.harness excluded locally)"
+        "parent repo git status must stay clean (.kestrel excluded locally)"
     );
 
     let listed = WorktreeManager::list(repo.path()).unwrap();
@@ -312,4 +312,61 @@ fn worktree_mutating_tools_excluded_in_readonly_mode() {
     assert!(ro_cat.get("worktree_create").is_none());
     assert!(ro_cat.get("worktree_merge").is_none());
     assert!(ro_cat.get("worktree_remove").is_none());
+}
+
+#[test]
+fn legacy_harness_worktree_stays_discoverable_after_kestrel_dir_created() {
+    let repo = init_temp_git_repo();
+    // Simulate a legacy workspace that created a worktree under `.harness/worktrees` first.
+    std::fs::create_dir_all(repo.path().join(".harness")).unwrap();
+    let legacy_wt = WorktreeManager::create(repo.path(), Some("legacy-wt"), None).unwrap();
+    assert!(
+        legacy_wt
+            .path
+            .to_string_lossy()
+            .contains(".harness/worktrees")
+            || legacy_wt
+                .path
+                .to_string_lossy()
+                .contains(".harness\\worktrees")
+    );
+
+    // Now the workspace transitions to `.kestrel` and creates a new worktree there too.
+    std::fs::create_dir_all(repo.path().join(".kestrel")).unwrap();
+    let kestrel_wt = WorktreeManager::create(repo.path(), Some("new-wt"), None).unwrap();
+    assert!(
+        kestrel_wt
+            .path
+            .to_string_lossy()
+            .contains(".kestrel/worktrees")
+            || kestrel_wt
+                .path
+                .to_string_lossy()
+                .contains(".kestrel\\worktrees")
+    );
+
+    // Both worktrees must remain discoverable and actionable via list, diff, merge, and remove.
+    let listed = WorktreeManager::list(repo.path()).unwrap();
+    assert_eq!(
+        listed.len(),
+        2,
+        "expected both legacy and kestrel worktrees"
+    );
+    assert!(listed.iter().any(|w| w.id == legacy_wt.id));
+    assert!(listed.iter().any(|w| w.id == kestrel_wt.id));
+
+    std::fs::write(legacy_wt.path.join("legacy.txt"), "from legacy\n").unwrap();
+    let diff = WorktreeManager::diff(repo.path(), &legacy_wt.id).unwrap();
+    assert!(diff.contains("legacy.txt"));
+
+    let outcome = WorktreeManager::merge_into_workspace(repo.path(), &legacy_wt.id, true).unwrap();
+    assert!(
+        outcome.merged,
+        "legacy worktree merge failed: {}",
+        outcome.summary
+    );
+    assert!(repo.path().join("legacy.txt").is_file());
+
+    WorktreeManager::remove(repo.path(), &kestrel_wt.id, true).unwrap();
+    assert!(WorktreeManager::list(repo.path()).unwrap().is_empty());
 }

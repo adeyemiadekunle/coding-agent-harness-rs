@@ -1,11 +1,11 @@
-use coding_agent_harness::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
-use coding_agent_harness::codemode::ExecutionMode;
-use coding_agent_harness::llm::transport::{classify_http_error, HttpTransport, LlmError};
-use coding_agent_harness::llm::types::{
+use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
+use kestrel::codemode::ExecutionMode;
+use kestrel::llm::transport::{classify_http_error, HttpTransport, LlmError};
+use kestrel::llm::types::{
     CompletionRequest, ContentPart, Message, Role, StopReason, ToolDefinition,
 };
-use coding_agent_harness::llm::{ClientOptions, LlmClient};
-use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
+use kestrel::llm::{ClientOptions, LlmClient};
+use kestrel::policy::{PermissionMode, WorkspacePolicy};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -636,9 +636,7 @@ fn non_tool_model_executes_codemode_xml_fence() {
         "compatible/plain-text-llm",
         ClientOptions {
             base_url: Some("http://mock.local".into()),
-            tool_mode_override: Some(
-                coding_agent_harness::llm::capabilities::ToolCallMode::PromptXml,
-            ),
+            tool_mode_override: Some(kestrel::llm::capabilities::ToolCallMode::PromptXml),
             transport: Some(tr.clone()),
             ..Default::default()
         },
@@ -964,8 +962,8 @@ fn anthropic_prompt_caching_and_custom_headers() {
 
 #[test]
 fn xml_stream_filter_hides_think_and_tool_call_tags() {
-    use coding_agent_harness::llm::react_xml::XmlStreamFilter;
-    use coding_agent_harness::llm::types::StreamEvent;
+    use kestrel::llm::react_xml::XmlStreamFilter;
+    use kestrel::llm::types::StreamEvent;
     let mut filter = XmlStreamFilter::default();
     let chunks = [
         "<th",
@@ -999,8 +997,8 @@ fn xml_stream_filter_hides_think_and_tool_call_tags() {
 
 #[test]
 fn streamlined_seven_core_providers_and_custom_models_work_cleanly() {
-    use coding_agent_harness::config::{HarnessConfig, ModelProfile};
-    use coding_agent_harness::llm::capabilities::{
+    use kestrel::config::{HarnessConfig, ModelProfile};
+    use kestrel::llm::capabilities::{
         builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind,
     };
 
@@ -1078,7 +1076,7 @@ fn streamlined_seven_core_providers_and_custom_models_work_cleanly() {
 
 #[test]
 fn nvidia_nim_prefix_preserves_org_slash_model_and_uses_nvidia_api_key() {
-    use coding_agent_harness::llm::capabilities::{ModelSpec, ProviderKind};
+    use kestrel::llm::capabilities::{ModelSpec, ProviderKind};
 
     let s1 = ModelSpec::parse("nvidia/llama-3.1-nemotron-ultra-253b-v1");
     assert_eq!(s1.provider, ProviderKind::Nvidia);
@@ -1098,8 +1096,8 @@ fn nvidia_nim_prefix_preserves_org_slash_model_and_uses_nvidia_api_key() {
 
 #[test]
 fn live_model_discovery_parses_openai_nvidia_gemini_anthropic_and_ollama_endpoints() {
-    use coding_agent_harness::llm::capabilities::ProviderKind;
-    use coding_agent_harness::llm::list_provider_models;
+    use kestrel::llm::capabilities::ProviderKind;
+    use kestrel::llm::list_provider_models;
 
     struct DiscoveryTransport {
         expected_urls: Mutex<Vec<String>>,
@@ -1342,7 +1340,7 @@ fn self_healing_runtime_adaptation_handles_unknown_future_models_without_hardcod
 
 #[test]
 fn coding_suitability_filter_excludes_non_coding_modalities() {
-    use coding_agent_harness::llm::is_coding_suitable_model;
+    use kestrel::llm::is_coding_suitable_model;
 
     assert!(is_coding_suitable_model(
         "gemini-3.5-flash",
@@ -1383,8 +1381,8 @@ fn coding_suitability_filter_excludes_non_coding_modalities() {
 
 #[test]
 fn text_only_compatible_model_omits_image_parts_safely() {
-    use coding_agent_harness::llm::capabilities::{ModelCapabilities, ModelSpec};
-    use coding_agent_harness::llm::normalize::prepare_request;
+    use kestrel::llm::capabilities::{ModelCapabilities, ModelSpec};
+    use kestrel::llm::normalize::prepare_request;
 
     let spec = ModelSpec::parse("compatible/gemma-2-9b-it");
     let caps = ModelCapabilities::infer(&spec);

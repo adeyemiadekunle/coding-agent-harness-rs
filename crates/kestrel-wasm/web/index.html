@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Coding Agent Harness — WebAssembly Playground</title>
+  <title>Kestrel — WebAssembly Playground</title>
   <style>
     body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #0f111a; color: #e6edf3; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
     textarea, pre { width: 100%; background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 0.75rem; font-family: inherit; }
@@ -11,8 +11,8 @@
   </style>
 </head>
 <body>
-  <h1>Coding Agent Harness (WebAssembly)</h1>
-  <p>Build the web bundle with: <code>wasm-pack build crates/harness-wasm --target web --out-dir web/pkg</code></p>
+  <h1>Kestrel (WebAssembly)</h1>
+  <p>Build the web bundle with: <code>wasm-pack build crates/kestrel-wasm --target web --out-dir web/pkg</code></p>
   <textarea id="code" rows="8">const hits = search_tools("virtual file", 3);
 const data = tools.read_virtual_file({ path: "README.md" });
 return { matchedTool: hits[0]?.name, preview: data.content.slice(0, 80) };</textarea>
@@ -20,14 +20,14 @@ return { matchedTool: hits[0]?.name, preview: data.content.slice(0, 80) };</text
   <h3>Output</h3>
   <pre id="out">Loading WebAssembly module...</pre>
   <script type="module">
-    import init, { WasmHarness } from "./pkg/harness_wasm.js";
+    import init, { WasmHarness } from "./pkg/kestrel_wasm.js";
     const out = document.getElementById("out");
     await init();
     const harness = new WasmHarness();
     harness.register_tools(JSON.stringify([
       { name: "read_virtual_file", description: "Read a virtual file in browser memory", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }
     ]));
-    const vfs = { "README.md": "# Universal Rust Coding Agent Harness running natively in WebAssembly!" };
+    const vfs = { "README.md": "# Kestrel running natively in WebAssembly!" };
     const hostCallback = (name, argsJson) => {
       const args = JSON.parse(argsJson);
       if (name === "read_virtual_file") {
