@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.6.0] - 2026-12-22
 
+### Added
+- **Multi-Channel Release & Distribution Pipeline (`.github/workflows/release.yml`, `scripts/`, `Formula/kestrel.rb`, `crates/kestrel-wasm/package.json`)**:
+  - Added tag-driven (`v*.*.*`) and dry-run (`workflow_dispatch`) release workflow building 4 prebuilt binary targets (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), packaging `@kestrel-code/wasm` with a `< 3.5 MiB` size gate, generating `SHA256SUMS.txt`, publishing GitHub Releases, and running optional secret-gated `crates.io` (`CARGO_REGISTRY_TOKEN`) and `npm` (`NPM_TOKEN`) publish jobs.
+  - Added POSIX `sh` SHA-256 verified one-line installer (`scripts/install.sh`).
+  - Added Homebrew formula (`Formula/kestrel.rb`) and checksum-stamp helper (`scripts/update-formula.sh`).
+  - Added npm-ready `@kestrel-code/wasm` package metadata (`crates/kestrel-wasm/package.json`) and `wasm-pack` bundler script (`scripts/build-wasm-npm.sh`).
+
 ### Changed
 - **Rebrand to Kestrel (`kestrel` v0.6.0) with Automatic Legacy Fallback**:
   - Renamed Cargo workspace crates and binary from `coding-agent-harness` / `harness` / `harness-core` / `harness-sdk` / `harness-wasm` to `kestrel`, `kestrel-core`, `kestrel-sdk`, and `kestrel-wasm` (`version = "0.6.0"`), with crates.io publish metadata across all four manifests.

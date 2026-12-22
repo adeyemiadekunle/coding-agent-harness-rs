@@ -9,6 +9,26 @@ A fast, zero-bloat coding agent harness written from scratch in Rust that suppor
 
 ---
 
+## Quick Install
+
+```bash
+# 1. One-line SHA-256 verified installer (macOS ARM64/Intel & Linux x86_64)
+curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/coding-agent-harness-rs/main/scripts/install.sh | sh
+
+# 2. Homebrew (macOS & Linux)
+brew install adeyemiadekunle/coding-agent-harness-rs/kestrel
+
+# 3. Cargo / crates.io (all platforms, from source)
+cargo install kestrel
+
+# 4. WebAssembly / npm (browsers & Edge runtimes)
+npm install @kestrel-code/wasm
+```
+
+Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `kestrel-wasm`) plus `SHA256SUMS.txt` are published automatically on every `v*.*.*` tag via [`.github/workflows/release.yml`](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/.github/workflows/release.yml).
+
+---
+
 ## Architecture Design
 
 ### System Overview (Layered Architecture)
