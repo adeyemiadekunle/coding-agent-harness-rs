@@ -66,6 +66,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         subagent_runner: None,
         catalog: Some(catalog),
         vm_state: Arc::new(Mutex::new(BTreeMap::new())),
+        memory: Arc::new(coding_agent_harness::memory::MemoryStore::new(dir.path())),
         depth: 0,
         max_depth: 1,
     }
@@ -257,6 +258,7 @@ fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
         subagent_runner: None,
         catalog: Some(cat),
         vm_state: Arc::new(Mutex::new(BTreeMap::new())),
+        memory: Arc::new(coding_agent_harness::memory::MemoryStore::new(tmp.path())),
         depth: 0,
         max_depth: 1,
     };
@@ -340,6 +342,9 @@ fn agent_preserves_extra_deferred_tools_across_mode_switches() {
                 description: "Custom MCP probe tool for testing".into(),
                 parameters: json!({"type": "object"}),
             }
+        }
+        fn is_read_only(&self) -> bool {
+            true
         }
         fn execute(&self, _args: Value, _ctx: &ToolContext) -> coding_agent_harness::tools::ToolOutput {
             coding_agent_harness::tools::ToolOutput::ok("probe_ok")

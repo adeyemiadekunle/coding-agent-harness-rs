@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Durable Cross-Session Memory (`src/memory.rs`, `src/tools/memory_tools.rs`, `harness memory`)**:
+  - Added atomic JSON-backed durable storage at workspace scope (`<workspace>/.harness/memory.json`) and global scope (`~/.config/coding-agent-harness/memory.json`) with key-based upsert, tags, and importance (`1..5`).
+  - Added Okapi BM25 + importance recall with automatic top-memory injection into `AgentHarness` system prompts across sessions.
+  - Added built-in `memory_save`, `memory_search`, and `memory_delete` tools, `harness memory list|save|search|delete` CLI subcommands, and `HeadlessHarness` SDK memory methods.
+- **Fully Dynamic & Parallel Subagents (`src/tools/subagent_tool.rs`, `src/agent.rs`)**:
+  - Upgraded `subagent` to accept runtime custom `role`, `system_prompt`, `preset` (from `[[subagents]]` in `harness.toml` or SDK), `mode` (`explore` | `worker`), `model`, `allowed_tools` (dynamic per-child `ToolCatalog` filtering), and `max_steps`.
+  - Added `subagents_parallel` for concurrent `std::thread::scope` fan-out across read-only `explore` subagents (with automatic sequential fallback when any task requests `worker` write access), sharing the parent's durable `MemoryStore` and `CheckpointManager`.
+- **Declarative User Custom Tools (`src/tools/custom_tools.rs`, `src/config.rs`, `harness tools`)**:
+  - Added `[[custom_tools]]` configuration in `harness.toml` and `harness tools list|add|remove` CLI commands for registering sandboxed shell tools (with single-quote-escaped `{{arg}}` interpolation + `HARNESS_TOOL_ARGS_JSON` / `HARNESS_ARG_*` env vars) or HTTP(S) webhook tools directly alongside built-in tools.
+  - Automatically merges user declarative tools, MCP tools, and SDK closure tools into `ToolCatalog` for Code Mode (`tool_search` + `code_execute`), Classic Mode, TUI, REPL, and `HeadlessHarness`.
 - **Full-Screen Interactive TUI (`src/tui.rs`)**:
   - Built a full-screen `ratatui` + `crossterm` TUI (default on interactive TTYs and via `harness tui`, with classic line-based `harness repl` preserved for pipes/scripts).
   - Includes top status bar (active model, execution/permission mode, token & cost telemetry, live spinner), scrollable conversation/thinking pane, live Code Mode & Tool Activity sidebar, command history, slash commands, and an interactive searchable Model Picker modal (`F2` / `Ctrl+P`).

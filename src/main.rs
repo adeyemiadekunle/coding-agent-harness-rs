@@ -2,14 +2,17 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use clap::Parser;
 use coding_agent_harness::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
-use coding_agent_harness::cli::{Cli, Commands, ModelAction};
+use coding_agent_harness::cli::{Cli, Commands, MemoryAction, ModelAction, ToolAction};
 use coding_agent_harness::config::{HarnessConfig, ModelProfile};
 use coding_agent_harness::llm::capabilities::{ModelSpec, ProviderKind};
 use coding_agent_harness::llm::types::ContentPart;
 use coding_agent_harness::llm::{has_provider_credentials, list_provider_models, ClientOptions, LlmClient};
+use coding_agent_harness::memory::{MemoryScope, MemoryStore};
 use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
 use coding_agent_harness::repl::run_repl;
 use coding_agent_harness::session::Session;
+use coding_agent_harness::tools::custom_tools::CustomToolConfig;
+use coding_agent_harness::tools::ToolRegistry;
 use coding_agent_harness::tui::run_tui;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -99,11 +102,11 @@ fn main() -> Result<()> {
             policy.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
             let checkpoints = Arc::new(coding_agent_harness::checkpoint::CheckpointManager::new());
             let plan = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let (_, catalog) = coding_agent_harness::tools::ToolRegistry::for_mode(
+            let (_, catalog) = ToolRegistry::for_mode(
                 coding_agent_harness::codemode::ExecutionMode::Code,
                 mode == PermissionMode::ReadOnly,
                 false,
-                Vec::new(),
+                config.build_custom_tools(),
             );
             let ctx = coding_agent_harness::tools::ToolContext {
                 policy,
@@ -112,6 +115,7 @@ fn main() -> Result<()> {
                 subagent_runner: None,
                 catalog: Some(catalog),
                 vm_state: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+                memory: Arc::new(MemoryStore::new(&workspace)),
                 depth: 0,
                 max_depth: 1,
             };
@@ -165,6 +169,14 @@ fn main() -> Result<()> {
             if *assert_pass {
                 coding_agent_harness::eval::assert_eval_passed(&report)?;
             }
+            return Ok(());
+        }
+        Some(Commands::Memory { action }) => {
+            cmd_memory(action.as_ref(), &workspace)?;
+            return Ok(());
+        }
+        Some(Commands::Tools { action }) => {
+            cmd_tools(action.as_ref(), &workspace, &config)?;
             return Ok(());
         }
         _ => {}
@@ -230,9 +242,14 @@ fn main() -> Result<()> {
     };
 
     let mut harness = AgentHarness::with_router(router, policy, agent_cfg);
-    let mcp_tools = config.connect_configured_mcp_tools();
-    if !mcp_tools.is_empty() {
-        harness.set_extra_deferred_tools(mcp_tools);
+    harness.set_harness_config(config.clone());
+    if !config.subagents.is_empty() {
+        harness.set_subagent_presets(config.subagents.clone());
+    }
+    let mut extra_tools = config.build_custom_tools();
+    extra_tools.extend(config.connect_configured_mcp_tools());
+    if !extra_tools.is_empty() {
+        harness.set_extra_deferred_tools(extra_tools);
     }
     if let Some(session_id) = &cli.resume {
         let loaded = Session::load(&workspace, session_id)?;
@@ -540,5 +557,193 @@ fn cmd_demo() -> Result<()> {
     )?;
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+fn cmd_memory(action: Option<&MemoryAction>, workspace: &Path) -> Result<()> {
+    let store = MemoryStore::new(workspace);
+    match action {
+        None | Some(MemoryAction::List { scope: None }) => {
+            print_memory_entries(&store.list(None), &store);
+        }
+        Some(MemoryAction::List { scope: Some(sc) }) => {
+            let parsed = MemoryScope::parse(sc)
+                .ok_or_else(|| anyhow::anyhow!("unknown scope '{sc}' (use 'workspace' or 'global')"))?;
+            print_memory_entries(&store.list(Some(parsed)), &store);
+        }
+        Some(MemoryAction::Save {
+            content,
+            key,
+            tags,
+            scope,
+            importance,
+        }) => {
+            let parsed = MemoryScope::parse(scope).ok_or_else(|| {
+                anyhow::anyhow!("unknown scope '{scope}' (use 'workspace' or 'global')")
+            })?;
+            let entry = store.save(content, key.clone(), tags.clone(), parsed, *importance)?;
+            println!(
+                "Saved durable memory {} [scope={}, importance={}]",
+                entry.id,
+                entry.scope.as_str(),
+                entry.importance
+            );
+            if let Some(ref k) = entry.key {
+                println!("  key:     {k}");
+            }
+            println!("  content: {}", entry.content);
+        }
+        Some(MemoryAction::Search {
+            query,
+            scope,
+            limit,
+        }) => {
+            let parsed = match scope {
+                Some(sc) => Some(MemoryScope::parse(sc).ok_or_else(|| {
+                    anyhow::anyhow!("unknown scope '{sc}' (use 'workspace' or 'global')")
+                })?),
+                None => None,
+            };
+            let hits = store.search(query, parsed, &[], *limit);
+            if hits.is_empty() {
+                println!("No durable memory entries matched '{query}'.");
+            } else {
+                for (entry, score) in hits {
+                    let key_tag = entry
+                        .key
+                        .as_deref()
+                        .map(|k| format!(" key={k}"))
+                        .unwrap_or_default();
+                    println!(
+                        "[{:<9} p{} score={:.2}] {}{}: {}",
+                        entry.scope.as_str(),
+                        entry.importance,
+                        score,
+                        entry.id,
+                        key_tag,
+                        entry.content
+                    );
+                }
+            }
+        }
+        Some(MemoryAction::Delete { id_or_key, scope }) => {
+            let parsed = match scope {
+                Some(sc) => Some(MemoryScope::parse(sc).ok_or_else(|| {
+                    anyhow::anyhow!("unknown scope '{sc}' (use 'workspace' or 'global')")
+                })?),
+                None => None,
+            };
+            if store.delete(id_or_key, parsed)? {
+                println!("Deleted memory entry '{id_or_key}'.");
+            } else {
+                println!("No memory entry matched '{id_or_key}'.");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_memory_entries(entries: &[coding_agent_harness::memory::MemoryEntry], store: &MemoryStore) {
+    println!("Workspace store: {}", store.workspace_path().display());
+    if let Some(gp) = store.global_path() {
+        println!("Global store:    {}", gp.display());
+    }
+    if entries.is_empty() {
+        println!("\nNo durable memories stored yet. Use `harness memory save \"...\"` or let the agent call `memory_save`.");
+        return;
+    }
+    println!("\n{:<10} {:<4} {:<24} {:<16} CONTENT", "SCOPE", "IMP", "ID", "KEY");
+    println!("{}", "-".repeat(96));
+    for e in entries {
+        let key = e.key.as_deref().unwrap_or("-");
+        let tags = if e.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", e.tags.join(","))
+        };
+        println!(
+            "{:<10} p{:<3} {:<24} {:<16} {}{}",
+            e.scope.as_str(),
+            e.importance,
+            e.id,
+            key,
+            e.content,
+            tags
+        );
+    }
+}
+
+fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConfig) -> Result<()> {
+    match action {
+        None | Some(ToolAction::List) => {
+            let custom = config.build_custom_tools();
+            let custom_names: std::collections::BTreeMap<&str, &str> = config
+                .custom_tools
+                .iter()
+                .map(|c| (c.name.as_str(), c.kind_label()))
+                .collect();
+            let (_, catalog) = ToolRegistry::for_mode(
+                coding_agent_harness::codemode::ExecutionMode::Code,
+                false,
+                true,
+                custom,
+            );
+            println!("{:<24} {:<14} {:<6} DESCRIPTION", "TOOL", "SOURCE", "RO");
+            println!("{}", "-".repeat(96));
+            for entry in catalog.entries() {
+                let def = &entry.definition;
+                let source = custom_names.get(def.name.as_str()).copied().unwrap_or("built-in");
+                let ro = if entry.tool.is_read_only() { "yes" } else { "no" };
+                println!("{:<24} {:<14} {:<6} {}", def.name, source, ro, def.description);
+            }
+            println!(
+                "\nTip: Add your own tools with `harness tools add <name> --description \"...\" --command \"...\"` (or `--http-url`)."
+            );
+        }
+        Some(ToolAction::Add {
+            name,
+            description,
+            command,
+            http_url,
+            http_method,
+            schema,
+            read_only,
+            local,
+        }) => {
+            if command.is_none() && http_url.is_none() {
+                anyhow::bail!("provide either --command <shell> or --http-url <url>");
+            }
+            let parameters = match schema {
+                Some(raw) => Some(
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .with_context(|| "invalid JSON passed to --schema")?,
+                ),
+                None => None,
+            };
+            let cfg = CustomToolConfig {
+                name: name.clone(),
+                description: description.clone(),
+                command: command.clone(),
+                http_url: http_url.clone(),
+                http_method: http_method.clone(),
+                headers: std::collections::BTreeMap::new(),
+                parameters,
+                read_only: *read_only,
+                expose_directly: false,
+            };
+            let target = HarnessConfig::default_user_config_path(workspace, *local);
+            HarnessConfig::add_custom_tool(&target, cfg)?;
+            println!("Registered custom tool `{name}` in {}", target.display());
+            println!("It is now automatically merged into the built-in ToolCatalog for Code Mode, Classic Mode, TUI, and SDK.");
+        }
+        Some(ToolAction::Remove { name, local }) => {
+            let target = HarnessConfig::default_user_config_path(workspace, *local);
+            if HarnessConfig::remove_custom_tool(&target, name)? {
+                println!("Removed custom tool `{name}` from {}", target.display());
+            } else {
+                println!("Custom tool `{name}` was not found in {}", target.display());
+            }
+        }
+    }
     Ok(())
 }

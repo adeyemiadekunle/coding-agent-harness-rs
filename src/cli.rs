@@ -225,6 +225,18 @@ pub enum Commands {
         #[arg(long)]
         assert_pass: bool,
     },
+
+    /// Manage durable cross-session memory (workspace & global)
+    Memory {
+        #[command(subcommand)]
+        action: Option<MemoryAction>,
+    },
+
+    /// List built-in & custom tools, or add/remove user declarative tools
+    Tools {
+        #[command(subcommand)]
+        action: Option<ToolAction>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -272,6 +284,92 @@ pub enum ModelAction {
         /// Alias name to remove
         alias: String,
 
+        /// Remove from workspace `./harness.toml` instead of user config
+        #[arg(long)]
+        local: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryAction {
+    /// List durable memory entries
+    List {
+        /// Optional scope filter: workspace or global
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// Save or upsert a durable memory entry
+    Save {
+        /// Fact, rule, or preference to remember across sessions
+        content: String,
+        /// Optional unique key for upsert
+        #[arg(long)]
+        key: Option<String>,
+        /// Optional tag(s)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Storage scope: workspace (default) or global
+        #[arg(long, default_value = "workspace")]
+        scope: String,
+        /// Importance 1..5 (default 3)
+        #[arg(long, default_value_t = 3)]
+        importance: u8,
+    },
+    /// Search durable memory entries using BM25
+    Search {
+        /// Search query
+        query: String,
+        /// Optional scope filter: workspace or global
+        #[arg(long)]
+        scope: Option<String>,
+        /// Max results (default 10)
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Delete a durable memory entry by ID or key
+    Delete {
+        /// Memory ID or upsert key
+        id_or_key: String,
+        /// Optional scope filter: workspace or global
+        #[arg(long)]
+        scope: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ToolAction {
+    /// List all built-in and user-added custom tools
+    List,
+    /// Register a declarative custom shell or HTTP tool alongside built-in tools
+    Add {
+        /// Unique tool name (e.g. deploy_preview, jira_lookup)
+        name: String,
+        /// Clear description for LLM discovery (BM25 tool_search)
+        #[arg(long)]
+        description: String,
+        /// Sandboxed shell command template (supports {{arg}} interpolation & HARNESS_TOOL_ARGS_JSON)
+        #[arg(long)]
+        command: Option<String>,
+        /// HTTP(S) webhook URL template (supports {{arg}} interpolation)
+        #[arg(long)]
+        http_url: Option<String>,
+        /// HTTP method when using --http-url (default POST)
+        #[arg(long)]
+        http_method: Option<String>,
+        /// Optional JSON Schema string for tool parameters
+        #[arg(long)]
+        schema: Option<String>,
+        /// Mark tool as read-only (safe for parallel execution & read-only mode)
+        #[arg(long)]
+        read_only: bool,
+        /// Save to workspace `./harness.toml` instead of user config
+        #[arg(long)]
+        local: bool,
+    },
+    /// Remove a user custom tool from harness.toml
+    Remove {
+        /// Tool name to remove
+        name: String,
         /// Remove from workspace `./harness.toml` instead of user config
         #[arg(long)]
         local: bool,

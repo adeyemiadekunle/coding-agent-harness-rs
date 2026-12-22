@@ -7,6 +7,8 @@ use crate::mcp::{McpClient, McpServerConfig};
 use crate::policy::PermissionMode;
 use crate::router::RouterConfig;
 use crate::sandbox::SandboxMode;
+use crate::tools::custom_tools::CustomToolConfig;
+use crate::tools::subagent_tool::SubagentPreset;
 use crate::tools::Tool;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -69,6 +71,10 @@ pub struct HarnessConfig {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
     #[serde(default)]
+    pub custom_tools: Vec<CustomToolConfig>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentPreset>,
+    #[serde(default)]
     pub profiles: BTreeMap<String, ModelProfile>,
 }
 
@@ -97,6 +103,8 @@ impl Default for HarnessConfig {
             thinking_budget_tokens: None,
             router: RouterConfig::default(),
             mcp_servers: Vec::new(),
+            custom_tools: Vec::new(),
+            subagents: Vec::new(),
             profiles: BTreeMap::new(),
         }
     }
@@ -117,6 +125,10 @@ struct PartialHarnessConfig {
     router: RouterConfig,
     #[serde(default)]
     mcp_servers: Vec<McpServerConfig>,
+    #[serde(default)]
+    custom_tools: Vec<CustomToolConfig>,
+    #[serde(default)]
+    subagents: Vec<SubagentPreset>,
     #[serde(default)]
     profiles: BTreeMap<String, ModelProfile>,
 }
@@ -199,7 +211,75 @@ impl HarnessConfig {
             self.router.fallback_models = parsed.router.fallback_models;
         }
         self.mcp_servers.extend(parsed.mcp_servers);
+        for ct in parsed.custom_tools {
+            self.custom_tools.retain(|existing| existing.name != ct.name);
+            self.custom_tools.push(ct);
+        }
+        for sa in parsed.subagents {
+            self.subagents.retain(|existing| existing.name != sa.name);
+            self.subagents.push(sa);
+        }
         Ok(())
+    }
+
+    /// Instantiates all declarative `[[custom_tools]]` from config.
+    pub fn build_custom_tools(&self) -> Vec<std::sync::Arc<dyn Tool>> {
+        self.custom_tools
+            .iter()
+            .filter_map(CustomToolConfig::build_tool)
+            .collect()
+    }
+
+    /// Persists a user-defined declarative tool into `[[custom_tools]]` in `harness.toml`.
+    pub fn add_custom_tool(path: &Path, tool: CustomToolConfig) -> Result<()> {
+        let mut doc: toml::Table = if path.is_file() {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("failed reading {}", path.display()))?;
+            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?
+        } else {
+            toml::Table::new()
+        };
+
+        let arr_val = doc
+            .entry("custom_tools".to_string())
+            .or_insert_with(|| toml::Value::Array(Vec::new()));
+        let arr = arr_val
+            .as_array_mut()
+            .ok_or_else(|| anyhow::anyhow!("custom_tools in {} is not an array", path.display()))?;
+        arr.retain(|item| item.get("name").and_then(|v| v.as_str()) != Some(tool.name.as_str()));
+        let serialized = toml::Value::try_from(tool)
+            .context("failed serializing custom tool to TOML")?;
+        arr.push(serialized);
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, toml::to_string_pretty(&doc)?)
+            .with_context(|| format!("failed writing {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Removes a declarative tool by name from `[[custom_tools]]` in `harness.toml`.
+    pub fn remove_custom_tool(path: &Path, name: &str) -> Result<bool> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        let mut doc: toml::Table =
+            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        let removed = if let Some(arr) = doc.get_mut("custom_tools").and_then(|v| v.as_array_mut()) {
+            let before = arr.len();
+            arr.retain(|item| item.get("name").and_then(|v| v.as_str()) != Some(name));
+            arr.len() != before
+        } else {
+            false
+        };
+        if removed {
+            std::fs::write(path, toml::to_string_pretty(&doc)?)
+                .with_context(|| format!("failed writing {}", path.display()))?;
+        }
+        Ok(removed)
     }
 
     pub fn connect_configured_mcp_tools(&self) -> Vec<std::sync::Arc<dyn Tool>> {

@@ -12,9 +12,12 @@ pub use coding_agent_harness::llm::capabilities::{
 };
 pub use coding_agent_harness::llm::types::{ContentPart, TokenUsage, ToolDefinition};
 pub use coding_agent_harness::llm::{list_provider_models, ClientOptions, LlmClient, RemoteModelInfo};
+pub use coding_agent_harness::memory::{MemoryEntry, MemoryScope, MemoryStore};
 pub use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
 pub use coding_agent_harness::router::ModelRouter;
 pub use coding_agent_harness::sandbox::SandboxMode;
+pub use coding_agent_harness::tools::custom_tools::CustomToolConfig;
+pub use coding_agent_harness::tools::subagent_tool::{SubagentPreset, SubagentSpec};
 pub use coding_agent_harness::tools::{Tool, ToolContext, ToolOutput};
 use coding_agent_harness::codemode::tool::CodeExecuteTool;
 use coding_agent_harness::intel::repo_map::build_repo_map;
@@ -112,6 +115,7 @@ pub struct HeadlessHarnessBuilder {
     fast_model: Option<String>,
     fallback_models: Vec<String>,
     custom_tools: Vec<Arc<dyn Tool>>,
+    subagent_presets: Vec<SubagentPreset>,
 }
 
 impl HeadlessHarnessBuilder {
@@ -133,6 +137,7 @@ impl HeadlessHarnessBuilder {
             fast_model: None,
             fallback_models: Vec::new(),
             custom_tools: Vec::new(),
+            subagent_presets: Vec::new(),
         }
     }
 
@@ -227,6 +232,18 @@ impl HeadlessHarnessBuilder {
         self
     }
 
+    pub fn add_declarative_tool(mut self, cfg: CustomToolConfig) -> Self {
+        if let Some(t) = cfg.build_tool() {
+            self.custom_tools.push(t);
+        }
+        self
+    }
+
+    pub fn add_subagent_preset(mut self, preset: SubagentPreset) -> Self {
+        self.subagent_presets.push(preset);
+        self
+    }
+
     pub fn build(self) -> Result<HeadlessHarness> {
         let config = HarnessConfig::load(self.config_path.as_deref(), &self.workspace)?;
         let requested_model = self.model.unwrap_or_else(|| config.default_model.clone());
@@ -285,8 +302,16 @@ impl HeadlessHarnessBuilder {
         };
 
         let mut harness = AgentHarness::with_router(router, policy, agent_cfg);
-        if !self.custom_tools.is_empty() {
-            harness.set_extra_deferred_tools(self.custom_tools);
+        harness.set_harness_config(config.clone());
+        let mut presets = config.subagents.clone();
+        presets.extend(self.subagent_presets);
+        if !presets.is_empty() {
+            harness.set_subagent_presets(presets);
+        }
+        let mut all_extra = config.build_custom_tools();
+        all_extra.extend(self.custom_tools);
+        if !all_extra.is_empty() {
+            harness.set_extra_deferred_tools(all_extra);
         }
 
         Ok(HeadlessHarness {
@@ -341,6 +366,48 @@ impl HeadlessHarness {
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {
         self.inner.set_permission_mode(mode);
+    }
+
+    pub fn add_tool(&mut self, tool: Arc<dyn Tool>) {
+        self.inner.add_extra_tool(tool);
+    }
+
+    pub fn add_declarative_tool(&mut self, cfg: CustomToolConfig) {
+        if let Some(t) = cfg.build_tool() {
+            self.inner.add_extra_tool(t);
+        }
+    }
+
+    pub fn add_subagent_preset(&mut self, preset: SubagentPreset) {
+        self.inner.subagent_presets.push(preset);
+    }
+
+    pub fn memory_save(
+        &self,
+        content: impl Into<String>,
+        key: Option<String>,
+        tags: Vec<String>,
+        scope: MemoryScope,
+        importance: u8,
+    ) -> Result<MemoryEntry> {
+        self.inner.memory.save(content, key, tags, scope, importance)
+    }
+
+    pub fn memory_search(
+        &self,
+        query: &str,
+        scope: Option<MemoryScope>,
+        limit: usize,
+    ) -> Vec<(MemoryEntry, f64)> {
+        self.inner.memory.search(query, scope, &[], limit)
+    }
+
+    pub fn memory_list(&self, scope: Option<MemoryScope>) -> Vec<MemoryEntry> {
+        self.inner.memory.list(scope)
+    }
+
+    pub fn memory_delete(&self, id_or_key: &str, scope: Option<MemoryScope>) -> Result<bool> {
+        self.inner.memory.delete(id_or_key, scope)
     }
 
     /// Runs a single prompt turn and returns the reply, usage, cost, and captured events.
@@ -476,5 +543,67 @@ return { ticket: ticket.content, hasText: file.includes("rust sdk ready") };
             .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"harness.info"}"#)
             .expect("jsonrpc reply");
         assert!(rpc.contains("mock://echo"));
+    }
+
+    #[test]
+    fn headless_sdk_memory_declarative_tools_and_subagent_presets() {
+        let tmp = TempDir::new().unwrap();
+        let sdk = HeadlessHarness::builder(tmp.path())
+            .model("mock://echo")
+            .execution_mode(ExecutionMode::Code)
+            .permission_mode(PermissionMode::WorkspaceWrite)
+            .sandbox_mode(SandboxMode::EnvScrub)
+            .add_declarative_tool(CustomToolConfig {
+                name: "sdk_echo_tool".into(),
+                description: "Declarative shell tool registered through SDK".into(),
+                command: Some("printf 'sdk-out:%s' {{msg}}".into()),
+                http_url: None,
+                http_method: None,
+                headers: std::collections::BTreeMap::new(),
+                parameters: None,
+                read_only: true,
+                expose_directly: false,
+            })
+            .add_subagent_preset(SubagentPreset {
+                name: "reviewer".into(),
+                role: Some("Code Reviewer".into()),
+                system_prompt: Some("Review diffs concisely.".into()),
+                mode: "explore".into(),
+                model: None,
+                allowed_tools: vec!["read_file".into()],
+                max_steps: Some(4),
+            })
+            .build()
+            .unwrap();
+
+        // Save, search, list, and delete durable workspace memory through the SDK
+        let saved = sdk
+            .memory_save(
+                "Use edition 2021 and avoid unwrap in production",
+                Some("rust_style".into()),
+                vec!["rust".into()],
+                MemoryScope::Workspace,
+                4,
+            )
+            .unwrap();
+        assert_eq!(saved.key.as_deref(), Some("rust_style"));
+        assert!(!sdk.memory_search("edition 2021", Some(MemoryScope::Workspace), 5).is_empty());
+        assert_eq!(sdk.memory_list(Some(MemoryScope::Workspace)).len(), 1);
+
+        // Execute the declarative user tool alongside built-in memory_search inside Code Mode
+        let out = sdk.execute_code(
+            r#"
+const mem = tools.memory_search({ query: "unwrap" });
+const custom = tools.sdk_echo_tool({ msg: "hello-sdk" });
+return { mem, custom };
+"#,
+            false,
+        );
+        assert!(!out.is_error, "sdk codemode err: {}", out.content);
+        assert!(out.content.contains("sdk-out:hello-sdk"));
+        assert!(out.content.contains("rust_style"));
+
+        assert!(sdk.memory_delete("rust_style", Some(MemoryScope::Workspace)).unwrap());
+        assert!(sdk.memory_list(Some(MemoryScope::Workspace)).is_empty());
     }
 }
