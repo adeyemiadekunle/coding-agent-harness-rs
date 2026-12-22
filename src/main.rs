@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use clap::Parser;
 use coding_agent_harness::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
-use coding_agent_harness::cli::{Cli, Commands, MemoryAction, ModelAction, ToolAction};
+use coding_agent_harness::cli::{Cli, Commands, MemoryAction, ModelAction, ToolAction, WorktreeAction};
 use coding_agent_harness::config::{HarnessConfig, ModelProfile};
 use coding_agent_harness::llm::capabilities::{ModelSpec, ProviderKind};
 use coding_agent_harness::llm::types::ContentPart;
@@ -14,6 +14,7 @@ use coding_agent_harness::session::Session;
 use coding_agent_harness::tools::custom_tools::CustomToolConfig;
 use coding_agent_harness::tools::ToolRegistry;
 use coding_agent_harness::tui::run_tui;
+use coding_agent_harness::worktree::WorktreeManager;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -177,6 +178,10 @@ fn main() -> Result<()> {
         }
         Some(Commands::Tools { action }) => {
             cmd_tools(action.as_ref(), &workspace, &config)?;
+            return Ok(());
+        }
+        Some(Commands::Worktree { action }) => {
+            cmd_worktree(action.as_ref(), &workspace)?;
             return Ok(());
         }
         _ => {}
@@ -743,6 +748,51 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
             } else {
                 println!("Custom tool `{name}` was not found in {}", target.display());
             }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_worktree(action: Option<&WorktreeAction>, workspace: &Path) -> Result<()> {
+    match action {
+        None | Some(WorktreeAction::List) => {
+            let list = WorktreeManager::list(workspace)?;
+            if list.is_empty() {
+                println!(
+                    "No active harness worktrees in {}",
+                    WorktreeManager::worktrees_dir(workspace).display()
+                );
+            } else {
+                println!("{:<32} {:<38} PATH", "ID", "BRANCH");
+                println!("{}", "-".repeat(100));
+                for wt in list {
+                    println!("{:<32} {:<38} {}", wt.id, wt.branch, wt.path.display());
+                }
+            }
+        }
+        Some(WorktreeAction::Create { label, base }) => {
+            let info = WorktreeManager::create(workspace, label.as_deref(), base.as_deref())?;
+            println!("Created isolated worktree `{}`", info.id);
+            println!("  branch: {}", info.branch);
+            println!("  path:   {}", info.path.display());
+        }
+        Some(WorktreeAction::Diff { id }) => {
+            let diff = WorktreeManager::diff(workspace, id)?;
+            println!("{diff}");
+        }
+        Some(WorktreeAction::Merge { id, keep }) => {
+            let outcome = WorktreeManager::merge_into_workspace(workspace, id, !*keep)?;
+            println!("{}", outcome.summary);
+            if !outcome.diff.is_empty() {
+                println!("\n{}", outcome.diff);
+            }
+            if !outcome.merged {
+                std::process::exit(1);
+            }
+        }
+        Some(WorktreeAction::Remove { id, no_force }) => {
+            WorktreeManager::remove(workspace, id, !*no_force)?;
+            println!("Removed harness worktree `{id}`.");
         }
     }
     Ok(())

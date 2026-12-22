@@ -5,6 +5,7 @@ pub mod memory_tools;
 pub mod plan_tool;
 pub mod search_tools;
 pub mod subagent_tool;
+pub mod worktree_tools;
 
 use crate::checkpoint::CheckpointManager;
 use crate::codemode::tool::CodeExecuteTool;
@@ -130,6 +131,8 @@ impl ToolRegistry {
             (Arc::new(RepoMapTool), false),
             (Arc::new(DiagnosticsTool), false),
             (Arc::new(memory_tools::MemorySearchTool), false),
+            (Arc::new(worktree_tools::WorktreeListTool), false),
+            (Arc::new(worktree_tools::WorktreeDiffTool), false),
         ];
         if !read_only {
             host_entries.push((Arc::new(fs_tools::WriteFileTool), false));
@@ -139,6 +142,9 @@ impl ToolRegistry {
             host_entries.push((Arc::new(plan_tool::TaskPlanTool), false));
             host_entries.push((Arc::new(memory_tools::MemorySaveTool), false));
             host_entries.push((Arc::new(memory_tools::MemoryDeleteTool), false));
+            host_entries.push((Arc::new(worktree_tools::WorktreeCreateTool), false));
+            host_entries.push((Arc::new(worktree_tools::WorktreeMergeTool), false));
+            host_entries.push((Arc::new(worktree_tools::WorktreeRemoveTool), false));
             if include_subagent {
                 host_entries.push((Arc::new(subagent_tool::SubagentTool), false));
                 host_entries.push((Arc::new(subagent_tool::ParallelSubagentsTool), false));

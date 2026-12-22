@@ -226,6 +226,7 @@ fn dynamic_subagent_custom_role_preset_tool_filter_and_parallel_fanout() {
         model: None,
         allowed_tools: vec!["read_file".into(), "grep_search".into()],
         max_steps: Some(4),
+        ..Default::default()
     }]);
 
     // Build a ToolContext wired to the harness's subagent runner by invoking a single turn
@@ -379,6 +380,7 @@ return { single, parallel };
         model: None,
         allowed_tools: vec!["read_file".into(), "grep_search".into()],
         max_steps: Some(4),
+        ..Default::default()
     }]);
 
     let sink = CollectingEventSink::default();
@@ -677,6 +679,7 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
                 model: Some("fast-alias".into()),
                 allowed_tools: vec![],
                 max_steps: Some(2),
+                ..Default::default()
             },
             1,
         )
