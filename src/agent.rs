@@ -1142,11 +1142,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
             if spec.auto_merge {
                 if let Err(e) = self
                     .policy
-                    .check_action(&crate::policy::ActionKind::WriteFile(
-                        self.policy
-                            .canonical_root
-                            .join(format!(".harness/worktrees/{}", wt.id)),
-                    ))
+                    .check_action(&crate::policy::ActionKind::WriteFile(wt.path.clone()))
                 {
                     report.push_str(&format!(
                         "\n\n<worktree_result>\nAuto-merge requires approval and was skipped (worktree preserved at {} on branch '{}'): {e}\n</worktree_result>",
