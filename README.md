@@ -27,7 +27,7 @@ cargo install kestrel
 npm install @kestrel-code/wasm
 ```
 
-Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `kestrel-wasm`) plus `SHA256SUMS.txt` are published automatically on every `v*.*.*` tag via [`.github/workflows/release.yml`](file:///Users/adeyemiadekunle/Desktop/Kunemi/coding-agent-harness/.github/workflows/release.yml).
+Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `kestrel-wasm`) plus `SHA256SUMS.txt` are published automatically on every `v*.*.*` tag via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ---
 
