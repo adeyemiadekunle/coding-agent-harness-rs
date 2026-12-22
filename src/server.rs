@@ -3,8 +3,8 @@ use crate::codemode::tool::CodeExecuteTool;
 use crate::codemode::ExecutionMode;
 use crate::intel::diagnostics::run_workspace_diagnostics;
 use crate::intel::repo_map::build_repo_map;
-use crate::llm::capabilities::builtin_model_catalog;
-use crate::llm::ClientOptions;
+use crate::llm::capabilities::{builtin_model_catalog, ModelSpec, ProviderKind};
+use crate::llm::{has_provider_credentials, list_provider_models, ClientOptions};
 use crate::mcp::{read_jsonrpc_message, write_jsonrpc_message};
 use crate::tools::Tool;
 use anyhow::{Context, Result};
@@ -300,12 +300,47 @@ pub fn handle_http_daemon_request(
             })
             .to_string(),
         ),
-        ("GET", "/v1/models") => {
-            let items: Vec<Value> = builtin_model_catalog()
-                .into_iter()
-                .map(|e| json!({ "spec": e.spec, "family": e.family, "notes": e.notes }))
-                .collect();
-            (200, "application/json", json!({ "models": items }).to_string())
+        ("GET", p) if p.starts_with("/v1/models") => {
+            let query = p.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let is_live = query.split('&').any(|kv| kv == "live=true" || kv == "live=1");
+            if is_live {
+                let show_all = query.split('&').any(|kv| kv == "all=true" || kv == "all=1");
+                let provider_opt = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("provider="))
+                    .filter(|s| !s.is_empty());
+                let targets: Vec<ProviderKind> = if let Some(raw) = provider_opt {
+                    vec![ProviderKind::from_prefix(raw)
+                        .unwrap_or_else(|| ModelSpec::parse(raw).provider)]
+                } else {
+                    ProviderKind::all()
+                        .iter()
+                        .copied()
+                        .filter(|p| has_provider_credentials(*p))
+                        .collect()
+                };
+                let mut live_items = Vec::new();
+                for prov in targets {
+                    if let Ok(models) = list_provider_models(prov, &ClientOptions::default()) {
+                        live_items.extend(
+                            models
+                                .into_iter()
+                                .filter(|m| show_all || m.coding_suitable),
+                        );
+                    }
+                }
+                (
+                    200,
+                    "application/json",
+                    json!({ "live": true, "models": live_items }).to_string(),
+                )
+            } else {
+                let items: Vec<Value> = builtin_model_catalog()
+                    .into_iter()
+                    .map(|e| json!({ "spec": e.spec, "family": e.family, "notes": e.notes }))
+                    .collect();
+                (200, "application/json", json!({ "models": items }).to_string())
+            }
         }
         ("POST", "/v1/codemode") => {
             let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));

@@ -32,3 +32,9 @@ provider = "anthropic"
 model = "claude-sonnet-4-20250514"
 api_key_env = "ANTHROPIC_API_KEY"
 thinking_budget_tokens = 4096
+
+# Custom profile for NVIDIA NIM
+[profiles.nvidia-nemotron]
+provider = "nvidia"
+model = "nvidia/llama-3.1-nemotron-ultra-253b-v1"
+api_key_env = "NVIDIA_API_KEY"

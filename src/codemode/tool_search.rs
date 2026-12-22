@@ -9,6 +9,7 @@ use std::sync::Arc;
 pub struct CatalogToolEntry {
     pub tool: Arc<dyn Tool>,
     pub definition: ToolDefinition,
+    pub lower_name: String,
     pub defer_loading: bool,
     pub ts_signature: String,
     pub term_freqs: HashMap<String, f64>,
@@ -72,8 +73,7 @@ fn tokenize(text: &str) -> Vec<String> {
 pub struct ToolCatalog {
     entries: Vec<CatalogToolEntry>,
     by_name: BTreeMap<String, usize>,
-    idf: HashMap<String, f64>,
-    avg_doc_len: f64,
+    postings: HashMap<String, Vec<(usize, f64)>>,
 }
 
 impl ToolCatalog {
@@ -113,10 +113,12 @@ impl ToolCatalog {
             }
 
             let idx = entries.len();
+            let lower_name = definition.name.to_ascii_lowercase();
             by_name.insert(definition.name.clone(), idx);
             entries.push(CatalogToolEntry {
                 tool,
                 definition,
+                lower_name,
                 defer_loading,
                 ts_signature,
                 term_freqs: tf,
@@ -133,11 +135,24 @@ impl ToolCatalog {
             idf.insert(term, val);
         }
 
+        let k1 = 1.5;
+        let b = 0.75;
+        let mut postings: HashMap<String, Vec<(usize, f64)>> = HashMap::with_capacity(idf.len());
+        for (doc_idx, entry) in entries.iter().enumerate() {
+            let norm = k1 * (1.0 - b + b * (entry.doc_len / avg_doc_len));
+            for (term, &tf) in &entry.term_freqs {
+                let idf_val = idf.get(term).copied().unwrap_or(0.0);
+                let weight = idf_val * ((tf * (k1 + 1.0)) / (tf + norm));
+                if weight > 0.0 {
+                    postings.entry(term.clone()).or_default().push((doc_idx, weight));
+                }
+            }
+        }
+
         Self {
             entries,
             by_name,
-            idf,
-            avg_doc_len,
+            postings,
         }
     }
 
@@ -183,62 +198,88 @@ impl ToolCatalog {
 
         if let Some(pat) = regex_pat {
             if let Ok(re) = Regex::new(&format!("(?i){pat}")) {
-                let mut hits: Vec<ToolSearchHit> = self
+                let mut hits: Vec<(usize, f64)> = self
                     .entries
                     .iter()
-                    .filter(|e| {
-                        re.is_match(&e.definition.name) || re.is_match(&e.definition.description)
-                    })
-                    .map(|e| ToolSearchHit {
-                        name: e.definition.name.clone(),
-                        score: if re.is_match(&e.definition.name) {
-                            2.0
+                    .enumerate()
+                    .filter_map(|(idx, e)| {
+                        if re.is_match(&e.definition.name) {
+                            Some((idx, 2.0))
+                        } else if re.is_match(&e.definition.description) {
+                            Some((idx, 1.0))
                         } else {
-                            1.0
-                        },
-                        signature: e.ts_signature.clone(),
-                        description: e.definition.description.clone(),
-                        parameters: e.definition.parameters.clone(),
+                            None
+                        }
                     })
                     .collect();
-                hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+                hits.sort_by(|a, b| {
+                    b.1.total_cmp(&a.1)
+                        .then_with(|| self.entries[a.0].definition.name.cmp(&self.entries[b.0].definition.name))
+                });
                 hits.truncate(limit);
-                return hits;
+                return hits
+                    .into_iter()
+                    .map(|(idx, score)| {
+                        let e = &self.entries[idx];
+                        ToolSearchHit {
+                            name: e.definition.name.clone(),
+                            score,
+                            signature: e.ts_signature.clone(),
+                            description: e.definition.description.clone(),
+                            parameters: e.definition.parameters.clone(),
+                        }
+                    })
+                    .collect();
             }
         }
 
         let query_terms = tokenize(trimmed);
         let lower_raw = trimmed.to_ascii_lowercase();
-        let k1 = 1.5;
-        let b = 0.75;
 
-        let mut scored: Vec<ToolSearchHit> = Vec::new();
-        for entry in &self.entries {
-            let mut score = 0.0f64;
-            for term in &query_terms {
-                if let Some(&tf) = entry.term_freqs.get(term) {
-                    let idf = self.idf.get(term).copied().unwrap_or(0.0);
-                    let denom = tf + k1 * (1.0 - b + b * (entry.doc_len / self.avg_doc_len));
-                    score += idf * ((tf * (k1 + 1.0)) / denom);
+        let mut scores = vec![0.0f64; self.entries.len()];
+        let mut touched: Vec<usize> = Vec::new();
+        for term in &query_terms {
+            if let Some(list) = self.postings.get(term) {
+                for &(doc_idx, weight) in list {
+                    if scores[doc_idx] == 0.0 {
+                        touched.push(doc_idx);
+                    }
+                    scores[doc_idx] += weight;
                 }
-            }
-            if entry.definition.name.to_ascii_lowercase().contains(&lower_raw) {
-                score += 2.5;
-            }
-            if score > 0.0 {
-                scored.push(ToolSearchHit {
-                    name: entry.definition.name.clone(),
-                    score,
-                    signature: entry.ts_signature.clone(),
-                    description: entry.definition.description.clone(),
-                    parameters: entry.definition.parameters.clone(),
-                });
             }
         }
 
-        scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
-        scored.truncate(limit);
-        scored
+        if !lower_raw.is_empty() {
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if entry.lower_name.contains(&lower_raw) {
+                    if scores[idx] == 0.0 {
+                        touched.push(idx);
+                    }
+                    scores[idx] += 2.5;
+                }
+            }
+        }
+
+        touched.sort_by(|&a, &b| {
+            scores[b]
+                .total_cmp(&scores[a])
+                .then_with(|| self.entries[a].definition.name.cmp(&self.entries[b].definition.name))
+        });
+        touched.truncate(limit);
+
+        touched
+            .into_iter()
+            .map(|idx| {
+                let e = &self.entries[idx];
+                ToolSearchHit {
+                    name: e.definition.name.clone(),
+                    score: scores[idx],
+                    signature: e.ts_signature.clone(),
+                    description: e.definition.description.clone(),
+                    parameters: e.definition.parameters.clone(),
+                }
+            })
+            .collect()
     }
 }
 

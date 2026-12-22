@@ -3,3 +3,4 @@
 /harness.toml
 .DS_Store
 *.swp
+.env

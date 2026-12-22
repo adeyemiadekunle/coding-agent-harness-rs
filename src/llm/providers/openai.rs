@@ -8,15 +8,52 @@ use crate::llm::types::{
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-/// OpenAI Chat Completions adapter covering OpenAI, OpenRouter, DeepSeek, Groq,
+const ADAPT_MAX_COMPLETION_TOKENS: u8 = 1 << 0;
+const ADAPT_STRIP_TEMPERATURE: u8 = 1 << 1;
+const ADAPT_STRIP_STREAM_OPTIONS: u8 = 1 << 2;
+const ADAPT_STRIP_REASONING_EFFORT: u8 = 1 << 3;
+const ADAPT_DEMOTE_DEVELOPER_ROLE: u8 = 1 << 4;
+
+fn detect_openai_param_adaptation(body: &str) -> u8 {
+    let lower = body.to_ascii_lowercase();
+    let mut bits = 0u8;
+    if lower.contains("max_completion_tokens")
+        || (lower.contains("max_tokens")
+            && (lower.contains("unsupported") || lower.contains("not supported")))
+    {
+        bits |= ADAPT_MAX_COMPLETION_TOKENS;
+    }
+    if lower.contains("temperature")
+        && (lower.contains("unsupported")
+            || lower.contains("not supported")
+            || lower.contains("does not support")
+            || lower.contains("only the default"))
+    {
+        bits |= ADAPT_STRIP_TEMPERATURE;
+    }
+    if lower.contains("stream_options") {
+        bits |= ADAPT_STRIP_STREAM_OPTIONS;
+    }
+    if lower.contains("reasoning_effort") {
+        bits |= ADAPT_STRIP_REASONING_EFFORT;
+    }
+    if lower.contains("developer") && lower.contains("role") {
+        bits |= ADAPT_DEMOTE_DEVELOPER_ROLE;
+    }
+    bits
+}
+
+/// OpenAI Chat Completions adapter covering OpenAI, NVIDIA NIM, OpenRouter, DeepSeek, Groq,
 /// Together, Mistral, xAI, and any local/cloud OpenAI-compatible server (vLLM, llama.cpp, LM Studio).
 pub struct OpenAiChatProvider {
     pub provider_kind: ProviderKind,
     pub base_url: String,
     pub api_key: Option<String>,
     pub transport: Arc<dyn HttpTransport>,
+    pub adaptations: AtomicU8,
 }
 
 impl OpenAiChatProvider {
@@ -31,10 +68,11 @@ impl OpenAiChatProvider {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             transport,
+            adaptations: AtomicU8::new(0),
         }
     }
 
-    fn build_payload(&self, prep: &PreparedRequest, caps: &ModelCapabilities) -> Value {
+    fn build_payload(&self, prep: &PreparedRequest, caps: &ModelCapabilities, flags: u8) -> Value {
         let req = &prep.request;
         let mut messages_json = Vec::with_capacity(req.messages.len());
 
@@ -42,7 +80,11 @@ impl OpenAiChatProvider {
             match msg.role {
                 Role::System => {
                     let role_str = match caps.system_role_mode {
-                        SystemRoleMode::Developer => "developer",
+                        SystemRoleMode::Developer
+                            if (flags & ADAPT_DEMOTE_DEVELOPER_ROLE) == 0 =>
+                        {
+                            "developer"
+                        }
                         _ => "system",
                     };
                     messages_json.push(json!({
@@ -140,11 +182,13 @@ impl OpenAiChatProvider {
         body.insert("messages".into(), Value::Array(messages_json));
         body.insert("stream".into(), json!(req.stream));
 
-        if let Some(temp) = req.temperature {
-            body.insert("temperature".into(), json!(temp));
+        if (flags & ADAPT_STRIP_TEMPERATURE) == 0 {
+            if let Some(temp) = req.temperature {
+                body.insert("temperature".into(), json!(temp));
+            }
         }
         if let Some(max_tok) = req.max_tokens {
-            if caps.is_reasoning_model {
+            if caps.is_reasoning_model || (flags & ADAPT_MAX_COMPLETION_TOKENS) != 0 {
                 body.insert("max_completion_tokens".into(), json!(max_tok));
             } else {
                 body.insert("max_tokens".into(), json!(max_tok));
@@ -187,15 +231,13 @@ impl OpenAiChatProvider {
                 }
             }
         }
-        if req.stream && self.provider_kind != ProviderKind::Mistral {
+        if req.stream
+            && self.provider_kind != ProviderKind::Mistral
+            && (flags & ADAPT_STRIP_STREAM_OPTIONS) == 0
+        {
             body.insert("stream_options".into(), json!({"include_usage": true}));
         }
-        if caps.is_reasoning_model
-            && matches!(
-                self.provider_kind,
-                ProviderKind::OpenAi | ProviderKind::AzureOpenAi
-            )
-        {
+        if (flags & ADAPT_STRIP_REASONING_EFFORT) == 0 {
             if let Some(budget) = req.thinking_budget_tokens {
                 let effort = if budget <= 2048 {
                     "low"
@@ -335,7 +377,37 @@ impl LlmProvider for OpenAiChatProvider {
         &self,
         prep: &PreparedRequest,
         caps: &ModelCapabilities,
-        on_event: Option<&mut dyn FnMut(StreamEvent)>,
+        mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<CompletionResponse, LlmError> {
+        for _attempt in 0..4 {
+            let flags = self.adaptations.load(Ordering::Relaxed);
+            match self.execute_once(prep, caps, flags, &mut on_event) {
+                Ok(resp) => return Ok(resp),
+                Err(LlmError::HttpStatus { status, body })
+                    if matches!(status, 400 | 422) =>
+                {
+                    let new_bits = detect_openai_param_adaptation(&body);
+                    if (new_bits & !flags) != 0 {
+                        self.adaptations.fetch_or(new_bits, Ordering::Relaxed);
+                        continue;
+                    }
+                    return Err(LlmError::HttpStatus { status, body });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let flags = self.adaptations.load(Ordering::Relaxed);
+        self.execute_once(prep, caps, flags, &mut on_event)
+    }
+}
+
+impl OpenAiChatProvider {
+    fn execute_once(
+        &self,
+        prep: &PreparedRequest,
+        caps: &ModelCapabilities,
+        flags: u8,
+        on_event: &mut Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let url = if self.provider_kind == ProviderKind::AzureOpenAi {
             if self.base_url.contains("/deployments/") {
@@ -354,7 +426,7 @@ impl LlmProvider for OpenAiChatProvider {
         } else {
             format!("{}/chat/completions", self.base_url)
         };
-        let payload = self.build_payload(prep, caps);
+        let payload = self.build_payload(prep, caps, flags);
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| LlmError::Parse(e.to_string()))?;
 
@@ -397,7 +469,7 @@ impl LlmProvider for OpenAiChatProvider {
         let mut finish_reason: Option<String> = None;
         let mut usage = TokenUsage::default();
         let mut resp_model = prep.request.model.clone();
-        let mut cb = on_event;
+        let mut cb = on_event.as_deref_mut();
 
         let mut process_data = |data: &str| {
             let trimmed = data.trim();

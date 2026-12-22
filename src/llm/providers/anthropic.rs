@@ -8,6 +8,7 @@ use crate::llm::types::{
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Anthropic Messages API adapter (`/v1/messages`).
@@ -16,6 +17,7 @@ pub struct AnthropicProvider {
     pub base_url: String,
     pub api_key: Option<String>,
     pub transport: Arc<dyn HttpTransport>,
+    pub strip_thinking: AtomicBool,
 }
 
 impl AnthropicProvider {
@@ -24,10 +26,11 @@ impl AnthropicProvider {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             transport,
+            strip_thinking: AtomicBool::new(false),
         }
     }
 
-    fn build_payload(&self, prep: &PreparedRequest, caps: &ModelCapabilities) -> Value {
+    fn build_payload(&self, prep: &PreparedRequest, caps: &ModelCapabilities, strip_thinking: bool) -> Value {
         let req = &prep.request;
         let mut messages_json: Vec<Value> = Vec::new();
 
@@ -130,7 +133,7 @@ impl AnthropicProvider {
         }
 
         if let Some(budget) = req.thinking_budget_tokens {
-            if caps.supports_thinking && budget >= 1024 {
+            if !strip_thinking && budget >= 1024 {
                 if max_tokens <= budget {
                     max_tokens = budget + 4096;
                 }
@@ -326,7 +329,31 @@ impl LlmProvider for AnthropicProvider {
         &self,
         prep: &PreparedRequest,
         caps: &ModelCapabilities,
-        on_event: Option<&mut dyn FnMut(StreamEvent)>,
+        mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<CompletionResponse, LlmError> {
+        let stripped = self.strip_thinking.load(Ordering::Relaxed);
+        match self.execute_once(prep, caps, stripped, &mut on_event) {
+            Ok(resp) => Ok(resp),
+            Err(LlmError::HttpStatus { status: 400, body })
+                if !stripped
+                    && prep.request.thinking_budget_tokens.is_some()
+                    && body.to_ascii_lowercase().contains("thinking") =>
+            {
+                self.strip_thinking.store(true, Ordering::Relaxed);
+                self.execute_once(prep, caps, true, &mut on_event)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl AnthropicProvider {
+    fn execute_once(
+        &self,
+        prep: &PreparedRequest,
+        caps: &ModelCapabilities,
+        strip_thinking: bool,
+        on_event: &mut Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let Some(key) = &self.api_key else {
             return Err(LlmError::AuthMissing(
@@ -335,7 +362,7 @@ impl LlmProvider for AnthropicProvider {
         };
 
         let url = format!("{}/messages", self.base_url);
-        let payload = self.build_payload(prep, caps);
+        let payload = self.build_payload(prep, caps, strip_thinking);
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| LlmError::Parse(e.to_string()))?;
 
@@ -364,7 +391,7 @@ impl LlmProvider for AnthropicProvider {
         let mut stop_reason_str: Option<String> = None;
         let mut usage = TokenUsage::default();
         let mut resp_model = prep.request.model.clone();
-        let mut cb = on_event;
+        let mut cb = on_event.as_deref_mut();
 
         let mut handle_event = |ev: Option<String>, data: &str| {
             let trimmed = data.trim();

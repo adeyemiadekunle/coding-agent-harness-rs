@@ -62,9 +62,13 @@ impl LlmProvider for CommandProvider {
             .map_err(|e| LlmError::Transport(format!("failed spawning cmd provider: {e}")))?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(prompt.as_bytes())
-                .map_err(|e| LlmError::Transport(format!("failed writing stdin to cmd: {e}")))?;
+            if let Err(e) = stdin.write_all(prompt.as_bytes()) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(LlmError::Transport(format!(
+                        "failed writing stdin to cmd: {e}"
+                    )));
+                }
+            }
         }
 
         let output = child

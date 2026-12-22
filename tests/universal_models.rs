@@ -969,3 +969,307 @@ fn expanded_provider_prefixes_resolve_cleanly() {
         assert_eq!(caps.provider, expected_provider, "spec={spec}");
     }
 }
+
+#[test]
+fn nvidia_nim_prefix_preserves_org_slash_model_and_uses_nvidia_api_key() {
+    use coding_agent_harness::llm::capabilities::{ModelSpec, ProviderKind};
+
+    let s1 = ModelSpec::parse("nvidia/llama-3.1-nemotron-ultra-253b-v1");
+    assert_eq!(s1.provider, ProviderKind::Nvidia);
+    assert_eq!(s1.model, "nvidia/llama-3.1-nemotron-ultra-253b-v1");
+    assert_eq!(ModelSpec::parse(&s1.canonical_id()), s1);
+
+    let s2 = ModelSpec::parse("nvidia/meta/llama-3.3-70b-instruct");
+    assert_eq!(s2.provider, ProviderKind::Nvidia);
+    assert_eq!(s2.model, "meta/llama-3.3-70b-instruct");
+    assert_eq!(ModelSpec::parse(&s2.canonical_id()), s2);
+
+    let s3 = ModelSpec::parse("nim/deepseek-ai/deepseek-r1");
+    assert_eq!(s3.provider, ProviderKind::Nvidia);
+    assert_eq!(s3.model, "deepseek-ai/deepseek-r1");
+    assert_eq!(ModelSpec::parse(&s3.canonical_id()), s3);
+}
+
+#[test]
+fn live_model_discovery_parses_openai_nvidia_gemini_anthropic_and_ollama_endpoints() {
+    use coding_agent_harness::llm::capabilities::ProviderKind;
+    use coding_agent_harness::llm::list_provider_models;
+
+    struct DiscoveryTransport {
+        expected_urls: Mutex<Vec<String>>,
+    }
+    impl HttpTransport for DiscoveryTransport {
+        fn send_stream(
+            &self,
+            _method: &str,
+            url: &str,
+            _headers: &[(&str, &str)],
+            _body: Option<&[u8]>,
+            _timeout_secs: u64,
+            on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
+        ) -> Result<(u16, Vec<(String, String)>), LlmError> {
+            self.expected_urls.lock().unwrap().push(url.to_string());
+            let body = if url.contains("generativelanguage.googleapis.com") {
+                json!({
+                    "models": [
+                        {
+                            "name": "models/gemini-next-pro",
+                            "displayName": "Gemini Next Pro",
+                            "inputTokenLimit": 2000000,
+                            "supportedGenerationMethods": ["generateContent"]
+                        },
+                        {
+                            "name": "models/embedding-001",
+                            "supportedGenerationMethods": ["embedContent"]
+                        }
+                    ]
+                })
+            } else if url.contains("api.anthropic.com") {
+                json!({
+                    "data": [{ "id": "claude-next-opus", "display_name": "Claude Next Opus" }]
+                })
+            } else if url.contains("/api/tags") {
+                json!({
+                    "models": [{ "name": "qwen3-coder:latest" }]
+                })
+            } else {
+                json!({
+                    "data": [
+                        { "id": "nvidia/llama-3.1-nemotron-ultra-253b-v1", "context_length": 131072 },
+                        { "id": "meta/llama-3.3-70b-instruct" }
+                    ]
+                })
+            }
+            .to_string();
+            on_chunk(body.as_bytes())?;
+            Ok((200, vec![("content-type".into(), "application/json".into())]))
+        }
+    }
+
+    let tr = Arc::new(DiscoveryTransport {
+        expected_urls: Mutex::new(Vec::new()),
+    });
+
+    let nim = list_provider_models(
+        ProviderKind::Nvidia,
+        &ClientOptions {
+            api_key: Some("nvapi-test".into()),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(nim.len(), 2);
+    assert_eq!(nim[0].spec, "nvidia/llama-3.1-nemotron-ultra-253b-v1");
+    assert_eq!(nim[0].context_window, Some(131072));
+    assert_eq!(nim[1].spec, "nvidia/meta/llama-3.3-70b-instruct");
+
+    let gem = list_provider_models(
+        ProviderKind::Gemini,
+        &ClientOptions {
+            api_key: Some("gem-test".into()),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(gem.len(), 1);
+    assert_eq!(gem[0].id, "gemini-next-pro");
+    assert_eq!(gem[0].spec, "gemini/gemini-next-pro");
+    assert_eq!(gem[0].context_window, Some(2_000_000));
+
+    let ant = list_provider_models(
+        ProviderKind::Anthropic,
+        &ClientOptions {
+            api_key: Some("ant-test".into()),
+            transport: Some(tr.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ant[0].spec, "anthropic/claude-next-opus");
+
+    let oll = list_provider_models(
+        ProviderKind::Ollama,
+        &ClientOptions {
+            transport: Some(tr),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(oll[0].spec, "ollama/qwen3-coder:latest");
+}
+
+#[test]
+fn self_healing_runtime_adaptation_handles_unknown_future_models_without_hardcoding() {
+    struct AdaptiveMockTransport {
+        bodies: Mutex<Vec<Value>>,
+        responses: Mutex<VecDeque<(u16, String)>>,
+    }
+    impl HttpTransport for AdaptiveMockTransport {
+        fn send_stream(
+            &self,
+            _method: &str,
+            _url: &str,
+            _headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            _timeout_secs: u64,
+            on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
+        ) -> Result<(u16, Vec<(String, String)>), LlmError> {
+            let parsed: Value = body
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or(Value::Null);
+            self.bodies.lock().unwrap().push(parsed);
+            let (status, resp_body) = self.responses.lock().unwrap().pop_front().unwrap();
+            if status >= 400 {
+                return Err(classify_http_error(status, &[], &resp_body));
+            }
+            on_chunk(resp_body.as_bytes())?;
+            Ok((status, vec![("content-type".into(), "application/json".into())]))
+        }
+    }
+
+    // 1. Unknown OpenAI model rejects max_tokens + temperature on attempt 1 -> adapts & remembers
+    let oai_tr = Arc::new(AdaptiveMockTransport {
+        bodies: Mutex::new(Vec::new()),
+        responses: Mutex::new(VecDeque::from([
+            (
+                400,
+                "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead. Unsupported value: 'temperature' does not support 0.2".to_string(),
+            ),
+            (
+                200,
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": "Adapted OK"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": "Remembered OK"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                })
+                .to_string(),
+            ),
+        ])),
+    });
+    let oai_client = LlmClient::from_spec(
+        "openai/future-quantum-x1",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("sk-test".into()),
+            transport: Some(oai_tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut req = CompletionRequest::new("future-quantum-x1", vec![Message::user("hi")]);
+    req.stream = false;
+    req.temperature = Some(0.2);
+    req.max_tokens = Some(256);
+    req.thinking_budget_tokens = Some(4096);
+
+    let (r1, _) = oai_client.complete(&req, None).unwrap();
+    assert_eq!(r1.message.text_content(), "Adapted OK");
+    let (r2, _) = oai_client.complete(&req, None).unwrap();
+    assert_eq!(r2.message.text_content(), "Remembered OK");
+
+    let bodies = oai_tr.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].get("max_tokens").is_some());
+    assert!(bodies[1].get("max_tokens").is_none());
+    assert_eq!(bodies[1]["max_completion_tokens"], 256);
+    assert!(bodies[1].get("temperature").is_none());
+    assert_eq!(bodies[2]["max_completion_tokens"], 256);
+
+    // 2. Unknown Gemini model rejects thinkingBudget -> adapts to thinkingLevel automatically
+    let gem_tr = Arc::new(AdaptiveMockTransport {
+        bodies: Mutex::new(Vec::new()),
+        responses: Mutex::new(VecDeque::from([
+            (
+                400,
+                "thinkingBudget is not supported for this model; use thinkingLevel instead".to_string(),
+            ),
+            (
+                200,
+                json!({
+                    "candidates": [{"content": {"parts": [{"text": "Gemini Level OK"}]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3}
+                })
+                .to_string(),
+            ),
+        ])),
+    });
+    let gem_client = LlmClient::from_spec(
+        "gemini/gemini-next-ultra",
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("gem-test".into()),
+            transport: Some(gem_tr.clone()),
+            ..Default::default()
+        },
+    );
+    let mut gem_req = CompletionRequest::new("gemini-next-ultra", vec![Message::user("hi")]);
+    gem_req.stream = false;
+    gem_req.thinking_budget_tokens = Some(4096);
+    let (g1, _) = gem_client.complete(&gem_req, None).unwrap();
+    assert_eq!(g1.message.text_content(), "Gemini Level OK");
+
+    let gem_bodies = gem_tr.bodies.lock().unwrap();
+    assert_eq!(gem_bodies.len(), 2);
+    assert_eq!(
+        gem_bodies[0]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        4096
+    );
+    assert_eq!(gem_bodies[1]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM");
+}
+
+#[test]
+fn coding_suitability_filter_excludes_non_coding_modalities() {
+    use coding_agent_harness::llm::is_coding_suitable_model;
+
+    assert!(is_coding_suitable_model("gemini-3.5-flash", Some("Gemini 3.5 Flash")));
+    assert!(is_coding_suitable_model("nvidia/qwen/qwen4-35b-a3b", None));
+    assert!(is_coding_suitable_model("claude-sonnet-4-20250514", None));
+
+    assert!(!is_coding_suitable_model("gemini-2.5-flash-preview-tts", Some("Gemini 2.5 Flash Preview TTS")));
+    assert!(!is_coding_suitable_model("gemini-3.1-flash-image", Some("Nano Banana 2")));
+    assert!(!is_coding_suitable_model("lyria-3-pro-preview", Some("Lyria 3 Pro Preview")));
+    assert!(!is_coding_suitable_model("gemini-3.5-transcribe", Some("Gemini 3.5 Transcribe")));
+    assert!(!is_coding_suitable_model("nvidia/llama-3.1-nemoguard-8b-topic-control", None));
+    assert!(!is_coding_suitable_model("nvidia/nv-embedqa-mistral-7b-v2", None));
+    assert!(!is_coding_suitable_model("gemini-robotics-er-2-preview", None));
+}
+
+#[test]
+fn text_only_compatible_model_omits_image_parts_safely() {
+    use coding_agent_harness::llm::capabilities::{ModelCapabilities, ModelSpec};
+    use coding_agent_harness::llm::normalize::prepare_request;
+
+    let spec = ModelSpec::parse("compatible/gemma-2-9b-it");
+    let caps = ModelCapabilities::infer(&spec);
+    assert!(!caps.supports_vision);
+
+    let req = CompletionRequest::new(
+        "gemma-2-9b-it",
+        vec![Message {
+            role: Role::User,
+            parts: vec![
+                ContentPart::text("Describe this"),
+                ContentPart::Image {
+                    media_type: "image/png".into(),
+                    data_base64: "AAAA".into(),
+                },
+            ],
+        }],
+    );
+    let prep = prepare_request(&req, &caps, false);
+    assert!(prep.request.messages[0]
+        .text_content()
+        .contains("Image omitted"));
+    assert!(!prep.request.messages[0]
+        .parts
+        .iter()
+        .any(|p| matches!(p, ContentPart::Image { .. })));
+}

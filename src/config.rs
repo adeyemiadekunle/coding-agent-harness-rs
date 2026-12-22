@@ -22,6 +22,11 @@ pub struct ModelProfile {
     pub system_role_mode: Option<SystemRoleMode>,
     pub context_window: Option<usize>,
     pub thinking_budget_tokens: Option<u32>,
+    pub is_reasoning_model: Option<bool>,
+    pub supports_vision: Option<bool>,
+    pub supports_temperature: Option<bool>,
+    pub input_cost_per_m: Option<f64>,
+    pub output_cost_per_m: Option<f64>,
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
 }
@@ -106,11 +111,20 @@ impl HarnessConfig {
         let mut cfg = Self::default();
 
         if let Some(conf_dir) = dirs::config_dir() {
-            let global_path = conf_dir.join("coding-agent-harness").join("harness.toml");
+            let global_dir = conf_dir.join("coding-agent-harness");
+            crate::llm::load_dotenv_path(&global_dir.join(".env"));
+            let global_path = global_dir.join("harness.toml");
             if global_path.is_file() {
                 cfg.merge_file(&global_path)?;
             }
         }
+
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd != workspace_root {
+                crate::llm::load_dotenv_path(&cwd.join(".env"));
+            }
+        }
+        crate::llm::load_dotenv_path(&workspace_root.join(".env"));
 
         let local_path = workspace_root.join("harness.toml");
         if local_path.is_file() {
@@ -121,10 +135,8 @@ impl HarnessConfig {
             cfg.merge_file(p)?;
         }
 
-        if let Ok(env_model) = std::env::var("HARNESS_MODEL") {
-            if !env_model.trim().is_empty() {
-                cfg.default_model = env_model;
-            }
+        if let Some(env_model) = crate::llm::get_env_var("HARNESS_MODEL") {
+            cfg.default_model = env_model;
         }
 
         Ok(cfg)
@@ -216,13 +228,18 @@ impl HarnessConfig {
             };
             let api_key = cli_api_key
                 .or_else(|| prof.api_key.clone())
-                .or_else(|| prof.api_key_env.as_deref().and_then(|v| std::env::var(v).ok()));
+                .or_else(|| prof.api_key_env.as_deref().and_then(crate::llm::get_env_var));
             let opts = ClientOptions {
                 base_url: cli_base_url.or_else(|| prof.base_url.clone()),
                 api_key,
                 tool_mode_override: cli_tool_mode.or(prof.tool_mode),
                 system_role_override: prof.system_role_mode,
                 context_window_override: prof.context_window,
+                is_reasoning_model: prof.is_reasoning_model,
+                supports_vision: prof.supports_vision,
+                supports_temperature: prof.supports_temperature,
+                input_cost_per_m: prof.input_cost_per_m,
+                output_cost_per_m: prof.output_cost_per_m,
                 extra_headers: prof.extra_headers.clone(),
                 transport: None,
             };
@@ -235,10 +252,7 @@ impl HarnessConfig {
                 base_url: cli_base_url,
                 api_key: cli_api_key,
                 tool_mode_override: cli_tool_mode,
-                system_role_override: None,
-                context_window_override: None,
-                extra_headers: BTreeMap::new(),
-                transport: None,
+                ..Default::default()
             },
         )
     }
@@ -249,6 +263,7 @@ impl HarnessConfig {
             out.push(conf_dir.join("coding-agent-harness").join("harness.toml"));
         }
         out.push(workspace_root.join("harness.toml"));
+        out.push(workspace_root.join(".env"));
         out
     }
 }
@@ -286,5 +301,21 @@ mod tests {
         let (_, opts) = cfg.resolve_model_and_options("corp", None, None, None);
         assert_eq!(opts.extra_headers.get("X-Org").map(String::as_str), Some("acme"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dotenv_parser_handles_quotes_exports_comments_and_env_precedence() {
+        let raw = r#"
+# Comment line
+export NVIDIA_API_KEY="nvapi-abc123"
+SINGLE='hello world # not a comment'
+UNQUOTED=plain_val # inline comment
+EMPTY=
+"#;
+        let parsed = crate::llm::parse_dotenv(raw);
+        assert_eq!(parsed.get("NVIDIA_API_KEY").map(String::as_str), Some("nvapi-abc123"));
+        assert_eq!(parsed.get("SINGLE").map(String::as_str), Some("hello world # not a comment"));
+        assert_eq!(parsed.get("UNQUOTED").map(String::as_str), Some("plain_val"));
+        assert!(!parsed.contains_key("EMPTY"));
     }
 }

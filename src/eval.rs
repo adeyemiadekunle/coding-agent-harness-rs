@@ -3,7 +3,6 @@ use crate::bench::current_peak_rss_mb;
 use crate::codemode::ExecutionMode;
 use crate::config::HarnessConfig;
 use crate::context::estimate_messages_tokens;
-use crate::llm::capabilities::estimate_cost_usd;
 use crate::llm::types::Role;
 use crate::llm::LlmClient;
 use crate::policy::{PermissionMode, WorkspacePolicy};
@@ -211,7 +210,7 @@ pub fn run_eval_suite(
                 let mut usage_for_cost = harness.session.total_usage;
                 usage_for_cost.input_tokens = task_in;
                 usage_for_cost.output_tokens = task_out;
-                total_cost += estimate_cost_usd(&client.spec, &usage_for_cost);
+                total_cost += client.estimate_cost_usd(&usage_for_cost);
 
                 let step_count = sink
                     .events

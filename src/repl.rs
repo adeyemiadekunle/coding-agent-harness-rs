@@ -2,8 +2,8 @@ use crate::agent::{AgentHarness, TerminalEventSink};
 use crate::codemode::ExecutionMode;
 use crate::config::HarnessConfig;
 use crate::context::{compact_conversation, estimate_messages_tokens};
-use crate::llm::capabilities::{builtin_model_catalog, ToolCallMode};
-use crate::llm::ClientOptions;
+use crate::llm::capabilities::{builtin_model_catalog, ModelSpec, ProviderKind, ToolCallMode};
+use crate::llm::{has_provider_credentials, list_provider_models, ClientOptions};
 use crate::policy::PermissionMode;
 use crate::session::Session;
 use anyhow::Result;
@@ -106,8 +106,49 @@ fn handle_slash_command(
             }
         }
         "/models" => {
-            for entry in builtin_model_catalog() {
-                println!("  {:<46} {:<20} {}", entry.spec, entry.family, entry.notes);
+            let mut parts = arg.split_whitespace();
+            if parts.next() == Some("live") {
+                let mut show_all = false;
+                let mut prov_arg = None;
+                for tok in parts {
+                    if tok == "--all" {
+                        show_all = true;
+                    } else if prov_arg.is_none() {
+                        prov_arg = Some(tok);
+                    }
+                }
+                let targets: Vec<ProviderKind> = if let Some(p) = prov_arg {
+                    vec![ProviderKind::from_prefix(p).unwrap_or_else(|| ModelSpec::parse(p).provider)]
+                } else {
+                    ProviderKind::all()
+                        .iter()
+                        .copied()
+                        .filter(|p| has_provider_credentials(*p))
+                        .collect()
+                };
+                for provider in targets {
+                    println!("Live models for `{provider}`:");
+                    match list_provider_models(provider, &ClientOptions::default()) {
+                        Ok(models) => {
+                            let mut hidden = 0usize;
+                            for m in models {
+                                if show_all || m.coding_suitable {
+                                    println!("  {}", m.spec);
+                                } else {
+                                    hidden += 1;
+                                }
+                            }
+                            if hidden > 0 {
+                                println!("  ({hidden} non-coding modality model(s) hidden; pass --all to show)");
+                            }
+                        }
+                        Err(e) => println!("  [error] {e}"),
+                    }
+                }
+            } else {
+                for entry in builtin_model_catalog() {
+                    println!("  {:<46} {:<20} {}", entry.spec, entry.family, entry.notes);
+                }
             }
         }
         "/mode" => {

@@ -7,6 +7,7 @@ use crate::llm::types::{
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// Google Gemini API adapter (`generateContent` / `streamGenerateContent?alt=sse`).
@@ -16,6 +17,8 @@ pub struct GeminiProvider {
     pub base_url: String,
     pub api_key: Option<String>,
     pub transport: Arc<dyn HttpTransport>,
+    /// 0 = thinkingBudget, 1 = thinkingLevel (Gemini 3+), 2 = omit thinkingConfig
+    pub thinking_mode: AtomicU8,
 }
 
 impl GeminiProvider {
@@ -24,6 +27,7 @@ impl GeminiProvider {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             transport,
+            thinking_mode: AtomicU8::new(0),
         }
     }
 
@@ -44,7 +48,7 @@ impl GeminiProvider {
         }
     }
 
-    fn build_payload(&self, prep: &PreparedRequest, caps: &ModelCapabilities) -> Value {
+    fn build_payload(&self, prep: &PreparedRequest, caps: &ModelCapabilities, thinking_mode: u8) -> Value {
         let req = &prep.request;
         let mut contents: Vec<Value> = Vec::new();
 
@@ -155,13 +159,34 @@ impl GeminiProvider {
         }
         if let Some(budget) = req.thinking_budget_tokens {
             if caps.supports_thinking {
-                gen_cfg.insert(
-                    "thinkingConfig".into(),
-                    json!({
-                        "includeThoughts": true,
-                        "thinkingBudget": budget,
-                    }),
-                );
+                match thinking_mode {
+                    0 => {
+                        gen_cfg.insert(
+                            "thinkingConfig".into(),
+                            json!({
+                                "includeThoughts": true,
+                                "thinkingBudget": budget,
+                            }),
+                        );
+                    }
+                    1 => {
+                        let level = if budget <= 2048 {
+                            "LOW"
+                        } else if budget <= 8192 {
+                            "MEDIUM"
+                        } else {
+                            "HIGH"
+                        };
+                        gen_cfg.insert(
+                            "thinkingConfig".into(),
+                            json!({
+                                "includeThoughts": true,
+                                "thinkingLevel": level,
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
         if !gen_cfg.is_empty() {
@@ -241,7 +266,47 @@ impl LlmProvider for GeminiProvider {
         &self,
         prep: &PreparedRequest,
         caps: &ModelCapabilities,
-        on_event: Option<&mut dyn FnMut(StreamEvent)>,
+        mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<CompletionResponse, LlmError> {
+        for _attempt in 0..3 {
+            let mode = self.thinking_mode.load(Ordering::Relaxed);
+            match self.execute_once(prep, caps, mode, &mut on_event) {
+                Ok(resp) => return Ok(resp),
+                Err(LlmError::HttpStatus { status: 400, body })
+                    if prep.request.thinking_budget_tokens.is_some() && mode < 2 =>
+                {
+                    let lower = body.to_ascii_lowercase();
+                    if lower.contains("thinking") {
+                        let next = if mode == 0
+                            && (lower.contains("not supported for this model")
+                                && !lower.contains("thinkinglevel")
+                                && !lower.contains("thinking_level"))
+                            || lower.contains("thinking is not")
+                        {
+                            2
+                        } else {
+                            mode + 1
+                        };
+                        self.thinking_mode.store(next, Ordering::Relaxed);
+                        continue;
+                    }
+                    return Err(LlmError::HttpStatus { status: 400, body });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let mode = self.thinking_mode.load(Ordering::Relaxed);
+        self.execute_once(prep, caps, mode, &mut on_event)
+    }
+}
+
+impl GeminiProvider {
+    fn execute_once(
+        &self,
+        prep: &PreparedRequest,
+        caps: &ModelCapabilities,
+        thinking_mode: u8,
+        on_event: &mut Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let Some(key) = &self.api_key else {
             return Err(LlmError::AuthMissing(
@@ -261,7 +326,7 @@ impl LlmProvider for GeminiProvider {
             )
         };
 
-        let payload = self.build_payload(prep, caps);
+        let payload = self.build_payload(prep, caps, thinking_mode);
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| LlmError::Parse(e.to_string()))?;
 
@@ -281,7 +346,7 @@ impl LlmProvider for GeminiProvider {
         let mut usage = TokenUsage::default();
         let mut finish_reason: Option<String> = None;
         let mut call_counter = 0usize;
-        let mut cb = on_event;
+        let mut cb = on_event.as_deref_mut();
 
         let mut process_chunk_json = |v: &Value| {
             if v.get("usageMetadata").is_some() {
