@@ -3,10 +3,13 @@ name = "kestrel-wasm"
 version = "0.6.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/adeyemiadekunle/coding-agent-harness-rs"
+repository = "https://github.com/adeyemiadekunle/kestrel"
 description = "WebAssembly (JS/TS) bindings for Kestrel browser and Edge integration"
 keywords = ["ai", "coding-agent", "llm", "wasm", "webassembly"]
 categories = ["wasm", "development-tools"]
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]

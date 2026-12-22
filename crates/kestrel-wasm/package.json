@@ -37,11 +37,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/adeyemiadekunle/coding-agent-harness-rs.git",
+    "url": "https://github.com/adeyemiadekunle/kestrel.git",
     "directory": "crates/kestrel-wasm"
   },
-  "homepage": "https://github.com/adeyemiadekunle/coding-agent-harness-rs#readme",
+  "homepage": "https://github.com/adeyemiadekunle/kestrel#readme",
   "bugs": {
-    "url": "https://github.com/adeyemiadekunle/coding-agent-harness-rs/issues"
+    "url": "https://github.com/adeyemiadekunle/kestrel/issues"
   }
 }

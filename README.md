@@ -13,12 +13,12 @@ A fast, zero-bloat coding agent harness written from scratch in Rust that suppor
 
 ```bash
 # 1. One-line SHA-256 verified installer (macOS ARM64/Intel & Linux x86_64)
-curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/coding-agent-harness-rs/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/kestrel/main/scripts/install.sh | sh
 
 # 2. Homebrew (macOS & Linux — prebuilt binaries on v0.6.0+ tags, or --HEAD from main)
-brew install adeyemiadekunle/coding-agent-harness-rs/kestrel
+brew install adeyemiadekunle/kestrel/kestrel
 # Or build from main prior to a tagged release:
-brew install --HEAD adeyemiadekunle/coding-agent-harness-rs/kestrel
+brew install --HEAD adeyemiadekunle/kestrel/kestrel
 
 # 3. Cargo / crates.io (all platforms, from source)
 cargo install kestrel
