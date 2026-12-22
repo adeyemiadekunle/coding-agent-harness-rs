@@ -17,6 +17,7 @@ pub mod router;
 pub mod sandbox;
 pub mod server;
 pub mod session;
+pub mod tasks;
 pub mod tools;
 pub mod tui;
 pub mod worktree;

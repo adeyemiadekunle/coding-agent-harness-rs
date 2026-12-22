@@ -71,6 +71,9 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
             dir.path().to_path_buf(),
             Vec::new(),
         )),
+        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+            dir.path().to_path_buf(),
+        )),
         depth: 0,
         max_depth: 1,
     }
@@ -266,6 +269,9 @@ fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
         lsp: Arc::new(coding_agent_harness::intel::lsp::LspManager::new(
             tmp.path().to_path_buf(),
             Vec::new(),
+        )),
+        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+            tmp.path().to_path_buf(),
         )),
         depth: 0,
         max_depth: 1,

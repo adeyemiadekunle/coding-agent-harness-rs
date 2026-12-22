@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Managed Background Tasks (`src/tasks.rs`, `src/tools/task_tools.rs`, `src/tui.rs`)**:
+  - Added `BackgroundTaskManager` supporting multiple concurrent sandboxed background shells with ring-buffered + `.harness/tasks/<id>.log` output and automatic process-group `SIGTERM` -> `SIGKILL` cleanup on drop/exit (zero orphan processes).
+  - Added deferred tools `task_start`, `task_status`, `task_output`, `task_list`, and `task_stop`, plus a live `bg:N` badge in the TUI header bar and `HeadlessHarness::background_tasks()`.
 - **Lifecycle Hooks, TUI Interactive Approval Modal & Audit Trail (`src/hooks.rs`, `src/policy.rs`, `src/tui.rs`, `src/agent.rs`)**:
   - Added declarative `[[hooks]]` in `harness.toml` for `PreToolUse`, `PostToolUse`, `PrePrompt`, `TurnFinished`, and `SessionStart` with regex/exact/pipe `matcher`, JSON stdin payload, exit-`2` blocking with stderr feedback, and optional JSON stdout `updatedInput`/`additionalContext` rewriting.
   - Added `ChannelApprovalHandler` and a full interactive **TUI Approval Modal** (`[y]` Allow once / `[a]` Always allow category / `[n / Esc]` Deny) so `PermissionMode::Interactive` never deadlocks or corrupts raw terminal mode.

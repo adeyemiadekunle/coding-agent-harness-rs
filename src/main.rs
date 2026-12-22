@@ -121,6 +121,9 @@ fn main() -> Result<()> {
                     workspace.clone(),
                     config.lsp_servers.clone(),
                 )),
+                tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+                    workspace.clone(),
+                )),
                 depth: 0,
                 max_depth: 1,
             };

@@ -121,6 +121,9 @@ fn lazy_lsp_bridge_handles_definition_references_hover_symbols_and_diagnostics()
             None,
         )),
         lsp: Arc::new(LspManager::new(tmp.path().to_path_buf(), custom_lsp)),
+        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+            tmp.path().to_path_buf(),
+        )),
         depth: 0,
         max_depth: 1,
     };
@@ -173,6 +176,9 @@ fn missing_lsp_binary_degrades_gracefully_with_fallback() {
             None,
         )),
         lsp: Arc::new(LspManager::new(tmp.path().to_path_buf(), missing_lsp)),
+        tasks: Arc::new(coding_agent_harness::tasks::BackgroundTaskManager::new(
+            tmp.path().to_path_buf(),
+        )),
         depth: 0,
         max_depth: 1,
     };

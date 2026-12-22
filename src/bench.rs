@@ -731,6 +731,7 @@ fn run_micro_benchmarks(iterations: usize) -> Vec<LatencyStats> {
         vm_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         memory: Arc::new(crate::memory::MemoryStore::new(dir.path())),
         lsp: Arc::new(crate::intel::lsp::LspManager::new(dir.path().to_path_buf(), Vec::new())),
+        tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(dir.path().to_path_buf())),
         depth: 0,
         max_depth: 1,
     };
@@ -835,6 +836,7 @@ return `sum=${sum}`;
         vm_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         memory: Arc::new(crate::memory::MemoryStore::new(grep_dir.path())),
         lsp: Arc::new(crate::intel::lsp::LspManager::new(grep_dir.path().to_path_buf(), Vec::new())),
+        tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(grep_dir.path().to_path_buf())),
         depth: 0,
         max_depth: 1,
     };
