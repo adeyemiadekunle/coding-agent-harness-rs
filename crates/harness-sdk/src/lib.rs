@@ -12,6 +12,7 @@ pub use coding_agent_harness::llm::capabilities::{
 };
 pub use coding_agent_harness::llm::types::{ContentPart, TokenUsage, ToolDefinition};
 pub use coding_agent_harness::llm::{list_provider_models, ClientOptions, LlmClient, RemoteModelInfo};
+pub use coding_agent_harness::hooks::{AuditEntry, AuditLogger, HookConfig, HookEvent, HookRunner};
 pub use coding_agent_harness::intel::lsp::{LspManager, LspServerConfig};
 pub use coding_agent_harness::memory::{MemoryEntry, MemoryScope, MemoryStore};
 pub use coding_agent_harness::policy::{PermissionMode, WorkspacePolicy};
@@ -382,6 +383,10 @@ impl HeadlessHarness {
 
     pub fn add_subagent_preset(&mut self, preset: SubagentPreset) {
         self.inner.subagent_presets.push(preset);
+    }
+
+    pub fn set_hooks(&mut self, hooks: Vec<HookConfig>) {
+        self.inner.set_hooks(hooks);
     }
 
     pub fn memory_save(

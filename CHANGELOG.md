@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Lifecycle Hooks, TUI Interactive Approval Modal & Audit Trail (`src/hooks.rs`, `src/policy.rs`, `src/tui.rs`, `src/agent.rs`)**:
+  - Added declarative `[[hooks]]` in `harness.toml` for `PreToolUse`, `PostToolUse`, `PrePrompt`, `TurnFinished`, and `SessionStart` with regex/exact/pipe `matcher`, JSON stdin payload, exit-`2` blocking with stderr feedback, and optional JSON stdout `updatedInput`/`additionalContext` rewriting.
+  - Added `ChannelApprovalHandler` and a full interactive **TUI Approval Modal** (`[y]` Allow once / `[a]` Always allow category / `[n / Esc]` Deny) so `PermissionMode::Interactive` never deadlocks or corrupts raw terminal mode.
+  - Added append-only structured `.harness/audit.jsonl` logging (`AuditLogger`) recording tool calls, latencies, and hook blocks.
 - **Lazy On-Demand LSP Code Intelligence (`src/intel/lsp.rs`)**:
   - Added zero-cold-start stdio JSON-RPC `LspManager` auto-detecting `rust-analyzer`, `typescript-language-server`, `pyright-langserver`, `gopls`, and `clangd`, plus `[[lsp_servers]]` overrides in `harness.toml`.
   - Added read-only deferred tools `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, and `lsp_diagnostics` with automatic `didOpen`/`didChange` document synchronization, server-to-client request handling, `publishDiagnostics` collection, and graceful fallback to `repo_map` / `diagnostics` when a language server binary is not installed.

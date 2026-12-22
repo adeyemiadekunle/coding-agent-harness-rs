@@ -1,4 +1,5 @@
 use crate::codemode::ExecutionMode;
+use crate::hooks::HookConfig;
 use crate::intel::lsp::LspServerConfig;
 use crate::llm::capabilities::{
     builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind, SystemRoleMode, ToolCallMode,
@@ -78,6 +79,8 @@ pub struct HarnessConfig {
     #[serde(default)]
     pub lsp_servers: Vec<LspServerConfig>,
     #[serde(default)]
+    pub hooks: Vec<HookConfig>,
+    #[serde(default)]
     pub profiles: BTreeMap<String, ModelProfile>,
 }
 
@@ -109,6 +112,7 @@ impl Default for HarnessConfig {
             custom_tools: Vec::new(),
             subagents: Vec::new(),
             lsp_servers: Vec::new(),
+            hooks: Vec::new(),
             profiles: BTreeMap::new(),
         }
     }
@@ -135,6 +139,8 @@ struct PartialHarnessConfig {
     subagents: Vec<SubagentPreset>,
     #[serde(default)]
     lsp_servers: Vec<LspServerConfig>,
+    #[serde(default)]
+    hooks: Vec<HookConfig>,
     #[serde(default)]
     profiles: BTreeMap<String, ModelProfile>,
 }
@@ -230,6 +236,7 @@ impl HarnessConfig {
                 .retain(|existing| !existing.language.eq_ignore_ascii_case(&ls.language));
             self.lsp_servers.push(ls);
         }
+        self.hooks.extend(parsed.hooks);
         Ok(())
     }
 
