@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '0 6 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -107,6 +109,8 @@ jobs:
   macos-smoke:
     name: macOS Cross-Platform Test Suite
     runs-on: macos-latest
+    # Run macOS verification on main pushes, nightly schedule, and manual dispatch so PRs stay sub-2-minute
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -130,18 +134,22 @@ jobs:
     steps:
       - name: Verify All Required CI Jobs Passed
         run: |
-          RESULTS=(
+          REQUIRED=(
             "${{ needs.lint-and-docs.result }}"
             "${{ needs.unit-and-doctests.result }}"
             "${{ needs.integration-tests.result }}"
             "${{ needs.wasm-target.result }}"
             "${{ needs.bench-and-eval.result }}"
-            "${{ needs.macos-smoke.result }}"
           )
-          for r in "${RESULTS[@]}"; do
+          for r in "${REQUIRED[@]}"; do
             if [ "$r" != "success" ]; then
-              echo "CI gate failed: one or more jobs did not succeed (${RESULTS[*]})"
+              echo "CI gate failed: required job did not succeed (${REQUIRED[*]})"
               exit 1
             fi
           done
-          echo "All 6 CI jobs succeeded!"
+          MACOS="${{ needs.macos-smoke.result }}"
+          if [ "$MACOS" != "success" ] && [ "$MACOS" != "skipped" ]; then
+            echo "CI gate failed: macos-smoke status was $MACOS"
+            exit 1
+          fi
+          echo "All required CI jobs succeeded (macos-smoke=$MACOS)!"
