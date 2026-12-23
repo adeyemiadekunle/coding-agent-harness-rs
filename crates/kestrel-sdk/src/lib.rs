@@ -285,8 +285,6 @@ impl HeadlessHarnessBuilder {
 
     pub fn build(self) -> Result<HeadlessHarness> {
         let mut config = HarnessConfig::load(self.config_path.as_deref(), &self.workspace)?;
-<<<<<<< HEAD
-=======
         let trust_store = TrustedPluginsStore::new(
             self.trust_store_path
                 .unwrap_or_else(TrustedPluginsStore::default_path),
@@ -297,7 +295,6 @@ impl HeadlessHarnessBuilder {
             &trust_store,
         ));
         plugins_mgr.apply_to_config(&mut config);
->>>>>>> 1d31006 (feat(commands): add custom /commands, 4 starters, TUI F3 palette, and SDK/WASM skill & plugin integration)
         let requested_model = self.model.unwrap_or_else(|| config.default_model.clone());
         let (resolved_spec, opts) = config.resolve_model_and_options(
             &requested_model,

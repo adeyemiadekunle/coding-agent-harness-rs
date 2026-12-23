@@ -516,7 +516,8 @@ impl TuiApp {
                 }
             )),
             Line::from("F2 / Ctrl+P : Model Picker"),
-            Line::from("F3          : Cycle Exec Mode"),
+            Line::from("F3 / Ctrl+K : Skills & Commands"),
+            Line::from("F5          : Cycle Exec Mode"),
             Line::from("/models add : Register custom model"),
             Line::from("/undo /quit : Undo / Exit"),
         ];
