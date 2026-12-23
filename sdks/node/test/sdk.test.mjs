@@ -64,7 +64,12 @@ test("Node/TS SDK end-to-end: stdio RPC, streaming, bidirectional JS tool callba
     assert.ok(done, "expected PromptCompleted event");
     assert.ok(done.result.reply.includes("README.md"));
 
-    // 3. Bidirectional JS host tool callback invoked directly from Code Mode!
+    // 3. Bidirectional JS host tool callback (including nested client RPC during callback!)
+    await client.memory.save("Ticket 77 belongs to checkout-service", {
+      key: "ticket_77",
+      tags: ["tickets"],
+      importance: 4,
+    });
     await client.registerTool(
       {
         name: "js_ticket_lookup",
@@ -76,14 +81,17 @@ test("Node/TS SDK end-to-end: stdio RPC, streaming, bidirectional JS tool callba
         },
         readOnly: true,
       },
-      async ({ id }) => ({ content: `JS-TICKET-${id}: resolved` })
+      async ({ id }) => {
+        const memHits = await client.memory.search(`Ticket ${id}`);
+        return { content: `JS-TICKET-${id}: resolved (mem=${memHits.length})` };
+      }
     );
 
     const cm = await client.execCode(
       `const r = tools.js_ticket_lookup({ id: "77" }); return { out: r.content };`
     );
     assert.equal(cm.is_error, false, cm.content);
-    assert.ok(cm.content.includes("JS-TICKET-77: resolved"));
+    assert.ok(cm.content.includes("JS-TICKET-77: resolved (mem=1)"), cm.content);
 
     // 4. Skills & built-in starter commands
     const skills = await client.skills.list("lint");

@@ -47,7 +47,15 @@ class TestPythonKestrelSdk(unittest.TestCase):
                 self.assertEqual(info["execution_mode"], "code")
                 self.assertTrue(len(client.models.list("gemini")) > 0)
 
-                # Register bidirectional Python host tool via @client.tool decorator!
+                # Register bidirectional Python host tool via @client.tool decorator
+                # (including a nested client RPC call back into Kestrel while tool.invoke is in flight!)
+                client.memory.save(
+                    "Ticket 99 belongs to billing-api",
+                    key="ticket_99",
+                    tags=["tickets"],
+                    importance=4,
+                )
+
                 @client.tool(
                     name="py_ticket_lookup",
                     description="Lookup ticket status from Python host callback",
@@ -59,13 +67,14 @@ class TestPythonKestrelSdk(unittest.TestCase):
                     read_only=True,
                 )
                 def py_ticket_lookup(args: dict) -> str:
-                    return f"PY-TICKET-{args['id']}: verified"
+                    hits = client.memory.search(f"Ticket {args['id']}")
+                    return f"PY-TICKET-{args['id']}: verified (mem={len(hits)})"
 
                 cm = client.exec_code(
                     'const r = tools.py_ticket_lookup({ id: "99" }); return { out: r.content };'
                 )
                 self.assertFalse(cm.is_error, cm.content)
-                self.assertIn("PY-TICKET-99: verified", cm.content)
+                self.assertIn("PY-TICKET-99: verified (mem=1)", cm.content)
 
                 # Streaming prompt + slash command expansion
                 events = list(client.stream_prompt("/test README.md"))
