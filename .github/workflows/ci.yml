@@ -15,8 +15,38 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Pull requests only run the jobs that their changes can affect; see scripts/ci-changes.sh.
+  # Pushes to main always run everything.
+  changes:
+    name: Find Affected Jobs
+    runs-on: ubuntu-latest
+    outputs:
+      lint: ${{ steps.jobs.outputs.lint }}
+      unit: ${{ steps.jobs.outputs.unit }}
+      integration: ${{ steps.jobs.outputs.integration }}
+      wasm: ${{ steps.jobs.outputs.wasm }}
+      bench: ${{ steps.jobs.outputs.bench }}
+      sdk: ${{ steps.jobs.outputs.sdk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A pull request is checked out as a merge commit, whose first parent is the base branch.
+          fetch-depth: 2
+      - id: jobs
+        shell: bash
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD > changed.txt
+            cat changed.txt
+            scripts/ci-changes.sh < changed.txt | tee -a "$GITHUB_OUTPUT"
+          else
+            scripts/ci-changes.sh all | tee -a "$GITHUB_OUTPUT"
+          fi
+
   lint-and-docs:
     name: Lint, Format & Docs
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +69,8 @@ jobs:
 
   unit-and-doctests:
     name: Unit Tests & Doc-Tests
+    needs: changes
+    if: needs.changes.outputs.unit == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +85,8 @@ jobs:
 
   integration-tests:
     name: Harness Integration & Security Tests
+    needs: changes
+    if: needs.changes.outputs.integration == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,11 +94,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: integration-tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
       - name: Integration, Protocol, Security & CLI Suites
+        env:
+          REQUIRE_ALL_EVAL_TOOLS: '1'
         run: cargo test --workspace --tests
 
   wasm-target:
     name: WebAssembly (wasm32) Build & Size Budget
+    needs: changes
+    if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +134,8 @@ jobs:
 
   bench-and-eval:
     name: Benchmarks & Executable Evals (Release)
+    needs: changes
+    if: needs.changes.outputs.bench == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -106,6 +156,8 @@ jobs:
 
   sdk-node-and-python:
     name: Node/TS & Python SDK E2E Tests
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -135,6 +187,7 @@ jobs:
     name: CI / All Checks
     runs-on: ubuntu-latest
     needs:
+      - changes
       - lint-and-docs
       - unit-and-doctests
       - integration-tests
@@ -143,20 +196,26 @@ jobs:
       - sdk-node-and-python
     if: always()
     steps:
-      - name: Verify All Required CI Jobs Passed
+      - name: Verify All Affected CI Jobs Passed
+        shell: bash
         run: |
-          REQUIRED=(
-            "${{ needs.lint-and-docs.result }}"
-            "${{ needs.unit-and-doctests.result }}"
-            "${{ needs.integration-tests.result }}"
-            "${{ needs.wasm-target.result }}"
-            "${{ needs.bench-and-eval.result }}"
-            "${{ needs.sdk-node-and-python.result }}"
-          )
-          for r in "${REQUIRED[@]}"; do
-            if [ "$r" != "success" ]; then
-              echo "CI gate failed: required job did not succeed (${REQUIRED[*]})"
-              exit 1
+          failed=0
+          # A job may only be skipped if the changes cannot affect it.
+          check() {
+            if [ "$2" = success ]; then
+              echo "passed   $1"
+            elif [ "$2" = skipped ] && [ "$3" = false ]; then
+              echo "skipped  $1 (not affected)"
+            else
+              echo "FAILED   $1 ($2)"
+              failed=1
             fi
-          done
-          echo "All 6 parallel CI jobs succeeded!"
+          }
+          check changes "${{ needs.changes.result }}" true
+          check lint-and-docs "${{ needs.lint-and-docs.result }}" "${{ needs.changes.outputs.lint }}"
+          check unit-and-doctests "${{ needs.unit-and-doctests.result }}" "${{ needs.changes.outputs.unit }}"
+          check integration-tests "${{ needs.integration-tests.result }}" "${{ needs.changes.outputs.integration }}"
+          check wasm-target "${{ needs.wasm-target.result }}" "${{ needs.changes.outputs.wasm }}"
+          check bench-and-eval "${{ needs.bench-and-eval.result }}" "${{ needs.changes.outputs.bench }}"
+          check sdk-node-and-python "${{ needs.sdk-node-and-python.result }}" "${{ needs.changes.outputs.sdk }}"
+          exit "$failed"

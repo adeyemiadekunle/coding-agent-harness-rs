@@ -8,11 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Checked edits**: before finishing, Kestrel checks edited Rust, TypeScript, Go and Python code and sends errors back to the model. Set `verify_command` to use your own command, or `verify = false` to turn it off.
+- **Web access**: `web = true` lets the model read public web pages, and search with a Brave Search key. It is off by default.
+- `kestrel eval --suite polyglot` has harder Python, TypeScript and Go tasks. Eval reports show steps, and the cost of each task.
 - `kestrel auth login|list|logout` saves API keys in the macOS Keychain, Windows Credential Manager or Linux Secret Service, with an owner-only file as fallback. Keys are typed at a hidden prompt and checked with the provider first.
 - Kestrel asks for a provider and key on first run, and for a missing key at startup, with `/login`, and in the TUI when you switch to a model without one. `kestrel doctor` shows where each key comes from.
 - `compact_at_tokens` in `kestrel.toml`, `--compact-at` and the Rust SDK's `compact_at_tokens()` set the context size at which a conversation is compacted.
 
+- **Code Mode** runs much more everyday JavaScript: `async` functions, `Promise.all`, `new Error`, `Set`, `Map`, `switch`, default, rest and destructured parameters, and more array and `Math` methods.
+
+- **Subagents** show their steps while they run, in the terminal, the TUI and as `subagent` events in JSON output. Their tokens and cost count towards the session.
+
 ### Security
+- A subagent with a mistyped `mode` or `isolation`, such as `exploer`, is refused. Before, it got write access to the workspace.
 - `KESTREL_API_KEY` and `KESTREL_BASE_URL` now apply only to the main model and to other models from the same provider. Before, planner, fast, fallback and subagent models from other providers received that key too. Switching models over JSON-RPC no longer carries a key to a different provider.
 - `compatible/` models no longer receive `OPENAI_API_KEY`. If your server needs it, set `api_key_env = "OPENAI_API_KEY"` in a profile.
 - API keys in `.env` files, and those Kestrel uses, are hidden from the model in file, search and shell tool output. Sandboxed commands cannot read Kestrel's own key files.
@@ -23,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Session ids can no longer point outside the sessions directory, language servers no longer receive API keys, and control characters in model output are not sent to the terminal by the REPL.
 
 ### Changed
+- **Code Mode**: `read_file` gives scripts the exact text of a file, without line numbers. Tool calls that fail are listed in the result even if the script ignores them, and time spent in tools no longer counts towards a script's 30 seconds. A wrong field on a tool result, such as `.stdout`, is an error.
+- **The `yolo` permission mode is gone**, because it did the same as `workspace-write`. Config files that name it still load, as `workspace-write`; `--mode yolo` and `/mode yolo` do not work any more.
+- `/exec-mode` switches the execution mode in both the TUI and the REPL. `/codemode` still works.
+- **Long tasks**: a turn can take 50 steps (was 24). The model is told when 5 are left, and reports what is done and what is left at the limit.
+- The system prompt no longer changes with the Git status and memories, which now come with your message. Providers can reuse more of their cached prompt, and signed reasoning stays valid between turns.
+- **Compaction** keeps your own messages word for word, shortening only very long ones, and loads up to five recently used files again. Summaries are written from more of each tool result, including its end, where errors usually are.
+- File searches, listings and the repo map leave out what `.gitignore` covers, unless the model asks for it, and say when they stop early.
+- The `diagnostics` tool also checks Go, no longer reports broken Python as clean, and never downloads a TypeScript compiler.
 - **Package names**: the crates are now `kestrel-code` and `kestrel-code-core`, and the Python package is `kestrel-code-sdk`, because the old names belong to other projects. The `kestrel` command and all imports are unchanged. To install from source, use `cargo install --git https://github.com/adeyemiadekunle/kestrel kestrel-code`.
 - **Suggested models** are now each provider's current coding models, and models that are shut down or superseded are gone from the list: GPT-5, `o3`, `o4-mini`, `gpt-5-codex`, `deepseek-chat`, `deepseek-reasoner`, Grok 3 and 4, Llama 3.3 and 4, and Gemini 3. Other models still work by name.
 - **Meta** now uses the Meta Model API (`api.meta.ai`) and its Muse models, with `META_API_KEY` or `MODEL_API_KEY`. For the old Llama API set `META_BASE_URL`; `LLAMA_API_KEY` is no longer read.
@@ -32,12 +48,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SDKs**: `KestrelHttpClient` takes a `token`. Prompts and Code Mode runs have no default time limit in Python.
 - **TUI**: approving a request takes `y`; Enter no longer approves.
 - Claude 4.6 and later use adaptive thinking, and the model catalog lists current Claude models. Anthropic input token counts now include cache reads.
-
 - **Context windows** follow the providers' documentation: Claude 4.6 and later 1M (was 200K), GPT-5.4 and later 922K of input, DeepSeek and several NVIDIA-hosted models 1M.
 - **Compaction** starts at 200,000 tokens, or at 80% of the window if that is less, instead of always at 80%. Above that size several providers charge more per token. It uses the token counts the provider reports, and counts tool definitions.
 - **Ollama** is asked for the whole `context_window` you configure. It was silently limited to 131,072 tokens.
 
 ### Fixed
+- A reply cut off at the output limit no longer ends the task. The model is asked to go on, up to three times in a row, and a long answer is put together from its parts.
+- A tool call that the provider cannot read, which Ollama reports as "XML syntax error", no longer ends the task. The model hears what was wrong and tries again.
+- **Code Mode**: `tools.write_file(path="a.txt", content="x")`, as written in Python, works. Other calls without an object say which fields to use, instead of calling them missing. A script in Python is told that scripts are JavaScript.
+- **Code Mode**: `let a = 1, b = 2` and loops without braces work.
+- **Subagents** in a worktree start with your uncommitted work, including new files that are not ignored. Before, they silently worked from the last commit. Their changes then come back as uncommitted changes, which `/undo` can revert.
+- **Subagents** say why they failed, such as a missing API key, and an unknown preset is an error instead of being ignored. A failed one no longer leaves an empty worktree behind.
+- **Code Mode**: `parallel()` runs shell commands and subagents at the same time, up to eight at once. Commands that need approval still run one after another.
+- The TUI counted the tokens of earlier turns again with each turn.
+- **Code Mode**: a script that read a file and wrote it back put line numbers into it, and cut out the middle of files over 500 lines.
+- **Code Mode**: errors name the line and keep what the script logged, `e.message` works in `catch`, and images a script reads reach the model.
+- A tool that the model calls directly instead of from a script now runs, with the usual permission checks, instead of failing as unknown.
+- Numbers, booleans, lists and objects that a model sends as text, such as `"replace_all": "True"`, are no longer ignored or called missing.
+- `write_file` no longer overwrites a file that something else changed after the model read it.
+- The hint about a repeated failing call also covers calls that alternate, and leaves out retries after an edit.
 - `edit_file` could not replace several lines at once in files with Windows line endings, and left mixed endings when it added lines. It now keeps the file's own endings.
 - **Windows**: scripts bundled with plugins, Git worktrees and language servers get plain paths (`C:\...`) instead of the `\\?\` form they cannot open.
 - A request the provider refuses as too long is compacted and sent again instead of ending the turn. Compaction no longer runs on every step when it cannot shrink the conversation, and what it summarizes always fits the summarizing model.

@@ -337,6 +337,8 @@ fn main() -> Result<()> {
     let agent_cfg = AgentConfig {
         max_steps: cli.max_steps.unwrap_or(config.max_steps),
         compact_at_tokens: cli.compact_at.or(config.compact_at_tokens),
+        verify: config.verify,
+        verify_command: config.verify_command.clone(),
         stream: !cli.no_stream && config.stream,
         thinking_budget_tokens: cli.thinking_budget.or(config.thinking_budget_tokens),
         execution_mode: cli.execution_mode.unwrap_or(config.default_execution_mode),

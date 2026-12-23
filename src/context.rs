@@ -3,12 +3,12 @@ use crate::llm::types::{
 };
 use crate::llm::LlmClient;
 use crate::policy::PermissionMode;
+use crate::tools::truncate_output;
 use anyhow::Result;
 use std::path::Path;
 use std::process::Command;
 
-/// Builds the system prompt tailored to the workspace, OS, git status, permission
-/// mode, and any project instruction files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`).
+/// Builds the system prompt for the workspace, OS, permission mode, and any project instruction files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`).
 pub fn build_system_prompt(
     workspace_root: &Path,
     mode: PermissionMode,
@@ -28,32 +28,6 @@ pub fn build_system_prompt(
         std::env::consts::OS,
         mode.as_str()
     );
-
-    if workspace_root.join(".git").exists() {
-        if let Ok(out) = Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(workspace_root)
-            .output()
-        {
-            if out.status.success() {
-                let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                prompt.push_str(&format!("Git branch: {branch}\n"));
-            }
-        }
-        if let Ok(out) = Command::new("git")
-            .args(["status", "--short"])
-            .current_dir(workspace_root)
-            .output()
-        {
-            if out.status.success() {
-                let status = String::from_utf8_lossy(&out.stdout);
-                let trimmed: Vec<&str> = status.lines().take(20).collect();
-                if !trimmed.is_empty() {
-                    prompt.push_str(&format!("Git status (top 20):\n{}\n", trimmed.join("\n")));
-                }
-            }
-        }
-    }
 
     for rule_rel in [
         "AGENTS.md",
@@ -89,6 +63,63 @@ pub fn build_system_prompt(
     }
 
     prompt
+}
+
+/// Opens the block of facts that can differ from one message to the next. They travel with the
+/// user's message, because a changed system prompt makes providers read the whole conversation
+/// again and ends the validity of signed reasoning.
+const STATE_TAG: &str = "<workspace_state>";
+
+/// The Git state and relevant memories, unless the conversation already ends with the same ones.
+pub fn workspace_state(
+    workspace_root: &Path,
+    memories: Option<String>,
+    messages: &[Message],
+) -> Option<String> {
+    let mut facts = String::new();
+    if let Some((branch, status)) = git_state(workspace_root) {
+        facts.push_str(&format!("Git branch: {branch}\n"));
+        if status.is_empty() {
+            facts.push_str("Git status: clean\n");
+        } else {
+            facts.push_str(&format!("Git status (top 20):\n{status}\n"));
+        }
+    }
+    if let Some(memories) = memories {
+        facts.push_str(memories.trim());
+        facts.push('\n');
+    }
+    if facts.is_empty() {
+        return None;
+    }
+    let block = format!("{STATE_TAG}\n{facts}</workspace_state>");
+    let last = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::User)
+        .map(Message::text_content)
+        .find(|text| text.contains(STATE_TAG));
+    (!last.is_some_and(|text| text.contains(&block))).then_some(block)
+}
+
+fn git_state(root: &Path) -> Option<(String, String)> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())?;
+        Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    };
+    let status = git(&["status", "--short"])?;
+    let shown: Vec<&str> = status.lines().take(20).collect();
+    // A repository without commits has no HEAD to name.
+    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "(none)".into());
+    Some((branch, shown.join("\n")))
 }
 
 /// Fast character-based token estimator (~4 chars/token + per-message overhead).
@@ -136,13 +167,11 @@ pub fn prune_old_tool_outputs(
         if msg.role == Role::Tool {
             for part in &mut msg.parts {
                 if let ContentPart::ToolResult(res) = part {
-                    if res.content.len() > max_old_tool_chars {
-                        let preview: String =
-                            res.content.chars().take(max_old_tool_chars).collect();
-                        let orig_len = res.content.len();
-                        res.content = format!(
-                            "{preview}\n[... pruned {orig_len} chars from older tool output ...]"
-                        );
+                    const NOTE: &str = "[older tool output, shortened]\n";
+                    // Errors are often at the end, so both ends stay.
+                    if res.content.len() > max_old_tool_chars && !res.content.starts_with(NOTE) {
+                        let ends = truncate_output(&res.content, max_old_tool_chars, usize::MAX);
+                        res.content = format!("{NOTE}{ends}");
                         pruned += 1;
                     }
                 }
@@ -155,13 +184,64 @@ pub fn prune_old_tool_outputs(
     pruned
 }
 
+const SUMMARY_TAG: &str = "<conversation_summary>";
+const USER_TAG: &str = "<user_message>";
+
+/// What the user wrote in these messages, one wrapped text per message. Leaves out what the harness
+/// added: its own messages, and the context that follows the user's words as further parts.
+/// Messages that an earlier compaction kept are taken over as they are.
+fn user_words(messages: &[Message]) -> Vec<String> {
+    let mut words = Vec::new();
+    for msg in messages.iter().filter(|m| m.role == Role::User) {
+        let mut texts = msg.parts.iter().filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text),
+            _ => None,
+        });
+        match texts.next() {
+            Some(first) if first.starts_with(SUMMARY_TAG) => {
+                words.extend(texts.filter(|t| t.starts_with(USER_TAG)).cloned());
+            }
+            Some(first)
+                if !first.trim().is_empty()
+                    && !first.starts_with("[harness]")
+                    && !first.starts_with("Attached image(s) from tool output:") =>
+            {
+                words.push(format!("{USER_TAG}\n{first}\n</user_message>"));
+            }
+            _ => {}
+        }
+    }
+    words
+}
+
+/// Shortens the longest texts until all of them fit in `budget` bytes, so that long pastes give way
+/// before short instructions do.
+fn fit_texts(texts: &mut [String], budget: usize) {
+    let mut lengths: Vec<usize> = texts.iter().map(String::len).collect();
+    lengths.sort_unstable();
+    let mut left = budget;
+    for (i, len) in lengths.iter().enumerate() {
+        let share = left / (lengths.len() - i);
+        if *len > share {
+            for text in texts.iter_mut().filter(|t| t.len() > share) {
+                *text = truncate_output(text, share, usize::MAX);
+            }
+            return;
+        }
+        left -= len;
+    }
+}
+
 /// Compacts older conversation turns into a structured summary while preserving the
 /// leading system message and a turn-safe suffix of recent messages (never splitting
 /// an Assistant `ToolCall` from its following `ToolResult` messages).
+///
+/// The user's own older messages stay word for word after the summary, up to `user_budget` bytes.
 pub fn compact_conversation(
     client: Option<&LlmClient>,
     messages: &[Message],
     keep_recent: usize,
+    user_budget: usize,
 ) -> Result<Vec<Message>> {
     if messages.len() <= keep_recent + 2 {
         return Ok(messages.to_vec());
@@ -204,9 +284,20 @@ pub fn compact_conversation(
     if start_idx == 1 {
         compacted.push(messages[0].clone());
     }
-    compacted.push(Message::user(format!(
-        "<conversation_summary>\n{summary_text}\n</conversation_summary>"
-    )));
+    let mut words = user_words(old_slice);
+    fit_texts(&mut words, user_budget);
+    let mut summary = format!("{SUMMARY_TAG}\n{summary_text}\n</conversation_summary>");
+    if !words.is_empty() {
+        summary.push_str(
+            "\nThe user's earlier messages follow, oldest first. What they ask for still applies, \
+             unless it is done or a later message changes it.",
+        );
+    }
+    let parts = std::iter::once(summary).chain(words);
+    compacted.push(Message {
+        role: Role::User,
+        parts: parts.map(ContentPart::text).collect(),
+    });
     compacted.extend_from_slice(recent_slice);
     // Signed reasoning is only valid after the exact messages it followed.
     strip_signed_reasoning(&mut compacted);
@@ -227,12 +318,14 @@ fn summarize_with_llm(client: &LlmClient, old_messages: &[Message]) -> Result<St
             transcript.push_str(&format!("[{role}]: {txt}\n"));
         }
         for tc in msg.tool_calls() {
-            transcript.push_str(&format!("[TOOL_CALL]: {}({})\n", tc.name, tc.arguments));
+            let arguments = truncate_output(&tc.arguments.to_string(), 2_000, usize::MAX);
+            transcript.push_str(&format!("[TOOL_CALL]: {}({arguments})\n", tc.name));
         }
         for p in &msg.parts {
             if let ContentPart::ToolResult(res) = p {
-                let snippet: String = res.content.chars().take(300).collect();
-                transcript.push_str(&format!("[TOOL_RESULT {}]: {snippet}\n", res.name));
+                let kind = if res.is_error { " (error)" } else { "" };
+                let snippet = truncate_output(&res.content, 2_000, usize::MAX);
+                transcript.push_str(&format!("[TOOL_RESULT {}{kind}]: {snippet}\n", res.name));
             }
         }
     }
@@ -255,13 +348,18 @@ fn summarize_with_llm(client: &LlmClient, old_messages: &[Message]) -> Result<St
         client.spec.model.clone(),
         vec![
             Message::system(
-                "Summarize the following coding session concisely with sections: Goal, Completed Work & Modified Files, Key Findings, Next Steps.",
+                "Summarize the following coding session so that another engineer can continue it without \
+                 seeing it. Use these sections: Goal; Completed Work & Modified Files; Decisions & Key \
+                 Findings; Open Problems; Next Steps. Quote exactly what must not be guessed later: \
+                 file paths, names, commands, and errors that are not fixed yet. Leave out what no \
+                 longer matters.",
             ),
             Message::user(transcript),
         ],
     );
     req.stream = false;
-    req.max_tokens = Some(4096);
+    // Leaves room for models that think before they answer.
+    req.max_tokens = Some(8192);
 
     let (resp, _) = client.complete(&req, None)?;
     let out = resp.message.text_content();
@@ -284,17 +382,18 @@ fn deterministic_summary(old_messages: &[Message]) -> String {
             }
         }
         for tc in msg.tool_calls() {
-            actions.push(format!("- {}({})", tc.name, tc.arguments));
+            let arguments = truncate_output(&tc.arguments.to_string(), 300, usize::MAX);
+            actions.push(format!("- {}({arguments})", tc.name));
         }
     }
     format!(
-        "Goal(s):\n{}\n\nCompleted tool actions ({} total):\n{}",
+        "Goal(s):\n{}\n\nCompleted tool actions ({} total, the latest here):\n{}",
         if goals.is_empty() {
             "(none)".into()
         } else {
             goals.join("\n")
         },
         actions.len(),
-        actions.into_iter().take(15).collect::<Vec<_>>().join("\n")
+        actions[actions.len().saturating_sub(15)..].join("\n")
     )
 }

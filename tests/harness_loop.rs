@@ -1,0 +1,558 @@
+//! The agent loop: what the model is told, and when a turn may end.
+
+use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
+use kestrel::codemode::ExecutionMode;
+use kestrel::llm::capabilities::{ModelCapabilities, ModelSpec};
+use kestrel::llm::normalize::PreparedRequest;
+use kestrel::llm::transport::{classify_http_error, LlmError};
+use kestrel::llm::types::{
+    CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
+};
+use kestrel::llm::{LlmClient, LlmProvider};
+use kestrel::policy::{PermissionMode, WorkspacePolicy};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+
+#[derive(Clone)]
+enum Reply {
+    Say(&'static str),
+    Call(&'static str, Value),
+    /// Text and thinking that end at the output limit.
+    Cut(&'static str),
+    /// A tool call that the provider could not read, with its error.
+    Garbled(u16, &'static str),
+}
+use Reply::{Call, Cut, Garbled, Say};
+
+struct Scripted {
+    replies: Mutex<VecDeque<Reply>>,
+    requests: Mutex<Vec<(Vec<Message>, usize)>>,
+}
+
+impl LlmProvider for Scripted {
+    fn complete(
+        &self,
+        prep: &PreparedRequest,
+        _caps: &ModelCapabilities,
+        _on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<CompletionResponse, LlmError> {
+        let mut requests = self.requests.lock().unwrap();
+        requests.push((prep.request.messages.clone(), prep.request.tools.len()));
+        let mut message = Message::assistant_text("");
+        let mut cut = false;
+        match self.replies.lock().unwrap().pop_front() {
+            Some(Say(text)) => message = Message::assistant_text(text),
+            Some(Call(name, arguments)) => {
+                message.parts = vec![ContentPart::ToolCall(ToolCall {
+                    id: format!("call_{}", requests.len()),
+                    name: name.into(),
+                    arguments,
+                    thought_signature: None,
+                })]
+            }
+            Some(Cut(text)) => {
+                cut = true;
+                message.parts = vec![ContentPart::Thinking {
+                    text: "hmm ".repeat(9),
+                    signature: None,
+                }];
+                if !text.is_empty() {
+                    message.parts.push(ContentPart::text(text));
+                }
+            }
+            Some(Garbled(status, body)) => return Err(classify_http_error(status, &[], body)),
+            None => panic!("the script has no reply left"),
+        }
+        Ok(CompletionResponse {
+            stop_reason: if cut {
+                StopReason::MaxTokens
+            } else if message.has_tool_calls() {
+                StopReason::ToolUse
+            } else {
+                StopReason::EndTurn
+            },
+            message,
+            model: "test".into(),
+            raw_provider: "test".into(),
+            usage: TokenUsage::default(),
+        })
+    }
+}
+
+fn harness(dir: &Path, replies: Vec<Reply>, config: AgentConfig) -> (Arc<Scripted>, AgentHarness) {
+    let provider = Arc::new(Scripted {
+        replies: Mutex::new(replies.into()),
+        requests: Mutex::default(),
+    });
+    let spec = ModelSpec::parse("anthropic/claude-opus-5-6");
+    let caps = ModelCapabilities::infer(&spec);
+    let client = LlmClient::with_custom_provider(spec, caps, provider.clone());
+    let policy = WorkspacePolicy::new(dir.into(), PermissionMode::WorkspaceWrite).unwrap();
+    let config = AgentConfig {
+        stream: false,
+        execution_mode: ExecutionMode::Classic,
+        ..config
+    };
+    (
+        provider,
+        AgentHarness::new(Arc::new(client), policy, config),
+    )
+}
+
+fn all_text(message: &Message) -> String {
+    let mut text = message.text_content();
+    for part in &message.parts {
+        if let ContentPart::ToolResult(res) = part {
+            text.push_str(&res.content);
+        }
+    }
+    text
+}
+
+impl Scripted {
+    fn last_message(&self, request: usize) -> String {
+        all_text(self.requests.lock().unwrap()[request].0.last().unwrap())
+    }
+
+    fn count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+fn write(path: &str, content: &str) -> Reply {
+    Call("write_file", json!({ "path": path, "content": content }))
+}
+
+fn python_available() -> bool {
+    std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+#[test]
+fn broken_edits_go_back_to_the_model() {
+    if !python_available() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let (provider, mut h) = harness(
+        dir.path(),
+        vec![
+            write("a.py", "def f(:\n    pass\n"),
+            Say("All done"),
+            write("a.py", "def f():\n    pass\n"),
+            Say("Fixed"),
+        ],
+        AgentConfig::default(),
+    );
+    let sink = CollectingEventSink::default();
+    assert_eq!(h.run_prompt("go", Vec::new(), &sink).unwrap(), "Fixed");
+    let feedback = provider.last_message(2);
+    assert!(feedback.contains("a.py:1:"), "{feedback}");
+    assert!(!dir.path().join("__pycache__").exists());
+    let checks: Vec<bool> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            HarnessEvent::EditsChecked { passed, .. } => Some(*passed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(checks, [false, true]);
+}
+
+#[test]
+fn a_problem_the_model_leaves_alone_is_reported_once() {
+    if !python_available() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let (provider, mut h) = harness(
+        dir.path(),
+        vec![
+            write("a.py", "def f(:\n"),
+            Say("Done"),
+            Say("It is meant to be broken"),
+        ],
+        AgentConfig::default(),
+    );
+    let reply = h.run_prompt("go", Vec::new(), &CollectingEventSink::default());
+    assert_eq!(reply.unwrap(), "It is meant to be broken");
+    assert_eq!(provider.count(), 3);
+}
+
+#[test]
+fn the_configured_check_is_used_and_can_be_turned_off() {
+    let config = |verify| AgentConfig {
+        verify,
+        verify_command: Some("test -f ok.txt".into()),
+        ..Default::default()
+    };
+    let script = vec![
+        write("notes.txt", "x"),
+        Say("Done"),
+        write("ok.txt", "x"),
+        Say("Now done"),
+    ];
+    let dir = TempDir::new().unwrap();
+    let (provider, mut h) = harness(dir.path(), script.clone(), config(true));
+    let sink = CollectingEventSink::default();
+    assert_eq!(h.run_prompt("go", Vec::new(), &sink).unwrap(), "Now done");
+    assert!(provider.last_message(2).contains("test -f ok.txt"));
+
+    let dir = TempDir::new().unwrap();
+    let (_, mut h) = harness(dir.path(), script, config(false));
+    assert_eq!(h.run_prompt("go", Vec::new(), &sink).unwrap(), "Done");
+}
+
+#[test]
+fn the_model_is_warned_before_the_step_limit_and_reports_at_it() {
+    let dir = TempDir::new().unwrap();
+    let mut script: Vec<Reply> = (0..10).map(|i| write(&format!("{i}.txt"), "x")).collect();
+    script.push(Say("Wrote ten files; nothing left."));
+    let config = AgentConfig {
+        max_steps: 10,
+        ..Default::default()
+    };
+    let (provider, mut h) = harness(dir.path(), script, config);
+    let reply = h
+        .run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    assert!(reply.starts_with("Wrote ten files"), "{reply}");
+    assert!(reply.contains("limit of 10 steps"), "{reply}");
+    assert!(!provider.last_message(4).contains("steps left"));
+    assert!(provider.last_message(5).contains("5 steps left"));
+    assert!(!provider.last_message(6).contains("steps left"));
+    // Providers reject a conversation with tool calls when the tools are missing.
+    assert!(provider.requests.lock().unwrap()[10].1 > 0);
+    assert_eq!(h.session.messages.last().unwrap().role, Role::Assistant);
+}
+
+#[test]
+fn alternating_failures_are_noticed_but_retries_after_edits_are_not() {
+    let read = |path: &str| Call("read_file", json!({ "path": path }));
+    let dir = TempDir::new().unwrap();
+    let script = vec![
+        read("no1"),
+        read("no2"),
+        read("no1"),
+        read("no2"),
+        read("no1"),
+        Say("Giving up"),
+    ];
+    let (provider, mut h) = harness(dir.path(), script, AgentConfig::default());
+    let sink = CollectingEventSink::default();
+    h.run_prompt("go", Vec::new(), &sink).unwrap();
+    assert!(!provider.last_message(4).contains("harness hint"));
+    assert!(provider.last_message(5).contains("failed 3 times"));
+
+    let script = vec![
+        read("no1"),
+        write("a.txt", "1"),
+        read("no1"),
+        write("a.txt", "2"),
+        read("no1"),
+        Say("Giving up"),
+    ];
+    let (provider, mut h) = harness(dir.path(), script, AgentConfig::default());
+    h.run_prompt("go", Vec::new(), &sink).unwrap();
+    assert!(!provider.last_message(5).contains("harness hint"));
+}
+
+#[test]
+fn the_system_prompt_stays_the_same_when_the_repository_changes() {
+    let dir = TempDir::new().unwrap();
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status();
+    assert!(git.unwrap().success());
+    let script = vec![Say("1"), Say("2"), Say("3")];
+    let (provider, mut h) = harness(dir.path(), script, AgentConfig::default());
+    let sink = CollectingEventSink::default();
+    h.run_prompt("one", Vec::new(), &sink).unwrap();
+    h.run_prompt("two", Vec::new(), &sink).unwrap();
+    std::fs::write(dir.path().join("new.txt"), "x").unwrap();
+    h.run_prompt("three", Vec::new(), &sink).unwrap();
+
+    assert!(provider.last_message(0).contains("Git status: clean"));
+    assert_eq!(provider.last_message(1), "two");
+    assert!(provider.last_message(2).contains("?? new.txt"));
+    let requests = provider.requests.lock().unwrap();
+    // Each request starts with everything that was in the one before it.
+    for pair in requests.windows(2) {
+        assert_eq!(pair[1].0[..pair[0].0.len()], pair[0].0[..]);
+    }
+}
+
+#[test]
+fn files_changed_by_someone_else_are_not_overwritten() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    let (_, h) = harness(dir.path(), Vec::new(), AgentConfig::default());
+    let run = |name: &str, args: Value| h.execute_tool(name, args);
+    let read = json!({ "path": "a.txt" });
+    let rewrite = json!({ "path": "a.txt", "content": "mine\n" });
+
+    assert!(!run("read_file", read.clone()).is_error);
+    std::fs::write(&file, "one\nTWO\n").unwrap();
+    let out = run("write_file", rewrite.clone());
+    assert!(out.is_error && out.content.contains("changed after you last read it"));
+
+    // An exact edit is safe, but the model still has not seen the other change.
+    let edit = json!({ "path": "a.txt", "old_string": "one", "new_string": "1" });
+    assert!(!run("edit_file", edit).is_error);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\nTWO\n");
+    assert!(run("write_file", rewrite.clone()).is_error);
+
+    assert!(!run("read_file", read).is_error);
+    assert!(!run("write_file", rewrite.clone()).is_error);
+    assert!(!run("write_file", rewrite).is_error);
+}
+
+#[test]
+fn a_script_can_write_after_its_dry_run() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    let (_, h) = harness(dir.path(), Vec::new(), AgentConfig::default());
+    let code = r#"tools.read_file({ path: "a.txt" });
+return tools.write_file({ path: "a.txt", content: "new\n" });"#;
+    let out = h.execute_code(json!({ "code": code, "dry_run": true }));
+    assert!(!out.is_error, "{}", out.content);
+    assert!(h.checkpoints.unchecked_files().is_empty());
+    let code = r#"return tools.write_file({ path: "a.txt", content: "new\n" });"#;
+    let out = h.execute_code(json!({ "code": code }));
+    assert!(!out.is_error, "{}", out.content);
+    let text = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+    assert_eq!(text, "new\n");
+}
+
+#[test]
+fn searches_skip_ignored_files_and_say_when_they_stop() {
+    let dir = TempDir::new().unwrap();
+    let put = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    put(".gitignore", "dist/\n*.log\n");
+    put("src/a.js", "needle();\n");
+    put("dist/a.js", "needle();\n");
+    put("target/a.js", "needle();\n");
+    put("x.log", "needle\n");
+    let (_, h) = harness(dir.path(), Vec::new(), AgentConfig::default());
+    let grep = |args: Value| h.execute_tool("grep_search", args).content;
+
+    assert_eq!(
+        grep(json!({ "pattern": "needle" })),
+        "src/a.js:1: needle();"
+    );
+    let all = grep(json!({ "pattern": "needle", "include_ignored": true }));
+    assert_eq!(all.lines().count(), 4, "{all}");
+    // A folder named outright is searched even if it is ignored.
+    for path in ["dist", "target"] {
+        let out = grep(json!({ "pattern": "needle", "path": path }));
+        assert!(out.starts_with(path), "{path}: {out}");
+    }
+    let files = h.execute_tool("glob_files", json!({ "pattern": "**/*.js" }));
+    assert_eq!(files.content, "src/a.js");
+    let list = h.execute_tool("list_dir", json!({})).content;
+    assert!(!list.contains("dist") && !list.contains("x.log"), "{list}");
+
+    put("src/many.js", &"needle();\n".repeat(300));
+    assert!(grep(json!({ "pattern": "needle" })).contains("stopped at 200 lines"));
+}
+
+#[test]
+fn a_worktree_is_searchable_when_its_parent_ignores_it() {
+    let dir = TempDir::new().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@local"])
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/a.js"), "needle\n").unwrap();
+    std::fs::write(dir.path().join(".gitignore"), ".kestrel/**\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "x"]);
+    git(&["worktree", "add", "-q", ".kestrel/worktrees/w"]);
+    let worktree = dir.path().join(".kestrel/worktrees/w");
+    let (_, h) = harness(&worktree, Vec::new(), AgentConfig::default());
+    for path in [".", "src"] {
+        let args = json!({ "pattern": "needle", "path": path });
+        let out = h.execute_tool("grep_search", args).content;
+        assert_eq!(out, "src/a.js:1: needle", "{path}");
+    }
+}
+
+#[test]
+fn web_pages_are_read_through_redirects_and_never_carry_credentials() {
+    use kestrel::llm::transport::DefaultHttpTransport;
+    use kestrel::tools::{web_tools::WebFetchTool, Tool};
+    use std::io::{BufRead, BufReader, Write};
+
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let reply = if line.contains("/old") {
+                "HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n".to_string()
+            } else {
+                let body = "<html><body><h1>Docs</h1><script>x</script></body></html>";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join(".env"), "MY_API_KEY=abcd1234efgh\n").unwrap();
+    let (_, h) = harness(dir.path(), Vec::new(), AgentConfig::default());
+    let ctx = h.make_tool_context();
+    let fetch = |allow_private, url: String| {
+        let transport = Arc::new(DefaultHttpTransport);
+        WebFetchTool {
+            transport,
+            allow_private,
+        }
+        .execute(json!({ "url": url }), &ctx)
+    };
+    let page = fetch(true, format!("{base}/old"));
+    assert_eq!(page.content, format!("{base}/new\n\nDocs"));
+    let blocked = fetch(false, format!("{base}/new"));
+    assert!(blocked.is_error && blocked.content.contains("private network"));
+    let leak = fetch(true, format!("{base}/?k=abcd1234efgh"));
+    assert!(leak.is_error && leak.content.contains("credential"));
+}
+
+#[test]
+fn code_mode_runs_known_tools_that_are_called_directly() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+    let run = |mode| {
+        let replies = vec![
+            Call("read_file", json!({ "path": "a.txt" })),
+            write("b.txt", "x"),
+            Call("no_such_tool", json!({})),
+            Say("done"),
+        ];
+        let (provider, _) = harness(dir.path(), replies, AgentConfig::default());
+        let spec = ModelSpec::parse("anthropic/claude-opus-5-6");
+        let caps = ModelCapabilities::infer(&spec);
+        let client = LlmClient::with_custom_provider(spec, caps, provider.clone());
+        let config = AgentConfig {
+            stream: false,
+            verify: false,
+            ..Default::default()
+        };
+        let policy = WorkspacePolicy::new(dir.path().into(), mode).unwrap();
+        let mut h = AgentHarness::new(Arc::new(client), policy, config);
+        h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+            .unwrap();
+        [1, 2, 3].map(|n| provider.last_message(n))
+    };
+    let [read, written, unknown] = run(PermissionMode::WorkspaceWrite);
+    assert_eq!(read, "   1 | hello\n");
+    assert!(written.starts_with("Wrote b.txt"), "{written}");
+    assert!(unknown.contains("unknown tool"), "{unknown}");
+    std::fs::remove_file(dir.path().join("b.txt")).unwrap();
+
+    let [read, written, _] = run(PermissionMode::ReadOnly);
+    assert_eq!(read, "   1 | hello\n");
+    assert!(written.contains("read-only"), "{written}");
+    assert!(!dir.path().join("b.txt").exists());
+}
+
+#[test]
+fn a_reply_cut_off_by_the_output_limit_is_continued() {
+    let dir = TempDir::new().unwrap();
+    let go = |replies: Vec<Reply>| {
+        let (provider, mut h) = harness(dir.path(), replies, AgentConfig::default());
+        let sink = CollectingEventSink::default();
+        let reply = h.run_prompt("go", Vec::new(), &sink).unwrap();
+        (provider, h, reply)
+    };
+
+    // Cut off while thinking: the work goes on, without the thoughts that led nowhere.
+    let (provider, h, reply) = go(vec![Cut(""), write("a.txt", "x"), Say("done")]);
+    assert_eq!(reply, "done");
+    assert!(dir.path().join("a.txt").exists());
+    assert!(provider.last_message(1).contains("cut off"));
+    assert!(!format!("{:?}", h.session.messages).contains("hmm hmm"));
+
+    // Cut off in the middle of the answer: the caller gets all of it.
+    let (provider, _, reply) = go(vec![Cut("first half, "), Say("second half")]);
+    assert_eq!(reply, "first half, second half");
+    assert!(provider.last_message(1).contains("cut off"));
+
+    // Text before a tool call is not part of the answer.
+    let (_, _, reply) = go(vec![Cut("let me "), write("b.txt", "x"), Say("done")]);
+    assert_eq!(reply, "done");
+
+    // A model that never gets anywhere is stopped.
+    let (provider, _, reply) = go(vec![Cut("a"), Cut("b"), Cut("c"), Cut("d")]);
+    assert_eq!(provider.count(), 4);
+    assert!(
+        reply.starts_with("abcd") && reply.contains("cut off"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_tool_call_the_provider_cannot_read_is_tried_again() {
+    let dir = TempDir::new().unwrap();
+    // As sent by Ollama for two kinds of models, and by Groq.
+    for (status, error) in [
+        (400, "XML syntax error on line 5: unexpected EOF"),
+        (
+            500,
+            "error parsing tool call: raw='{\"a' err=unexpected end of JSON input",
+        ),
+        (400, "Failed to call a function. Please adjust your prompt."),
+    ] {
+        let replies = vec![Garbled(status, error), write("a.txt", "x"), Say("done")];
+        let (provider, mut h) = harness(dir.path(), replies, AgentConfig::default());
+        let reply = h.run_prompt("go", Vec::new(), &CollectingEventSink::default());
+        assert_eq!(reply.unwrap(), "done", "{error}");
+        let told = provider.last_message(1);
+        assert!(
+            told.contains("could not be read") && told.contains(error),
+            "{told}"
+        );
+    }
+
+    let bad = Garbled(400, "XML syntax error on line 5: unexpected EOF");
+    let (provider, mut h) = harness(dir.path(), vec![bad; 4], AgentConfig::default());
+    let reply = h.run_prompt("go", Vec::new(), &CollectingEventSink::default());
+    assert!(format!("{:#}", reply.unwrap_err()).contains("XML syntax error"));
+    assert_eq!(provider.count(), 4);
+
+    // Other bad requests would fail again.
+    let bad = Garbled(400, "invalid model name");
+    let (provider, mut h) = harness(dir.path(), vec![bad], AgentConfig::default());
+    assert!(h
+        .run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .is_err());
+    assert_eq!(provider.count(), 1);
+}

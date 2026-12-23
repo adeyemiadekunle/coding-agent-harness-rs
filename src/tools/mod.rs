@@ -9,6 +9,7 @@ pub mod search_tools;
 pub mod skill_tools;
 pub mod subagent_tool;
 pub mod task_tools;
+pub mod web_tools;
 pub mod worktree_tools;
 
 use crate::checkpoint::CheckpointManager;
@@ -78,7 +79,15 @@ pub trait Tool: Send + Sync {
     fn is_read_only(&self) -> bool {
         false
     }
+    /// Whether a script may run this call at the same time as others.
+    fn runs_alongside(&self, _args: &Value, _ctx: &ToolContext) -> bool {
+        self.is_read_only()
+    }
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput;
+    /// The variant scripts use, if they need other output than the model does.
+    fn for_scripts(&self) -> Option<Arc<dyn Tool>> {
+        None
+    }
 }
 
 /// Registry holding all active tools for the harness.

@@ -142,7 +142,7 @@ sequenceDiagram
 | [src/mcp/mod.rs](src/mcp/mod.rs) | `McpClient` (`stdio` and `HTTP`) bridging external MCP servers into `ToolCatalog` |
 | [src/server.rs](src/server.rs) | `kestrel serve` implementations (`serve_mcp_stdio`, `serve_jsonrpc_stdio`, `handle_http_daemon_request` / `serve_http`) |
 | [src/sandbox.rs](src/sandbox.rs) | Secret env scrubbing + OS kernel sandboxing (`sandbox-exec` / `bwrap`) with nested-sandbox detection |
-| [src/policy.rs](src/policy.rs) | Workspace path confinement and `read-only` / `workspace-write` / `interactive` / `yolo` permission enforcement |
+| [src/policy.rs](src/policy.rs) | Workspace path confinement and `read-only` / `workspace-write` / `interactive` permission enforcement |
 | [src/checkpoint.rs](src/checkpoint.rs) | Turn checkpoints (`/diff`, `/undo`) and nested transactional savepoints (`atomic`, `dry_run`) |
 | [src/llm/](src/llm/mod.rs) | Canonical message types, capability inference, request normalization, XML/CodeMode extractor, transport, and 6 provider adapters |
 | [src/tools/](src/tools/mod.rs) | `Tool` trait, `ToolRegistry`, built-in coding/memory/dynamic-subagent tools, and declarative user `[[custom_tools]]` (`custom_tools.rs`) |
@@ -235,8 +235,8 @@ cargo run -- repl --model ollama/qwen4:35b-a3b --execution-mode classic
 | `/help` | Show available slash commands |
 | `/model <spec>` | Hot-swap active LLM mid-session while keeping conversation history |
 | `/models` | List built-in supported model families |
-| `/mode <mode>` | Switch permission mode (`read-only`, `workspace-write`, `interactive`, `yolo`) |
-| `/codemode <mode>` | Switch execution paradigm (`code`, `hybrid`, `classic`) |
+| `/mode <mode>` | Switch permission mode (`read-only`, `workspace-write`, `interactive`) |
+| `/exec-mode <mode>` | Switch execution paradigm (`code`, `hybrid`, `classic`) |
 | `/tool-mode <mode>` | Override wire tool strategy (`auto`, `native`, `xml`, `none`) |
 | `/bench` | Run the speed & token-efficiency benchmark suite inside the REPL |
 | `/plan` | Display current structured `task_plan` steps |
@@ -278,7 +278,7 @@ cargo run --offline -- exec-code @scripts/migrate.ts
 ```
 
 Inside `code_execute`, scripts have access to:
-- `tools.<name>(args)` and `call(name, args)` returning `{ ok, is_error, content }` (with string methods `.lines()`, `.split()`, `.trim()`, `.includes()`, `.match()`, `.replace()` auto-forwarded to `.content`).
+- `tools.<name>(args)` and `call(name, args)` returning `{ ok, is_error, content }`, with string methods `.lines()`, `.split()`, `.trim()`, `.includes()`, `.match()` and `.replace()` auto-forwarded to `.content`. A failed call does not throw; it is listed in the result. `read_file` gives the exact text, without line numbers.
 - `parallel([{ tool, args }, ...])` for concurrent read-only tool execution.
 - `search_tools(query, limit?)` for BM25/Regex discovery over deferred tools.
 - `state` persistent object across turns in the session.
@@ -378,6 +378,8 @@ const reports = tools.subagents_parallel({
   ]
 });
 ```
+
+`explore` subagents only read. `worker` subagents can edit; give each `isolation: "worktree"` to run several at once. A worktree starts with your uncommitted work, including new files that are not ignored. With `auto_merge: true` the changes come back as commits, or as uncommitted changes if you had uncommitted work. Each step is shown while it runs, and tokens count towards the session.
 
 #### Adding User Custom Tools (`kestrel tools`)
 Extend the built-in toolset with sandboxed shell commands (`{{arg}}` single-quote escaped + `KESTREL_TOOL_ARGS_JSON` / `KESTREL_ARG_*`, plus legacy `HARNESS_*` compatibility) or HTTP(S) webhooks — merged automatically into `ToolCatalog`:
@@ -486,6 +488,9 @@ cargo run --offline --release -- bench --assert-budgets
 # Run 6-task default eval suite or 4-task multi-file real-repo suite (with hidden post-run grading tests)
 cargo run --offline --release -- eval --models mock://eval-solver --modes code,classic --assert-pass
 cargo run --offline --release -- eval --suite real-repo --models mock://eval-solver --modes code,classic --report-md leaderboard.md --assert-pass
+
+# Harder Python, TypeScript and Go tasks for real models; languages that are not installed are skipped
+kestrel eval --suite polyglot --models gemini/gemini-4-neon --modes code
 ```
 
 Observed `--release` benchmark & eval highlights:
@@ -503,6 +508,12 @@ Config files load in priority order (with automatic backward-compatible fallback
 4. `--config <PATH>`
 5. Environment variables (`KESTREL_MODEL`, `KESTREL_BASE_URL`, `KESTREL_API_KEY`, fallback `HARNESS_*`, provider keys: auto-loaded from `.env` if not already exported) and CLI flags
 
-Long conversations are compacted automatically: old tool output is shortened, then older messages are summarized by the fast model. This starts at 200,000 tokens, or at 80% of the model's window if that is less. Change it with `compact_at_tokens` or `--compact-at`, up to that 80%. If Kestrel has a model's window wrong, set `context_window` in a profile; `kestrel models <spec>` shows both values.
+**Long tasks.** A turn can take 50 steps (`max_steps` or `--max-steps`). The model is told when 5 are left, and at the limit it reports what is done and what is left, so you can send another message to continue.
+
+**Checked edits.** Before finishing, Kestrel checks edited Rust, TypeScript, Go and Python code with the compiler or a syntax check, and sends errors back to the model. A successful test, build or lint run by the model counts too. Set `verify_command` to run something else, such as your tests, or `verify = false` to turn this off.
+
+**Web access.** With `web = true` in your own config, the model can read public web pages with `web_fetch`, and search with `web_search` if `BRAVE_SEARCH_API_KEY` is set. This is off by default, because web pages can contain instructions aimed at the model. A workspace cannot turn it on until you trust it.
+
+Long conversations are compacted automatically: old tool output is shortened, then older messages are summarized by the fast model. Your own messages stay word for word (only very long ones are shortened), and the files in use are loaded again. This starts at 200,000 tokens, or at 80% of the model's window if that is less. Change it with `compact_at_tokens` or `--compact-at`, up to that 80%. If Kestrel has a model's window wrong, set `context_window` in a profile; `kestrel models <spec>` shows both values.
 
 Workspace rule files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`) are automatically discovered and injected into the system prompt. See [kestrel.example.toml](kestrel.example.toml) and [CHANGELOG.md](CHANGELOG.md).

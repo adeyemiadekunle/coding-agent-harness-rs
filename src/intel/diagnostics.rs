@@ -2,13 +2,18 @@ use crate::llm::types::ToolDefinition;
 use crate::policy::{ActionKind, WorkspacePolicy};
 use crate::process::run_captured;
 use crate::sandbox::build_sandboxed_command;
+use crate::tools::search_tools::walk_files;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
-use anyhow::Result;
+use crate::verify::checks_for;
+use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiagnosticEntry {
@@ -37,37 +42,85 @@ fn diag_re() -> &'static Regex {
     })
 }
 
+/// `src/a.ts(3,5): error TS2322: message`
+fn tsc_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^([^\s(][^(]*)\((\d+),(\d+)\):\s*(error|warning)\s+(.+)$").unwrap()
+    })
+}
+
+/// `vet: ./main.go:3:5: message`, where every finding is an error.
+fn go_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:vet: )?(\S+\.go):(\d+):(\d+):()\s*(.+)$").unwrap())
+}
+
 pub fn run_workspace_diagnostics(
     policy: &WorkspacePolicy,
     custom_cmd: Option<&str>,
 ) -> Result<DiagnosticsReport> {
     let root = &policy.canonical_root;
-    let cmd = if let Some(c) = custom_cmd {
-        c.to_string()
-    } else if root.join("Cargo.toml").is_file() {
-        "cargo check --offline --message-format=short".to_string()
-    } else if root.join("tsconfig.json").is_file() {
-        "npx tsc --noEmit --pretty false".to_string()
-    } else {
-        "python3 -m py_compile $(find . -maxdepth 3 -name '*.py' 2>/dev/null) 2>&1 || true"
-            .to_string()
-    };
+    if let Some(cmd) = custom_cmd {
+        return run_check(policy, cmd, root);
+    }
+    let files: Vec<PathBuf> = ["Cargo.toml", "tsconfig.json", "go.mod"]
+        .iter()
+        .map(|name| root.join(name))
+        .filter(|path| path.is_file())
+        .map(|path| match path.file_name().and_then(|n| n.to_str()) {
+            Some("tsconfig.json") => root.join("index.ts"),
+            _ => path,
+        })
+        .chain(
+            walk_files(root, false, false)
+                .filter(|e| e.path().extension().is_some_and(|x| x == "py"))
+                .map(|e| e.into_path())
+                .take(200),
+        )
+        .collect();
+    let mut reports = Vec::new();
+    for check in checks_for(root, &files) {
+        reports.push(run_check(policy, &check.command, &check.dir)?);
+    }
+    reports
+        .into_iter()
+        .reduce(DiagnosticsReport::merge)
+        .context("no Cargo, TypeScript, Go or Python code to check here; pass `command`")
+}
 
+impl DiagnosticsReport {
+    fn merge(mut self, other: Self) -> Self {
+        self.command.push('\n');
+        self.command.push_str(&other.command);
+        self.clean &= other.clean;
+        self.error_count += other.error_count;
+        self.warning_count += other.warning_count;
+        self.diagnostics.extend(other.diagnostics);
+        self.raw_excerpt.push('\n');
+        self.raw_excerpt.push_str(&other.raw_excerpt);
+        self
+    }
+}
+
+/// Runs one check command in `dir`.
+pub fn run_check(policy: &WorkspacePolicy, cmd: &str, dir: &Path) -> Result<DiagnosticsReport> {
+    let root = &policy.canonical_root;
     // Checks run compilers and build scripts, so they need the same approval as `bash`.
-    policy.check_action(&ActionKind::ShellCommand(cmd.clone()))?;
+    policy.check_action(&ActionKind::ShellCommand(cmd.to_string()))?;
 
     let command = build_sandboxed_command(
-        &cmd,
-        root,
+        cmd,
+        dir,
         root,
         policy.sandbox_mode,
         &policy.sandbox_passthrough_env,
     )?;
-    let run = run_captured(command, None, Duration::from_secs(60))?;
+    let run = run_captured(command, None, CHECK_TIMEOUT)?;
     let status_ok = run.success();
     let mut combined = format!("{}\n{}", run.stdout, run.stderr);
     if run.timed_out {
-        combined.push_str("\n[timed out after 60s]");
+        combined.push_str("\n[timed out]");
     }
 
     let mut diagnostics = Vec::new();
@@ -75,10 +128,15 @@ pub fn run_workspace_diagnostics(
     let mut warning_count = 0usize;
 
     for line in combined.lines() {
-        if let Some(caps) = diag_re().captures(line.trim()) {
+        let line = line.trim();
+        let caps = [diag_re(), tsc_re(), go_re()]
+            .iter()
+            .find_map(|re| re.captures(line));
+        if let Some(caps) = caps {
             let sev = caps
                 .get(4)
                 .map(|m| m.as_str())
+                .filter(|s| !s.is_empty())
                 .unwrap_or("error")
                 .to_string();
             if sev == "error" {
@@ -107,7 +165,7 @@ pub fn run_workspace_diagnostics(
     }
 
     Ok(DiagnosticsReport {
-        command: cmd,
+        command: cmd.to_string(),
         clean: status_ok && error_count == 0,
         error_count,
         warning_count,
@@ -122,7 +180,7 @@ impl Tool for DiagnosticsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "diagnostics".into(),
-            description: "Run compiler/typechecker diagnostics (auto-detecting Cargo, TypeScript, or Python, or custom command) and return structured errors/warnings.".into(),
+            description: "Run compiler/typechecker diagnostics (auto-detecting Cargo, TypeScript, Go, or Python, or custom command) and return structured errors/warnings.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

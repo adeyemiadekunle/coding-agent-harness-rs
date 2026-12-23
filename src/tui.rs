@@ -355,6 +355,13 @@ impl TuiApp {
                     "Context compacted: ~{before_est_tokens} -> ~{after_est_tokens} tokens."
                 )));
             }
+            HarnessEvent::EditsChecked { passed, report } => {
+                self.chat.push(ChatEntry::System(if passed {
+                    "Edited code passes its checks.".into()
+                } else {
+                    format!("Checks found problems in the edited code:\n{report}")
+                }));
+            }
             HarnessEvent::TurnFinished { steps, usage } => {
                 if !self.streaming_thinking.is_empty() {
                     let th = std::mem::take(&mut self.streaming_thinking);
@@ -364,13 +371,29 @@ impl TuiApp {
                     let txt = std::mem::take(&mut self.streaming_text);
                     self.chat.push(ChatEntry::Assistant(txt));
                 }
-                self.total_in_tokens += usage.input_tokens;
-                self.total_out_tokens += usage.output_tokens;
-                self.status_message = format!(
-                    "Done ({steps} step(s), +{} in / +{} out tokens)",
-                    usage.input_tokens, usage.output_tokens
-                );
+                // The usage is that of the whole session.
+                let added_in = usage.input_tokens.saturating_sub(self.total_in_tokens);
+                let added_out = usage.output_tokens.saturating_sub(self.total_out_tokens);
+                self.total_in_tokens = usage.input_tokens;
+                self.total_out_tokens = usage.output_tokens;
+                self.status_message =
+                    format!("Done ({steps} step(s), +{added_in} in / +{added_out} out tokens)");
             }
+            HarnessEvent::Subagent { role, event, .. } => match *event {
+                HarnessEvent::ToolCallRequested { name, .. } => {
+                    self.status_message = format!("{role}: {name}...");
+                }
+                event => {
+                    if let Some(detail) = event.summary() {
+                        self.tools_log.push(ToolLogEntry {
+                            name: role,
+                            status: "agent".into(),
+                            detail: detail.chars().take(72).collect(),
+                            is_error: matches!(event, HarnessEvent::ToolCallCompleted { .. }),
+                        });
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -1539,7 +1562,6 @@ fn handle_tui_slash(
                 "read-only" => Some(PermissionMode::ReadOnly),
                 "workspace-write" | "workspace" => Some(PermissionMode::WorkspaceWrite),
                 "interactive" => Some(PermissionMode::Interactive),
-                "yolo" => Some(PermissionMode::Yolo),
                 _ => None,
             };
             if let (Some(mode), Some(h)) = (m, harness_slot.as_mut()) {
@@ -1548,11 +1570,11 @@ fn handle_tui_slash(
                 app.status_message = format!("Permission mode: {}", mode.as_str());
             } else {
                 app.chat.push(ChatEntry::System(
-                    "Usage: /mode <read-only|workspace-write|interactive|yolo>".into(),
+                    "Usage: /mode <read-only|workspace-write|interactive>".into(),
                 ));
             }
         }
-        "/exec-mode" => {
+        "/exec-mode" | "/codemode" => {
             let em = match arg {
                 "code" => Some(ExecutionMode::Code),
                 "hybrid" => Some(ExecutionMode::Hybrid),

@@ -3,8 +3,10 @@ use crate::policy::ActionKind;
 use crate::secrets::{check_overwrite, visible_text};
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use base64::Engine;
+use kestrel_core::vm::MAX_STRING_BYTES;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::Arc;
 
 pub struct ReadFileTool;
 
@@ -12,7 +14,7 @@ impl Tool for ReadFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "read_file".into(),
-            description: "Read a file from the workspace with 1-indexed line numbers. Supports optional start_line/end_line and image files.".into(),
+            description: "Read a file from the workspace. Adds 1-indexed line numbers, except inside scripts. Supports optional start_line/end_line and image files.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -30,79 +32,125 @@ impl Tool for ReadFileTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
-            return ToolOutput::err("missing required argument: path");
-        };
-        let path = match ctx.policy.resolve_workspace_path(raw_path) {
-            Ok(p) => p,
-            Err(e) => return ToolOutput::err(e.to_string()),
-        };
-        if let Err(e) = ctx.policy.check_action(&ActionKind::ReadFile(path.clone())) {
-            return ToolOutput::err(e.to_string());
-        }
-        if !path.is_file() {
-            return ToolOutput::err(format!("not a file: {}", path.display()));
-        }
-
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => return ToolOutput::err(format!("failed reading {}: {e}", path.display())),
-        };
-
-        if let Some(mime) = detect_image_mime(&path) {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            return ToolOutput {
-                content: format!("Read image {} ({} bytes, {mime})", raw_path, bytes.len()),
-                is_error: false,
-                extra_parts: vec![ContentPart::Image {
-                    media_type: mime.to_string(),
-                    data_base64: b64,
-                }],
-            };
-        }
-
-        if bytes.iter().take(4096).any(|&b| b == 0) {
-            return ToolOutput::err(format!(
-                "file {} appears to be binary ({} bytes)",
-                raw_path,
-                bytes.len()
-            ));
-        }
-
-        let text = visible_text(&path, String::from_utf8_lossy(&bytes).into_owned());
-        let lines: Vec<&str> = text.lines().collect();
-        let total = lines.len();
-        let start = args
-            .get("start_line")
-            .and_then(|v| v.as_u64())
-            .map(|n| (n as usize).max(1))
-            .unwrap_or(1);
-        let end = args
-            .get("end_line")
-            .and_then(|v| v.as_u64())
-            .map(|n| (n as usize).min(total.max(1)))
-            .unwrap_or(total);
-
-        if total == 0 {
-            return ToolOutput::ok(format!("File {raw_path} is empty (0 lines)."));
-        }
-        if start > total {
-            return ToolOutput::err(format!(
-                "start_line {start} exceeds total lines ({total}) in {raw_path}"
-            ));
-        }
-
-        let mut numbered = String::new();
-        for (idx, line) in lines
-            .iter()
-            .enumerate()
-            .take(end.min(total))
-            .skip(start - 1)
-        {
-            numbered.push_str(&format!("{:>4} | {}\n", idx + 1, line));
-        }
-        ToolOutput::ok(truncate_output(&numbered, 32_000, 500))
+        read_file(&args, ctx, false)
     }
+
+    // A script that writes back what it read must not add line numbers or lose the middle.
+    fn for_scripts(&self) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(ReadExactFile))
+    }
+}
+
+/// `read_file` as scripts get it: the exact text, complete and without line numbers.
+struct ReadExactFile;
+
+impl Tool for ReadExactFile {
+    fn definition(&self) -> ToolDefinition {
+        ReadFileTool.definition()
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        read_file(&args, ctx, true)
+    }
+}
+
+fn read_file(args: &Value, ctx: &ToolContext, exact: bool) -> ToolOutput {
+    let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+        return ToolOutput::err("missing required argument: path");
+    };
+    let path = match ctx.policy.resolve_workspace_path(raw_path) {
+        Ok(p) => p,
+        Err(e) => return ToolOutput::err(e.to_string()),
+    };
+    if let Err(e) = ctx.policy.check_action(&ActionKind::ReadFile(path.clone())) {
+        return ToolOutput::err(e.to_string());
+    }
+    if !path.is_file() {
+        return ToolOutput::err(format!("not a file: {}", path.display()));
+    }
+
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return ToolOutput::err(format!("failed reading {}: {e}", path.display())),
+    };
+
+    if let Some(mime) = detect_image_mime(&path) {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return ToolOutput {
+            content: format!("Read image {} ({} bytes, {mime})", raw_path, bytes.len()),
+            is_error: false,
+            extra_parts: vec![ContentPart::Image {
+                media_type: mime.to_string(),
+                data_base64: b64,
+            }],
+        };
+    }
+
+    ctx.checkpoints.mark_seen(&path, &bytes);
+    if bytes.iter().take(4096).any(|&b| b == 0) {
+        return ToolOutput::err(format!(
+            "file {} appears to be binary ({} bytes)",
+            raw_path,
+            bytes.len()
+        ));
+    }
+
+    if exact && std::str::from_utf8(&bytes).is_err() {
+        return ToolOutput::err(format!(
+            "{raw_path} is not UTF-8, so a script cannot get its exact text. Change it with a \
+                 command instead."
+        ));
+    }
+    if exact && bytes.len() > MAX_STRING_BYTES {
+        return ToolOutput::err(format!(
+            "{raw_path} has {} bytes, more than a script can hold. Read parts of it with a command.",
+            bytes.len()
+        ));
+    }
+    let text = visible_text(&path, String::from_utf8_lossy(&bytes).into_owned());
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let start = args
+        .get("start_line")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).max(1))
+        .unwrap_or(1);
+    let end = args
+        .get("end_line")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).min(total.max(1)))
+        .unwrap_or(total);
+
+    if exact && total == 0 {
+        return ToolOutput::ok(text);
+    }
+    if total == 0 {
+        return ToolOutput::ok(format!("File {raw_path} is empty (0 lines)."));
+    }
+    if start > total {
+        return ToolOutput::err(format!(
+            "start_line {start} exceeds total lines ({total}) in {raw_path}"
+        ));
+    }
+
+    if exact {
+        let wanted = end.saturating_sub(start - 1);
+        let lines = text.split_inclusive('\n').skip(start - 1).take(wanted);
+        return ToolOutput::ok(lines.collect::<String>());
+    }
+    let shown = &lines[start - 1..end.min(total).max(start - 1)];
+    ToolOutput::ok(truncate_output(&number_lines(shown, start), 32_000, 500))
+}
+
+pub(crate) fn number_lines(lines: &[&str], first: usize) -> String {
+    let numbered = lines.iter().zip(first..);
+    numbered
+        .map(|(line, n)| format!("{n:>4} | {line}\n"))
+        .collect()
 }
 
 fn detect_image_mime(path: &Path) -> Option<&'static str> {
@@ -151,6 +199,12 @@ impl Tool for WriteFileTool {
         {
             return ToolOutput::err(e.to_string());
         }
+        if ctx.checkpoints.changed_since_seen(&path) {
+            return ToolOutput::err(format!(
+                "{raw_path} changed after you last read it, so writing it now could undo someone \
+                 else's work. Read it again, then keep those changes."
+            ));
+        }
         if let Err(e) = check_overwrite(&path, content) {
             return ToolOutput::err(e);
         }
@@ -165,6 +219,7 @@ impl Tool for WriteFileTool {
         if let Err(e) = std::fs::write(&path, content.as_bytes()) {
             return ToolOutput::err(format!("failed writing {}: {e}", path.display()));
         }
+        ctx.checkpoints.mark_edited(&path, Some(content.as_bytes()));
         let line_count = content.lines().count();
         ToolOutput::ok(format!(
             "Wrote {} ({} bytes, {} lines).",
@@ -263,6 +318,7 @@ impl Tool for EditFileTool {
             ));
         }
 
+        let was_current = !ctx.checkpoints.changed_since_seen(&path);
         if let Err(e) = check_overwrite(&path, new_str) {
             return ToolOutput::err(e);
         }
@@ -279,6 +335,8 @@ impl Tool for EditFileTool {
         if let Err(e) = std::fs::write(&path, updated.as_bytes()) {
             return ToolOutput::err(format!("failed writing {}: {e}", path.display()));
         }
+        ctx.checkpoints
+            .mark_edited(&path, was_current.then_some(updated.as_bytes()));
         ToolOutput::ok(format!(
             "Updated {raw_path} ({} replacement(s)).",
             if replace_all { count } else { 1 }

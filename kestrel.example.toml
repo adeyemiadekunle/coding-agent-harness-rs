@@ -3,7 +3,13 @@ default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "workspace-write"
 default_execution_mode = "code"
 sandbox_mode = "auto"
-max_steps = 24
+max_steps = 50
+# Check that edited code compiles before finishing (default true). verify_command replaces the
+# built-in checks, for example with your tests.
+# verify = false
+# verify_command = "cargo test --quiet"
+# Let the model read web pages, and search if BRAVE_SEARCH_API_KEY is set (default false)
+# web = true
 stream = true
 # Compact the conversation at this many tokens (default 200000, at most 80% of the model's window)
 # compact_at_tokens = 600000

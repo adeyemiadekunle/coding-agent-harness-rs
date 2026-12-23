@@ -1,5 +1,5 @@
 use crate::llm::types::ToolDefinition;
-use crate::policy::ActionKind;
+use crate::policy::{ActionKind, PermissionMode};
 use crate::process::run_captured;
 use crate::sandbox::build_sandboxed_command;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
@@ -23,6 +23,11 @@ impl Tool for BashTool {
                 "required": ["command"]
             }),
         }
+    }
+
+    fn runs_alongside(&self, _args: &Value, ctx: &ToolContext) -> bool {
+        // Questions for approval have to come one at a time.
+        ctx.policy.mode == PermissionMode::WorkspaceWrite
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {

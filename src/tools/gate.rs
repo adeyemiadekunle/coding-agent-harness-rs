@@ -1,5 +1,6 @@
 use crate::hooks::{AuditLogger, HookEvent, HookRunner};
 use crate::llm::types::malformed_arguments;
+use crate::policy::PermissionMode;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use serde_json::Value;
 use std::sync::Arc;
@@ -34,12 +35,71 @@ impl GatedOutput {
     }
 }
 
+/// Says why a tool is missing when the permission mode is the reason.
+pub fn unknown_tool(name: &str, ctx: &ToolContext) -> String {
+    let mut text = format!("unknown tool: {name}");
+    if ctx.policy.mode == PermissionMode::ReadOnly {
+        text.push_str(
+            ". This session is read-only, so tools that change files or run commands are not available",
+        );
+    }
+    text
+}
+
+/// Turns text such as `"true"`, `"5"` or `"[1, 2]"` into the type the tool declares. Models send such
+/// text, and tools would ignore it and quietly use their default, or call the argument missing.
+pub(crate) fn fix_types(schema: &Value, value: &mut Value) {
+    if let Some(text) = value.as_str().map(str::trim) {
+        let word = || serde_json::from_str::<Value>(&text.to_ascii_lowercase()).ok();
+        let json = || serde_json::from_str::<Value>(text).ok();
+        let fixed = match schema["type"].as_str() {
+            Some("boolean") => word().filter(Value::is_boolean),
+            Some("integer") => word().filter(|v| v.is_i64() || v.is_u64()),
+            Some("number") => word().filter(Value::is_number),
+            Some("array") => json().filter(Value::is_array),
+            Some("object") => json().filter(Value::is_object),
+            _ => None,
+        };
+        if let Some(fixed) = fixed {
+            *value = fixed;
+        }
+    }
+    match value {
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                fix_types(&schema["properties"][name.as_str()], field);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                fix_types(&schema["items"], item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The error for `write_file("a.txt", "x")` and the like.
+fn takes_an_object(name: &str, schema: &Value) -> String {
+    let fields: Vec<String> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|field| format!("{field}: ..."))
+        .collect();
+    format!(
+        "{name} takes one object with named fields, so it was not run. Write {name}({{{}}})",
+        fields.join(", ")
+    )
+}
+
 impl ToolGate {
     pub fn execute(
         &self,
         name: &str,
         tool: Option<Arc<dyn Tool>>,
-        args: Value,
+        mut args: Value,
         ctx: &ToolContext,
     ) -> GatedOutput {
         let start = Instant::now();
@@ -54,6 +114,21 @@ impl ToolGate {
                 output: ToolOutput::err(msg),
                 hook_context: Vec::new(),
             };
+        }
+        if let Some(tool) = &tool {
+            let schema = tool.definition().parameters;
+            if args.is_null() {
+                args = serde_json::json!({});
+            }
+            fix_types(&schema, &mut args);
+            if !args.is_object() {
+                let msg = takes_an_object(name, &schema);
+                self.record("tool_call", name, &args, false, true, start, &msg);
+                return GatedOutput {
+                    output: ToolOutput::err(msg),
+                    hook_context: Vec::new(),
+                };
+            }
         }
         let root = &ctx.policy.canonical_root;
         let pre = self.hooks.run_event(
@@ -88,8 +163,21 @@ impl ToolGate {
                 t.execute(args.clone(), ctx)
             }))
             .unwrap_or_else(|_| ToolOutput::err(format!("internal error: tool '{name}' panicked"))),
-            None => ToolOutput::err(format!("unknown tool: {name}")),
+            None => ToolOutput::err(unknown_tool(name, ctx)),
         };
+        if !output.is_error {
+            let ran_check = match name {
+                "diagnostics" => true,
+                "bash" => args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::verify::is_check_command),
+                _ => false,
+            };
+            if ran_check {
+                ctx.checkpoints.mark_checked();
+            }
+        }
         if let Some(safe) = crate::secrets::redact(&output.content, root) {
             output.content = safe;
         }

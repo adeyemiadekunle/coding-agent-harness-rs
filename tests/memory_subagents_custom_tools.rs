@@ -175,14 +175,14 @@ return { saved, found };
     let reqs = requests.lock().unwrap();
     assert_eq!(reqs.len(), 1);
     let payload: Value = serde_json::from_str(&reqs[0].body).unwrap();
-    let system_msg = payload["messages"][0]["content"].as_str().unwrap_or("");
+    let user_msg = payload["messages"][1]["content"].as_str().unwrap_or("");
     assert!(
-        system_msg.contains("Durable Cross-Session Memory"),
-        "expected Durable Cross-Session Memory section in system prompt, got:\n{system_msg}"
+        user_msg.contains("Durable Cross-Session Memory"),
+        "expected Durable Cross-Session Memory section with the prompt, got:\n{user_msg}"
     );
     assert!(
-        system_msg.contains("Always run cargo test --offline and never push directly to main"),
-        "expected persisted memory content in Session 2 system prompt"
+        user_msg.contains("Always run cargo test --offline and never push directly to main"),
+        "expected persisted memory content in Session 2"
     );
 
     // Delete via `memory_delete` and confirm Session 3 no longer receives the deleted fact.
@@ -695,7 +695,7 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
             5,
         )
         .unwrap();
-    // Turn 2 on the SAME harness: system prompt must now include the new memory!
+    // Turn 2 on the SAME harness gets the new memory, and keeps the same system prompt.
     let _ = harness
         .run_prompt("How should we run database migrations?", Vec::new(), &sink)
         .unwrap();
@@ -703,14 +703,13 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
     assert_eq!(reqs.len(), 2);
     let p1: Value = serde_json::from_str(&reqs[0].body).unwrap();
     let p2: Value = serde_json::from_str(&reqs[1].body).unwrap();
-    assert!(!p1["messages"][0]["content"]
+    assert!(!reqs[0].body.contains("sqlx offline mode"));
+    let last = p2["messages"].as_array().unwrap().last().unwrap();
+    assert!(last["content"]
         .as_str()
         .unwrap_or("")
         .contains("sqlx offline mode"));
-    assert!(p2["messages"][0]["content"]
-        .as_str()
-        .unwrap_or("")
-        .contains("sqlx offline mode"));
+    assert_eq!(p1["messages"][0], p2["messages"][0]);
 
     // 3. Subagent `model` alias resolves via loaded HarnessConfig `[profiles.<alias>]`.
     let mut cfg = HarnessConfig::default();

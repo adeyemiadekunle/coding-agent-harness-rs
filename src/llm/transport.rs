@@ -32,6 +32,28 @@ pub enum LlmError {
 }
 
 impl LlmError {
+    /// True when the provider could not read a tool call that the model wrote. The request itself was
+    /// fine, so another attempt can work.
+    pub fn is_unreadable_tool_call(&self) -> bool {
+        let Self::HttpStatus {
+            status: 400 | 422 | 500,
+            body,
+        } = self
+        else {
+            return false;
+        };
+        let body = body.to_ascii_lowercase();
+        [
+            "xml syntax error",
+            "error parsing tool call",
+            "tool call parsing failed",
+            "failed to call a function",
+            "tool_use_failed",
+        ]
+        .iter()
+        .any(|t| body.contains(t))
+    }
+
     /// True when the provider refused the request for being larger than the model's window.
     pub fn is_context_overflow(&self) -> bool {
         let text = match self {
@@ -188,6 +210,11 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<(u16, Vec<(String, String)>), LlmError>;
 }
 
+/// Redirects are not followed, so that callers can look at the target first.
+fn is_redirect(method: &str, status: u16) -> bool {
+    method == "GET" && matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
 /// Default hybrid transport:
 /// - `http://` uses pure-Rust `TcpStream` HTTP/1.1 with chunked transfer decoding.
 /// - `https://` uses system `curl` with stdin `--config -` (secrets never appear in argv).
@@ -324,6 +351,9 @@ fn send_http_plain(
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.trim().parse::<usize>().ok());
 
+    if is_redirect(method, status) {
+        return Ok((status, resp_headers));
+    }
     if !(200..300).contains(&status) {
         let mut err_body = Vec::new();
         // The status matters more than a truncated error page.
@@ -613,6 +643,9 @@ fn send_https_curl(
         }
     };
 
+    if is_redirect(method, status) {
+        return Ok((status, resp_headers));
+    }
     if !(200..300).contains(&status) {
         let mut err_body = Vec::new();
         let _ = reader.read_to_end(&mut err_body);

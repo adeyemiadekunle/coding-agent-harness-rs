@@ -2,24 +2,53 @@ use crate::llm::types::ToolDefinition;
 use crate::paths::PathExt;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use glob::Pattern;
+use ignore::{DirEntry, WalkBuilder};
 use regex::Regex;
 use serde_json::{json, Value};
-use walkdir::{DirEntry, WalkDir};
+use std::path::Path;
 
-fn is_ignored_dir(entry: &DirEntry, include_hidden: bool) -> bool {
-    let name = entry.file_name().to_string_lossy();
-    if name == ".git"
-        || name == ".kestrel"
-        || name == ".harness"
-        || name == "target"
-        || name == "node_modules"
-    {
-        return true;
+/// Walks `root` in name order, leaving out build output, dependencies and what Git ignores.
+pub(crate) fn walk(root: &Path, include_hidden: bool, include_ignored: bool) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .standard_filters(false)
+        .hidden(!include_hidden)
+        .follow_links(false)
+        .sort_by_file_name(|a, b| a.cmp(b));
+    if !include_ignored {
+        // Inside a repository, rules above it do not count. That matters for worktrees, which sit
+        // in a folder that their parent repository ignores.
+        let in_repository = root.ancestors().any(|dir| dir.join(".git").exists());
+        builder
+            .parents(true)
+            .git_ignore(true)
+            .git_exclude(true)
+            .ignore(true)
+            .require_git(in_repository);
     }
-    if !include_hidden && entry.depth() > 0 && name.starts_with('.') {
-        return true;
-    }
-    false
+    builder.filter_entry(move |e| {
+        let name = e.file_name().to_string_lossy();
+        // A folder the model asked for by name is always searched.
+        e.depth() == 0
+            || !(matches!(name.as_ref(), ".git" | ".kestrel" | ".harness")
+                || (!include_ignored && matches!(name.as_ref(), "target" | "node_modules")))
+    });
+    builder
+}
+
+pub(crate) fn walk_files(
+    root: &Path,
+    include_hidden: bool,
+    include_ignored: bool,
+) -> impl Iterator<Item = DirEntry> {
+    walk(root, include_hidden, include_ignored)
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+}
+
+fn include_ignored(args: &Value) -> bool {
+    args.get("include_ignored").and_then(Value::as_bool) == Some(true)
 }
 
 pub struct ListDirTool;
@@ -34,7 +63,8 @@ impl Tool for ListDirTool {
                 "properties": {
                     "path": { "type": "string", "description": "Directory path (default '.')" },
                     "max_depth": { "type": "integer", "description": "Maximum depth (default 2)" },
-                    "include_hidden": { "type": "boolean", "description": "Include dotfiles (default false)" }
+                    "include_hidden": { "type": "boolean", "description": "Include dotfiles (default false)" },
+                    "include_ignored": { "type": "boolean", "description": "Also search files that .gitignore leaves out (default false)" }
                 }
             }),
         }
@@ -61,11 +91,9 @@ impl Tool for ListDirTool {
         }
 
         let mut lines = Vec::new();
-        for entry in WalkDir::new(&root)
-            .max_depth(max_depth)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| !is_ignored_dir(e, include_hidden))
+        for entry in walk(&root, include_hidden, include_ignored(&args))
+            .max_depth(Some(max_depth))
+            .build()
             .flatten()
         {
             if entry.depth() == 0 {
@@ -76,7 +104,11 @@ impl Tool for ListDirTool {
                 .strip_prefix(&root)
                 .unwrap_or(entry.path())
                 .slashed();
-            let suffix = if entry.file_type().is_dir() { "/" } else { "" };
+            let suffix = if entry.file_type().is_some_and(|t| t.is_dir()) {
+                "/"
+            } else {
+                ""
+            };
             lines.push(format!("{rel}{suffix}"));
             if lines.len() >= 500 {
                 lines.push("... (truncated at 500 entries)".into());
@@ -104,7 +136,8 @@ impl Tool for GlobFilesTool {
                 "type": "object",
                 "properties": {
                     "pattern": { "type": "string", "description": "Glob pattern" },
-                    "path": { "type": "string", "description": "Base directory (default '.')" }
+                    "path": { "type": "string", "description": "Base directory (default '.')" },
+                    "include_ignored": { "type": "boolean", "description": "Also search files that .gitignore leaves out (default false)" }
                 },
                 "required": ["pattern"]
             }),
@@ -131,15 +164,7 @@ impl Tool for GlobFilesTool {
         };
 
         let mut matches = Vec::new();
-        for entry in WalkDir::new(&root)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| !is_ignored_dir(e, false))
-            .flatten()
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
+        for entry in walk_files(&root, false, include_ignored(&args)) {
             let rel = entry
                 .path()
                 .strip_prefix(&root)
@@ -149,6 +174,9 @@ impl Tool for GlobFilesTool {
             if pattern.matches(&rel) {
                 matches.push(rel);
                 if matches.len() >= 300 {
+                    matches.push(
+                        "[stopped at 300 files; there may be more, so narrow the pattern]".into(),
+                    );
                     break;
                 }
             }
@@ -175,7 +203,8 @@ impl Tool for GrepSearchTool {
                     "pattern": { "type": "string", "description": "Regex pattern to search" },
                     "path": { "type": "string", "description": "Directory or file path (default '.')" },
                     "include": { "type": "string", "description": "Optional filename glob filter (e.g. '*.rs')" },
-                    "context_lines": { "type": "integer", "description": "Context lines before/after match (default 0)" }
+                    "context_lines": { "type": "integer", "description": "Context lines before/after match (default 0)" },
+                    "include_ignored": { "type": "boolean", "description": "Also search files that .gitignore leaves out (default false)" }
                 },
                 "required": ["pattern"]
             }),
@@ -212,15 +241,7 @@ impl Tool for GrepSearchTool {
             .unwrap_or(0) as usize;
 
         let mut results = Vec::new();
-        for entry in WalkDir::new(&root)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| !is_ignored_dir(e, false))
-            .flatten()
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
+        for entry in walk_files(&root, false, include_ignored(&args)) {
             let file_name = entry.file_name().to_string_lossy();
             if let Some(ref pat) = include_pat {
                 if !pat.matches(&file_name) {
@@ -263,6 +284,10 @@ impl Tool for GrepSearchTool {
                 }
             }
             if results.len() >= 200 {
+                results.push(
+                    "[stopped at 200 lines; there may be more, so narrow the pattern or the path]"
+                        .into(),
+                );
                 break;
             }
         }

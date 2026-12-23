@@ -1,11 +1,11 @@
 use crate::llm::types::ToolDefinition;
+use crate::tools::search_tools::walk_files;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
-use walkdir::{DirEntry, WalkDir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
@@ -33,14 +33,6 @@ pub struct FileSymbols {
     pub rel_path: String,
     pub symbols: Vec<(usize, SymbolKind, String)>,
     pub score: f64,
-}
-
-fn is_ignored(entry: &DirEntry) -> bool {
-    let name = entry.file_name().to_string_lossy();
-    name == ".git"
-        || name == "target"
-        || name == "node_modules"
-        || (entry.depth() > 0 && name.starts_with('.'))
 }
 
 fn is_supported_ext(path: &Path) -> bool {
@@ -122,13 +114,8 @@ type FileRecord = (String, String, SymbolList);
 pub fn build_repo_map(root: &Path, query: Option<&str>, max_tokens: usize) -> String {
     let mut file_records: Vec<FileRecord> = Vec::new();
 
-    for entry in WalkDir::new(root)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| !is_ignored(e))
-        .flatten()
-    {
-        if !entry.file_type().is_file() || !is_supported_ext(entry.path()) {
+    for entry in walk_files(root, false, false) {
+        if !is_supported_ext(entry.path()) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(entry.path()) else {
