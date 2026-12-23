@@ -129,6 +129,8 @@ pub struct LlmClient {
     pub provider: Arc<dyn LlmProvider>,
     pub default_headers: BTreeMap<String, String>,
     pub cost_per_m: Option<(f64, f64)>,
+    pub base_url_override: Option<String>,
+    pub api_key_override: Option<String>,
     pub force_xml_fallback: AtomicBool,
 }
 
@@ -158,6 +160,8 @@ impl LlmClient {
         let transport: Arc<dyn HttpTransport> = opts
             .transport
             .unwrap_or_else(|| Arc::new(DefaultHttpTransport));
+        let base_url_override = opts.base_url.clone();
+        let api_key_override = opts.api_key.clone();
         let base_url = opts
             .base_url
             .or_else(|| resolve_base_url_env(spec.provider))
@@ -202,6 +206,8 @@ impl LlmClient {
             provider,
             default_headers: opts.extra_headers,
             cost_per_m,
+            base_url_override,
+            api_key_override,
             force_xml_fallback: AtomicBool::new(false),
         }
     }
@@ -217,6 +223,8 @@ impl LlmClient {
             provider,
             default_headers: BTreeMap::new(),
             cost_per_m: None,
+            base_url_override: None,
+            api_key_override: None,
             force_xml_fallback: AtomicBool::new(false),
         }
     }

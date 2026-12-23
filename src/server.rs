@@ -839,11 +839,41 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                 }
                 "session.switch_model" => {
                     let spec = params.get("model").and_then(|s| s.as_str()).unwrap_or("");
-                    match harness.switch_model(spec, ClientOptions::default()) {
+                    let req_base_url = params
+                        .get("base_url")
+                        .and_then(|s| s.as_str())
+                        .map(ToString::to_string);
+                    let req_api_key = params
+                        .get("api_key")
+                        .and_then(|s| s.as_str())
+                        .map(ToString::to_string);
+                    let (resolved, mut opts) = if let Some(ref cfg) = harness.harness_config {
+                        cfg.resolve_model_and_options(spec, req_base_url, req_api_key, None)
+                    } else {
+                        (
+                            spec.to_string(),
+                            ClientOptions {
+                                base_url: req_base_url,
+                                api_key: req_api_key,
+                                ..Default::default()
+                            },
+                        )
+                    };
+                    if opts.base_url.is_none() {
+                        opts.base_url = harness.client.base_url_override.clone();
+                    }
+                    if opts.api_key.is_none() {
+                        opts.api_key = harness.client.api_key_override.clone();
+                    }
+                    match harness.switch_model(&resolved, opts) {
                         Ok(caps) => json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": { "model": harness.client.spec.canonical_id(), "context_window": caps.context_window }
+                            "result": {
+                                "model": harness.client.spec.canonical_id(),
+                                "context_window": caps.context_window,
+                                "base_url": harness.client.base_url_override,
+                            }
                         }),
                         Err(e) => json!({
                             "jsonrpc": "2.0",

@@ -41,6 +41,7 @@ test("Node/TS SDK end-to-end: stdio RPC, streaming, bidirectional JS tool callba
   const client = await KestrelClient.connect({
     workspace: ws,
     model: "mock://echo",
+    baseUrl: "http://127.0.0.1:19999/v1",
     mode: "workspace-write",
     executionMode: "code",
     binaryPath: resolveKestrelBinary(),
@@ -54,6 +55,8 @@ test("Node/TS SDK end-to-end: stdio RPC, streaming, bidirectional JS tool callba
     assert.equal(info.execution_mode, "code");
     const models = await client.models.list("gemini");
     assert.ok(models.length > 0);
+    const switched = await client.switchModel("mock://echo");
+    assert.equal(switched.base_url, "http://127.0.0.1:19999/v1");
 
     // 2. Streaming prompt & command expansion
     const events = [];
