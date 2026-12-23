@@ -748,7 +748,14 @@ impl PluginManager {
                 let mut resolved_hook = hook.clone();
                 resolved_hook.command =
                     resolve_plugin_command_template(&hook.command, &plugin_root);
-                cfg.hooks.push(resolved_hook);
+                let already_present = cfg.hooks.iter().any(|h| {
+                    h.event == resolved_hook.event
+                        && h.matcher == resolved_hook.matcher
+                        && h.command == resolved_hook.command
+                });
+                if !already_present {
+                    cfg.hooks.push(resolved_hook);
+                }
             }
 
             for mcp in &plugin.manifest.mcp_servers {

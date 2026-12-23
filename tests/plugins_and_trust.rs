@@ -609,7 +609,7 @@ read_only = true
 [[hooks]]
 event = "PreToolUse"
 matcher = "edit_file"
-command = "sh ./hooks/pre.sh"
+command = "sh \"./hooks/pre.sh\""
 
 [[subagents]]
 name = "auditor"

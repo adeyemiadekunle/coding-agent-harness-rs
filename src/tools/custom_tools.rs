@@ -108,17 +108,39 @@ pub(crate) fn resolve_plugin_command_template(cmd_tmpl: &str, plugin_root: &Path
             chars.next();
             continue;
         }
-        // Preserve single- or double-quoted segments verbatim.
+        // Resolve bundled relative script paths inside single- or double-quoted segments too,
+        // preserving quotes verbatim when the quoted string is not a confined plugin file.
         if ch == '\'' || ch == '"' {
             let quote = ch;
-            out.push(ch);
             chars.next();
-            for (_, c) in chars.by_ref() {
-                out.push(c);
+            let mut end = with_root.len();
+            let mut closed = false;
+            for (idx, c) in chars.by_ref() {
                 if c == quote {
+                    end = idx + c.len_utf8();
+                    closed = true;
                     break;
                 }
             }
+            let raw_seg = &with_root[start..end];
+            if closed && raw_seg.len() >= 2 {
+                let inner = &raw_seg[1..raw_seg.len() - 1];
+                let should_resolve_quoted = !inner.is_empty()
+                    && !inner.starts_with('-')
+                    && !inner.starts_with('$')
+                    && !inner.contains("{{")
+                    && (inner.starts_with("./") || inner.contains('/') || inner.contains('\\'))
+                    && !Path::new(inner).is_absolute();
+                if should_resolve_quoted {
+                    if let Ok(canon) = root_canon.join(inner).canonicalize() {
+                        if canon.starts_with(&root_canon) && canon.is_file() {
+                            out.push_str(&shell_single_quote(&canon.display().to_string()));
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(raw_seg);
             continue;
         }
         let mut end = with_root.len();

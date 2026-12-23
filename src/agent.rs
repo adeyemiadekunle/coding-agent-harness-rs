@@ -368,7 +368,8 @@ impl AgentHarness {
         ));
     }
 
-    pub fn set_harness_config(&mut self, cfg: crate::config::HarnessConfig) {
+    pub fn set_harness_config(&mut self, mut cfg: crate::config::HarnessConfig) {
+        self.plugins.apply_to_config(&mut cfg);
         if !cfg.lsp_servers.is_empty() {
             self.lsp = Arc::new(crate::intel::lsp::LspManager::new(
                 self.policy.canonical_root.clone(),
