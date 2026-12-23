@@ -3,18 +3,22 @@ use base64::Engine;
 use clap::Parser;
 use kestrel::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
 use kestrel::cli::{
-    Cli, Commands, MemoryAction, ModelAction, PluginAction, SkillAction, ToolAction, WorktreeAction,
+    AuthAction, Cli, Commands, MemoryAction, ModelAction, PluginAction, SkillAction, ToolAction,
+    WorktreeAction,
 };
 use kestrel::config::{HarnessConfig, ModelProfile};
-use kestrel::llm::capabilities::{ModelSpec, ProviderKind};
+use kestrel::llm::capabilities::{compaction_threshold, ModelSpec, ProviderKind};
 use kestrel::llm::types::ContentPart;
-use kestrel::llm::{has_provider_credentials, list_provider_models, ClientOptions, LlmClient};
+use kestrel::llm::{
+    has_provider_credentials, is_key_missing, list_provider_models, ClientOptions, LlmClient,
+};
 use kestrel::memory::{MemoryScope, MemoryStore};
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
 use kestrel::repl::run_repl;
 use kestrel::session::Session;
 use kestrel::tools::custom_tools::CustomToolConfig;
 use kestrel::tools::ToolRegistry;
+use kestrel::trust::{preserving_trust, workspace_digest, WorkspaceTrust};
 use kestrel::tui::run_tui;
 use kestrel::worktree::WorktreeManager;
 use std::io::IsTerminal;
@@ -23,12 +27,22 @@ use std::sync::Arc;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    kestrel::process::install_signal_forwarding();
 
     let workspace = match &cli.workspace {
         Some(w) => w.clone(),
         None => std::env::current_dir().context("failed to read current directory")?,
     };
+    if let Some(Commands::Trust { revoke, list }) = &cli.command {
+        return cmd_trust(&workspace, *revoke, *list);
+    }
     let mut config = HarnessConfig::load(cli.config.as_deref(), &workspace)?;
+    if !config.ignored_workspace_settings.is_empty() {
+        eprintln!(
+            "warning: ignored {} setting(s) from this workspace's config because it is not trusted.\n         Review them with `kestrel trust --list`, then enable with `kestrel trust`.",
+            config.ignored_workspace_settings.len()
+        );
+    }
     let trust_store = kestrel::plugins::TrustedPluginsStore::new(
         kestrel::plugins::TrustedPluginsStore::default_path(),
     );
@@ -46,6 +60,8 @@ fn main() -> Result<()> {
             if let Some(act) = action {
                 cmd_models_action(act, &workspace)?;
             } else {
+                let main = cli.model.as_ref().unwrap_or(&config.default_model).clone();
+                config.resolve_main_model(&main, None, None, None);
                 cmd_models(
                     spec.as_deref(),
                     provider.as_deref(),
@@ -56,6 +72,23 @@ fn main() -> Result<()> {
                 );
             }
             return Ok(());
+        }
+        Some(Commands::Auth { action }) => {
+            if cli.api_key.is_some() {
+                anyhow::bail!("don't pass the key as an argument, where other programs can see it; type it at the prompt or pipe it in");
+            }
+            let base_url = cli.base_url.as_deref();
+            return match action {
+                AuthAction::Login {
+                    provider,
+                    no_verify,
+                } => kestrel::auth::login(provider, base_url, *no_verify),
+                AuthAction::List => {
+                    kestrel::auth::print_sources();
+                    Ok(())
+                }
+                AuthAction::Logout { provider } => kestrel::auth::logout(provider, base_url),
+            };
         }
         Some(Commands::Doctor) => {
             cmd_doctor(&workspace, &config);
@@ -136,6 +169,14 @@ fn main() -> Result<()> {
                 )),
                 depth: 0,
                 max_depth: 1,
+                gate: kestrel::tools::gate::ToolGate {
+                    hooks: Arc::new(kestrel::hooks::HookRunner::new(
+                        config.hooks.clone(),
+                        config.sandbox_passthrough_env.clone(),
+                    )),
+                    audit: Some(Arc::new(kestrel::hooks::AuditLogger::new(&workspace))),
+                    session_id: "exec-code".into(),
+                },
             };
             let tool = kestrel::codemode::tool::CodeExecuteTool;
             let out = kestrel::tools::Tool::execute(
@@ -175,6 +216,9 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let tasks = kestrel::eval::load_eval_suite(suite.as_deref())?;
+            if let Some(first) = model_list.first() {
+                config.resolve_main_model(first, cli.base_url.clone(), cli.api_key.clone(), None);
+            }
             let report = kestrel::eval::run_eval_suite_k(
                 &model_list,
                 &mode_list,
@@ -219,17 +263,30 @@ fn main() -> Result<()> {
         _ => {}
     }
 
-    let requested_model = cli
+    let mut requested_model = cli
         .model
         .clone()
         .unwrap_or_else(|| config.default_model.clone());
-    let tool_override = cli.tool_mode.map(Into::into);
-    let (resolved_spec, client_opts) = config.resolve_model_and_options(
+    let can_ask = matches!(cli.command, None | Some(Commands::Tui | Commands::Repl))
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    if can_ask && cli.model.is_none() && requested_model == HarnessConfig::default().default_model {
+        let path = HarnessConfig::default_user_config_path(&workspace, false);
+        if let Some(model) = kestrel::auth::first_run_setup(&path)? {
+            config.default_model = model.clone();
+            requested_model = model;
+        }
+    }
+    let (resolved_spec, client_opts) = config.resolve_main_model(
         &requested_model,
         cli.base_url.clone(),
-        cli.effective_api_key(),
-        tool_override,
+        cli.api_key.clone(),
+        cli.tool_mode.map(Into::into),
     );
+    if can_ask && is_key_missing(&resolved_spec, &client_opts) {
+        let provider = ModelSpec::parse(&resolved_spec).provider;
+        kestrel::auth::prompt_for_key(provider, client_opts.base_url.as_deref())?;
+    }
 
     let client = Arc::new(LlmClient::from_spec(&resolved_spec, client_opts));
     let mut router = kestrel::router::ModelRouter::new(client);
@@ -269,9 +326,17 @@ fn main() -> Result<()> {
     let mut policy = WorkspacePolicy::new(workspace.clone(), mode)?;
     policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
     policy.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
+    if matches!(cli.command, Some(Commands::Serve { .. })) {
+        // stdin carries the protocol (or nobody is watching), so an approval prompt would hang.
+        policy.approval = Arc::new(kestrel::policy::AutoApprovalHandler { allow: false });
+        if mode == PermissionMode::Interactive {
+            eprintln!("note: `serve` cannot ask for approval; actions that need it will be denied in interactive mode");
+        }
+    }
 
     let agent_cfg = AgentConfig {
         max_steps: cli.max_steps.unwrap_or(config.max_steps),
+        compact_at_tokens: cli.compact_at.or(config.compact_at_tokens),
         stream: !cli.no_stream && config.stream,
         thinking_budget_tokens: cli.thinking_budget.or(config.thinking_budget_tokens),
         execution_mode: cli.execution_mode.unwrap_or(config.default_execution_mode),
@@ -394,7 +459,9 @@ fn cmd_models_action(action: &ModelAction, workspace: &Path) -> Result<()> {
                 ..Default::default()
             };
             let target_path = HarnessConfig::default_user_config_path(workspace, *local);
-            HarnessConfig::add_custom_model(&target_path, alias, profile)?;
+            preserving_trust(workspace, || {
+                HarnessConfig::add_custom_model(&target_path, alias, profile)
+            })?;
             println!(
                 "Added custom model `{alias}` -> `{}` in {}",
                 parsed.canonical_id(),
@@ -406,7 +473,9 @@ fn cmd_models_action(action: &ModelAction, workspace: &Path) -> Result<()> {
             let paths = HarnessConfig::user_config_removal_paths(workspace, *local);
             let mut removed_any = false;
             for path in &paths {
-                if HarnessConfig::remove_custom_model(path, alias)? {
+                if preserving_trust(workspace, || {
+                    HarnessConfig::remove_custom_model(path, alias)
+                })? {
                     println!("Removed custom model `{alias}` from {}", path.display());
                     removed_any = true;
                 }
@@ -445,28 +514,26 @@ fn cmd_models(
         };
 
         if targets.is_empty() {
-            println!("No provider credentials detected in environment. Set e.g. GEMINI_API_KEY, NVIDIA_API_KEY, OPENAI_API_KEY, or pass `kestrel models --live <provider>`.");
+            println!("No provider has an API key. Add one with `kestrel auth login <provider>`, or pass `kestrel models --live <provider>`.");
             return;
         }
 
         for provider in targets {
             let opts = if let Some(raw) = spec_opt {
-                if config.profiles.contains_key(raw) {
-                    config
-                        .resolve_model_and_options(
-                            raw,
-                            cli.base_url.clone(),
-                            cli.effective_api_key(),
-                            None,
-                        )
-                        .1
+                // A bare provider name resolves like one of its models.
+                let spec = if config.profiles.contains_key(raw) {
+                    raw.to_string()
                 } else {
-                    ClientOptions {
-                        base_url: cli.base_url.clone(),
-                        api_key: cli.effective_api_key(),
-                        ..Default::default()
-                    }
-                }
+                    format!("{provider}/")
+                };
+                config
+                    .resolve_model_and_options(
+                        &spec,
+                        cli.base_url.clone(),
+                        cli.api_key.clone(),
+                        None,
+                    )
+                    .1
             } else {
                 ClientOptions::default()
             };
@@ -511,12 +578,8 @@ fn cmd_models(
     }
 
     if let Some(raw) = spec_opt {
-        let (resolved, opts) = config.resolve_model_and_options(
-            raw,
-            cli.base_url.clone(),
-            cli.effective_api_key(),
-            None,
-        );
+        let (resolved, opts) =
+            config.resolve_model_and_options(raw, cli.base_url.clone(), cli.api_key.clone(), None);
         let client = LlmClient::from_spec(&resolved, opts);
         let caps = &client.capabilities;
         println!("Model Spec:        {}", client.spec.canonical_id());
@@ -534,6 +597,13 @@ fn cmd_models(
         println!("Strict Alternation:{}", caps.strict_turn_alternation);
         println!("Reasoning Model:   {}", caps.is_reasoning_model);
         println!("Context Window:    {}", caps.context_window);
+        println!(
+            "Compacts At:       {}",
+            compaction_threshold(
+                caps.context_window,
+                cli.compact_at.or(config.compact_at_tokens)
+            )
+        );
         println!("Default Max Tokens:{}", caps.default_max_tokens);
         return;
     }
@@ -574,19 +644,11 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
         let status = if p.is_file() { "FOUND" } else { "missing" };
         println!("  [{status:<7}] {}", p.display());
     }
-    println!("\nDetected Provider Credentials:");
-    let mut seen = std::collections::BTreeSet::new();
-    for provider in ProviderKind::all() {
-        for &var in provider.env_api_key_vars() {
-            if seen.insert(var) {
-                let present = kestrel::llm::get_env_var(var).is_some();
-                println!("  {var:<26} {}", if present { "set" } else { "not set" });
-            }
-        }
-    }
+    println!("\nDetected Provider Credentials (add one with `kestrel auth login <provider>`):");
+    kestrel::auth::print_sources();
     let ollama_present = kestrel::llm::get_env_var("OLLAMA_HOST").is_some();
     println!(
-        "  {:<26} {}",
+        "  {:<12} {}",
         "OLLAMA_HOST",
         if ollama_present { "set" } else { "not set" }
     );
@@ -629,6 +691,51 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
             pl.trust.label()
         );
     }
+}
+
+fn cmd_trust(workspace: &Path, revoke: bool, list: bool) -> Result<()> {
+    let store = kestrel::plugins::TrustedPluginsStore::new(
+        kestrel::plugins::TrustedPluginsStore::default_path(),
+    );
+    if revoke {
+        let removed = store.untrust_workspace(workspace)?;
+        println!(
+            "{} {}",
+            if removed {
+                "Revoked trust for"
+            } else {
+                "Was not trusted:"
+            },
+            workspace.display()
+        );
+        return Ok(());
+    }
+    // Take the digest first: an edit made while the list is printed must not be trusted unseen.
+    let digest = workspace_digest(workspace);
+    let mode = WorkspaceTrust::Store(store.clone());
+    let pending =
+        HarnessConfig::load_with_trust(None, workspace, &mode)?.ignored_workspace_settings;
+    if pending.is_empty() {
+        println!("Nothing in {} is waiting for trust.", workspace.display());
+        return Ok(());
+    }
+    println!(
+        "{} in {}:",
+        if list {
+            "Ignored until trusted"
+        } else {
+            "Now trusted"
+        },
+        workspace.display()
+    );
+    for item in &pending {
+        println!("  - {}", sanitize_terminal_inline(item));
+    }
+    if !list {
+        store.trust_workspace(workspace, &digest)?;
+        println!("Trust ends if these files change. Undo with `kestrel trust --revoke`.");
+    }
+    Ok(())
 }
 
 fn sanitize_terminal_inline(raw: &str) -> String {
@@ -868,9 +975,10 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
                 read_only: *read_only,
                 expose_directly: false,
                 plugin_root: None,
+                timeout_secs: None,
             };
             let target = HarnessConfig::default_user_config_path(workspace, *local);
-            HarnessConfig::add_custom_tool(&target, cfg)?;
+            preserving_trust(workspace, || HarnessConfig::add_custom_tool(&target, cfg))?;
             println!("Registered custom tool `{name}` in {}", target.display());
             println!("It is now automatically merged into the built-in ToolCatalog for Code Mode, Classic Mode, TUI, and SDK.");
         }
@@ -878,7 +986,7 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
             let paths = HarnessConfig::user_config_removal_paths(workspace, *local);
             let mut removed_any = false;
             for path in &paths {
-                if HarnessConfig::remove_custom_tool(path, name)? {
+                if preserving_trust(workspace, || HarnessConfig::remove_custom_tool(path, name))? {
                     println!("Removed custom tool `{name}` from {}", path.display());
                     removed_any = true;
                 }

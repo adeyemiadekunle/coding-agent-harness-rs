@@ -47,6 +47,7 @@ pub fn is_secret_env_var(key: &str) -> bool {
             | "XAI_API_KEY"
             | "GROK_API_KEY"
             | "META_API_KEY"
+            | "MODEL_API_KEY"
             | "LLAMA_API_KEY"
             | "KESTREL_API_KEY"
             | "HARNESS_API_KEY"
@@ -57,13 +58,28 @@ pub fn is_secret_env_var(key: &str) -> bool {
             | "AWS_BEARER_TOKEN_BEDROCK"
             | "AWS_SECRET_ACCESS_KEY"
             | "AWS_SESSION_TOKEN"
-            | "GITHUB_TOKEN"
+            | "AWS_ACCESS_KEY_ID"
+            | "DATABASE_URL"
+            | "REDIS_URL"
+            | "MONGODB_URI"
+            | "MONGO_URL"
+            | "PGPASSWORD"
+            | "MYSQL_PWD"
+            | "TOKEN"
+            | "PASSWORD"
+            | "SECRET"
     ) || upper.ends_with("_API_KEY")
         || upper.ends_with("_SECRET")
         || upper.ends_with("_SECRET_KEY")
         || upper.ends_with("_PRIVATE_KEY")
-        || upper.ends_with("_ACCESS_TOKEN")
-        || upper.ends_with("_BEARER_TOKEN")
+        || upper.ends_with("_ACCESS_KEY")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+        || upper.ends_with("_PASSPHRASE")
+        || upper.ends_with("_CREDENTIALS_JSON")
+        || upper.ends_with("_DATABASE_URL")
+        || upper.ends_with("_DSN")
 }
 
 /// Probes once whether OS kernel sandboxing (`sandbox-exec` on macOS, `bwrap` on Linux)
@@ -90,6 +106,18 @@ pub fn os_sandbox_available() -> bool {
             false
         }
     })
+}
+
+/// Kestrel's own files that may hold API keys. Sandboxed commands have no reason to read them.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn key_files() -> Vec<std::path::PathBuf> {
+    let Some(dir) = dirs::config_dir().map(|d| d.join("kestrel")) else {
+        return Vec::new();
+    };
+    ["credentials.json", ".env"]
+        .iter()
+        .filter_map(|name| crate::paths::PathExt::canonical(dir.join(name).as_path()).ok())
+        .collect()
 }
 
 /// Builds a `std::process::Command` configured with secret environment scrubbing and
@@ -123,6 +151,16 @@ pub fn build_sandboxed_command(
                     .to_string_lossy()
                     .replace('\\', "\\\\")
                     .replace('"', "\\\"");
+                let deny_keys = key_files()
+                    .iter()
+                    .map(|p| {
+                        let p = p
+                            .to_string_lossy()
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"");
+                        format!("(deny file-read* (literal \"{p}\"))\n")
+                    })
+                    .collect::<String>();
                 let profile = format!(
                     "(version 1)\n\
                      (deny default)\n\
@@ -130,6 +168,7 @@ pub fn build_sandboxed_command(
                      (allow sysctl-read)\n\
                      (allow mach-lookup)\n\
                      (allow file-read*)\n\
+                     {deny_keys}\
                      (allow file-write* (subpath \"{ws_esc}\") (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/var/folders\") (subpath \"/dev\"))\n\
                      (deny network*)"
                 );
@@ -159,10 +198,11 @@ pub fn build_sandboxed_command(
                     "--proc",
                     "/proc",
                     "--unshare-net",
-                    "sh",
-                    "-c",
-                    shell_cmd,
                 ]);
+                for file in key_files() {
+                    c.arg("--ro-bind").arg("/dev/null").arg(file);
+                }
+                c.args(["sh", "-c", shell_cmd]);
                 c
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -203,7 +243,20 @@ mod tests {
         assert!(is_secret_env_var("AWS_SESSION_TOKEN"));
         assert!(is_secret_env_var("NVIDIA_API_KEY"));
         assert!(is_secret_env_var("GEMINI_API_KEY"));
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "NPM_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "DATABASE_URL",
+            "APP_DATABASE_URL",
+            "DB_PASSWORD",
+            "SENTRY_DSN",
+        ] {
+            assert!(is_secret_env_var(key), "{key} must be scrubbed");
+        }
         assert!(!is_secret_env_var("PATH"));
+        assert!(!is_secret_env_var("SSH_AUTH_SOCK"));
         assert!(!is_secret_env_var("CARGO_HOME"));
     }
 }

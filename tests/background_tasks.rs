@@ -37,6 +37,7 @@ fn background_task_lifecycle_logs_tail_and_stop() {
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     };
 
     let start_out = CodeExecuteTool.execute(

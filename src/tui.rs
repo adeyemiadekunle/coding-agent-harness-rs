@@ -1,10 +1,15 @@
 use crate::agent::{AgentHarness, EventSink, HarnessEvent};
 use crate::codemode::ExecutionMode;
 use crate::config::{CatalogItem, HarnessConfig, ModelProfile};
-use crate::llm::capabilities::ModelSpec;
+use crate::credentials::{account, clean_key};
+use crate::llm::capabilities::{ModelSpec, ProviderKind};
+use crate::llm::{check_api_key, effective_base_url, is_key_missing, KeyCheck, LlmClient};
 use crate::policy::{ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode};
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -50,6 +55,17 @@ impl EventSink for ChannelEventSink {
     }
 }
 
+/// The hidden input box shown when a model needs an API key.
+pub struct KeyPrompt {
+    provider: ProviderKind,
+    base_url: String,
+    input: String,
+    message: String,
+    /// Set once the provider could not be reached, when Enter saves the same key anyway.
+    unchecked: Option<String>,
+    checking: Option<(String, Receiver<KeyCheck>)>,
+}
+
 /// Entry displayed in the TUI `F3` Skills & Commands Palette.
 #[derive(Debug, Clone)]
 pub struct PaletteEntry {
@@ -92,10 +108,55 @@ pub struct TuiApp {
     pub command_picker_idx: usize,
     pub palette_entries: Vec<PaletteEntry>,
     pub pending_approval: Option<ApprovalRequest>,
+    pub key_prompt: Option<KeyPrompt>,
     pub should_quit: bool,
 }
 
 impl TuiApp {
+    fn accepts_text(&self) -> bool {
+        !self.busy
+            && self.pending_approval.is_none()
+            && !self.show_model_picker
+            && !self.show_command_palette
+            && self.key_prompt.is_none()
+    }
+
+    /// Asks for an API key. Nothing typed into the box is shown or kept in the history.
+    pub fn open_key_prompt(&mut self, provider: ProviderKind, base_url: Option<&str>) {
+        self.key_prompt = Some(KeyPrompt {
+            provider,
+            base_url: effective_base_url(provider, base_url),
+            input: String::new(),
+            message: "Paste the key and press Enter. Esc closes this box.".into(),
+            unchecked: None,
+            checking: None,
+        });
+    }
+
+    /// Inserts at the cursor, which is a byte offset on a character boundary.
+    pub fn insert_text(&mut self, text: &str) {
+        self.input.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
+    pub fn cursor_left(&mut self) {
+        if let Some(c) = self.input[..self.cursor].chars().next_back() {
+            self.cursor -= c.len_utf8();
+        }
+    }
+
+    pub fn cursor_right(&mut self) {
+        if let Some(c) = self.input[self.cursor..].chars().next() {
+            self.cursor += c.len_utf8();
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        let end = self.cursor;
+        self.cursor_left();
+        self.input.replace_range(self.cursor..end, "");
+    }
+
     pub fn from_harness(
         harness: &AgentHarness,
         config: &HarnessConfig,
@@ -135,6 +196,7 @@ impl TuiApp {
             command_picker_idx: 0,
             palette_entries: Self::build_palette_entries(harness),
             pending_approval: None,
+            key_prompt: None,
             should_quit: false,
         };
         app.chat.push(ChatEntry::System(format!(
@@ -388,12 +450,12 @@ impl TuiApp {
         for entry in &self.chat {
             match entry {
                 ChatEntry::User(s) => {
-                    chat_lines.push(Line::from(Span::styled(
-                        format!("you> {s}"),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    )));
+                    let style = Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD);
+                    for line in format!("you> {s}").lines() {
+                        chat_lines.push(Line::styled(line.to_string(), style));
+                    }
                     chat_lines.push(Line::raw(""));
                 }
                 ChatEntry::Assistant(s) => {
@@ -419,17 +481,17 @@ impl TuiApp {
                     }
                 }
                 ChatEntry::System(s) => {
-                    chat_lines.push(Line::from(Span::styled(
-                        format!("[sys] {s}"),
-                        Style::default().fg(Color::Yellow),
-                    )));
+                    let style = Style::default().fg(Color::Yellow);
+                    for line in format!("[sys] {s}").lines() {
+                        chat_lines.push(Line::styled(line.to_string(), style));
+                    }
                     chat_lines.push(Line::raw(""));
                 }
                 ChatEntry::Error(s) => {
-                    chat_lines.push(Line::from(Span::styled(
-                        format!("[err] {s}"),
-                        Style::default().fg(Color::Red),
-                    )));
+                    let style = Style::default().fg(Color::Red);
+                    for line in format!("[err] {s}").lines() {
+                        chat_lines.push(Line::styled(line.to_string(), style));
+                    }
                     chat_lines.push(Line::raw(""));
                 }
             }
@@ -454,17 +516,20 @@ impl TuiApp {
         }
 
         let visible_h = main_cols[0].height.saturating_sub(2) as usize;
-        let total_lines = chat_lines.len();
-        let max_scroll = total_lines.saturating_sub(visible_h);
-        let scroll_y = max_scroll.saturating_sub(self.scroll_from_bottom as usize) as u16;
-        let chat_widget = Paragraph::new(chat_lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll_y, 0))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Conversation (PgUp/PgDn scroll) "),
-            );
+        let inner_w = main_cols[0].width.saturating_sub(2) as usize;
+        // Wrapped here rather than by the widget: scrolling to the end needs the real row count.
+        let rows: Vec<Line> = chat_lines
+            .into_iter()
+            .flat_map(|l| wrap_line(l, inner_w))
+            .collect();
+        let max_scroll = rows.len().saturating_sub(visible_h);
+        let first = max_scroll.saturating_sub(self.scroll_from_bottom as usize);
+        let visible: Vec<Line> = rows.into_iter().skip(first).take(visible_h).collect();
+        let chat_widget = Paragraph::new(visible).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Conversation (PgUp/PgDn scroll) "),
+        );
         f.render_widget(chat_widget, main_cols[0]);
 
         // Right sidebar: Tool/CodeMode Activity + Quick Help
@@ -528,7 +593,13 @@ impl TuiApp {
 
         // 3. Bottom input bar
         let input_title = format!(" {} ", self.status_message);
-        let input_widget = Paragraph::new(format!("> {}", self.input)).block(
+        // Scroll sideways so the cursor stays visible in long input.
+        let before_cursor = Line::raw(display_input(&self.input[..self.cursor])).width();
+        let input_w = chunks[2].width.saturating_sub(5) as usize;
+        let skip = before_cursor.saturating_sub(input_w);
+        let full_input = display_input(&self.input);
+        let shown = skip_columns(&full_input, skip);
+        let input_widget = Paragraph::new(format!("> {shown}")).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(if self.busy {
@@ -541,7 +612,7 @@ impl TuiApp {
         f.render_widget(input_widget, chunks[2]);
 
         if !self.show_model_picker && !self.busy {
-            let cx = chunks[2].x + 3 + self.cursor as u16;
+            let cx = chunks[2].x + 3 + (before_cursor - skip) as u16;
             let cy = chunks[2].y + 1;
             if cx < chunks[2].x + chunks[2].width.saturating_sub(1) {
                 f.set_cursor_position((cx, cy));
@@ -596,6 +667,24 @@ impl TuiApp {
                     .title(format!(" {} model(s) ", filtered.len())),
             );
             f.render_widget(list_widget, modal_chunks[1]);
+        }
+
+        if let Some(p) = &self.key_prompt {
+            let area = centered_rect(76, 40, f.area());
+            f.render_widget(Clear, area);
+            let typed = match p.input.chars().count() {
+                0 => String::new(),
+                n => format!("({n} characters entered)"),
+            };
+            let body = format!("{typed}\n\n{}\n\nFor {}", p.message, p.base_url);
+            let title = format!(" API key for {} ", p.provider);
+            let widget = Paragraph::new(body).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(title),
+            );
+            f.render_widget(widget, area);
         }
 
         if self.show_command_palette {
@@ -720,23 +809,102 @@ fn cycle_exec_mode(cur: ExecutionMode) -> ExecutionMode {
     }
 }
 
+/// Pasted text may contain newlines; the input bar has a single row.
+fn display_input(s: &str) -> String {
+    s.replace('\n', "⏎").replace('\t', " ")
+}
+
+fn skip_columns(s: &str, columns: usize) -> &str {
+    let mut skipped = 0;
+    let mut buf = [0u8; 4];
+    for (i, c) in s.char_indices() {
+        if skipped >= columns {
+            return &s[i..];
+        }
+        skipped += Span::raw(&*c.encode_utf8(&mut buf)).width();
+    }
+    if columns == 0 {
+        s
+    } else {
+        ""
+    }
+}
+
+/// Splits a single-style line into rows of at most `width` columns, preferably at spaces.
+fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    if width == 0 || line.width() <= width || line.spans.len() != 1 {
+        return vec![line];
+    }
+    let style = line.spans[0].style;
+    let text = line.spans[0].content.to_string();
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    let mut last_space = None;
+    let mut buf = [0u8; 4];
+    for (i, c) in text.char_indices() {
+        let w = Span::raw(&*c.encode_utf8(&mut buf)).width();
+        if used + w > width && i > start {
+            let cut = last_space.filter(|s| *s > start).unwrap_or(i);
+            rows.push(Line::styled(text[start..cut].to_string(), style));
+            start = cut;
+            used = Span::raw(&text[start..i]).width();
+            last_space = None;
+        }
+        used += w;
+        if c == ' ' {
+            last_space = Some(i + 1);
+        }
+    }
+    rows.push(Line::styled(text[start..].to_string(), style));
+    rows
+}
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
+}
+
+/// Gives the user their terminal back however the TUI ends.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
 /// Launches the full-screen interactive `ratatui` + `crossterm` TUI.
 pub fn run_tui(
     harness: AgentHarness,
     config: &mut HarnessConfig,
     show_thinking: bool,
 ) -> Result<()> {
+    let ui_thread = std::thread::current().id();
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Leave the alternate screen first, or the message would vanish with it. Panics on worker
+        // threads are reported in the conversation instead.
+        if std::thread::current().id() == ui_thread {
+            restore_terminal();
+            previous_hook(info);
+        }
+    }));
+
+    let _guard = TerminalGuard;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let res = run_tui_loop(&mut terminal, harness, config, show_thinking);
-
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
+    drop(std::panic::take_hook()); // back to the default hook
     res
 }
 
@@ -801,12 +969,14 @@ fn run_tui_loop(
                     app.streaming_thinking.clear();
                     app.chat.push(ChatEntry::Error(err));
                     app.status_message = "Turn failed — see conversation pane".into();
+                    offer_key_prompt(&mut app, &h.client);
                 }
             }
             harness_slot = Some(*h);
             worker_rx = None;
         }
 
+        poll_key_check(&mut app, &mut harness_slot);
         terminal.draw(|f| app.render(f))?;
 
         if app.should_quit {
@@ -814,11 +984,20 @@ fn run_tui_loop(
         }
 
         if event::poll(Duration::from_millis(33))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    handle_key(&mut app, key, &mut harness_slot, &mut worker_rx, config);
                 }
-                handle_key(&mut app, key, &mut harness_slot, &mut worker_rx, config);
+                // Arrives whole, so a multi-line paste is not submitted at its first newline.
+                Event::Paste(text) if app.key_prompt.is_some() => {
+                    if let Some(p) = app.key_prompt.as_mut().filter(|p| p.checking.is_none()) {
+                        p.input.push_str(&text);
+                    }
+                }
+                Event::Paste(text) if app.accepts_text() => {
+                    app.insert_text(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                }
+                _ => {}
             }
         }
     }
@@ -827,6 +1006,104 @@ fn run_tui_loop(
         let _ = h.session.save();
     }
     Ok(())
+}
+
+/// Opens the key box if the model in use has no key.
+fn offer_key_prompt(app: &mut TuiApp, client: &LlmClient) {
+    let opts = client.options();
+    if is_key_missing(&client.spec.canonical_id(), &opts) {
+        app.open_key_prompt(client.spec.provider, opts.base_url.as_deref());
+    }
+}
+
+fn handle_key_prompt(app: &mut TuiApp, key: KeyEvent, harness_slot: &mut Option<AgentHarness>) {
+    let Some(p) = app.key_prompt.as_mut() else {
+        return;
+    };
+    if key.code == KeyCode::Esc {
+        app.key_prompt = None;
+        return;
+    }
+    if p.checking.is_some() {
+        return;
+    }
+    match key.code {
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => p.input.clear(),
+        KeyCode::Char(c) => p.input.push(c),
+        KeyCode::Backspace => {
+            p.input.pop();
+        }
+        KeyCode::Enter => match clean_key(&p.input) {
+            Err(e) => {
+                p.input.clear();
+                p.message = format!("{e:#}");
+            }
+            Ok(key) if p.unchecked.as_ref() == Some(&key) => {
+                save_prompted_key(app, harness_slot, &key)
+            }
+            Ok(key) => {
+                p.message = "Checking the key...".into();
+                let (tx, rx) = mpsc::channel();
+                p.checking = Some((key.clone(), rx));
+                let (provider, base_url) = (p.provider, p.base_url.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(check_api_key(provider, &base_url, &key, None));
+                });
+            }
+        },
+        _ => {}
+    }
+}
+
+/// Picks up the provider's answer about a key that was just entered.
+fn poll_key_check(app: &mut TuiApp, harness_slot: &mut Option<AgentHarness>) {
+    let Some(p) = app.key_prompt.as_mut() else {
+        return;
+    };
+    let answer = match &p.checking {
+        Some((_, rx)) => match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                KeyCheck::Failed("the check stopped unexpectedly".into())
+            }
+            Ok(answer) => answer,
+        },
+        None => return,
+    };
+    let Some((key, _)) = p.checking.take() else {
+        return;
+    };
+    match answer {
+        KeyCheck::Accepted(_) | KeyCheck::NotChecked => save_prompted_key(app, harness_slot, &key),
+        KeyCheck::Rejected(why) => {
+            p.input.clear();
+            p.message = format!("The provider rejected this key: {why}");
+        }
+        KeyCheck::Failed(why) => {
+            p.message =
+                format!("Could not check the key: {why}\nPress Enter again to save it anyway.");
+            p.unchecked = Some(key);
+        }
+    }
+}
+
+fn save_prompted_key(app: &mut TuiApp, harness_slot: &mut Option<AgentHarness>, key: &str) {
+    let Some(p) = app.key_prompt.take() else {
+        return;
+    };
+    let result = crate::credentials::save(p.provider, &p.base_url, key).and_then(|saved| {
+        if let Some(h) = harness_slot.as_mut() {
+            h.use_saved_key(p.provider)?;
+        }
+        Ok(crate::auth::saved_message(p.provider, &saved))
+    });
+    match result {
+        Ok(msg) => {
+            app.status_message = format!("API key for {} saved", p.provider);
+            app.chat.push(ChatEntry::System(msg));
+        }
+        Err(e) => app.chat.push(ChatEntry::Error(format!("{e:#}"))),
+    }
 }
 
 fn handle_key(
@@ -846,9 +1123,8 @@ fn handle_key(
 
     if app.pending_approval.is_some() {
         let decision = match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                Some(ApprovalDecision::AllowOnce)
-            }
+            // Not Enter: it is easily pressed for something else as the question appears.
+            KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalDecision::AllowOnce),
             KeyCode::Char('a') | KeyCode::Char('A') => Some(ApprovalDecision::AlwaysAllowCategory),
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(ApprovalDecision::Deny),
             _ => None,
@@ -864,6 +1140,11 @@ fn handle_key(
                 let _ = req.reply_tx.send(dec);
             }
         }
+        return;
+    }
+
+    if app.key_prompt.is_some() {
+        handle_key_prompt(app, key, harness_slot);
         return;
     }
 
@@ -906,6 +1187,7 @@ fn handle_key(
                                 app.active_model, caps.context_window, caps.supports_vision
                             )));
                             app.status_message = format!("Active model: {}", app.active_model);
+                            offer_key_prompt(app, &h.client);
                         }
                         Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
                     }
@@ -1039,23 +1321,11 @@ fn handle_key(
                 }
             }
         }
-        KeyCode::Left => {
-            app.cursor = app.cursor.saturating_sub(1);
-        }
-        KeyCode::Right => {
-            if app.cursor < app.input.len() {
-                app.cursor += 1;
-            }
-        }
-        KeyCode::Backspace => {
-            if app.cursor > 0 && app.cursor <= app.input.len() {
-                app.input.remove(app.cursor - 1);
-                app.cursor -= 1;
-            }
-        }
-        KeyCode::Char(c) if !app.busy => {
-            app.input.insert(app.cursor, c);
-            app.cursor += c.len_utf8();
+        KeyCode::Left => app.cursor_left(),
+        KeyCode::Right => app.cursor_right(),
+        KeyCode::Backspace => app.backspace(),
+        KeyCode::Char(c) if !app.busy && !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.insert_text(c.encode_utf8(&mut [0; 4]));
         }
         KeyCode::Enter if !app.busy => {
             let line = app.input.trim().to_string();
@@ -1087,9 +1357,11 @@ fn handle_key(
                 *worker_rx = Some(rx);
                 std::thread::spawn(move || {
                     let sink = ChannelEventSink(tx.clone());
-                    let res = h
-                        .run_prompt(&prompt_to_run, Vec::new(), &sink)
-                        .map_err(|e| format!("{e:#}"));
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        h.run_prompt(&prompt_to_run, Vec::new(), &sink)
+                            .map_err(|e| format!("{e:#}"))
+                    }))
+                    .unwrap_or_else(|_| Err("internal error: the agent crashed".into()));
                     let _ = tx.send(WorkerMsg::Finished(Box::new(h), res));
                 });
             }
@@ -1122,7 +1394,7 @@ fn handle_tui_slash(
         }
         "/help" => {
             app.chat.push(ChatEntry::System(
-                "Commands: /model <spec>, /models, /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /exec-mode <mode>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking), F5 (Exec Mode).".into(),
+                "Commands: /model <spec>, /models, /login [provider], /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /exec-mode <mode>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking), F5 (Exec Mode).".into(),
             ));
         }
         "/skills" => {
@@ -1220,6 +1492,30 @@ fn handle_tui_slash(
                 app.show_model_picker = true;
             }
         }
+        "/login" => {
+            let current = harness_slot.as_ref().map(|h| &h.client);
+            let provider = if arg.is_empty() {
+                current.map_or(ProviderKind::Mock, |c| c.spec.provider)
+            } else {
+                match crate::auth::parse_provider(arg) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        app.chat.push(ChatEntry::Error(format!("{e:#}")));
+                        return None;
+                    }
+                }
+            };
+            if account(provider).is_none() {
+                app.chat.push(ChatEntry::System(
+                    "This model needs no API key. Usage: /login <provider>".into(),
+                ));
+            } else {
+                let base_url = current
+                    .filter(|c| c.spec.provider == provider)
+                    .and_then(|c| c.base_url_override.clone());
+                app.open_key_prompt(provider, base_url.as_deref());
+            }
+        }
         "/model" => {
             if arg.is_empty() {
                 app.show_model_picker = true;
@@ -1232,6 +1528,7 @@ fn handle_tui_slash(
                             "Switched model to {} (ctx={})",
                             app.active_model, caps.context_window
                         )));
+                        offer_key_prompt(app, &h.client);
                     }
                     Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
                 }
@@ -1376,5 +1673,26 @@ mod tests {
         let pal_rendered = format!("{:?}", terminal.backend().buffer());
         assert!(pal_rendered.contains("Skills & Commands Palette"));
         assert!(pal_rendered.contains("/review"));
+    }
+
+    #[test]
+    fn long_lines_wrap_by_display_width_without_losing_text() {
+        let text = "the quick brown 狐狸 jumps over the lazy dog and-one-very-long-word";
+        let rows = wrap_line(Line::raw(text.to_string()), 10);
+        assert!(rows.len() > 5);
+        assert!(rows.iter().all(|r| r.width() <= 10), "{rows:?}");
+        let joined: String = rows
+            .iter()
+            .flat_map(|r| r.spans.iter().map(|s| s.content.to_string()))
+            .collect();
+        assert_eq!(joined, text);
+    }
+
+    #[test]
+    fn input_scrolls_by_columns() {
+        assert_eq!(skip_columns("héllo", 0), "héllo");
+        assert_eq!(skip_columns("héllo", 2), "llo");
+        assert_eq!(skip_columns("狐狸x", 2), "狸x");
+        assert_eq!(skip_columns("ab", 5), "");
     }
 }

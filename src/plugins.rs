@@ -1,7 +1,9 @@
 use crate::config::HarnessConfig;
 use crate::hooks::HookConfig;
 use crate::intel::lsp::LspServerConfig;
+use crate::llm::capabilities::{ModelSpec, ProviderKind};
 use crate::mcp::McpServerConfig;
+use crate::paths::PathExt;
 use crate::skills::SkillSource;
 use crate::tools::custom_tools::{resolve_plugin_command_template, CustomToolConfig};
 use crate::tools::subagent_tool::SubagentPreset;
@@ -145,12 +147,30 @@ pub fn sha256_hex(data: &[u8]) -> String {
     h.finalize_hex()
 }
 
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether a subagent only adds a prompt. A `cmd://` model runs a local command, so it needs trust
+/// even for a read-only agent.
+fn subagent_is_prompt_only(preset: &SubagentPreset) -> bool {
+    let runs_command = preset
+        .model
+        .as_deref()
+        .is_some_and(|m| ModelSpec::parse(m).provider == ProviderKind::Command);
+    preset.mode.eq_ignore_ascii_case("explore") && !runs_command
+}
+
 /// Computes a deterministic SHA-256 digest over the entire confined plugin bundle
 /// (`kestrel-plugin.toml` plus every regular file under `root_canon`, sorted by normalized
 /// relative path). Any edit to a bundled script, hook, or server binary invalidates trust.
 pub fn compute_plugin_bundle_sha256(root_canon: &Path) -> Result<String> {
     let root_c = root_canon
-        .canonicalize()
+        .canonical()
         .unwrap_or_else(|_| root_canon.to_path_buf());
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut visited = HashSet::new();
@@ -194,27 +214,34 @@ fn collect_bundle_files(
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
-            let Ok(target_c) = path.canonicalize() else {
+            let Ok(target_c) = path.canonical() else {
                 continue;
             };
-            if !target_c.starts_with(root_c) || target_c.is_dir() {
+            let Ok(rel) = path.strip_prefix(root_c) else {
                 continue;
-            }
+            };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            // The scripts of a plugin used in place can sit behind links that leave it. Their
+            // content cannot be left out of what the user trusts.
             if target_c.is_file() {
-                if let Ok(rel) = path.strip_prefix(root_c) {
-                    out.push((rel.to_string_lossy().replace('\\', "/"), target_c));
-                }
+                out.push((rel, target_c));
+            } else if target_c.is_dir() && !target_c.starts_with(root_c) {
+                bail!(
+                    "plugin directory link '{rel}' points outside the plugin ({}); \
+                     copy the files into the plugin instead",
+                    target_c.display()
+                );
             }
             continue;
         }
         if meta.is_dir() {
-            if let Ok(dir_c) = path.canonicalize() {
+            if let Ok(dir_c) = path.canonical() {
                 if dir_c.starts_with(root_c) && visited.insert(dir_c.clone()) {
                     collect_bundle_files(root_c, &dir_c, visited, out)?;
                 }
             }
         } else if meta.is_file() {
-            if let Ok(file_c) = path.canonicalize() {
+            if let Ok(file_c) = path.canonical() {
                 if file_c.starts_with(root_c) {
                     if let Ok(rel) = file_c.strip_prefix(root_c) {
                         out.push((rel.to_string_lossy().replace('\\', "/"), file_c));
@@ -276,10 +303,7 @@ impl PluginManifest {
             || !self.hooks.is_empty()
             || !self.mcp_servers.is_empty()
             || !self.lsp_servers.is_empty()
-            || self
-                .subagents
-                .iter()
-                .any(|s| !s.mode.eq_ignore_ascii_case("explore"))
+            || self.subagents.iter().any(|s| !subagent_is_prompt_only(s))
     }
 
     pub fn capability_labels(&self) -> Vec<String> {
@@ -366,6 +390,9 @@ pub struct PluginRecord {
 struct TrustFile {
     #[serde(default)]
     trusted: BTreeMap<String, TrustEntry>,
+    /// Workspace root -> digest of its vetted `kestrel.toml` / `.env` settings (`kestrel trust`).
+    #[serde(default)]
+    workspaces: BTreeMap<String, TrustEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,14 +441,13 @@ impl TrustedPluginsStore {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&self.path, serde_json::to_string_pretty(file)?)
-            .with_context(|| format!("failed writing trust store {}", self.path.display()))?;
-        Ok(())
+        crate::session::write_atomically(&self.path, &serde_json::to_string_pretty(file)?)
+            .with_context(|| format!("failed writing trust store {}", self.path.display()))
     }
 
     fn key_for_manifest(manifest_path: &Path) -> String {
         manifest_path
-            .canonicalize()
+            .canonical()
             .unwrap_or_else(|_| manifest_path.to_path_buf())
             .to_string_lossy()
             .to_string()
@@ -461,6 +487,41 @@ impl TrustedPluginsStore {
             },
         );
         self.save(&store)
+    }
+
+    pub fn is_workspace_trusted(&self, workspace_root: &Path, digest: &str) -> bool {
+        self.load()
+            .workspaces
+            .get(&Self::key_for_manifest(workspace_root))
+            .is_some_and(|e| e.sha256 == digest)
+    }
+
+    pub fn trust_workspace(&self, workspace_root: &Path, digest: &str) -> Result<()> {
+        let mut store = self.load();
+        store.workspaces.insert(
+            Self::key_for_manifest(workspace_root),
+            TrustEntry {
+                sha256: digest.to_string(),
+                trusted_at: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                plugin_name: String::new(),
+            },
+        );
+        self.save(&store)
+    }
+
+    pub fn untrust_workspace(&self, workspace_root: &Path) -> Result<bool> {
+        let mut store = self.load();
+        let removed = store
+            .workspaces
+            .remove(&Self::key_for_manifest(workspace_root))
+            .is_some();
+        if removed {
+            self.save(&store)?;
+        }
+        Ok(removed)
     }
 
     pub fn untrust(&self, manifest_path: &Path) -> Result<bool> {
@@ -644,7 +705,7 @@ impl PluginManager {
             if !root.is_dir() {
                 continue;
             }
-            let Ok(root_canon) = root.canonicalize() else {
+            let Ok(root_canon) = root.canonical() else {
                 continue;
             };
             // Support pointing an extra_dir directly at a single plugin directory containing kestrel-plugin.toml.
@@ -664,7 +725,7 @@ impl PluginManager {
             };
 
             for dir in candidate_dirs {
-                let Ok(dir_canon) = dir.canonicalize() else {
+                let Ok(dir_canon) = dir.canonical() else {
                     continue;
                 };
                 if !dir_canon.starts_with(&root_canon) {
@@ -674,7 +735,7 @@ impl PluginManager {
                 if !manifest_path.is_file() {
                     continue;
                 }
-                let Ok(manifest_canon) = manifest_path.canonicalize() else {
+                let Ok(manifest_canon) = manifest_path.canonical() else {
                     continue;
                 };
                 if !manifest_canon.starts_with(&dir_canon) {
@@ -850,7 +911,7 @@ impl PluginManager {
             let exec_allowed = plugin.trust.allows_executable();
             let plugin_root = plugin
                 .root_dir
-                .canonicalize()
+                .canonical()
                 .unwrap_or_else(|_| plugin.root_dir.clone());
             let plugin_tool_names: HashSet<String> = plugin
                 .manifest
@@ -860,8 +921,7 @@ impl PluginManager {
                 .collect();
 
             for sa in &plugin.manifest.subagents {
-                let is_read_only = sa.mode.eq_ignore_ascii_case("explore");
-                if !is_read_only && !exec_allowed {
+                if !subagent_is_prompt_only(sa) && !exec_allowed {
                     continue;
                 }
                 let mut namespaced = sa.clone();
@@ -972,11 +1032,13 @@ impl PluginManager {
                         .as_nanos()
                 ));
                 std::fs::create_dir_all(&tmp)?;
+                let guard = RemoveOnDrop(tmp.clone());
                 let mut args = vec!["clone", "--depth", "1"];
                 if let Some(ref r) = git_ref {
                     args.push("--branch");
                     args.push(r.as_str());
                 }
+                args.push("--"); // the URL must not be read as an option
                 args.push(repo_url.as_str());
                 let tmp_str = tmp.to_string_lossy().to_string();
                 args.push(tmp_str.as_str());
@@ -986,7 +1048,6 @@ impl PluginManager {
                     .output()
                     .with_context(|| format!("failed spawning git clone for '{repo_url}'"))?;
                 if !out.status.success() {
-                    let _ = std::fs::remove_dir_all(&tmp);
                     bail!(
                         "git clone failed for '{repo_url}': {}",
                         String::from_utf8_lossy(&out.stderr).trim()
@@ -1004,14 +1065,13 @@ impl PluginManager {
 
                 let src_dir = match &subdir {
                     Some(sub) => confined_subdir(&tmp, sub).ok_or_else(|| {
-                        let _ = std::fs::remove_dir_all(&tmp);
                         anyhow::anyhow!("plugin subdirectory '{sub}' not found in cloned repo")
                     })?,
                     None => tmp.clone(),
                 };
                 (
                     src_dir,
-                    Some(tmp),
+                    Some(guard),
                     "git".to_string(),
                     repo_url,
                     git_ref,
@@ -1020,7 +1080,7 @@ impl PluginManager {
                 )
             } else {
                 let p = PathBuf::from(trimmed);
-                let canon = p.canonicalize().with_context(|| {
+                let canon = p.canonical().with_context(|| {
                     format!("local plugin path '{}' does not exist", p.display())
                 })?;
                 if !canon.is_dir() {
@@ -1067,9 +1127,7 @@ impl PluginManager {
                 }
             }
 
-            let stage_canon = stage_dir
-                .canonicalize()
-                .unwrap_or_else(|_| stage_dir.clone());
+            let stage_canon = stage_dir.canonical().unwrap_or_else(|_| stage_dir.clone());
             let normalized_name = manifest.name.to_ascii_lowercase();
             let dest_dir = plugins_root.join(&normalized_name);
             let dest_resolved = resolve_path_for_overlap(&dest_dir);
@@ -1168,7 +1226,7 @@ impl PluginManager {
                 }
             }
 
-            let dest_canon = dest_dir.canonicalize().unwrap_or(dest_dir);
+            let dest_canon = dest_dir.canonical().unwrap_or(dest_dir);
             let manifest_dest = dest_canon.join("kestrel-plugin.toml");
             let sha256 = compute_plugin_bundle_sha256(&dest_canon)?;
 
@@ -1214,9 +1272,6 @@ impl PluginManager {
             })
         })();
 
-        if let Some(tmp) = _temp_guard {
-            let _ = std::fs::remove_dir_all(tmp);
-        }
         result
     }
 
@@ -1462,7 +1517,7 @@ fn resolve_confined_relative_file(val: &str, plugin_root: &Path) -> String {
     {
         return val.to_string();
     }
-    if let Ok(canon) = plugin_root.join(val).canonicalize() {
+    if let Ok(canon) = plugin_root.join(val).canonical() {
         if canon.starts_with(plugin_root) && canon.is_file() {
             return canon.display().to_string();
         }
@@ -1492,12 +1547,12 @@ fn confined_subdir(root: &Path, rel: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    let root_canon = root.canonicalize().ok()?;
+    let root_canon = root.canonical().ok()?;
     let candidate = root_canon.join(rel_path);
     if !candidate.is_dir() {
         return None;
     }
-    let canon = candidate.canonicalize().ok()?;
+    let canon = candidate.canonical().ok()?;
     if canon.starts_with(&root_canon) {
         Some(canon)
     } else {
@@ -1586,7 +1641,7 @@ fn resolve_path_for_overlap(path: &Path) -> PathBuf {
             break;
         }
     }
-    let mut base = existing.canonicalize().unwrap_or(existing);
+    let mut base = existing.canonical().unwrap_or(existing);
     for seg in tail.into_iter().rev() {
         base.push(seg);
     }
@@ -1643,10 +1698,10 @@ fn expand_command_placeholders(template: &str, args: &str) -> String {
 
 fn copy_dir_safely(root_canon: &Path, src: &Path, dst: &Path) -> Result<()> {
     let root_c = root_canon
-        .canonicalize()
+        .canonical()
         .unwrap_or_else(|_| root_canon.to_path_buf());
     let mut visited_dirs = HashSet::new();
-    if let Ok(src_c) = src.canonicalize() {
+    if let Ok(src_c) = src.canonical() {
         visited_dirs.insert(src_c);
     }
     copy_dir_safely_inner(&root_c, src, dst, &mut visited_dirs)
@@ -1670,7 +1725,7 @@ fn copy_dir_safely_inner(
         if meta.file_type().is_symlink() {
             // Skip broken symlinks, symlinks pointing outside the plugin root, and all directory
             // symlinks (prevents ancestor loops like `loop -> .` and exponential tree duplication).
-            let Ok(target_canon) = path.canonicalize() else {
+            let Ok(target_canon) = path.canonical() else {
                 continue;
             };
             if !target_canon.starts_with(root_c) || target_canon.is_dir() {
@@ -1684,7 +1739,7 @@ fn copy_dir_safely_inner(
         }
         let dst_path = dst.join(&name);
         if meta.is_dir() {
-            if let Ok(dir_c) = path.canonicalize() {
+            if let Ok(dir_c) = path.canonical() {
                 if !dir_c.starts_with(root_c) || !visited_dirs.insert(dir_c) {
                     continue;
                 }

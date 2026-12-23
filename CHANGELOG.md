@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `kestrel auth login|list|logout` saves API keys in the macOS Keychain, Windows Credential Manager or Linux Secret Service, with an owner-only file as fallback. Keys are typed at a hidden prompt and checked with the provider first.
+- Kestrel asks for a provider and key on first run, and for a missing key at startup, with `/login`, and in the TUI when you switch to a model without one. `kestrel doctor` shows where each key comes from.
+- `compact_at_tokens` in `kestrel.toml`, `--compact-at` and the Rust SDK's `compact_at_tokens()` set the context size at which a conversation is compacted.
+
+### Security
+- `KESTREL_API_KEY` and `KESTREL_BASE_URL` now apply only to the main model and to other models from the same provider. Before, planner, fast, fallback and subagent models from other providers received that key too. Switching models over JSON-RPC no longer carries a key to a different provider.
+- `compatible/` models no longer receive `OPENAI_API_KEY`. If your server needs it, set `api_key_env = "OPENAI_API_KEY"` in a profile.
+- API keys in `.env` files, and those Kestrel uses, are hidden from the model in file, search and shell tool output. Sandboxed commands cannot read Kestrel's own key files.
+- A workspace's own config can no longer run commands, redirect API traffic or loosen permissions until you approve it with `kestrel trust`. Approval lapses when the config changes.
+- `kestrel serve --http` requires a bearer token (`KESTREL_HTTP_TOKEN`, or one generated at startup) and refuses foreign `Origin` and `Host` headers.
+- Hooks, approvals and the audit log now cover tools called from Code Mode, and custom shell tools and the diagnostics command respect the permission mode.
+- Plugin subagents that use a `cmd://` model need plugin trust, and plugin content behind symbolic links counts towards the trusted digest.
+- Session ids can no longer point outside the sessions directory, language servers no longer receive API keys, and control characters in model output are not sent to the terminal by the REPL.
+
+### Changed
+- **Package names**: the crates are now `kestrel-code` and `kestrel-code-core`, and the Python package is `kestrel-code-sdk`, because the old names belong to other projects. The `kestrel` command and all imports are unchanged. To install from source, use `cargo install --git https://github.com/adeyemiadekunle/kestrel kestrel-code`.
+- **Suggested models** are now each provider's current coding models, and models that are shut down or superseded are gone from the list: GPT-5, `o3`, `o4-mini`, `gpt-5-codex`, `deepseek-chat`, `deepseek-reasoner`, Grok 3 and 4, Llama 3.3 and 4, and Gemini 3. Other models still work by name.
+- **Meta** now uses the Meta Model API (`api.meta.ai`) and its Muse models, with `META_API_KEY` or `MODEL_API_KEY`. For the old Llama API set `META_BASE_URL`; `LLAMA_API_KEY` is no longer read.
+- **GPT-6** models use OpenAI's Responses API, which several of them need for tool calls.
+- Models that think before answering may use 32,000 tokens per reply (was 8,192 for most), and cost estimates use each provider's current prices.
+- **SDKs and JSON-RPC**: host tools are no longer read-only by default. Pass `read_only=True` / `readOnly: true` for tools that change nothing; others need approval.
+- **SDKs**: `KestrelHttpClient` takes a `token`. Prompts and Code Mode runs have no default time limit in Python.
+- **TUI**: approving a request takes `y`; Enter no longer approves.
+- Claude 4.6 and later use adaptive thinking, and the model catalog lists current Claude models. Anthropic input token counts now include cache reads.
+
+- **Context windows** follow the providers' documentation: Claude 4.6 and later 1M (was 200K), GPT-5.4 and later 922K of input, DeepSeek and several NVIDIA-hosted models 1M.
+- **Compaction** starts at 200,000 tokens, or at 80% of the window if that is less, instead of always at 80%. Above that size several providers charge more per token. It uses the token counts the provider reports, and counts tool definitions.
+- **Ollama** is asked for the whole `context_window` you configure. It was silently limited to 131,072 tokens.
+
+### Fixed
+- `edit_file` could not replace several lines at once in files with Windows line endings, and left mixed endings when it added lines. It now keeps the file's own endings.
+- **Windows**: scripts bundled with plugins, Git worktrees and language servers get plain paths (`C:\...`) instead of the `\\?\` form they cannot open.
+- A request the provider refuses as too long is compacted and sent again instead of ending the turn. Compaction no longer runs on every step when it cannot shrink the conversation, and what it summarizes always fits the summarizing model.
+- With `--no-stream`, `kestrel run` and the REPL never printed the model's answer.
+- **Code Mode**: scripts could crash the process (cyclic values, deep nesting, self-mutating methods, runaway strings). These are now errors, and scripts cannot catch their own resource limits. Compound assignment to elements, `finally`, escapes, number literals, `parseInt` and regular expression replacement follow JavaScript.
+- **Providers**: errors sent inside a stream, cut-off streams and malformed tool arguments are reported instead of being treated as complete answers. Claude's signed and redacted thinking is sent back unchanged.
+- **Shell commands**: timeouts apply to child processes too. Multi-file patches apply completely or not at all.
+- **TUI**: non-ASCII input no longer crashes, long conversations scroll to the end, multi-line pastes are kept whole, and the terminal is restored after a crash.
+- **Language servers**: a crashed server fails at once and is restarted, rather than timing out on every request.
+- **Subagents**: an explicit `explore` mode is no longer overridden by a preset.
+- Memory saved by several processes at once is no longer lost, memory search works for non-Latin text, session files are replaced in one step, and undo restores every file it can.
+- **Python SDK**: a harness that writes a lot to stderr no longer hangs the client. **Node SDK**: a harness that exits no longer crashes the host process.
+- Install instructions no longer name packages that belong to other projects or are not published.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added

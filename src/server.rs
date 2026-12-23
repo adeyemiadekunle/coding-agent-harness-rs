@@ -1,6 +1,5 @@
 use crate::agent::{AgentHarness, CollectingEventSink, EventSink, HarnessEvent};
 use crate::checkpoint::CheckpointManager;
-use crate::codemode::tool::CodeExecuteTool;
 use crate::codemode::ExecutionMode;
 use crate::commands::CommandRegistry;
 use crate::intel::diagnostics::run_workspace_diagnostics;
@@ -11,7 +10,7 @@ use crate::llm::{has_provider_credentials, list_provider_models, ClientOptions};
 use crate::mcp::{read_jsonrpc_message, write_jsonrpc_message};
 use crate::memory::{MemoryScope, MemoryStore};
 use crate::plugins::PluginManager;
-use crate::policy::WorkspacePolicy;
+use crate::policy::{ActionKind, WorkspacePolicy};
 use crate::skills::SkillManager;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use crate::worktree::WorktreeManager;
@@ -132,7 +131,13 @@ impl Tool for RpcCallbackTool {
         self.read_only
     }
 
-    fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        if !self.read_only {
+            let action = ActionKind::ExternalTool(self.def.name.clone());
+            if let Err(e) = ctx.policy.check_action(&action) {
+                return ToolOutput::err(e.to_string());
+            }
+        }
         self.bridge.invoke(&self.def.name, args)
     }
 }
@@ -231,16 +236,8 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
                         Err(e) => (format!("{e:#}"), true),
                     }
                 } else {
-                    let ctx = harness.make_tool_context();
-                    if let Some(tool) = harness.catalog.get(name) {
-                        let out = tool.execute(args, &ctx);
-                        (out.content, out.is_error)
-                    } else if let Some(tool) = harness.tools.get(name) {
-                        let out = tool.execute(args, &ctx);
-                        (out.content, out.is_error)
-                    } else {
-                        (format!("unknown tool: {name}"), true)
-                    }
+                    let out = harness.execute_tool(name, args);
+                    (out.content, out.is_error)
                 };
                 json!({
                     "jsonrpc": "2.0",
@@ -322,6 +319,19 @@ fn dispatch_shared_rpc(
     method: &str,
     params: &Value,
 ) -> Option<Value> {
+    if matches!(
+        method,
+        "worktree.create" | "worktree.merge" | "worktree.remove"
+    ) {
+        let target = WorktreeManager::worktrees_dir(&state.canonical_root);
+        if let Err(e) = state.policy.check_action(&ActionKind::WriteFile(target)) {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32000, "message": format!("{method} denied: {e}") }
+            }));
+        }
+    }
     let resp = match method {
         "harness.info" => json!({
             "jsonrpc": "2.0",
@@ -809,10 +819,11 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                         .get("parameters")
                         .cloned()
                         .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                    // A read-only tool skips approval, so the host has to say so explicitly.
                     let read_only = params
                         .get("read_only")
                         .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     if name.is_empty() {
                         json!({
                             "jsonrpc": "2.0",
@@ -859,12 +870,7 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                             },
                         )
                     };
-                    if opts.base_url.is_none() {
-                        opts.base_url = harness.client.base_url_override.clone();
-                    }
-                    if opts.api_key.is_none() {
-                        opts.api_key = harness.client.api_key_override.clone();
-                    }
+                    harness.client.share_connection(&resolved, &mut opts);
                     match harness.switch_model(&resolved, opts) {
                         Ok(caps) => json!({
                             "jsonrpc": "2.0",
@@ -906,8 +912,7 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                 "codemode.exec" => {
                     let out = {
                         let _guard = InFlightGuard::new(&in_flight);
-                        let ctx = harness.make_tool_context();
-                        CodeExecuteTool.execute(params, &ctx)
+                        harness.execute_code(params)
                     };
                     json!({
                         "jsonrpc": "2.0",
@@ -970,8 +975,7 @@ pub fn handle_jsonrpc_line(harness: &mut AgentHarness, line: &str) -> Option<Str
             }
         }
         "codemode.exec" => {
-            let ctx = harness.make_tool_context();
-            let out = CodeExecuteTool.execute(params, &ctx);
+            let out = harness.execute_code(params);
             json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1004,7 +1008,7 @@ pub fn handle_http_daemon_request(
     accept_sse: bool,
     body: &[u8],
 ) -> (u16, &'static str, String) {
-    let clean_path = path.split('?').next().unwrap_or(path);
+    let (clean_path, query) = path.split_once('?').unwrap_or((path, ""));
     match (method, clean_path) {
         ("GET", "/health") => (
             200,
@@ -1017,8 +1021,7 @@ pub fn handle_http_daemon_request(
             })
             .to_string(),
         ),
-        ("GET", p) if p.starts_with("/v1/models") => {
-            let query = p.split_once('?').map(|(_, q)| q).unwrap_or("");
+        ("GET", "/v1/models") => {
             let is_live = query
                 .split('&')
                 .any(|kv| kv == "live=true" || kv == "live=1");
@@ -1072,8 +1075,7 @@ pub fn handle_http_daemon_request(
         }
         ("POST", "/v1/codemode") => {
             let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-            let ctx = harness.make_tool_context();
-            let out = CodeExecuteTool.execute(args, &ctx);
+            let out = harness.execute_code(args);
             (
                 if out.is_error { 400 } else { 200 },
                 "application/json",
@@ -1287,61 +1289,265 @@ pub fn handle_http_daemon_request(
     }
 }
 
+/// Largest accepted HTTP request body.
+const MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
+/// Largest accepted request line plus headers.
+const MAX_HTTP_HEAD: u64 = 64 * 1024;
+
+/// Security-relevant request headers.
+#[derive(Debug, Default, Clone)]
+pub struct HttpRequestHead {
+    pub method: String,
+    pub path: String,
+    pub host: Option<String>,
+    pub origin: Option<String>,
+    pub authorization: Option<String>,
+    pub content_length: usize,
+    pub accept_sse: bool,
+}
+
+/// Decides whether an HTTP request may reach the harness, which can run shell commands.
+///
+/// A bearer token is always required. `Origin` and `Host` are also checked so a web page cannot
+/// use the daemon through the user's browser (CSRF / DNS rebinding) even if the token leaks.
+pub fn authorize_http_request(
+    head: &HttpRequestHead,
+    token: &str,
+    bound_to_loopback: bool,
+) -> std::result::Result<(), (u16, &'static str)> {
+    if head.origin.as_deref().is_some_and(|o| {
+        let authority = o.split_once("://").map_or(o, |(_, rest)| rest);
+        !is_loopback_authority(authority)
+    }) {
+        return Err((403, "cross-origin requests are not allowed"));
+    }
+    if bound_to_loopback && !head.host.as_deref().is_some_and(is_loopback_authority) {
+        return Err((403, "unexpected Host header"));
+    }
+    if head.method == "GET" && head.path == "/health" {
+        return Ok(());
+    }
+    let supplied = head
+        .authorization
+        .as_deref()
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, t)| t.trim())
+        .unwrap_or("");
+    if token.is_empty() || !constant_time_eq(supplied.as_bytes(), token.as_bytes()) {
+        return Err((401, "missing or invalid bearer token"));
+    }
+    Ok(())
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Generates an unguessable token from OS randomness.
+fn generate_http_token() -> Result<String> {
+    let mut seed = Vec::new();
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut buf))
+            .context("failed reading /dev/urandom")?;
+        seed.extend_from_slice(&buf);
+    }
+    #[cfg(not(unix))]
+    {
+        // `RandomState` is seeded by the OS once per thread, so sample several threads.
+        use std::hash::{BuildHasher, Hasher};
+        for _ in 0..4 {
+            let n = std::thread::spawn(|| {
+                std::collections::hash_map::RandomState::new()
+                    .build_hasher()
+                    .finish()
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("token generation failed"))?;
+            seed.extend_from_slice(&n.to_be_bytes());
+        }
+    }
+    Ok(crate::plugins::sha256_hex(&seed))
+}
+
+fn read_http_head<R: BufRead>(
+    reader: &mut R,
+) -> std::result::Result<Option<HttpRequestHead>, (u16, &'static str)> {
+    let mut limited = reader.take(MAX_HTTP_HEAD);
+    let mut line = String::new();
+    if limited.read_line(&mut line).unwrap_or(0) == 0 {
+        return Ok(None);
+    }
+    let mut parts = line.split_whitespace();
+    let mut head = HttpRequestHead {
+        method: parts.next().unwrap_or("").to_string(),
+        path: parts.next().unwrap_or("/").to_string(),
+        ..Default::default()
+    };
+    loop {
+        line.clear();
+        if limited.read_line(&mut line).unwrap_or(0) == 0 {
+            return Err((400, "incomplete or oversized request headers"));
+        }
+        if line == "\r\n" || line == "\n" {
+            return Ok(Some(head));
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "content-length" => {
+                head.content_length = value.parse().map_err(|_| (400, "bad Content-Length"))?;
+            }
+            "transfer-encoding" => return Err((411, "Content-Length is required")),
+            "accept" => {
+                head.accept_sse = value.to_ascii_lowercase().contains("text/event-stream");
+            }
+            "host" => head.host = Some(value.to_string()),
+            "origin" => head.origin = Some(value.to_string()),
+            "authorization" => head.authorization = Some(value.to_string()),
+            _ => {}
+        }
+    }
+}
+
 /// Runs a local HTTP/1.1 + SSE daemon bound to `addr`.
+///
+/// Requests need `Authorization: Bearer <token>`, taken from `KESTREL_HTTP_TOKEN` or generated and
+/// printed at startup.
 pub fn serve_http(addr: &str, harness: &mut AgentHarness) -> Result<()> {
     let listener =
         TcpListener::bind(addr).with_context(|| format!("failed binding HTTP daemon on {addr}"))?;
-    eprintln!("kestrel HTTP daemon listening on http://{addr}");
-
-    for stream in listener.incoming().flatten() {
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let mut req_line = String::new();
-        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-            continue;
+    let local = listener.local_addr()?;
+    let loopback = local.ip().is_loopback();
+    let configured = std::env::var("KESTREL_HTTP_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    eprintln!("kestrel HTTP daemon listening on http://{local}");
+    let token = match configured {
+        Some(t) => {
+            eprintln!("Authorization: Bearer <KESTREL_HTTP_TOKEN>");
+            t
         }
-        let mut parts = req_line.split_whitespace();
-        let method = parts.next().unwrap_or("GET");
-        let path = parts.next().unwrap_or("/");
-
-        let mut content_length = 0usize;
-        let mut accept_sse = false;
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    content_length = v.trim().parse().unwrap_or(0);
-                } else if k.trim().eq_ignore_ascii_case("accept")
-                    && v.to_ascii_lowercase().contains("text/event-stream")
-                {
-                    accept_sse = true;
-                }
-            }
+        None => {
+            let t = generate_http_token()?;
+            eprintln!("Authorization: Bearer {t}");
+            t
         }
-
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 {
-            let _ = reader.read_exact(&mut body);
-        }
-
-        let (status, content_type, resp_body) =
-            handle_http_daemon_request(harness, method, path, accept_sse, &body);
-        let reason = match status {
-            200 => "OK",
-            400 => "Bad Request",
-            404 => "Not Found",
-            _ => "Internal Server Error",
-        };
-        let http_resp = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-            resp_body.len()
-        );
-        let mut writer = stream;
-        let _ = writer.write_all(http_resp.as_bytes());
-        let _ = writer.flush();
+    };
+    if !loopback {
+        eprintln!("warning: listening beyond this machine over unencrypted HTTP; anyone with the token can run commands here");
     }
 
+    for stream in listener.incoming().flatten() {
+        // One misbehaving client must not take the daemon down.
+        if let Err(e) = serve_http_connection(stream, harness, &token, loopback) {
+            eprintln!("kestrel HTTP: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+fn serve_http_connection(
+    mut stream: std::net::TcpStream,
+    harness: &mut AgentHarness,
+    token: &str,
+    loopback: bool,
+) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    let head = match read_http_head(&mut reader) {
+        Ok(Some(h)) => h,
+        Ok(None) => return Ok(()),
+        Err((status, msg)) => return reject_http(stream, reader, status, msg),
+    };
+    if let Err((status, msg)) = authorize_http_request(&head, token, loopback) {
+        return reject_http(stream, reader, status, msg);
+    }
+    if head.content_length > MAX_HTTP_BODY {
+        return reject_http(stream, reader, 413, "request body too large");
+    }
+    let mut body = vec![0u8; head.content_length];
+    if reader.read_exact(&mut body).is_err() {
+        return write_http_error(&mut stream, 400, "request body shorter than Content-Length");
+    }
+
+    let (status, content_type, resp) =
+        handle_http_daemon_request(harness, &head.method, &head.path, head.accept_sse, &body);
+    write_http_response(&mut stream, status, content_type, &resp)
+}
+
+/// Answers without having read the whole request. Closing a socket that still holds unread data
+/// resets the connection, and the client may never see the answer, so discard some of it first.
+fn reject_http(
+    mut stream: std::net::TcpStream,
+    mut reader: BufReader<std::net::TcpStream>,
+    status: u16,
+    msg: &str,
+) -> Result<()> {
+    write_http_error(&mut stream, status, msg)?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    // Bounded, because the daemon serves one connection at a time.
+    stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let mut buf = [0u8; 16 * 1024];
+    while std::time::Instant::now() < deadline {
+        if !matches!(reader.read(&mut buf), Ok(n) if n > 0) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn write_http_error(stream: &mut std::net::TcpStream, status: u16, msg: &str) -> Result<()> {
+    write_http_response(
+        stream,
+        status,
+        "application/json",
+        &json!({ "error": msg }).to_string(),
+    )
+}
+
+fn write_http_response(
+    stream: &mut std::net::TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) -> Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    stream.flush()?;
     Ok(())
 }

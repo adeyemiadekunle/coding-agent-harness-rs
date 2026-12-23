@@ -31,6 +31,33 @@ pub enum LlmError {
     Parse(String),
 }
 
+impl LlmError {
+    /// True when the provider refused the request for being larger than the model's window.
+    pub fn is_context_overflow(&self) -> bool {
+        let text = match self {
+            Self::HttpStatus {
+                status: 400 | 413 | 422,
+                body,
+            } => body,
+            Self::Transport(body) => body,
+            _ => return false,
+        }
+        .to_ascii_lowercase();
+        [
+            "prompt is too long",
+            "context_length_exceeded",
+            "maximum context length",
+            "maximum prompt length",
+            "context window",
+            "input token count",
+            "input tokens exceed",
+            "exceeds the available context size",
+        ]
+        .iter()
+        .any(|t| text.contains(t))
+    }
+}
+
 pub fn classify_http_error(status: u16, headers: &[(String, String)], body: &str) -> LlmError {
     if status == 429 {
         let retry_after_ms = headers
@@ -63,6 +90,63 @@ pub fn classify_http_error(status: u16, headers: &[(String, String)], body: &str
         body: body.to_string(),
     }
 }
+
+/// Extracts an error that a provider reported inside a successful (HTTP 200) response, which is
+/// how every streaming API signals a failure after the headers have been sent.
+pub fn provider_error(v: &serde_json::Value) -> Option<LlmError> {
+    let err = v.get("error").filter(|e| !e.is_null())?;
+    let text = |key: &str| err.get(key).and_then(|x| x.as_str()).unwrap_or("");
+    let message = match err.as_str() {
+        Some(s) => s.to_string(),
+        None if !text("message").is_empty() => text("message").to_string(),
+        None => err.to_string(),
+    };
+    let code = err
+        .get("code")
+        .and_then(|c| c.as_u64().or_else(|| c.as_str()?.parse().ok()))
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|c| (400..600).contains(c));
+    let kind = format!("{} {} {}", text("type"), text("code"), text("status")).to_ascii_lowercase();
+    let status = code.unwrap_or_else(|| {
+        if kind.contains("rate_limit") || kind.contains("resource_exhausted") {
+            429
+        } else if [
+            "overloaded",
+            "server",
+            "internal",
+            "api_error",
+            "unavailable",
+            "timeout",
+        ]
+        .iter()
+        .any(|k| kind.contains(k))
+        {
+            503
+        } else {
+            400
+        }
+    });
+    Some(classify_http_error(status, &[], &message))
+}
+
+/// CR/LF in a URL or header would let its value add headers (or curl options) of its own.
+fn reject_control_chars(method: &str, url: &str, headers: &[(&str, &str)]) -> Result<(), LlmError> {
+    let bad = |s: &str| s.chars().any(|c| c.is_control() && c != '\t');
+    if bad(method) || bad(url) {
+        return Err(LlmError::Transport(
+            "request URL contains control characters".into(),
+        ));
+    }
+    if let Some((name, _)) = headers.iter().find(|(k, v)| bad(k) || bad(v)) {
+        return Err(LlmError::Transport(format!(
+            "header '{}' contains control characters (check for a stray newline in its value)",
+            name.escape_debug()
+        )));
+    }
+    Ok(())
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -120,6 +204,7 @@ impl HttpTransport for DefaultHttpTransport {
         timeout_secs: u64,
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
     ) -> Result<(u16, Vec<(String, String)>), LlmError> {
+        reject_control_chars(method, url, headers)?;
         if url.starts_with("http://") {
             send_http_plain(method, url, headers, body, timeout_secs, on_chunk)
         } else if url.starts_with("https://") {
@@ -180,15 +265,21 @@ fn send_http_plain(
     on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
 ) -> Result<(u16, Vec<(String, String)>), LlmError> {
     let parsed = parse_http_url(url)?;
-    let addr = (parsed.host.as_str(), parsed.port)
+    let addrs = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
-        .map_err(|e| LlmError::Transport(format!("DNS resolve failed for {}: {e}", parsed.host)))?
-        .next()
-        .ok_or_else(|| LlmError::Transport(format!("no socket addresses for {}", parsed.host)))?;
+        .map_err(|e| LlmError::Transport(format!("DNS resolve failed for {}: {e}", parsed.host)))?;
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| LlmError::Transport(format!("TCP connect failed to {url}: {e}")))?;
+    // `localhost` often resolves to `::1` first while the server listens on 127.0.0.1 only.
+    let mut connected = Err(format!("no socket addresses for {}", parsed.host));
+    for addr in addrs {
+        connected = TcpStream::connect_timeout(&addr, timeout.min(CONNECT_TIMEOUT))
+            .map_err(|e| format!("TCP connect failed to {url}: {e}"));
+        if connected.is_ok() {
+            break;
+        }
+    }
+    let mut stream = connected.map_err(LlmError::Transport)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -233,12 +324,13 @@ fn send_http_plain(
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.trim().parse::<usize>().ok());
 
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         let mut err_body = Vec::new();
-        stream_http_body(&mut reader, is_chunked, content_length, &mut |c| {
+        // The status matters more than a truncated error page.
+        let _ = stream_http_body(&mut reader, is_chunked, content_length, &mut |c| {
             err_body.extend_from_slice(c);
             Ok(())
-        })?;
+        });
         let text = String::from_utf8_lossy(&err_body).to_string();
         return Err(classify_http_error(status, &resp_headers, &text));
     }
@@ -307,7 +399,9 @@ fn stream_http_body<R: BufRead>(
                 .read_line(&mut size_line)
                 .map_err(|e| LlmError::Transport(format!("chunked size read failed: {e}")))?;
             if n == 0 {
-                break;
+                return Err(LlmError::Transport(
+                    "connection closed before the response was complete".into(),
+                ));
             }
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
             if size_hex.is_empty() {
@@ -322,11 +416,17 @@ fn stream_http_body<R: BufRead>(
                 let _ = reader.read_line(&mut trailer);
                 break;
             }
-            let mut buf = vec![0u8; chunk_len];
-            reader
-                .read_exact(&mut buf)
-                .map_err(|e| LlmError::Transport(format!("chunked body read failed: {e}")))?;
-            on_chunk(&buf)?;
+            // Read in pieces: the size is chosen by the server, so do not allocate it up front.
+            let mut remaining = chunk_len;
+            let mut buf = [0u8; 8192];
+            while remaining > 0 {
+                let take = remaining.min(buf.len());
+                reader
+                    .read_exact(&mut buf[..take])
+                    .map_err(|e| LlmError::Transport(format!("chunked body read failed: {e}")))?;
+                on_chunk(&buf[..take])?;
+                remaining -= take;
+            }
             // Consume CRLF after chunk.
             let mut crlf = [0u8; 2];
             let _ = reader.read_exact(&mut crlf);
@@ -342,7 +442,9 @@ fn stream_http_body<R: BufRead>(
                 .read(&mut buf[..to_read])
                 .map_err(|e| LlmError::Transport(format!("body read failed: {e}")))?;
             if n == 0 {
-                break;
+                return Err(LlmError::Transport(format!(
+                    "connection closed with {remaining} bytes of the response missing"
+                )));
             }
             on_chunk(&buf[..n])?;
             remaining -= n;
@@ -378,6 +480,16 @@ fn next_temp_id() -> u64 {
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Stops curl if the caller gives up on the response early.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn escape_curl_config_value(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -408,9 +520,13 @@ fn send_https_curl(
 
     if let Some(b) = body {
         let path = std::env::temp_dir().join(format!(
-            "harness-req-{}-{}.json",
+            "kestrel-req-{}-{}-{}.json",
             std::process::id(),
-            next_temp_id()
+            next_temp_id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
         ));
         #[cfg(unix)]
         {
@@ -440,6 +556,14 @@ fn send_https_curl(
         temp_guard = Some(TempFileGuard { path });
     }
 
+    // Long model responses stream for many minutes, so long timeouts limit silence, not duration.
+    let limits_silence = timeout_secs >= 120;
+    let timeout_secs = timeout_secs.max(1).to_string();
+    let time_limit: &[&str] = if limits_silence {
+        &["--speed-limit", "1", "--speed-time", &timeout_secs]
+    } else {
+        &["--max-time", &timeout_secs]
+    };
     let mut child = Command::new("curl")
         .args([
             "--silent",
@@ -447,24 +571,36 @@ fn send_https_curl(
             "--no-buffer",
             "--include",
             "--http1.1",
-            "--max-time",
-            &timeout_secs.max(1).to_string(),
-            "--config",
-            "-",
+            "--connect-timeout",
+            &CONNECT_TIMEOUT.as_secs().to_string(),
         ])
+        .args(time_limit)
+        .args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
+        .map(ChildGuard)
         .map_err(|e| LlmError::Transport(format!("failed spawning curl for HTTPS: {e}")))?;
+    let read_stderr = {
+        let stderr = child.0.stderr.take();
+        move || {
+            let mut msg = String::new();
+            if let Some(mut s) = stderr {
+                let _ = s.read_to_string(&mut msg);
+            }
+            msg.trim().to_string()
+        }
+    };
 
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = child.0.stdin.take() {
         stdin
             .write_all(config.as_bytes())
             .map_err(|e| LlmError::Transport(format!("failed writing curl config: {e}")))?;
     }
 
     let stdout = child
+        .0
         .stdout
         .take()
         .ok_or_else(|| LlmError::Transport("missing curl stdout".into()))?;
@@ -473,23 +609,13 @@ fn send_https_curl(
     let (status, resp_headers) = match header_res {
         Ok(v) => v,
         Err(e) => {
-            let mut stderr_msg = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut stderr_msg);
-            }
-            let _ = child.wait();
-            drop(temp_guard);
-            return Err(LlmError::Transport(format!(
-                "{e}; curl stderr: {stderr_msg}"
-            )));
+            return Err(LlmError::Transport(format!("{e}; {}", read_stderr())));
         }
     };
 
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         let mut err_body = Vec::new();
         let _ = reader.read_to_end(&mut err_body);
-        let _ = child.wait();
-        drop(temp_guard);
         let text = String::from_utf8_lossy(&err_body).to_string();
         return Err(classify_http_error(status, &resp_headers, &text));
     }
@@ -506,12 +632,14 @@ fn send_https_curl(
     }
 
     let exit = child
+        .0
         .wait()
         .map_err(|e| LlmError::Transport(format!("curl wait failed: {e}")))?;
     drop(temp_guard);
     if !exit.success() {
         return Err(LlmError::Transport(format!(
-            "curl exited with status {exit}"
+            "response from {url} was cut off: {}",
+            read_stderr()
         )));
     }
     Ok((status, resp_headers))
@@ -562,15 +690,14 @@ impl SseReader {
     }
 
     pub fn finish(&mut self) -> Vec<(Option<String>, String)> {
-        if !self.buffer.is_empty() {
-            let trailing = std::mem::take(&mut self.buffer);
-            let mut out = self.feed(b"\n");
-            let _ = trailing;
-            out.extend(self.flush_pending());
-            out
+        // Terminate a last line that arrived without its newline.
+        let mut out = if self.buffer.is_empty() {
+            Vec::new()
         } else {
-            self.flush_pending()
-        }
+            self.feed(b"\n")
+        };
+        out.extend(self.flush_pending());
+        out
     }
 
     fn flush_pending(&mut self) -> Vec<(Option<String>, String)> {

@@ -1,5 +1,5 @@
 [package]
-name = "kestrel-core"
+name = "kestrel-code-core"
 version = "0.7.0"
 edition = "2021"
 license = "MIT"
@@ -7,6 +7,9 @@ repository = "https://github.com/adeyemiadekunle/kestrel"
 description = "WASM-portable core for Kestrel: provider capabilities, request normalization, XML streaming filter, BM25 tool search, and CodeModeVm"
 keywords = ["ai", "coding-agent", "llm", "wasm", "codemode"]
 categories = ["development-tools", "wasm"]
+
+[lib]
+name = "kestrel_core"
 
 [dependencies]
 anyhow = "1"

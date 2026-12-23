@@ -3,7 +3,6 @@
 
 use anyhow::Result;
 pub use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent};
-use kestrel::codemode::tool::CodeExecuteTool;
 pub use kestrel::codemode::ExecutionMode;
 pub use kestrel::commands::{CommandRegistry, CommandSource, SlashCommand};
 pub use kestrel::config::{CatalogItem, HarnessConfig, ModelProfile};
@@ -29,6 +28,7 @@ pub use kestrel::tasks::{BackgroundTaskManager, BackgroundTaskState, TaskSummary
 pub use kestrel::tools::custom_tools::CustomToolConfig;
 pub use kestrel::tools::subagent_tool::{SubagentPreset, SubagentSpec};
 pub use kestrel::tools::{Tool, ToolContext, ToolOutput};
+use kestrel::trust::WorkspaceTrust;
 pub use kestrel::worktree::{WorktreeInfo, WorktreeManager, WorktreeMergeOutcome};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -122,6 +122,7 @@ pub struct HeadlessHarnessBuilder {
     execution_mode: Option<ExecutionMode>,
     sandbox_mode: Option<SandboxMode>,
     max_steps: Option<usize>,
+    compact_at_tokens: Option<usize>,
     stream: Option<bool>,
     thinking_budget_tokens: Option<u32>,
     planner_model: Option<String>,
@@ -132,6 +133,7 @@ pub struct HeadlessHarnessBuilder {
     skill_dirs: Vec<PathBuf>,
     plugin_dirs: Vec<PathBuf>,
     trust_store_path: Option<PathBuf>,
+    trust_workspace: bool,
 }
 
 impl HeadlessHarnessBuilder {
@@ -147,6 +149,7 @@ impl HeadlessHarnessBuilder {
             execution_mode: None,
             sandbox_mode: None,
             max_steps: None,
+            compact_at_tokens: None,
             stream: None,
             thinking_budget_tokens: None,
             planner_model: None,
@@ -157,6 +160,7 @@ impl HeadlessHarnessBuilder {
             skill_dirs: Vec::new(),
             plugin_dirs: Vec::new(),
             trust_store_path: None,
+            trust_workspace: false,
         }
     }
 
@@ -202,6 +206,13 @@ impl HeadlessHarnessBuilder {
 
     pub fn max_steps(mut self, steps: usize) -> Self {
         self.max_steps = Some(steps);
+        self
+    }
+
+    /// Context size at which to compact the conversation (default 200,000 tokens, at most 80% of
+    /// the model's window).
+    pub fn compact_at_tokens(mut self, tokens: usize) -> Self {
+        self.compact_at_tokens = Some(tokens);
         self
     }
 
@@ -283,8 +294,24 @@ impl HeadlessHarnessBuilder {
         self
     }
 
+    /// Accept every setting in the workspace's own `kestrel.toml` / `.env`, including hooks, MCP
+    /// servers and permission changes. Leave off for repositories you do not control.
+    pub fn trust_workspace(mut self, trusted: bool) -> Self {
+        self.trust_workspace = trusted;
+        self
+    }
+
     pub fn build(self) -> Result<HeadlessHarness> {
-        let mut config = HarnessConfig::load(self.config_path.as_deref(), &self.workspace)?;
+        let workspace_trust = match (self.trust_workspace, &self.trust_store_path) {
+            (true, _) => WorkspaceTrust::Always,
+            (false, Some(path)) => WorkspaceTrust::Store(TrustedPluginsStore::new(path.clone())),
+            (false, None) => WorkspaceTrust::default(),
+        };
+        let mut config = HarnessConfig::load_with_trust(
+            self.config_path.as_deref(),
+            &self.workspace,
+            &workspace_trust,
+        )?;
         let trust_store = TrustedPluginsStore::new(
             self.trust_store_path
                 .unwrap_or_else(TrustedPluginsStore::default_path),
@@ -296,7 +323,7 @@ impl HeadlessHarnessBuilder {
         ));
         plugins_mgr.apply_to_config(&mut config);
         let requested_model = self.model.unwrap_or_else(|| config.default_model.clone());
-        let (resolved_spec, opts) = config.resolve_model_and_options(
+        let (resolved_spec, opts) = config.resolve_main_model(
             &requested_model,
             self.base_url,
             self.api_key,
@@ -344,6 +371,7 @@ impl HeadlessHarnessBuilder {
 
         let agent_cfg = AgentConfig {
             max_steps: self.max_steps.unwrap_or(config.max_steps),
+            compact_at_tokens: self.compact_at_tokens.or(config.compact_at_tokens),
             stream: self.stream.unwrap_or(config.stream),
             thinking_budget_tokens: self
                 .thinking_budget_tokens
@@ -554,11 +582,8 @@ impl HeadlessHarness {
 
     /// Executes a TypeScript/JS Code Mode script directly in the workspace sandbox.
     pub fn execute_code(&self, script: &str, dry_run: bool) -> ToolOutput {
-        let ctx = self.inner.make_tool_context();
-        CodeExecuteTool.execute(
-            json!({ "code": script, "atomic": true, "dry_run": dry_run }),
-            &ctx,
-        )
+        self.inner
+            .execute_code(json!({ "code": script, "atomic": true, "dry_run": dry_run }))
     }
 
     /// Generates a ranked multi-language repository symbol map.
@@ -687,6 +712,7 @@ return { ticket: ticket.content, hasText: file.includes("rust sdk ready") };
                 read_only: true,
                 expose_directly: false,
                 plugin_root: None,
+                timeout_secs: None,
             })
             .add_subagent_preset(SubagentPreset {
                 name: "reviewer".into(),

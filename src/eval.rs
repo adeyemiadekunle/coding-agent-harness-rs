@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalTask {
@@ -522,7 +522,10 @@ pub fn run_eval_suite_k(
                             policy.sandbox_mode,
                             &policy.sandbox_passthrough_env,
                         )
-                        .and_then(|mut c| Ok(c.output()?.status.success()))
+                        .and_then(|c| {
+                            let limit = Duration::from_secs(300);
+                            Ok(crate::process::run_captured(c, None, limit)?.success())
+                        })
                         .unwrap_or(false)
                     } else {
                         false

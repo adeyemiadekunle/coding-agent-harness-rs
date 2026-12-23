@@ -1,0 +1,290 @@
+//! Bounded child-process execution shared by every tool that shells out.
+//!
+//! Children run in their own process group with stdin detached, so a timeout reaps the whole
+//! tree instead of only the immediate `sh`, and children can never consume the harness's own
+//! stdin (which carries the REPL prompt or the JSON-RPC stream).
+
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Bytes retained from the start and from the end of each output stream.
+const CAPTURE_HALF_BYTES: usize = 2 * 1024 * 1024;
+/// How long to wait for output pipes to close once the main process has exited.
+const PIPE_GRACE: Duration = Duration::from_millis(750);
+
+#[derive(Debug, Clone)]
+pub struct ProcessOutcome {
+    pub status: Option<ExitStatus>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    /// Background descendants still held the output pipes after exit and were terminated.
+    pub killed_leftovers: bool,
+}
+
+impl ProcessOutcome {
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.status.is_some_and(|s| s.success())
+    }
+
+    pub fn code(&self) -> i32 {
+        self.status.and_then(|s| s.code()).unwrap_or(-1)
+    }
+}
+
+/// Keeps the first and last `CAPTURE_HALF_BYTES` of a stream so runaway output cannot exhaust memory.
+#[derive(Default)]
+struct CappedBuffer {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    dropped: usize,
+}
+
+impl CappedBuffer {
+    fn push(&mut self, mut data: &[u8]) {
+        let room = CAPTURE_HALF_BYTES - self.head.len();
+        let take = room.min(data.len());
+        self.head.extend_from_slice(&data[..take]);
+        data = &data[take..];
+        self.tail.extend(data);
+        let excess = self.tail.len().saturating_sub(CAPTURE_HALF_BYTES);
+        self.tail.drain(..excess);
+        self.dropped += excess;
+    }
+
+    fn render(&self) -> String {
+        let mut bytes = self.head.clone();
+        if self.dropped > 0 {
+            bytes.extend_from_slice(
+                format!("\n[... {} bytes of output dropped ...]\n", self.dropped).as_bytes(),
+            );
+        }
+        bytes.extend(self.tail.iter());
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+}
+
+fn spawn_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    done: mpsc::Sender<()>,
+) -> Arc<Mutex<CappedBuffer>> {
+    let buf = Arc::new(Mutex::new(CappedBuffer::default()));
+    let sink = buf.clone();
+    std::thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => sink.lock().unwrap().push(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    buf
+}
+
+/// Puts the command in its own process group so the whole tree can be signalled together.
+pub fn isolate_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    // SAFETY: plain syscall; the child was made leader of its own group at spawn.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+/// Runs `cmd` to completion or until `timeout`, capturing bounded stdout/stderr.
+pub fn run_captured(
+    mut cmd: Command,
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+) -> io::Result<ProcessOutcome> {
+    isolate_process_group(&mut cmd);
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd.spawn()?;
+    let _registration = register_group(child.id());
+
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        });
+    }
+    let (done_tx, done_rx) = mpsc::channel();
+    let out = spawn_reader(child.stdout.take(), done_tx.clone());
+    let err = spawn_reader(child.stderr.take(), done_tx);
+
+    let mut timed_out = false;
+    let mut poll = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() >= deadline => {
+                timed_out = true;
+                kill_tree(&mut child);
+                break child.wait().ok();
+            }
+            Ok(None) => {
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(25));
+            }
+            Err(_) => {
+                kill_tree(&mut child);
+                break child.wait().ok();
+            }
+        }
+    };
+
+    let mut killed_leftovers = false;
+    if !wait_for_readers(&done_rx, 2, PIPE_GRACE) {
+        killed_leftovers = !timed_out;
+        kill_tree(&mut child);
+        // A descendant that left the group may still hold a pipe; return what was captured.
+        wait_for_readers(&done_rx, 1, PIPE_GRACE);
+    }
+
+    let stdout = out.lock().unwrap().render();
+    let stderr = err.lock().unwrap().render();
+    Ok(ProcessOutcome {
+        status,
+        stdout,
+        stderr,
+        timed_out,
+        killed_leftovers,
+    })
+}
+
+fn wait_for_readers(done: &mpsc::Receiver<()>, count: usize, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    (0..count).all(|_| {
+        done.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+    })
+}
+
+const MAX_GROUPS: usize = 256;
+static ACTIVE_GROUPS: [AtomicI32; MAX_GROUPS] = [const { AtomicI32::new(0) }; MAX_GROUPS];
+
+/// Removes a process group from the signal-forwarding table when dropped.
+#[derive(Debug)]
+pub struct GroupRegistration(Option<usize>);
+
+impl Drop for GroupRegistration {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            ACTIVE_GROUPS[slot].store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Records a child process group so `install_signal_forwarding` can stop it on Ctrl-C.
+pub fn register_group(pid: u32) -> GroupRegistration {
+    let slot = ACTIVE_GROUPS.iter().position(|s| {
+        s.compare_exchange(0, pid as i32, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    });
+    GroupRegistration(slot)
+}
+
+/// Forwards SIGINT/SIGTERM/SIGHUP to running child groups before exiting. Children live in
+/// their own groups, so without this a Ctrl-C in the terminal would orphan them.
+/// Only the CLI binary installs this; embedding applications keep their own handlers.
+pub fn install_signal_forwarding() {
+    #[cfg(unix)]
+    {
+        extern "C" fn forward(sig: libc::c_int) {
+            // SAFETY: atomics, kill, signal and raise are all async-signal-safe.
+            unsafe {
+                for slot in &ACTIVE_GROUPS {
+                    let pgid = slot.load(Ordering::SeqCst);
+                    if pgid > 0 {
+                        libc::kill(-pgid, libc::SIGTERM);
+                    }
+                }
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+        }
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: installs a handler that only performs async-signal-safe work.
+            unsafe {
+                let handler = forward as extern "C" fn(libc::c_int);
+                if libc::signal(sig, handler as libc::sighandler_t) == libc::SIG_IGN {
+                    libc::signal(sig, libc::SIG_IGN);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(script);
+        c
+    }
+
+    #[test]
+    fn timeout_kills_grandchildren_promptly() {
+        let start = Instant::now();
+        let out = run_captured(
+            sh("echo begin; sleep 30; echo end"),
+            None,
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        assert!(out.timed_out && !out.success());
+        assert!(out.stdout.contains("begin") && !out.stdout.contains("end"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn background_child_holding_pipe_does_not_hang() {
+        let start = Instant::now();
+        let out = run_captured(sh("sleep 30 & echo ok"), None, Duration::from_secs(20)).unwrap();
+        assert!(out.success() && out.killed_leftovers);
+        assert_eq!(out.stdout.trim(), "ok");
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
+
+    #[test]
+    fn output_is_capped_and_stdin_is_detached() {
+        let out = run_captured(
+            sh("cat; head -c 9000000 /dev/zero | tr '\\0' x; echo TAIL"),
+            None,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(out.success());
+        assert!(out.stdout.len() < 2 * CAPTURE_HALF_BYTES + 200);
+        assert!(out.stdout.contains("bytes of output dropped") && out.stdout.ends_with("TAIL\n"));
+    }
+}

@@ -1,9 +1,9 @@
 use crate::llm::capabilities::{ModelCapabilities, ProviderKind, SystemRoleMode};
 use crate::llm::normalize::PreparedRequest;
-use crate::llm::transport::{HttpTransport, LlmError, SseReader};
+use crate::llm::transport::{provider_error, HttpTransport, LlmError, SseReader};
 use crate::llm::types::{
-    CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
-    ToolChoice,
+    parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
+    TokenUsage, ToolCall, ToolChoice,
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
@@ -254,6 +254,9 @@ impl OpenAiChatProvider {
     ) -> Result<CompletionResponse, LlmError> {
         let v: Value = serde_json::from_slice(body)
             .map_err(|e| LlmError::Parse(format!("invalid OpenAI JSON response: {e}")))?;
+        if let Some(err) = provider_error(&v) {
+            return Err(err);
+        }
 
         let choice = v
             .get("choices")
@@ -297,7 +300,7 @@ impl OpenAiChatProvider {
                     .unwrap_or("")
                     .to_string();
                 let args_val = match func.get("arguments") {
-                    Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                    Some(Value::String(s)) => parse_tool_arguments(s),
                     Some(other) if other.is_object() => other.clone(),
                     _ => json!({}),
                 };
@@ -418,11 +421,7 @@ impl OpenAiChatProvider {
         } else if !self.provider_kind.env_api_key_vars().is_empty()
             && self.provider_kind != ProviderKind::OpenAiCompatible
         {
-            return Err(LlmError::AuthMissing(format!(
-                "set {} or pass --api-key for {}",
-                self.provider_kind.env_api_key_vars().join(" / "),
-                self.provider_kind
-            )));
+            return Err(crate::llm::auth_missing(self.provider_kind));
         }
         for (k, v) in &prep.request.extra_headers {
             header_pairs.push((k.clone(), v.clone()));
@@ -448,14 +447,17 @@ impl OpenAiChatProvider {
         let mut resp_model = prep.request.model.clone();
         let mut cb = on_event.as_deref_mut();
 
-        let mut process_data = |data: &str| {
+        let mut process_data = |data: &str| -> Result<(), LlmError> {
             let trimmed = data.trim();
             if trimmed.is_empty() || trimmed == "[DONE]" {
-                return;
+                return Ok(());
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                return;
+                return Ok(());
             };
+            if let Some(err) = provider_error(&v) {
+                return Err(err);
+            }
             if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
                 resp_model = m.to_string();
             }
@@ -492,8 +494,20 @@ impl OpenAiChatProvider {
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
                         for tc in tcs {
-                            let idx =
-                                tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                            // Some compatible servers leave out `index`: a new ID then starts a
+                            // new call, and anything else continues the latest one.
+                            let new_id = tc
+                                .get("id")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty());
+                            let idx = match tc.get("index").and_then(|i| i.as_u64()) {
+                                Some(i) => i as usize,
+                                None => match (new_id, tool_acc.last_key_value()) {
+                                    (_, None) => 0,
+                                    (Some(id), Some((last, acc))) if acc.0 != id => last + 1,
+                                    (_, Some((last, _))) => *last,
+                                },
+                            };
                             let entry = tool_acc.entry(idx).or_insert_with(|| {
                                 (format!("call_{}", idx + 1), String::new(), String::new())
                             });
@@ -529,6 +543,7 @@ impl OpenAiChatProvider {
                     }
                 }
             }
+            Ok(())
         };
 
         self.transport.send_stream(
@@ -539,13 +554,13 @@ impl OpenAiChatProvider {
             300,
             &mut |chunk| {
                 for (_, data) in sse.feed(chunk) {
-                    process_data(&data);
+                    process_data(&data)?;
                 }
                 Ok(())
             },
         )?;
         for (_, data) in sse.finish() {
-            process_data(&data);
+            process_data(&data)?;
         }
 
         let mut parts = Vec::new();
@@ -560,11 +575,7 @@ impl OpenAiChatProvider {
         }
         for (_, (id, name, args_str)) in tool_acc {
             if !name.is_empty() {
-                let arguments = if args_str.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}))
-                };
+                let arguments = parse_tool_arguments(&args_str);
                 parts.push(ContentPart::ToolCall(ToolCall {
                     id,
                     name,

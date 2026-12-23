@@ -47,6 +47,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     }
 }
 

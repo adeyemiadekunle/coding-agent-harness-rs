@@ -1,5 +1,6 @@
 use crate::llm::types::{ContentPart, ToolDefinition};
 use crate::policy::ActionKind;
+use crate::secrets::{check_overwrite, visible_text};
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use base64::Engine;
 use serde_json::{json, Value};
@@ -68,7 +69,7 @@ impl Tool for ReadFileTool {
             ));
         }
 
-        let text = String::from_utf8_lossy(&bytes);
+        let text = visible_text(&path, String::from_utf8_lossy(&bytes).into_owned());
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
         let start = args
@@ -150,6 +151,9 @@ impl Tool for WriteFileTool {
         {
             return ToolOutput::err(e.to_string());
         }
+        if let Err(e) = check_overwrite(&path, content) {
+            return ToolOutput::err(e);
+        }
         if let Err(e) = ctx.checkpoints.record_before_write(&path) {
             return ToolOutput::err(e.to_string());
         }
@@ -169,6 +173,10 @@ impl Tool for WriteFileTool {
             line_count
         ))
     }
+}
+
+fn with_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 pub struct EditFileTool;
@@ -221,10 +229,21 @@ impl Tool for EditFileTool {
             Err(e) => return ToolOutput::err(format!("failed reading {}: {e}", path.display())),
         };
 
+        if old_str.is_empty() {
+            return ToolOutput::err("old_string must not be empty; use write_file to create files");
+        }
+        // read_file does not show line endings, so the model writes `\n` for files that use `\r\n`.
+        let all_crlf = original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
+        let (old_crlf, new_crlf) = (with_crlf(old_str), with_crlf(new_str));
+        let (old_str, new_str) = if all_crlf || !original.contains(old_str) {
+            (old_crlf.as_str(), new_crlf.as_str())
+        } else {
+            (old_str, new_str)
+        };
         let count = original.matches(old_str).count();
         if count == 0 {
             let first_line = old_str.lines().next().unwrap_or("").trim();
-            let hints: Vec<String> = original
+            let hints: Vec<String> = visible_text(&path, original)
                 .lines()
                 .enumerate()
                 .filter(|(_, l)| !first_line.is_empty() && l.contains(first_line))
@@ -244,6 +263,9 @@ impl Tool for EditFileTool {
             ));
         }
 
+        if let Err(e) = check_overwrite(&path, new_str) {
+            return ToolOutput::err(e);
+        }
         if let Err(e) = ctx.checkpoints.record_before_write(&path) {
             return ToolOutput::err(e.to_string());
         }
@@ -264,257 +286,4 @@ impl Tool for EditFileTool {
     }
 }
 
-pub struct ApplyPatchTool;
-
-impl Tool for ApplyPatchTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "apply_patch".into(),
-            description: "Apply a multi-file patch using `*** Begin Patch` (`*** Add File:`, `*** Update File:`, `*** Delete File:`) or standard unified diff (`--- a/...`, `+++ b/...`, `@@ ... @@`).".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "patch": { "type": "string", "description": "Patch content" }
-                },
-                "required": ["patch"]
-            }),
-        }
-    }
-
-    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        let Some(patch) = args.get("patch").and_then(|v| v.as_str()) else {
-            return ToolOutput::err("missing required argument: patch");
-        };
-
-        if patch.contains("*** Begin Patch") {
-            apply_structured_patch(patch, ctx)
-        } else {
-            apply_unified_diff(patch, ctx)
-        }
-    }
-}
-
-fn apply_structured_patch(patch: &str, ctx: &ToolContext) -> ToolOutput {
-    let lines: Vec<&str> = patch.lines().collect();
-    let mut i = 0;
-    let mut summary = Vec::new();
-
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some(raw_path) = line.strip_prefix("*** Add File: ") {
-            let raw_path = raw_path.trim();
-            i += 1;
-            let mut content = String::new();
-            while i < lines.len() && !lines[i].starts_with("*** ") {
-                let body_line = lines[i].strip_prefix('+').unwrap_or(lines[i]);
-                content.push_str(body_line);
-                content.push('\n');
-                i += 1;
-            }
-            let path = match ctx.policy.resolve_workspace_path(raw_path) {
-                Ok(p) => p,
-                Err(e) => return ToolOutput::err(e.to_string()),
-            };
-            if let Err(e) = ctx
-                .policy
-                .check_action(&ActionKind::WriteFile(path.clone()))
-            {
-                return ToolOutput::err(e.to_string());
-            }
-            if let Err(e) = ctx.checkpoints.record_before_write(&path) {
-                return ToolOutput::err(e.to_string());
-            }
-            if let Some(parent) = path.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    return ToolOutput::err(e.to_string());
-                }
-            }
-            if let Err(e) = std::fs::write(&path, content.as_bytes()) {
-                return ToolOutput::err(e.to_string());
-            }
-            summary.push(format!("Added {raw_path}"));
-        } else if let Some(raw_path) = line.strip_prefix("*** Delete File: ") {
-            let raw_path = raw_path.trim();
-            i += 1;
-            let path = match ctx.policy.resolve_workspace_path(raw_path) {
-                Ok(p) => p,
-                Err(e) => return ToolOutput::err(e.to_string()),
-            };
-            if let Err(e) = ctx
-                .policy
-                .check_action(&ActionKind::WriteFile(path.clone()))
-            {
-                return ToolOutput::err(e.to_string());
-            }
-            if let Err(e) = ctx.checkpoints.record_before_write(&path) {
-                return ToolOutput::err(e.to_string());
-            }
-            if path.exists() {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    return ToolOutput::err(e.to_string());
-                }
-            }
-            summary.push(format!("Deleted {raw_path}"));
-        } else if let Some(raw_path) = line.strip_prefix("*** Update File: ") {
-            let raw_path = raw_path.trim();
-            i += 1;
-            let path = match ctx.policy.resolve_workspace_path(raw_path) {
-                Ok(p) => p,
-                Err(e) => return ToolOutput::err(e.to_string()),
-            };
-            if let Err(e) = ctx
-                .policy
-                .check_action(&ActionKind::WriteFile(path.clone()))
-            {
-                return ToolOutput::err(e.to_string());
-            }
-            let mut content = match std::fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(e) => return ToolOutput::err(format!("failed reading {raw_path}: {e}")),
-            };
-            if let Err(e) = ctx.checkpoints.record_before_write(&path) {
-                return ToolOutput::err(e.to_string());
-            }
-
-            let mut hunks = Vec::new();
-            while i < lines.len() && !lines[i].starts_with("*** ") {
-                if lines[i].starts_with("@@") {
-                    i += 1;
-                    let mut old_block = Vec::new();
-                    let mut new_block = Vec::new();
-                    while i < lines.len()
-                        && !lines[i].starts_with("@@")
-                        && !lines[i].starts_with("*** ")
-                    {
-                        let l = lines[i];
-                        if let Some(rest) = l.strip_prefix(' ') {
-                            old_block.push(rest);
-                            new_block.push(rest);
-                        } else if let Some(rest) = l.strip_prefix('-') {
-                            old_block.push(rest);
-                        } else if let Some(rest) = l.strip_prefix('+') {
-                            new_block.push(rest);
-                        }
-                        i += 1;
-                    }
-                    hunks.push((old_block.join("\n"), new_block.join("\n")));
-                } else {
-                    i += 1;
-                }
-            }
-            for (old_b, new_b) in hunks {
-                if !old_b.is_empty() && content.contains(&old_b) {
-                    content = content.replacen(&old_b, &new_b, 1);
-                } else if old_b.is_empty() {
-                    content.push_str(&new_b);
-                } else {
-                    return ToolOutput::err(format!(
-                        "patch hunk did not match in {raw_path}:\n{old_b}"
-                    ));
-                }
-            }
-            if let Err(e) = std::fs::write(&path, content.as_bytes()) {
-                return ToolOutput::err(e.to_string());
-            }
-            summary.push(format!("Updated {raw_path}"));
-        } else {
-            i += 1;
-        }
-    }
-
-    if summary.is_empty() {
-        ToolOutput::err("no file operations found in patch")
-    } else {
-        ToolOutput::ok(summary.join("\n"))
-    }
-}
-
-fn apply_unified_diff(patch: &str, ctx: &ToolContext) -> ToolOutput {
-    let lines: Vec<&str> = patch.lines().collect();
-    let mut i = 0;
-    let mut summary = Vec::new();
-
-    while i < lines.len() {
-        if lines[i].starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ ") {
-            let plus_path = lines[i + 1]
-                .strip_prefix("+++ ")
-                .unwrap_or("")
-                .trim()
-                .trim_start_matches("b/")
-                .trim_start_matches("a/");
-            i += 2;
-            let path = match ctx.policy.resolve_workspace_path(plus_path) {
-                Ok(p) => p,
-                Err(e) => return ToolOutput::err(e.to_string()),
-            };
-            if let Err(e) = ctx
-                .policy
-                .check_action(&ActionKind::WriteFile(path.clone()))
-            {
-                return ToolOutput::err(e.to_string());
-            }
-            if let Err(e) = ctx.checkpoints.record_before_write(&path) {
-                return ToolOutput::err(e.to_string());
-            }
-            let mut content = std::fs::read_to_string(&path).unwrap_or_default();
-            while i < lines.len() && !lines[i].starts_with("--- ") {
-                if lines[i].starts_with("@@") {
-                    i += 1;
-                    let mut old_block = Vec::new();
-                    let mut new_block = Vec::new();
-                    while i < lines.len()
-                        && !lines[i].starts_with("@@")
-                        && !lines[i].starts_with("--- ")
-                    {
-                        let l = lines[i];
-                        if let Some(rest) = l.strip_prefix(' ') {
-                            old_block.push(rest);
-                            new_block.push(rest);
-                        } else if let Some(rest) = l.strip_prefix('-') {
-                            old_block.push(rest);
-                        } else if let Some(rest) = l.strip_prefix('+') {
-                            new_block.push(rest);
-                        }
-                        i += 1;
-                    }
-                    let old_str = old_block.join("\n");
-                    let new_str = new_block.join("\n");
-                    if old_str.is_empty() {
-                        if !content.is_empty() && !content.ends_with('\n') {
-                            content.push('\n');
-                        }
-                        content.push_str(&new_str);
-                        if !new_str.is_empty() {
-                            content.push('\n');
-                        }
-                    } else if content.contains(&old_str) {
-                        content = content.replacen(&old_str, &new_str, 1);
-                    } else {
-                        return ToolOutput::err(format!(
-                            "unified diff hunk failed to match in {plus_path}"
-                        ));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if let Some(parent) = path.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    return ToolOutput::err(e.to_string());
-                }
-            }
-            if let Err(e) = std::fs::write(&path, content.as_bytes()) {
-                return ToolOutput::err(e.to_string());
-            }
-            summary.push(format!("Patched {plus_path}"));
-        } else {
-            i += 1;
-        }
-    }
-
-    if summary.is_empty() {
-        ToolOutput::err("no unified diff headers (`---` / `+++`) found")
-    } else {
-        ToolOutput::ok(summary.join("\n"))
-    }
-}
+pub use crate::tools::patch::ApplyPatchTool;

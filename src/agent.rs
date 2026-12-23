@@ -2,14 +2,15 @@ use crate::checkpoint::CheckpointManager;
 use crate::codemode::tool_search::ToolCatalog;
 use crate::codemode::{render_codemode_system_section, ExecutionMode};
 use crate::context::{
-    build_system_prompt, compact_conversation, estimate_messages_tokens, prune_old_tool_outputs,
+    build_system_prompt, compact_conversation, estimate_request_tokens, prune_old_tool_outputs,
 };
-use crate::llm::capabilities::ModelCapabilities;
+use crate::llm::capabilities::{compaction_threshold, ModelCapabilities, ProviderKind};
 use crate::llm::transport::LlmError;
 use crate::llm::types::{
-    CompletionRequest, ContentPart, Message, Role, StreamEvent, TokenUsage, ToolCall, ToolChoice,
+    strip_signed_reasoning, CompletionRequest, ContentPart, Message, Role, StopReason, StreamEvent,
+    TokenUsage, ToolCall, ToolChoice,
 };
-use crate::llm::{ClientOptions, LlmClient};
+use crate::llm::{effective_base_url, ClientOptions, LlmClient};
 use crate::memory::MemoryStore;
 use crate::policy::{PermissionMode, WorkspacePolicy};
 use crate::router::{ModelRole, ModelRouter};
@@ -222,6 +223,17 @@ struct TerminalPrintState {
     in_text: bool,
 }
 
+/// Drops control characters (such as ESC) from model and tool text, so it cannot send commands to
+/// the user's terminal.
+fn terminal_safe(s: &str) -> std::borrow::Cow<'_, str> {
+    let unsafe_char = |c: char| c.is_control() && !matches!(c, '\n' | '\t' | '\r');
+    if s.contains(unsafe_char) {
+        s.replace(unsafe_char, "").into()
+    } else {
+        s.into()
+    }
+}
+
 impl EventSink for TerminalEventSink {
     fn on_event(&self, event: &HarnessEvent) {
         let mut st = self.state.lock().unwrap();
@@ -233,7 +245,7 @@ impl EventSink for TerminalEventSink {
                         eprint!("\x1b[2m[thinking] ");
                         st.in_thinking = true;
                     }
-                    eprint!("{d}");
+                    eprint!("{}", terminal_safe(d));
                     let _ = std::io::stderr().flush();
                 }
             }
@@ -245,7 +257,7 @@ impl EventSink for TerminalEventSink {
                 if !st.in_text {
                     st.in_text = true;
                 }
-                print!("{d}");
+                print!("{}", terminal_safe(d));
                 let _ = std::io::stdout().flush();
             }
             HarnessEvent::FallbackActivated { reason } => {
@@ -269,7 +281,11 @@ impl EventSink for TerminalEventSink {
                 }
                 let args_str = arguments.to_string();
                 let preview: String = args_str.chars().take(100).collect();
-                eprintln!("\x1b[36m[tool]\x1b[0m {name}({preview})");
+                eprintln!(
+                    "\x1b[36m[tool]\x1b[0m {}({})",
+                    terminal_safe(name),
+                    terminal_safe(&preview)
+                );
             }
             HarnessEvent::ToolCallCompleted {
                 name,
@@ -287,7 +303,11 @@ impl EventSink for TerminalEventSink {
                     .chars()
                     .take(120)
                     .collect::<String>();
-                eprintln!("  {color}[{status} {duration_ms}ms]\x1b[0m {name}: {first_line}");
+                eprintln!(
+                    "  {color}[{status} {duration_ms}ms]\x1b[0m {}: {}",
+                    terminal_safe(name),
+                    terminal_safe(&first_line)
+                );
             }
             HarnessEvent::ContextCompacted {
                 before_est_tokens,
@@ -362,6 +382,8 @@ pub struct AgentConfig {
     pub max_subagent_depth: usize,
     pub extra_instructions: Option<String>,
     pub execution_mode: ExecutionMode,
+    /// Context size at which to compact; see [`compaction_threshold`].
+    pub compact_at_tokens: Option<usize>,
 }
 
 impl Default for AgentConfig {
@@ -374,8 +396,14 @@ impl Default for AgentConfig {
             max_subagent_depth: 2,
             extra_instructions: None,
             execution_mode: ExecutionMode::Code,
+            compact_at_tokens: None,
         }
     }
+}
+
+fn is_context_overflow(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<LlmError>()
+        .is_some_and(LlmError::is_context_overflow)
 }
 
 pub struct AgentHarness {
@@ -404,6 +432,10 @@ pub struct AgentHarness {
     session_start_fired: bool,
     activated_skills: std::collections::HashSet<String>,
     skill_index_sent: bool,
+    /// Input tokens the provider reported for the last request, relative to our estimate of it.
+    token_ratio: Option<f64>,
+    /// Raised when compaction cannot get far below the threshold, so it does not run every step.
+    compact_floor: usize,
 }
 
 impl AgentHarness {
@@ -477,6 +509,8 @@ impl AgentHarness {
             session_start_fired: false,
             activated_skills: std::collections::HashSet::new(),
             skill_index_sent: false,
+            token_ratio: None,
+            compact_floor: 0,
         }
     }
 
@@ -557,6 +591,34 @@ impl AgentHarness {
         }
     }
 
+    /// Starts using a key saved for `provider` during the session, for every model of this session
+    /// that it belongs to.
+    pub fn use_saved_key(&mut self, provider: ProviderKind) -> Result<()> {
+        use crate::credentials::{account, load};
+        let renew = |client: &mut Arc<LlmClient>| -> Result<()> {
+            if account(client.spec.provider) != account(provider) {
+                return Ok(());
+            }
+            let mut opts = client.options();
+            let base_url = effective_base_url(client.spec.provider, opts.base_url.as_deref());
+            if let Some(key) = load(provider, &base_url)? {
+                opts.api_key = Some(key);
+                *client = Arc::new(LlmClient::from_spec(&client.spec.canonical_id(), opts));
+            }
+            Ok(())
+        };
+        renew(&mut self.client)?;
+        self.router.executor = self.client.clone();
+        let others = self.router.planner.iter_mut();
+        for client in others
+            .chain(self.router.fast.iter_mut())
+            .chain(self.router.fallbacks.iter_mut())
+        {
+            renew(client)?;
+        }
+        Ok(())
+    }
+
     pub fn switch_model(
         &mut self,
         new_model_spec: &str,
@@ -564,9 +626,14 @@ impl AgentHarness {
     ) -> Result<ModelCapabilities> {
         let new_client = Arc::new(LlmClient::from_spec(new_model_spec, opts));
         let caps = new_client.capabilities.clone();
+        if new_client.spec.provider != self.client.spec.provider {
+            strip_signed_reasoning(&mut self.session.messages);
+        }
         self.session.model_spec = new_client.spec.canonical_id();
         self.router.executor = new_client.clone();
         self.client = new_client;
+        self.token_ratio = None;
+        self.compact_floor = 0;
         Ok(caps)
     }
 
@@ -702,7 +769,12 @@ impl AgentHarness {
             .first()
             .is_some_and(|m| m.role == Role::System)
         {
-            self.session.messages[0] = Message::system(sys);
+            let new_system = Message::system(sys);
+            if self.session.messages[0] != new_system {
+                // Signed reasoning is only valid under the system prompt it was produced with.
+                strip_signed_reasoning(&mut self.session.messages);
+                self.session.messages[0] = new_system;
+            }
         } else {
             self.session.messages.insert(0, Message::system(sys));
         }
@@ -717,7 +789,8 @@ impl AgentHarness {
                     ],
                 );
                 plan_req.stream = false;
-                plan_req.max_tokens = Some(512);
+                // Leaves room for models that think before they answer.
+                plan_req.max_tokens = Some(4096);
                 if let Ok((plan_resp, _)) = planner.complete(&plan_req, None) {
                     self.session.total_usage.accumulate(&plan_resp.usage);
                     self.session.total_cost_usd += planner.estimate_cost_usd(&plan_resp.usage);
@@ -786,7 +859,35 @@ impl AgentHarness {
             req.stream = self.config.stream && self.client.capabilities.supports_streaming;
             req.thinking_budget_tokens = self.config.thinking_budget_tokens;
 
-            let (resp, used_fallback, step_cost_usd) = self.call_with_retries(&req, sink)?;
+            let mut result = self.call_with_retries(&req, sink);
+            if result.as_ref().is_err_and(is_context_overflow) {
+                // The window is smaller, or the text denser, than we thought.
+                let estimate = estimate_request_tokens(&req.messages, &req.tools).max(1);
+                let window = self.client.capabilities.context_window as f64;
+                let ratio = self.token_ratio.unwrap_or(1.0);
+                self.token_ratio = Some(ratio.max(window / estimate as f64));
+                let (before, after) = self.compact_now(0)?;
+                if after < before {
+                    sink.on_event(&HarnessEvent::ContextCompacted {
+                        before_est_tokens: before,
+                        after_est_tokens: after,
+                    });
+                    req.messages = self.session.messages.clone();
+                    result = self.call_with_retries(&req, sink);
+                }
+            }
+            let (resp, used_fallback, step_cost_usd, failed_over) = result?;
+            // Another model counts tokens differently.
+            if !failed_over && resp.usage.input_tokens > 0 {
+                let estimate = estimate_request_tokens(&req.messages, &req.tools).max(1);
+                let ratio = resp.usage.input_tokens as f64 / estimate as f64;
+                // Ollama can leave out the part of the prompt it had cached.
+                let lowest = match self.client.spec.provider {
+                    ProviderKind::Ollama => 1.0,
+                    _ => 0.25,
+                };
+                self.token_ratio = Some(ratio.clamp(lowest, 8.0));
+            }
             if used_fallback {
                 sink.on_event(&HarnessEvent::FallbackActivated {
                     reason: "Model rejected native `tools`; switched automatically to XML/ReAct tool mode.".into(),
@@ -802,6 +903,11 @@ impl AgentHarness {
 
             if tool_calls.is_empty() {
                 final_text = text;
+                if resp.stop_reason == StopReason::MaxTokens {
+                    let note = "\n[response cut off: the model reached its token limit]";
+                    sink.on_event(&HarnessEvent::TextDelta(note.into()));
+                    final_text.push_str(note);
+                }
                 break;
             }
 
@@ -871,47 +977,75 @@ impl AgentHarness {
         Ok(final_text)
     }
 
+    /// Size of the next request in tokens: our estimate, scaled by how the provider counted the
+    /// last one.
+    pub fn context_tokens(&self) -> usize {
+        let estimate = estimate_request_tokens(&self.session.messages, &self.tools.definitions());
+        (estimate as f64 * self.token_ratio.unwrap_or(1.0)) as usize
+    }
+
+    /// Context size at which this session is compacted.
+    pub fn compact_at(&self) -> usize {
+        compaction_threshold(
+            self.client.capabilities.context_window,
+            self.config.compact_at_tokens,
+        )
+    }
+
     fn maybe_compact_context(&mut self, sink: &dyn EventSink) -> Result<()> {
-        let threshold = (self.client.capabilities.context_window as f64 * 0.80) as usize;
-        let before = estimate_messages_tokens(&self.session.messages);
-        if before <= threshold {
+        if self.context_tokens() < self.compact_at() / 2 {
+            self.compact_floor = 0; // the conversation was cleared or undone
+        }
+        let limit = compaction_threshold(self.client.capabilities.context_window, Some(usize::MAX));
+        let threshold = self.compact_at().max(self.compact_floor).min(limit);
+        if self.context_tokens() <= threshold {
             return Ok(());
         }
-
-        prune_old_tool_outputs(&mut self.session.messages, 8, 600);
-        let after_prune = estimate_messages_tokens(&self.session.messages);
-        if after_prune <= threshold {
+        // Aim well below the threshold: each compaction also discards the provider's prompt cache.
+        let (before, after) = self.compact_now(threshold / 4 * 3)?;
+        self.compact_floor = after / 4 * 5;
+        if after < before {
             sink.on_event(&HarnessEvent::ContextCompacted {
                 before_est_tokens: before,
-                after_est_tokens: after_prune,
+                after_est_tokens: after,
             });
-            return Ok(());
         }
-
-        let compacted =
-            compact_conversation(Some(self.router.fast_client()), &self.session.messages, 6)?;
-        let after = estimate_messages_tokens(&compacted);
-        self.session.messages = compacted;
-        // Compaction may summarize away earlier auto-activated skill bodies or the skill index;
-        // allow matching skills and the index to re-attach cleanly on subsequent turns.
-        self.activated_skills.clear();
-        self.skill_index_sent = false;
-        sink.on_event(&HarnessEvent::ContextCompacted {
-            before_est_tokens: before,
-            after_est_tokens: after,
-        });
         Ok(())
+    }
+
+    /// Shortens old tool output, then summarizes older messages if the context is still above
+    /// `target` tokens. Returns its size before and after.
+    pub fn compact_now(&mut self, target: usize) -> Result<(usize, usize)> {
+        let before = self.context_tokens();
+        prune_old_tool_outputs(&mut self.session.messages, 8, 600);
+        if self.context_tokens() > target {
+            let old_len = self.session.messages.len();
+            let compacted =
+                compact_conversation(Some(self.router.fast_client()), &self.session.messages, 6)?;
+            if compacted.len() < old_len {
+                self.session.messages = compacted;
+                // The summary may have replaced skill bodies or the skill index; let them be
+                // attached again.
+                self.activated_skills.clear();
+                self.skill_index_sent = false;
+            }
+        }
+        Ok((before, self.context_tokens()))
     }
 
     fn call_with_retries(
         &self,
         req: &CompletionRequest,
         sink: &dyn EventSink,
-    ) -> Result<(crate::llm::types::CompletionResponse, bool, f64)> {
+    ) -> Result<(crate::llm::types::CompletionResponse, bool, f64, bool)> {
         let mut attempt = 0usize;
         loop {
+            let streamed_text = std::cell::Cell::new(false);
             let mut stream_cb = |ev: StreamEvent| match ev {
-                StreamEvent::TextDelta(t) => sink.on_event(&HarnessEvent::TextDelta(t)),
+                StreamEvent::TextDelta(t) => {
+                    streamed_text.set(true);
+                    sink.on_event(&HarnessEvent::TextDelta(t));
+                }
                 StreamEvent::ThinkingDelta(t) => sink.on_event(&HarnessEvent::ThinkingDelta(t)),
                 _ => {}
             };
@@ -946,17 +1080,28 @@ impl AgentHarness {
                     } else {
                         self.client.estimate_cost_usd(&resp.usage)
                     };
-                    return Ok((resp, used_xml, step_cost_usd));
+                    // Without streaming, the answer still has to reach whoever is watching.
+                    let text = resp.message.text_content();
+                    if !streamed_text.get() && !text.is_empty() {
+                        sink.on_event(&HarnessEvent::TextDelta(text));
+                    }
+                    return Ok((resp, used_xml, step_cost_usd, failover.is_some()));
                 }
                 Err(err) => {
                     let retry_ms = match &err {
                         LlmError::RateLimited { retry_after_ms, .. } => {
-                            Some(retry_after_ms.unwrap_or(500 * (1u64 << attempt)))
+                            Some(retry_after_ms.unwrap_or(500 * (1u64 << attempt.min(6))))
                         }
                         LlmError::HttpStatus { status, .. }
-                            if matches!(*status, 500 | 502 | 503 | 529) =>
+                            if matches!(*status, 408 | 500 | 502 | 503 | 504 | 529) =>
                         {
-                            Some(400 * (1u64 << attempt))
+                            Some(400 * (1u64 << attempt.min(6)))
+                        }
+                        // A local command is not retried: it may have done part of its work.
+                        LlmError::Transport(_)
+                            if self.client.spec.provider != ProviderKind::Command =>
+                        {
+                            Some(400 * (1u64 << attempt.min(6)))
                         }
                         _ => None,
                     };
@@ -1015,7 +1160,39 @@ impl AgentHarness {
             skills: self.skills.clone(),
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
+            gate: crate::tools::gate::ToolGate {
+                hooks: self.hooks.clone(),
+                audit: Some(self.audit.clone()),
+                session_id: self.session.id.clone(),
+            },
         }
+    }
+
+    /// Runs one tool on behalf of an external client (MCP, JSON-RPC, HTTP) through the same hook
+    /// and audit gate as model-issued calls.
+    pub fn execute_tool(&self, name: &str, args: serde_json::Value) -> ToolOutput {
+        let tool = self
+            .catalog
+            .get(name)
+            .cloned()
+            .or_else(|| self.tools.get(name));
+        let ctx = self.make_tool_context();
+        ctx.gate
+            .execute(name, tool, args, &ctx)
+            .into_output_with_context()
+    }
+
+    /// Runs a Code Mode script regardless of which tools the current execution mode exposes.
+    pub fn execute_code(&self, args: serde_json::Value) -> ToolOutput {
+        let ctx = self.make_tool_context();
+        ctx.gate
+            .execute(
+                "code_execute",
+                Some(Arc::new(crate::codemode::tool::CodeExecuteTool)),
+                args,
+                &ctx,
+            )
+            .into_output_with_context()
     }
 
     fn execute_tool_calls(&self, calls: &[ToolCall], sink: &dyn EventSink) -> Vec<ToolOutput> {
@@ -1044,10 +1221,15 @@ impl AgentHarness {
                         let ctx_ref = &ctx;
                         s.spawn(move || {
                             let start = Instant::now();
-                            let out = match tools.get(&tc.name) {
-                                Some(tool) => tool.execute(tc.arguments.clone(), ctx_ref),
-                                None => ToolOutput::err(format!("unknown tool: {}", tc.name)),
-                            };
+                            let out = ctx_ref
+                                .gate
+                                .execute(
+                                    &tc.name,
+                                    tools.get(&tc.name),
+                                    tc.arguments.clone(),
+                                    ctx_ref,
+                                )
+                                .into_output_with_context();
                             (out, start.elapsed().as_millis() as u64)
                         })
                     })
@@ -1056,16 +1238,6 @@ impl AgentHarness {
             });
 
             for (tc, (out, dur)) in calls.iter().zip(results.iter()) {
-                self.audit.log(
-                    &self.session.id,
-                    "tool_call",
-                    Some(&tc.name),
-                    Some(tc.arguments.to_string()),
-                    true,
-                    out.is_error,
-                    Some(*dur),
-                    Some(out.content.chars().take(180).collect()),
-                );
                 sink.on_event(&HarnessEvent::ToolCallCompleted {
                     id: tc.id.clone(),
                     name: tc.name.clone(),
@@ -1080,67 +1252,15 @@ impl AgentHarness {
         let mut outputs = Vec::with_capacity(calls.len());
         for tc in calls {
             let start = Instant::now();
-            let pre = self.hooks.run_event(
-                crate::hooks::HookEvent::PreToolUse,
-                &self.policy.canonical_root,
-                &self.session.id,
-                Some(&tc.name),
-                Some(tc.arguments.clone()),
-                None,
-                None,
-                None,
-            );
-            let mut out = if !pre.allow {
-                let reason = pre
-                    .block_reason
-                    .unwrap_or_else(|| "blocked by PreToolUse hook".into());
-                self.audit.log(
-                    &self.session.id,
-                    "hook_block",
-                    Some(&tc.name),
-                    Some(tc.arguments.to_string()),
-                    false,
-                    true,
-                    Some(start.elapsed().as_millis() as u64),
-                    Some(reason.clone()),
-                );
-                ToolOutput::err(format!("Blocked by PreToolUse hook: {reason}"))
-            } else {
-                let effective_args = pre.modified_args.unwrap_or_else(|| tc.arguments.clone());
-                let mut res = match self.tools.get(&tc.name) {
-                    Some(tool) => tool.execute(effective_args.clone(), &ctx),
-                    None => ToolOutput::err(format!("unknown tool: {}", tc.name)),
-                };
-                if let Some(extra_ctx) = pre.additional_context {
-                    res.content
-                        .push_str(&format!("\n\n[hook context]\n{extra_ctx}"));
-                }
-                let post = self.hooks.run_event(
-                    crate::hooks::HookEvent::PostToolUse,
-                    &self.policy.canonical_root,
-                    &self.session.id,
-                    Some(&tc.name),
-                    Some(effective_args.clone()),
-                    Some(&res.content.chars().take(500).collect::<String>()),
-                    Some(res.is_error),
-                    None,
-                );
-                if let Some(post_ctx) = post.additional_context {
-                    res.content
-                        .push_str(&format!("\n\n[post-hook context]\n{post_ctx}"));
-                }
-                self.audit.log(
-                    &self.session.id,
-                    "tool_call",
-                    Some(&tc.name),
-                    Some(effective_args.to_string()),
-                    true,
-                    res.is_error,
-                    Some(start.elapsed().as_millis() as u64),
-                    Some(res.content.chars().take(180).collect()),
-                );
-                res
-            };
+            let mut out = ctx
+                .gate
+                .execute(
+                    &tc.name,
+                    self.tools.get(&tc.name),
+                    tc.arguments.clone(),
+                    &ctx,
+                )
+                .into_output_with_context();
             let dur = start.elapsed().as_millis() as u64;
             if out.content.is_empty() && !out.is_error {
                 out.content = "(ok)".into();
@@ -1177,15 +1297,22 @@ struct HarnessSubagentSpawner {
 
 impl HarnessSubagentSpawner {
     fn resolve_spec(&self, raw: &SubagentSpec) -> SubagentSpec {
+        let without_preset = || {
+            let mut spec = raw.clone();
+            if spec.mode.is_empty() {
+                spec.mode = "explore".into();
+            }
+            spec
+        };
         let Some(ref preset_name) = raw.preset else {
-            return raw.clone();
+            return without_preset();
         };
         let Some(p) = self
             .presets
             .iter()
             .find(|pr| pr.name.eq_ignore_ascii_case(preset_name))
         else {
-            return raw.clone();
+            return without_preset();
         };
         SubagentSpec {
             prompt: raw.prompt.clone(),
@@ -1199,7 +1326,7 @@ impl HarnessSubagentSpawner {
                 .system_prompt
                 .clone()
                 .or_else(|| p.system_prompt.clone()),
-            mode: if raw.mode != "explore" {
+            mode: if !raw.mode.is_empty() {
                 raw.mode.clone()
             } else {
                 p.mode.clone()
@@ -1232,7 +1359,15 @@ impl SubagentRunner for HarnessSubagentSpawner {
                     Some(cfg) => cfg.resolve_model_and_options(m, None, None, None),
                     None => (m.to_string(), ClientOptions::default()),
                 };
-                Arc::new(LlmClient::from_spec(&resolved, opts))
+                let client = LlmClient::from_spec(&resolved, opts);
+                // `cmd://` models run a local command, so an agent choosing one needs shell rights.
+                if client.spec.provider == crate::llm::capabilities::ProviderKind::Command {
+                    self.policy
+                        .check_action(&crate::policy::ActionKind::ShellCommand(
+                            client.spec.model.clone(),
+                        ))?;
+                }
+                Arc::new(client)
             }
             None if is_explore => self.fast_client.clone(),
             None => self.client.clone(),

@@ -52,7 +52,10 @@ impl Tool for CodeExecuteTool {
                         *ctx.vm_state.lock().unwrap() = prev_state;
                     }
                     let diffs = ctx.checkpoints.savepoint_diff_preview();
-                    let rolled = ctx.checkpoints.rollback_savepoint().unwrap_or_default();
+                    let rolled = match ctx.checkpoints.rollback_savepoint() {
+                        Ok(rolled) => rolled,
+                        Err(e) => return ToolOutput::err(format!("dry_run rollback failed: {e}")),
+                    };
                     sections.push(format!(
                         "[dry_run: rolled back {} file change(s)]\n{}",
                         rolled.len(),
@@ -91,8 +94,12 @@ impl Tool for CodeExecuteTool {
             }
             Err(err) => {
                 let rollback_note = if use_savepoint {
-                    let rolled = ctx.checkpoints.rollback_savepoint().unwrap_or_default();
-                    format!("\n[atomic rollback: reverted {} file(s)]", rolled.len())
+                    match ctx.checkpoints.rollback_savepoint() {
+                        Ok(rolled) => {
+                            format!("\n[atomic rollback: reverted {} file(s)]", rolled.len())
+                        }
+                        Err(e) => format!("\n[atomic rollback FAILED: {e}]"),
+                    }
                 } else {
                     String::new()
                 };

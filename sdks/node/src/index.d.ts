@@ -48,6 +48,7 @@ export interface CustomToolDefinition {
   name: string;
   description: string;
   parameters?: Record<string, unknown>;
+  /** Default false. Read-only tools run without approval, even in read-only mode. */
   readOnly?: boolean;
 }
 
@@ -183,7 +184,8 @@ export class KestrelClient {
 
 export class KestrelHttpClient {
   readonly baseUrl: string;
-  constructor(baseUrl: string);
+  /** `token` is the daemon's bearer token (default: `KESTREL_HTTP_TOKEN`). */
+  constructor(baseUrl: string, options?: { token?: string });
   health(): Promise<Record<string, unknown>>;
   models(): Promise<Array<Record<string, unknown>>>;
   skills(): Promise<SkillSummary[]>;

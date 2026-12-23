@@ -20,15 +20,15 @@ brew install adeyemiadekunle/kestrel/kestrel
 # Or build from main prior to a tagged release:
 brew install --HEAD adeyemiadekunle/kestrel/kestrel
 
-# 3. Cargo / crates.io (all platforms, from source)
-cargo install kestrel
+# 3. Cargo (all platforms, from source; the `kestrel` crate on crates.io is a different project)
+cargo install --git https://github.com/adeyemiadekunle/kestrel kestrel-code
 
-# 4. WebAssembly / npm (browsers & Edge runtimes)
-npm install @kestrel-code/wasm
+# 4. WebAssembly (browsers & Edge runtimes), from a checkout
+./scripts/build-wasm-npm.sh
 
-# 5. Official Node.js / TypeScript & Python SDKs
-npm install @kestrel-code/sdk
-pip install kestrel-sdk
+# 5. Official Node.js / TypeScript & Python SDKs (not on npm / PyPI yet)
+npm install ./sdks/node   # from a checkout
+pip install "git+https://github.com/adeyemiadekunle/kestrel#subdirectory=sdks/python"
 ```
 
 Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `kestrel-wasm`) plus `SHA256SUMS.txt` are published automatically on every `v*.*.*` tag via [`.github/workflows/release.yml`](.github/workflows/release.yml).
@@ -133,7 +133,7 @@ sequenceDiagram
 
 | Path | Responsibility |
 | :--- | :--- |
-| [src/main.rs](src/main.rs) | CLI entrypoint dispatching `tui`, `repl`, `run`, `models`, `memory`, `tools`, `doctor`, `demo`, `sessions`, `bench`, `exec-code`, `serve`, and `eval` |
+| [src/main.rs](src/main.rs) | CLI entrypoint dispatching `tui`, `repl`, `run`, `auth`, `models`, `memory`, `tools`, `doctor`, `demo`, `sessions`, `bench`, `exec-code`, `serve`, and `eval` |
 | [src/agent.rs](src/agent.rs) | Core `AgentHarness` loop, `HarnessEvent` stream, durable memory recall injection, parallel read-only tools, loop-breaker, retries, and dynamic/parallel subagent spawner |
 | [src/memory.rs](src/memory.rs) | Atomic cross-session `MemoryStore` (`<workspace>/.kestrel/memory.json` + global config, with legacy `.harness` fallback) with BM25 + importance recall |
 | [src/router.rs](src/router.rs) | `ModelRouter` (`Planner` / `Executor` / `Fast`) and automatic failover across fallback models |
@@ -157,18 +157,35 @@ Pass any model via `--model <spec>` or `KESTREL_MODEL` (with automatic fallback 
 
 | Model Spec Example | Wire Protocol | Auth Env Var(s) | Automatic Behavioral Adaptations |
 | :--- | :--- | :--- | :--- |
-| `gemini/gemini-3.5-flash` | Google Gemini | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | 1M context, `thoughtSignature`, JSON schema sanitizer, auto `thinkingBudget`/`thinkingLevel`, SSE |
-| `openai/gpt-5` / `openai/o3` | OpenAI Chat | `OPENAI_API_KEY` | `developer` system role, `max_completion_tokens`, `reasoning_effort`, self-healing params |
-| `openai-responses/gpt-5-codex` | OpenAI Responses | `OPENAI_API_KEY` | `/v1/responses`, `reasoning.effort` + summaries, `function_call_output` |
-| `anthropic/claude-sonnet-4-6` | Anthropic Messages | `ANTHROPIC_API_KEY` | Ephemeral `cache_control` (system + last tool), extended `thinking`, strict alternation |
-| `grok/grok-4` | Grok (xAI) | `XAI_API_KEY` / `GROK_API_KEY` | `api.x.ai/v1`, OpenAI Chat streaming & tools |
-| `nvidia/qwen/qwen4-35b-a3b` | NVIDIA NIM | `NVIDIA_API_KEY` / `NGC_API_KEY` | `integrate.api.nvidia.com/v1`, preserves `<org>/<model>` IDs |
-| `meta/Llama-4-Maverick-17B-128E-Instruct-FP8` | Meta Llama API | `META_API_KEY` / `LLAMA_API_KEY` | `api.llama.com/compat/v1`, 1M context multimodal & coding |
-| `deepseek/deepseek-reasoner` | DeepSeek | `DEEPSEEK_API_KEY` | `reasoning_content` round-tripping, auto XML fallback if needed |
-| `ollama/qwen2.5-coder:32b` | Ollama Local | *(none; `OLLAMA_HOST`)* | NDJSON streaming, object `arguments`, auto XML fallback |
-| `compatible/<model>` *(or custom alias)* | OpenAI-Compatible | `OPENAI_API_KEY` / `LLM_API_KEY` | Any user-added endpoint via `kestrel models add` or `[profiles.*]` |
+| `gemini/gemini-4-neon` | Google Gemini | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | 1M context, `thoughtSignature`, JSON schema sanitizer, auto `thinkingBudget`/`thinkingLevel`, SSE |
+| `openai/gpt-6.2-sol` | OpenAI (Responses API for GPT-6, Chat for others) | `OPENAI_API_KEY` | `developer` system role, `max_completion_tokens`, `reasoning_effort`, self-healing params |
+| `openai-responses/gpt-6.3-astra` | OpenAI Responses | `OPENAI_API_KEY` | `/v1/responses`, `reasoning.effort` + summaries, `function_call_output` |
+| `anthropic/claude-sonnet-5-6` | Anthropic Messages | `ANTHROPIC_API_KEY` | Ephemeral `cache_control` (system + last tool), `thinking` (adaptive on Claude 4.6+), strict alternation |
+| `grok/grok-4.7` | Grok (xAI) | `XAI_API_KEY` / `GROK_API_KEY` | `api.x.ai/v1`, OpenAI Chat streaming & tools |
+| `nvidia/nemotron-3.5-super-vl-120b-a12b` | NVIDIA NIM | `NVIDIA_API_KEY` / `NGC_API_KEY` | `integrate.api.nvidia.com/v1`, preserves `<org>/<model>` IDs |
+| `meta/muse-spark-1.3` | Meta Model API | `META_API_KEY` / `MODEL_API_KEY` | `api.meta.ai/v1`, 1M context, OpenAI Chat streaming & tools |
+| `deepseek/deepseek-flash` | DeepSeek | `DEEPSEEK_API_KEY` | `reasoning_content` round-tripping, auto XML fallback if needed |
+| `ollama/qwen4:35b-a3b` | Ollama Local | *(none; `OLLAMA_HOST`)* | NDJSON streaming, object `arguments`, auto XML fallback |
+| `compatible/<model>` *(or custom alias)* | OpenAI-Compatible | `LLM_API_KEY` / `API_KEY` | Any user-added endpoint via `kestrel models add` or `[profiles.*]` |
 | `cmd://<command>` | Local Subprocess | *(none)* | Stdin/stdout execution using XML/CodeMode tool extraction |
 | `mock://demo` / `mock://eval-solver` | Offline Mock | *(none)* | Built-in offline coding demo & 6-task eval solver |
+
+### Connecting an API key
+
+Run `kestrel` and pick a provider, or add a key yourself:
+
+```bash
+kestrel auth login anthropic                                # hidden prompt, or pipe the key in
+kestrel auth login compatible --base-url https://my.host/v1 # a key for one particular server
+kestrel auth list                                           # where each key comes from, never the key
+kestrel auth logout anthropic
+```
+
+- Keys are checked with the provider, then saved in the macOS Keychain, Windows Credential Manager or, on Linux, the Secret Service keyring (needs `secret-tool`). If there is none, or `KESTREL_CREDENTIAL_STORE=file` is set, they go into an unencrypted `credentials.json` that only your user account can read.
+- In a session, `/login [provider]` does the same, and the TUI asks when you choose a model that has no key.
+- A provider's environment variable is used before a saved key. A saved key is only sent to the endpoint it was saved for.
+- `--api-key`, `KESTREL_API_KEY` and `KESTREL_BASE_URL` apply to the main model, and to planner, fast and fallback models from the same provider. Other providers use their own keys.
+- Key values in `.env` files, and keys Kestrel itself uses, are hidden from the model in tool output. This prevents accidents; it does not stop a command that encodes a key before printing it.
 
 ---
 
@@ -189,7 +206,7 @@ cargo run --offline -- doctor
 # List curated & custom models, filter by provider, or add your own custom model
 cargo run --offline -- models
 cargo run --offline -- models --provider gemini
-cargo run --offline -- models add my-qwen --spec compatible/qwen3-coder-32b --base-url http://127.0.0.1:8080/v1
+cargo run --offline -- models add my-qwen --spec compatible/qwen4-35b-a3b --base-url http://127.0.0.1:8080/v1
 cargo run --offline -- models remove my-qwen
 
 # Query live coding-suitable /models directly from configured providers (pass --all to include TTS/image/embed/etc.)
@@ -205,10 +222,10 @@ cargo run --offline -- demo
 
 ```bash
 # Start full-screen ratatui TUI (default on interactive TTY; press F2 / Ctrl+P for Model Picker)
-cargo run -- --model gemini/gemini-3.5-flash
+cargo run -- --model gemini/gemini-4-neon
 
 # Or launch the classic line-based REPL explicitly
-cargo run -- repl --model ollama/qwen2.5-coder:32b --execution-mode classic
+cargo run -- repl --model ollama/qwen4:35b-a3b --execution-mode classic
 ```
 
 **REPL Slash Commands**:
@@ -226,7 +243,7 @@ cargo run -- repl --model ollama/qwen2.5-coder:32b --execution-mode classic
 | `/diff` | Show file changes recorded in the last turn |
 | `/undo` | Revert all file edits/creations from the last turn |
 | `/compact` | Compact older conversation turns into a structured summary |
-| `/tokens` | Show token usage and context window estimate |
+| `/tokens` | Show token usage, context size, window and compaction point |
 | `/save` / `/sessions` | Save current session or list saved sessions in `.kestrel/sessions/` |
 | `/clear` / `/quit` | Clear history or exit REPL |
 
@@ -234,11 +251,11 @@ cargo run -- repl --model ollama/qwen2.5-coder:32b --execution-mode classic
 
 ```bash
 # Execute a task headlessly and save the session
-cargo run -- --model openai/gpt-4o --mode workspace-write \
+cargo run -- --model openai/gpt-6.2-sol --mode workspace-write \
   run "Refactor src/lib.rs to return Result and verify with cargo test"
 
 # Emit structured JSONL events for CI/CD pipelines and attach an image
-cargo run -- --model anthropic/claude-sonnet-4-20250514 \
+cargo run -- --model anthropic/claude-sonnet-5-6 \
   run --image ui_bug.png --json-events "Fix the layout alignment issue"
 
 # Resume a saved session
@@ -273,11 +290,11 @@ Route high-level planning to a reasoning model, execution to a coding model, com
 
 ```bash
 cargo run -- \
-  --planner-model openai/o3 \
-  --model anthropic/claude-sonnet-4-20250514 \
-  --fast-model gemini/gemini-2.5-flash \
-  --fallback-model openai/gpt-4o \
-  --fallback-model ollama/qwen2.5-coder:32b \
+  --planner-model openai/gpt-6.3-astra \
+  --model anthropic/claude-sonnet-5-6 \
+  --fast-model gemini/gemini-3.5-flash-lite \
+  --fallback-model openai/gpt-6.2-sol \
+  --fallback-model ollama/qwen4:35b-a3b \
   run "Migrate the database pool to async and verify all tests"
 ```
 
@@ -305,13 +322,26 @@ cargo run --offline -- serve --stdio
 cargo run --offline -- serve --http 127.0.0.1:7788
 ```
 
-Example HTTP requests against `kestrel serve --http 127.0.0.1:7788`:
+Every request except `/health` needs a bearer token. The daemon prints a new one at startup, or uses `KESTREL_HTTP_TOKEN` if you set it. Requests from web pages on other origins are refused.
 
 ```bash
+export KESTREL_HTTP_TOKEN="$(openssl rand -hex 32)"   # set it before starting the daemon
+AUTH="Authorization: Bearer $KESTREL_HTTP_TOKEN"
+
 curl -s http://127.0.0.1:7788/health
-curl -s http://127.0.0.1:7788/v1/codemode -d '{"code":"return tools.repo_map({ max_tokens: 400 });"}'
-curl -N -H "Accept: text/event-stream" http://127.0.0.1:7788/v1/prompt -d '{"prompt":"Check diagnostics"}'
+curl -s -H "$AUTH" http://127.0.0.1:7788/v1/codemode -d '{"code":"return tools.repo_map({ max_tokens: 400 });"}'
+curl -N -H "$AUTH" -H "Accept: text/event-stream" http://127.0.0.1:7788/v1/prompt -d '{"prompt":"Check diagnostics"}'
 ```
+
+#### Trusting a workspace
+
+A repository's own `kestrel.toml` can define hooks, tools, MCP servers and other commands. They stay off, and are listed as a warning, until you have reviewed the file and run this in the workspace:
+
+```bash
+kestrel trust
+```
+
+Trust is tied to the file's contents, so any later edit turns those settings off again.
 
 ### 7. Durable Cross-Session Memory, Dynamic Subagents & Custom Tools
 
@@ -377,7 +407,7 @@ use kestrel_sdk::{ExecutionMode, KestrelClient, PermissionMode, ToolOutput};
 use serde_json::json;
 
 let mut sdk = KestrelClient::builder(".")
-    .model("gemini/gemini-3.5-flash")
+    .model("gemini/gemini-4-neon")
     .execution_mode(ExecutionMode::Code)
     .permission_mode(PermissionMode::WorkspaceWrite)
     .register_fn_tool(
@@ -408,7 +438,7 @@ Zero runtime dependencies (`Node.js >= 18`, ESM + CommonJS + strict TypeScript d
 ```ts
 import { KestrelClient } from "@kestrel-code/sdk";
 
-const client = await KestrelClient.connect({ workspace: ".", model: "gemini/gemini-3.5-flash" });
+const client = await KestrelClient.connect({ workspace: ".", model: "gemini/gemini-4-neon" });
 await client.registerTool(
   { name: "ticket_lookup", description: "Lookup ticket status", parameters: { type: "object", properties: { id: { type: "string" } } } },
   async ({ id }) => ({ content: `TICKET-${id}: open` })
@@ -419,13 +449,13 @@ for await (const ev of client.streamPrompt("/review src/lib.rs")) {
 await client.close();
 ```
 
-#### Official Python SDK (`sdks/python`, `kestrel-sdk`)
+#### Official Python SDK (`sdks/python`, `kestrel-code-sdk`)
 Zero mandatory runtime dependencies (Python `3.9+` stdlib, sync `KestrelClient` + async `AsyncKestrelClient` + `KestrelHttpClient`, `py.typed`) with `@client.tool` bidirectional callbacks:
 
 ```python
 from kestrel_sdk import KestrelClient
 
-with KestrelClient(workspace=".", model="gemini/gemini-3.5-flash") as client:
+with KestrelClient(workspace=".", model="gemini/gemini-4-neon") as client:
     @client.tool(description="Lookup ticket status")
     def ticket_lookup(args: dict) -> str:
         return f"TICKET-{args['id']}: open"
@@ -471,6 +501,8 @@ Config files load in priority order (with automatic backward-compatible fallback
 2. `~/.config/coding-agent-harness/harness.toml` (legacy) -> `~/.config/kestrel/kestrel.toml`
 3. `./harness.toml` (legacy) -> `./kestrel.toml`
 4. `--config <PATH>`
-5. Environment variables (`KESTREL_MODEL`, `KESTREL_BASE_URL`, `KESTREL_API_KEY`, fallback `HARNESS_*`, provider keys — auto-loaded from `.env` if not already exported) and CLI flags
+5. Environment variables (`KESTREL_MODEL`, `KESTREL_BASE_URL`, `KESTREL_API_KEY`, fallback `HARNESS_*`, provider keys: auto-loaded from `.env` if not already exported) and CLI flags
+
+Long conversations are compacted automatically: old tool output is shortened, then older messages are summarized by the fast model. This starts at 200,000 tokens, or at 80% of the model's window if that is less. Change it with `compact_at_tokens` or `--compact-at`, up to that 80%. If Kestrel has a model's window wrong, set `context_window` in a profile; `kestrel models <spec>` shows both values.
 
 Workspace rule files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`) are automatically discovered and injected into the system prompt. See [kestrel.example.toml](kestrel.example.toml) and [CHANGELOG.md](CHANGELOG.md).

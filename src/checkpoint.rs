@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -172,27 +172,30 @@ fn capture_snapshot(path: &Path) -> Result<FileSnapshot> {
     })
 }
 
+/// Restores every file it can, then reports the ones it could not.
 fn restore_snapshots(snapshots: BTreeMap<PathBuf, FileSnapshot>) -> Result<Vec<PathBuf>> {
     let mut restored = Vec::new();
+    let mut failures = Vec::new();
     for (path, snap) in snapshots {
-        match snap.previous_bytes {
-            Some(bytes) => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&path, bytes)
-                    .with_context(|| format!("failed restoring {}", path.display()))?;
-                restored.push(path);
-            }
-            None => {
-                if path.exists() {
-                    std::fs::remove_file(&path).with_context(|| {
-                        format!("failed removing created file {}", path.display())
-                    })?;
-                }
-                restored.push(path);
-            }
+        let result = match snap.previous_bytes {
+            Some(bytes) => path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, bytes)),
+            None if path.exists() => std::fs::remove_file(&path),
+            None => Ok(()),
+        };
+        match result {
+            Ok(()) => restored.push(path),
+            Err(e) => failures.push(format!("{}: {e}", path.display())),
         }
+    }
+    if !failures.is_empty() {
+        bail!(
+            "restored {} file(s), but could not restore: {}",
+            restored.len(),
+            failures.join("; ")
+        );
     }
     Ok(restored)
 }

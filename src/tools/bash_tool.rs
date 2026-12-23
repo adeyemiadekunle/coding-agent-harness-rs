@@ -1,11 +1,10 @@
 use crate::llm::types::ToolDefinition;
 use crate::policy::ActionKind;
+use crate::process::run_captured;
 use crate::sandbox::build_sandboxed_command;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use serde_json::{json, Value};
-use std::io::Read;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub struct BashTool;
 
@@ -50,7 +49,7 @@ impl Tool for BashTool {
             .unwrap_or(60)
             .clamp(1, 600);
 
-        let mut cmd_builder = match build_sandboxed_command(
+        let command = match build_sandboxed_command(
             cmd,
             &cwd,
             &ctx.policy.canonical_root,
@@ -60,85 +59,42 @@ impl Tool for BashTool {
             Ok(c) => c,
             Err(e) => return ToolOutput::err(e.to_string()),
         };
-
-        let mut child = match cmd_builder
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
+        let run = match run_captured(command, None, Duration::from_secs(timeout_secs)) {
+            Ok(r) => r,
             Err(e) => return ToolOutput::err(format!("failed spawning command: {e}")),
         };
 
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-
-        std::thread::scope(|s| {
-            let out_handle = s.spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(ref mut p) = stdout_pipe {
-                    let _ = p.read_to_end(&mut buf);
-                }
-                String::from_utf8_lossy(&buf).to_string()
-            });
-            let err_handle = s.spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(ref mut p) = stderr_pipe {
-                    let _ = p.read_to_end(&mut buf);
-                }
-                String::from_utf8_lossy(&buf).to_string()
-            });
-
-            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-            let mut timed_out = false;
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => break Some(st),
-                    Ok(None) => {
-                        if Instant::now() >= deadline {
-                            timed_out = true;
-                            let _ = child.kill();
-                            break child.wait().ok();
-                        }
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(_) => break None,
-                }
-            };
-
-            let stdout_str = out_handle.join().unwrap_or_default();
-            let stderr_str = err_handle.join().unwrap_or_default();
-
-            let code = status.and_then(|s| s.code()).unwrap_or(-1);
-            let mut combined = String::new();
-            if timed_out {
-                combined.push_str(&format!("[timed out after {timeout_secs}s]\n"));
+        let mut combined = String::new();
+        if run.timed_out {
+            combined.push_str(&format!("[timed out after {timeout_secs}s]\n"));
+        }
+        if run.killed_leftovers {
+            combined.push_str(
+                "[background processes left by this command were stopped; use task_start for long-running processes]\n",
+            );
+        }
+        if !run.stdout.trim().is_empty() {
+            combined.push_str(&run.stdout);
+        }
+        if !run.stderr.trim().is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
             }
-            if !stdout_str.trim().is_empty() {
-                combined.push_str(&stdout_str);
-            }
-            if !stderr_str.trim().is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str("[stderr]\n");
-                combined.push_str(&stderr_str);
-            }
-            if combined.trim().is_empty() {
-                combined = "(no output)".into();
-            }
+            combined.push_str("[stderr]\n");
+            combined.push_str(&run.stderr);
+        }
+        if combined.trim().is_empty() {
+            combined = "(no output)".into();
+        }
 
-            let truncated = truncate_output(&combined, 24_000, 400);
-            let formatted = format!("exit_code: {code}\n{truncated}");
-            if timed_out || code != 0 {
-                ToolOutput {
-                    content: formatted,
-                    is_error: true,
-                    extra_parts: Vec::new(),
-                }
-            } else {
-                ToolOutput::ok(formatted)
-            }
-        })
+        ToolOutput {
+            content: format!(
+                "exit_code: {}\n{}",
+                run.code(),
+                truncate_output(&combined, 24_000, 400)
+            ),
+            is_error: !run.success(),
+            extra_parts: Vec::new(),
+        }
     }
 }

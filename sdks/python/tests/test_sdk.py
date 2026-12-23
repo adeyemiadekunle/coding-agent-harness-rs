@@ -4,7 +4,10 @@ import pathlib
 import tempfile
 import unittest
 
-from kestrel_sdk import AsyncKestrelClient, KestrelClient
+import re
+import subprocess
+
+from kestrel_sdk import AsyncKestrelClient, KestrelClient, KestrelHttpClient, KestrelRpcError
 
 
 def resolve_kestrel_binary() -> str:
@@ -144,6 +147,62 @@ class TestPythonKestrelSdk(unittest.TestCase):
                     self.assertIn("42", res.content)
 
         asyncio.run(run())
+
+    def test_http_client_authenticates_with_token(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kestrel-py-http-") as tmp:
+            daemon = subprocess.Popen(
+                [resolve_kestrel_binary(), "-w", tmp, "-m", "mock://echo"]
+                + ["serve", "--http", "127.0.0.1:0"],
+                env={**os.environ, "KESTREL_HTTP_TOKEN": "test-token"},
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert daemon.stderr is not None
+                url = None
+                while url is None:
+                    line = daemon.stderr.readline()
+                    self.assertTrue(line, "daemon exited before listening")
+                    url = re.search(r"http://[\d.]+:\d+", line)
+                client = KestrelHttpClient(url[0], token="test-token")
+                self.assertIn("42", client.exec_code("return 42;").content)
+                self.assertIn("hi", client.prompt("hi").reply)
+                with self.assertRaises(KestrelRpcError) as denied:
+                    KestrelHttpClient(url[0], token="wrong").exec_code("return 1;")
+                self.assertEqual(denied.exception.code, 401)
+            finally:
+                daemon.kill()
+                daemon.wait()
+                daemon.stderr.close()
+
+    def test_tools_need_approval_unless_marked_read_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kestrel-py-ro-") as tmp:
+            with KestrelClient(
+                workspace=tmp,
+                model="mock://echo",
+                mode="read-only",
+                binary_path=resolve_kestrel_binary(),
+            ) as client:
+                calls = []
+                client.register_tool("deploy", "Deploys", lambda a: calls.append(a) or "done")
+                client.exec_code("return tools.deploy({});")
+                self.assertEqual(calls, [])
+
+    def test_exited_process_reports_its_stderr(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kestrel-py-exit-") as tmp:
+            fake = pathlib.Path(tmp) / "fake"
+            # More stderr than a pipe holds, to show that it is being read.
+            fake.write_text(
+                "#!/bin/sh\nhead -c 300000 /dev/zero | tr '\\0' 'x\\n' >&2\n"
+                "echo >&2; echo fatal: bad config >&2; exit 3\n"
+            )
+            fake.chmod(0o755)
+            client = KestrelClient(binary_path=str(fake), timeout=20)
+            try:
+                with self.assertRaisesRegex(KestrelRpcError, "bad config"):
+                    client.info()
+            finally:
+                client.close()
 
 
 if __name__ == "__main__":

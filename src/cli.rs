@@ -31,7 +31,7 @@ impl From<CliToolMode> for ToolCallMode {
     about = "Kestrel — Universal Rust coding agent harness with Code Mode, TUI, WASM, and Headless SDK"
 )]
 pub struct Cli {
-    /// Model spec (e.g. openai/gpt-4o, openai/o3, anthropic/claude-sonnet-4-20250514, gemini/gemini-2.5-pro, ollama/qwen2.5-coder:32b, cmd://..., mock://demo) or profile name
+    /// Model spec (e.g. openai/gpt-6.2-sol, anthropic/claude-sonnet-5-6, gemini/gemini-4-neon, ollama/qwen4:35b-a3b, cmd://..., mock://demo) or profile name
     #[arg(long, short = 'm', global = true)]
     pub model: Option<String>,
 
@@ -39,7 +39,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub base_url: Option<String>,
 
-    /// Override provider API key (prefer KESTREL_API_KEY env var over CLI argv)
+    /// API key for the main model. Other programs can see it here: prefer `kestrel auth login` or KESTREL_API_KEY
     #[arg(long, global = true)]
     pub api_key: Option<String>,
 
@@ -84,6 +84,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub max_steps: Option<usize>,
 
+    /// Context size in tokens at which to compact the conversation (default 200000, at most 80% of the model's window)
+    #[arg(long, global = true, value_name = "TOKENS")]
+    pub compact_at: Option<usize>,
+
     /// Disable streaming output
     #[arg(long, global = true)]
     pub no_stream: bool,
@@ -106,18 +110,6 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Commands>,
-}
-
-impl Cli {
-    /// Returns `--api-key` if passed explicitly, or falls back to the `KESTREL_API_KEY` env var
-    /// so SDKs and scripts can pass provider secrets without exposing them in process argv.
-    pub fn effective_api_key(&self) -> Option<String> {
-        self.api_key.clone().or_else(|| {
-            std::env::var("KESTREL_API_KEY")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -163,11 +155,27 @@ pub enum Commands {
         all: bool,
     },
 
-    /// Diagnose environment API keys, config files, and workspace status
+    /// Save, list or remove provider API keys
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+
+    /// Diagnose API keys, config files, and workspace status
     Doctor,
 
     /// Run a self-contained offline multi-turn coding agent repair demo
     Demo,
+
+    /// Allow this workspace's kestrel.toml and .env to run programs, loosen permissions, and set API endpoints
+    Trust {
+        /// Withdraw trust instead of granting it
+        #[arg(long)]
+        revoke: bool,
+        /// Only list the settings that are waiting for trust
+        #[arg(long, conflicts_with = "revoke")]
+        list: bool,
+    },
 
     /// List saved sessions in .kestrel/sessions/
     Sessions,
@@ -283,13 +291,33 @@ pub enum Commands {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum AuthAction {
+    /// Save an API key in the system's credential store. Reads it from a hidden prompt, or from
+    /// stdin when piped. Use --base-url for a key that belongs to another endpoint
+    Login {
+        /// Provider: anthropic, openai, gemini, grok, nvidia, meta, deepseek or compatible
+        provider: String,
+
+        /// Save without asking the provider whether the key works
+        #[arg(long)]
+        no_verify: bool,
+    },
+
+    /// Show which providers have a key and where it comes from, never the key itself
+    List,
+
+    /// Remove a provider's saved keys, or only the one for --base-url
+    Logout { provider: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ModelAction {
     /// Register a custom model alias in kestrel.toml
     Add {
         /// Short alias name used with `-m <alias>` (e.g. my-qwen, local-coder)
         alias: String,
 
-        /// Provider/model spec (e.g. compatible/qwen3-32b, gemini/gemini-4-neon, nvidia/meta/llama-3.3-70b-instruct)
+        /// Provider/model spec (e.g. compatible/qwen4-35b-a3b, gemini/gemini-4-neon, nvidia/nemotron-3.5-super-vl-120b-a12b)
         #[arg(long)]
         spec: String,
 

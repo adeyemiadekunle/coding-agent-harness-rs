@@ -1,4 +1,5 @@
 use kestrel::config::HarnessConfig;
+use kestrel::paths::PathExt;
 use kestrel::plugins::{
     PluginLockfile, PluginManager, PluginScope, PluginStateStore, PluginTrustStatus,
     TrustedPluginsStore,
@@ -401,6 +402,7 @@ read_only = true
         skills: Arc::new(SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     };
 
     let out = tools[0].execute(json!({ "target": "src/lib.rs" }), &ctx);
@@ -653,11 +655,9 @@ allowed_tools = ["read_file", "scan"]
     assert_eq!(sa.allowed_tools, vec!["read_file", "sec-suite:scan"]);
 
     assert_eq!(cfg.hooks.len(), 1);
-    let canon_hook = hook_script.canonicalize().unwrap();
+    let canon_hook = hook_script.canonical().unwrap();
     assert!(
-        cfg.hooks[0]
-            .command
-            .contains(&canon_hook.display().to_string()),
+        cfg.hooks[0].command.contains(&canon_hook.slashed()),
         "hook command should resolve against plugin root, got: {}",
         cfg.hooks[0].command
     );
@@ -718,15 +718,15 @@ args = ["./bin/lsp.sh", "--config=./bin/mcp.sh"]
     srv_mgr.apply_to_config(&mut srv_cfg);
     assert_eq!(
         srv_cfg.mcp_servers[0].command.as_deref(),
-        Some(mcp_bin.canonicalize().unwrap().to_string_lossy().as_ref())
+        Some(mcp_bin.canonical().unwrap().to_string_lossy().as_ref())
     );
     assert_eq!(
         srv_cfg.lsp_servers[0].args[0],
-        lsp_bin.canonicalize().unwrap().display().to_string()
+        lsp_bin.canonical().unwrap().display().to_string()
     );
     assert_eq!(
         srv_cfg.lsp_servers[0].args[1],
-        format!("--config={}", mcp_bin.canonicalize().unwrap().display())
+        format!("--config={}", mcp_bin.canonical().unwrap().display())
     );
 
     // 5. Editing a bundled script after trust invalidates the bundle payload digest -> Tampered.

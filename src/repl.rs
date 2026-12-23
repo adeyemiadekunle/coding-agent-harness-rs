@@ -1,13 +1,12 @@
 use crate::agent::{AgentHarness, TerminalEventSink};
 use crate::codemode::ExecutionMode;
 use crate::config::{HarnessConfig, ModelProfile};
-use crate::context::{compact_conversation, estimate_messages_tokens};
 use crate::llm::capabilities::{ModelSpec, ProviderKind, ToolCallMode};
-use crate::llm::{has_provider_credentials, list_provider_models, ClientOptions};
+use crate::llm::{has_provider_credentials, is_key_missing, list_provider_models, ClientOptions};
 use crate::policy::PermissionMode;
 use crate::session::Session;
 use anyhow::Result;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 pub fn run_repl(
     harness: &mut AgentHarness,
@@ -31,8 +30,10 @@ pub fn run_repl(
         print!("\x1b[1;34m>\x1b[0m ");
         let _ = io::stdout().flush();
 
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        // Bytes, because pasted text that is not valid UTF-8 should not end the session.
+        let mut raw = Vec::new();
+        let n = reader.read_until(b'\n', &mut raw)?;
+        let line = String::from_utf8_lossy(&raw);
         if n == 0 {
             println!();
             break;
@@ -43,7 +44,11 @@ pub fn run_repl(
         }
 
         if input.starts_with('/') {
-            match handle_slash_command(input, harness, config)? {
+            let outcome = handle_slash_command(input, harness, config).unwrap_or_else(|e| {
+                eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
+                SlashOutcome::Continue
+            });
+            match outcome {
                 SlashOutcome::Continue => continue,
                 SlashOutcome::Quit => break,
                 SlashOutcome::RunPrompt(expanded) => {
@@ -86,6 +91,7 @@ fn handle_slash_command(
                 "Slash commands:\n\
                  /help                 Show this help\n\
                  /model <spec>         Hot-swap active LLM model mid-session\n\
+                 /login [provider]     Save an API key\n\
                  /models               Show built-in supported model families\n\
                  /mode <mode>          Switch permission mode (read-only|workspace-write|interactive|yolo)\n\
                  /codemode <mode>      Switch execution mode (code|hybrid|classic)\n\
@@ -111,6 +117,13 @@ fn handle_slash_command(
                 println!("Active model: {}", harness.client.spec.canonical_id());
             } else {
                 let (resolved, opts) = config.resolve_model_and_options(arg, None, None, None);
+                if is_key_missing(&resolved, &opts)
+                    && io::stdin().is_terminal()
+                    && io::stdout().is_terminal()
+                {
+                    let provider = ModelSpec::parse(&resolved).provider;
+                    crate::auth::prompt_for_key(provider, opts.base_url.as_deref())?;
+                }
                 let caps = harness.switch_model(&resolved, opts)?;
                 println!(
                     "Switched model to {} (tool_mode={:?}, system_role={:?}, ctx={})",
@@ -119,6 +132,22 @@ fn handle_slash_command(
                     caps.system_role_mode,
                     caps.context_window
                 );
+            }
+        }
+        "/login" => {
+            let provider = if arg.is_empty() {
+                harness.client.spec.provider
+            } else {
+                crate::auth::parse_provider(arg)?
+            };
+            if crate::credentials::account(provider).is_none() {
+                println!("{provider} needs no API key. Usage: /login <provider>");
+            } else {
+                let current = harness.client.spec.provider == provider;
+                let base_url = harness.client.base_url_override.clone().filter(|_| current);
+                if crate::auth::prompt_for_key(provider, base_url.as_deref())? {
+                    harness.use_saved_key(provider)?;
+                }
             }
         }
         "/models" => {
@@ -205,7 +234,10 @@ fn handle_slash_command(
                         ));
                         let mut removed_any = false;
                         for cfg_path in &paths {
-                            if HarnessConfig::remove_custom_model(cfg_path, alias)? {
+                            if crate::trust::preserving_trust(
+                                &harness.policy.canonical_root,
+                                || HarnessConfig::remove_custom_model(cfg_path, alias),
+                            )? {
                                 removed_any = true;
                             }
                         }
@@ -278,7 +310,7 @@ fn handle_slash_command(
                     let cur = harness.client.spec.canonical_id();
                     let opts = ClientOptions {
                         tool_mode_override: Some(mode),
-                        ..Default::default()
+                        ..harness.client.options()
                     };
                     harness.switch_model(&cur, opts)?;
                     println!("Tool mode overridden to {:?}", mode);
@@ -318,24 +350,20 @@ fn handle_slash_command(
             }
         }
         "/compact" => {
-            let before = estimate_messages_tokens(&harness.session.messages);
-            let compacted =
-                compact_conversation(Some(&harness.client), &harness.session.messages, 6)?;
-            let after = estimate_messages_tokens(&compacted);
-            harness.session.messages = compacted;
+            let (before, after) = harness.compact_now(0)?;
             println!("Compacted context: {before} -> {after} est. tokens");
         }
         "/tokens" => {
-            let est = estimate_messages_tokens(&harness.session.messages);
             let u = &harness.session.total_usage;
             println!(
-                "Session usage: in={}, out={}, reasoning={}, cached={}, est_context={}/{}",
+                "Session usage: in={}, out={}, reasoning={}, cached={}, context={}/{} (compacts at {})",
                 u.input_tokens,
                 u.output_tokens,
                 u.reasoning_tokens,
                 u.cached_tokens,
-                est,
-                harness.client.capabilities.context_window
+                harness.context_tokens(),
+                harness.client.capabilities.context_window,
+                harness.compact_at()
             );
         }
         "/save" => {

@@ -10,8 +10,8 @@ categories = ["development-tools", "api-bindings"]
 
 [dependencies]
 anyhow = "1"
-kestrel = { version = "0.7.0", path = "../.." }
-kestrel-core = { version = "0.7.0", path = "../kestrel-core" }
+kestrel = { package = "kestrel-code", version = "0.7.0", path = "../.." }
+kestrel-core = { package = "kestrel-code-core", version = "0.7.0", path = "../kestrel-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

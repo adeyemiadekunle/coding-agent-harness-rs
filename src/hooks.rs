@@ -1,13 +1,13 @@
+use crate::process::run_captured;
 use crate::sandbox::{build_sandboxed_command, SandboxMode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Lifecycle hook event points supported under `[[hooks]]` in `harness.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,7 +212,7 @@ fn run_hook_command(
     payload: &Value,
     timeout: Duration,
 ) -> (i32, String, String) {
-    let Ok(mut cmd) = build_sandboxed_command(
+    let Ok(cmd) = build_sandboxed_command(
         command,
         workspace_root,
         workspace_root,
@@ -221,57 +221,16 @@ fn run_hook_command(
     ) else {
         return (1, String::new(), "failed preparing hook command".into());
     };
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let Ok(mut child) = cmd.spawn() else {
-        return (1, String::new(), "failed spawning hook command".into());
-    };
-
-    let start = Instant::now();
     let payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
-    if let Some(mut stdin) = child.stdin.take() {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&payload_bytes);
-        });
+    match run_captured(cmd, Some(payload_bytes), timeout) {
+        Ok(run) if run.timed_out => (124, run.stdout, run.stderr),
+        Ok(run) => (
+            run.status.and_then(|s| s.code()).unwrap_or(1),
+            run.stdout,
+            run.stderr,
+        ),
+        Err(_) => (1, String::new(), "failed spawning hook command".into()),
     }
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut p) = stdout_pipe {
-            let _ = p.read_to_string(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_string(&mut buf);
-        }
-        buf
-    });
-
-    let status_code = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st.code().unwrap_or(1),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break 124;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break 1,
-        }
-    };
-
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-    (status_code, stdout, stderr)
 }
 
 /// Structured append-only audit logger writing JSONL entries to `<workspace>/.harness/audit.jsonl`.

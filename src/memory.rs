@@ -135,6 +135,21 @@ impl MemoryStore {
         }
     }
 
+    /// Keeps other Kestrel processes from changing the store between our read and our write.
+    /// Held until the returned file is dropped.
+    fn lock_store(path: &Path) -> Result<std::fs::File> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed creating memory dir {}", parent.display()))?;
+        }
+        let lock_path = path.with_extension("json.lock");
+        let file = std::fs::File::create(&lock_path)
+            .with_context(|| format!("failed opening {}", lock_path.display()))?;
+        file.lock()
+            .with_context(|| format!("failed locking {}", lock_path.display()))?;
+        Ok(file)
+    }
+
     fn read_file(path: &Path) -> Result<MemoryFile> {
         if !path.is_file() {
             return Ok(MemoryFile {
@@ -181,6 +196,7 @@ impl MemoryStore {
     ) -> Result<MemoryEntry> {
         let _guard = self.io_lock.lock().unwrap();
         let path = self.path_for_scope(scope)?;
+        let _store_lock = Self::lock_store(path)?;
         let mut mf = Self::read_file(path)?;
         mf.version = 1;
 
@@ -217,7 +233,7 @@ impl MemoryStore {
 
         let seq = MEM_SEQ.fetch_add(1, Ordering::Relaxed);
         let entry = MemoryEntry {
-            id: format!("mem-{now}-{seq}"),
+            id: format!("mem-{now}-{}-{seq}", std::process::id()),
             key: clean_key,
             content: clean_content,
             tags: clean_tags,
@@ -278,6 +294,7 @@ impl MemoryStore {
             if !path.is_file() {
                 continue;
             }
+            let _store_lock = Self::lock_store(path)?;
             let mut mf = Self::read_file(path)?;
             let before = mf.entries.len();
             mf.entries.retain(|e| {
@@ -443,9 +460,9 @@ fn epoch_secs() -> u64 {
 }
 
 fn tokenize(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
+    text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| s.len() >= 2)
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.to_lowercase())
         .collect()
 }
 

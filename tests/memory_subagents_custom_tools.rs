@@ -132,6 +132,7 @@ fn durable_memory_auto_recalls_across_separate_agent_sessions() {
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     };
     let out = CodeExecuteTool.execute(
         json!({
@@ -460,6 +461,7 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
         read_only: true,
         expose_directly: false,
         plugin_root: None,
+        timeout_secs: None,
     };
     HarnessConfig::add_custom_tool(&toml_path, shell_cfg).unwrap();
 
@@ -495,6 +497,7 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     };
 
     let out = CodeExecuteTool.execute(
@@ -536,6 +539,7 @@ return { tool: hits[0].name, safe: safe.content, hasReadme: readme.includes("bui
             read_only: false,
             expose_directly: false,
             plugin_root: None,
+            timeout_secs: None,
         },
         Arc::new(http_transport),
     );
@@ -587,6 +591,7 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         read_only: true,
         expose_directly: false,
         plugin_root: None,
+        timeout_secs: None,
     }
     .build_tool()
     .unwrap();
@@ -601,6 +606,7 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         read_only: false,
         expose_directly: false,
         plugin_root: None,
+        timeout_secs: None,
     }
     .build_tool()
     .unwrap();
@@ -640,6 +646,7 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     };
     let blocked = rw_tool.execute(json!({}), &ro_ctx);
     assert!(

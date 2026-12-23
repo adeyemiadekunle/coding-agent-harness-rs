@@ -1,6 +1,6 @@
 use crate::llm::capabilities::ModelCapabilities;
 use crate::llm::normalize::PreparedRequest;
-use crate::llm::transport::{HttpTransport, LlmError, SseReader};
+use crate::llm::transport::{provider_error, HttpTransport, LlmError, SseReader};
 use crate::llm::types::{
     CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
     ToolChoice,
@@ -221,9 +221,13 @@ impl GeminiProvider {
                 ToolChoice::Required => "ANY",
                 ToolChoice::Specific(_) => "ANY",
             };
+            let mut calling = json!({ "mode": mode });
+            if let ToolChoice::Specific(name) = &req.tool_choice {
+                calling["allowedFunctionNames"] = json!([name]);
+            }
             body.insert(
                 "toolConfig".into(),
-                json!({"functionCallingConfig": {"mode": mode}}),
+                json!({ "functionCallingConfig": calling }),
             );
         }
 
@@ -250,6 +254,10 @@ fn parse_gemini_usage(u_opt: Option<&Value>) -> TokenUsage {
     let Some(u) = u_opt else {
         return TokenUsage::default();
     };
+    let thoughts = u
+        .get("thoughtsTokenCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     TokenUsage {
         input_tokens: u
             .get("promptTokenCount")
@@ -258,11 +266,9 @@ fn parse_gemini_usage(u_opt: Option<&Value>) -> TokenUsage {
         output_tokens: u
             .get("candidatesTokenCount")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        reasoning_tokens: u
-            .get("thoughtsTokenCount")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
+            .unwrap_or(0)
+            + thoughts, // billed as output
+        reasoning_tokens: thoughts,
         cached_tokens: u
             .get("cachedContentTokenCount")
             .and_then(|v| v.as_u64())
@@ -318,8 +324,8 @@ impl GeminiProvider {
         on_event: &mut Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let Some(key) = &self.api_key else {
-            return Err(LlmError::AuthMissing(
-                "set GEMINI_API_KEY (or GOOGLE_API_KEY) or pass --api-key for gemini".into(),
+            return Err(crate::llm::auth_missing(
+                crate::llm::capabilities::ProviderKind::Gemini,
             ));
         };
 
@@ -357,7 +363,19 @@ impl GeminiProvider {
         let mut call_counter = 0usize;
         let mut cb = on_event.as_deref_mut();
 
-        let mut process_chunk_json = |v: &Value| {
+        let mut process_chunk_json = |v: &Value| -> Result<(), LlmError> {
+            if let Some(err) = provider_error(v) {
+                return Err(err);
+            }
+            if let Some(reason) = v
+                .pointer("/promptFeedback/blockReason")
+                .and_then(|r| r.as_str())
+            {
+                return Err(LlmError::HttpStatus {
+                    status: 400,
+                    body: format!("Gemini blocked the prompt: {reason}"),
+                });
+            }
             if v.get("usageMetadata").is_some() {
                 usage = parse_gemini_usage(v.get("usageMetadata"));
             }
@@ -440,6 +458,7 @@ impl GeminiProvider {
                     }
                 }
             }
+            Ok(())
         };
 
         if !prep.request.stream {
@@ -448,7 +467,7 @@ impl GeminiProvider {
                     .send("POST", &endpoint, &header_refs, Some(&body_bytes), 300)?;
             let v: Value = serde_json::from_slice(&resp.body)
                 .map_err(|e| LlmError::Parse(format!("invalid Gemini JSON: {e}")))?;
-            process_chunk_json(&v);
+            process_chunk_json(&v)?;
         } else {
             let mut sse = SseReader::default();
             self.transport.send_stream(
@@ -460,7 +479,7 @@ impl GeminiProvider {
                 &mut |chunk| {
                     for (_, data) in sse.feed(chunk) {
                         if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
-                            process_chunk_json(&v);
+                            process_chunk_json(&v)?;
                         }
                     }
                     Ok(())
@@ -468,8 +487,22 @@ impl GeminiProvider {
             )?;
             for (_, data) in sse.finish() {
                 if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
-                    process_chunk_json(&v);
+                    process_chunk_json(&v)?;
                 }
+            }
+        }
+
+        // Without content, any other finish reason (SAFETY, MALFORMED_FUNCTION_CALL...) is a failure.
+        if let (true, Some(reason)) = (parts.is_empty(), finish_reason.as_deref()) {
+            if !matches!(reason, "STOP" | "MAX_TOKENS") {
+                return Err(LlmError::HttpStatus {
+                    status: if reason == "MALFORMED_FUNCTION_CALL" {
+                        502
+                    } else {
+                        400
+                    },
+                    body: format!("Gemini returned no content: {reason}"),
+                });
             }
         }
 

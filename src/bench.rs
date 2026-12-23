@@ -760,6 +760,7 @@ fn run_micro_benchmarks(iterations: usize) -> Vec<LatencyStats> {
         skills: Arc::new(crate::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     };
     let vm_script = r#"
 let nums = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
@@ -872,6 +873,7 @@ return `sum=${sum}`;
         skills: Arc::new(crate::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     };
     let par_script = r#"
 return parallel([

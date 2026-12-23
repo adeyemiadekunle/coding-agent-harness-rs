@@ -2,7 +2,8 @@ use crate::llm::capabilities::ModelCapabilities;
 use crate::llm::normalize::PreparedRequest;
 use crate::llm::transport::{HttpTransport, LlmError, NdjsonReader};
 use crate::llm::types::{
-    CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
+    parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
+    TokenUsage, ToolCall,
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
@@ -94,7 +95,7 @@ impl OllamaProvider {
         if let Some(max_tok) = req.max_tokens {
             options.insert("num_predict".into(), json!(max_tok));
         }
-        options.insert("num_ctx".into(), json!(caps.context_window.min(131_072)));
+        options.insert("num_ctx".into(), json!(caps.context_window));
 
         let mut body = serde_json::Map::new();
         body.insert("model".into(), json!(req.model));
@@ -149,6 +150,7 @@ impl LlmProvider for OllamaProvider {
         let mut thinking_buf = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut usage = TokenUsage::default();
+        let mut hit_length_limit = false;
         let mut cb = on_event;
 
         let mut process_line = |line: &str| -> Result<(), LlmError> {
@@ -183,9 +185,7 @@ impl LlmProvider for OllamaProvider {
                                 .unwrap_or("")
                                 .to_string();
                             let args = match func.get("arguments") {
-                                Some(Value::String(s)) => {
-                                    serde_json::from_str(s).unwrap_or_else(|_| json!({}))
-                                }
+                                Some(Value::String(s)) => parse_tool_arguments(s),
                                 Some(other) => other.clone(),
                                 None => json!({}),
                             };
@@ -210,6 +210,7 @@ impl LlmProvider for OllamaProvider {
                 }
             }
             if v.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
+                hit_length_limit = v.get("done_reason").and_then(|r| r.as_str()) == Some("length");
                 usage.input_tokens = v
                     .get("prompt_eval_count")
                     .and_then(|n| n.as_u64())
@@ -261,6 +262,8 @@ impl LlmProvider for OllamaProvider {
 
         let stop_reason = if parts.iter().any(|p| matches!(p, ContentPart::ToolCall(_))) {
             StopReason::ToolUse
+        } else if hit_length_limit {
+            StopReason::MaxTokens
         } else {
             StopReason::EndTurn
         };

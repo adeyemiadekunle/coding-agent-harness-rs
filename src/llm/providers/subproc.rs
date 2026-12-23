@@ -5,11 +5,14 @@ use crate::llm::types::{
     CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
 };
 use crate::llm::LlmProvider;
+use crate::process::run_captured;
 use serde_json::json;
 use std::collections::VecDeque;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
+use std::time::Duration;
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Executes any local CLI binary or script (`cmd://<command>`) by piping the
 /// normalized conversation prompt to stdin and reading the response from stdout.
@@ -52,38 +55,25 @@ impl LlmProvider for CommandProvider {
         mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let prompt = Self::format_prompt(prep);
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(&self.command)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| LlmError::Transport(format!("failed spawning cmd provider: {e}")))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(prompt.as_bytes()) {
-                if e.kind() != std::io::ErrorKind::BrokenPipe {
-                    return Err(LlmError::Transport(format!(
-                        "failed writing stdin to cmd: {e}"
-                    )));
-                }
-            }
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| LlmError::Transport(format!("cmd provider wait failed: {e}")))?;
-
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(&self.command);
+        let output = run_captured(cmd, Some(prompt.into_bytes()), COMMAND_TIMEOUT)
+            .map_err(|e| LlmError::Transport(format!("cmd provider failed: {e}")))?;
+        if output.timed_out {
             return Err(LlmError::Transport(format!(
-                "cmd provider exited with {}: {}",
-                output.status, err
+                "cmd provider did not finish within {}s",
+                COMMAND_TIMEOUT.as_secs()
+            )));
+        }
+        if !output.success() {
+            return Err(LlmError::Transport(format!(
+                "cmd provider failed ({:?}): {}",
+                output.status,
+                output.stderr.trim()
             )));
         }
 
-        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        let text = output.stdout;
         if let Some(ref mut cb) = on_event {
             cb(StreamEvent::TextDelta(text.clone()));
         }

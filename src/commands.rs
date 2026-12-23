@@ -1,3 +1,4 @@
+use crate::paths::PathExt;
 use crate::skills::SkillManager;
 use kestrel_core::skills::parse_skill_markdown;
 use serde::{Deserialize, Serialize};
@@ -98,7 +99,7 @@ impl CommandRegistry {
         if !dir.is_dir() {
             return;
         }
-        let Ok(root_canon) = dir.canonicalize() else {
+        let Ok(root_canon) = dir.canonical() else {
             return;
         };
         let Ok(entries) = std::fs::read_dir(&root_canon) else {
@@ -117,7 +118,7 @@ impl CommandRegistry {
         files.sort();
 
         for file in files {
-            let Ok(file_canon) = file.canonicalize() else {
+            let Ok(file_canon) = file.canonical() else {
                 continue;
             };
             if !file_canon.starts_with(&root_canon) {

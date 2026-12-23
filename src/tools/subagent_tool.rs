@@ -40,7 +40,8 @@ pub struct SubagentSpec {
     pub role: Option<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,
-    #[serde(default = "default_subagent_mode")]
+    /// `explore` or `worker`. Empty means the preset's mode, or `explore` without one.
+    #[serde(default)]
     pub mode: String,
     #[serde(default)]
     pub model: Option<String>,
@@ -94,7 +95,7 @@ fn parse_subagent_spec(args: &Value) -> Result<SubagentSpec, String> {
     let mode = args
         .get("mode")
         .and_then(|v| v.as_str())
-        .unwrap_or("explore")
+        .unwrap_or_default()
         .to_string();
     let model = args
         .get("model")
@@ -238,12 +239,12 @@ impl Tool for ParallelSubagentsTool {
             .zip(results)
             .map(|(spec, res)| match res {
                 Ok(output) => json!({
-                    "role": spec.role.as_deref().or(spec.preset.as_deref()).unwrap_or(&spec.mode),
+                    "role": spec.role.as_deref().or(spec.preset.as_deref()).unwrap_or("subagent"),
                     "ok": true,
                     "output": output,
                 }),
                 Err(e) => json!({
-                    "role": spec.role.as_deref().or(spec.preset.as_deref()).unwrap_or(&spec.mode),
+                    "role": spec.role.as_deref().or(spec.preset.as_deref()).unwrap_or("subagent"),
                     "ok": false,
                     "error": e.to_string(),
                 }),

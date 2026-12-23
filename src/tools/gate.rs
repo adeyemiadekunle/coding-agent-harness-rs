@@ -1,0 +1,152 @@
+use crate::hooks::{AuditLogger, HookEvent, HookRunner};
+use crate::llm::types::malformed_arguments;
+use crate::tools::{Tool, ToolContext, ToolOutput};
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Single choke point for tool execution. Every path that runs a tool on behalf of a model or a
+/// remote client (agent loop, Code Mode scripts, MCP, JSON-RPC, HTTP) goes through here so
+/// lifecycle hooks and the audit log cannot be bypassed by choosing a different path.
+#[derive(Clone, Default)]
+pub struct ToolGate {
+    pub hooks: Arc<HookRunner>,
+    pub audit: Option<Arc<AuditLogger>>,
+    pub session_id: String,
+}
+
+pub struct GatedOutput {
+    pub output: ToolOutput,
+    /// Context emitted by hooks, kept apart from `output` so Code Mode scripts still receive the
+    /// tool's exact result.
+    pub hook_context: Vec<String>,
+}
+
+impl GatedOutput {
+    /// Appends hook context to the tool output for callers that hand it straight to a model.
+    pub fn into_output_with_context(self) -> ToolOutput {
+        let mut out = self.output;
+        for ctx in self.hook_context {
+            out.content.push_str("\n\n");
+            out.content.push_str(&ctx);
+        }
+        out
+    }
+}
+
+impl ToolGate {
+    pub fn execute(
+        &self,
+        name: &str,
+        tool: Option<Arc<dyn Tool>>,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> GatedOutput {
+        let start = Instant::now();
+        if let Some(raw) = malformed_arguments(&args) {
+            let shown: String = raw.chars().take(300).collect();
+            let msg = format!(
+                "arguments for '{name}' were not valid JSON, so the tool was not run. They may have \
+                 been cut off by the output limit: retry with smaller arguments. Received: {shown}"
+            );
+            self.record("tool_call", name, &args, false, true, start, &msg);
+            return GatedOutput {
+                output: ToolOutput::err(msg),
+                hook_context: Vec::new(),
+            };
+        }
+        let root = &ctx.policy.canonical_root;
+        let pre = self.hooks.run_event(
+            HookEvent::PreToolUse,
+            root,
+            &self.session_id,
+            Some(name),
+            Some(args.clone()),
+            None,
+            None,
+            None,
+        );
+        if !pre.allow {
+            let reason = pre
+                .block_reason
+                .unwrap_or_else(|| "blocked by PreToolUse hook".into());
+            self.record("hook_block", name, &args, false, true, start, &reason);
+            return GatedOutput {
+                output: ToolOutput::err(format!("Blocked by PreToolUse hook: {reason}")),
+                hook_context: Vec::new(),
+            };
+        }
+
+        let mut hook_context = Vec::new();
+        if let Some(extra) = pre.additional_context {
+            hook_context.push(format!("[hook context]\n{extra}"));
+        }
+        let args = pre.modified_args.unwrap_or(args);
+        let mut output = match tool {
+            // A bug in one tool must not take down the session (or a daemon) with it.
+            Some(t) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                t.execute(args.clone(), ctx)
+            }))
+            .unwrap_or_else(|_| ToolOutput::err(format!("internal error: tool '{name}' panicked"))),
+            None => ToolOutput::err(format!("unknown tool: {name}")),
+        };
+        if let Some(safe) = crate::secrets::redact(&output.content, root) {
+            output.content = safe;
+        }
+
+        let post = self.hooks.run_event(
+            HookEvent::PostToolUse,
+            root,
+            &self.session_id,
+            Some(name),
+            Some(args.clone()),
+            Some(&output.content.chars().take(500).collect::<String>()),
+            Some(output.is_error),
+            None,
+        );
+        if let Some(extra) = post.additional_context {
+            hook_context.push(format!("[post-hook context]\n{extra}"));
+        }
+        if let Some(reason) = post.block_reason {
+            hook_context.push(format!("[post-hook feedback]\n{reason}"));
+        }
+        self.record(
+            "tool_call",
+            name,
+            &args,
+            true,
+            output.is_error,
+            start,
+            &output.content,
+        );
+        GatedOutput {
+            output,
+            hook_context,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &self,
+        kind: &str,
+        name: &str,
+        args: &Value,
+        allowed: bool,
+        is_error: bool,
+        start: Instant,
+        detail: &str,
+    ) {
+        if let Some(audit) = &self.audit {
+            audit.log(
+                &self.session_id,
+                kind,
+                Some(name),
+                Some(args.to_string()),
+                allowed,
+                is_error,
+                Some(start.elapsed().as_millis() as u64),
+                Some(detail.chars().take(180).collect()),
+            );
+        }
+    }
+}

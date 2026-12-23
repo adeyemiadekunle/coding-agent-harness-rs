@@ -1,8 +1,9 @@
+use crate::tools::gate::GatedOutput;
 use crate::tools::{ToolContext, ToolOutput};
 use anyhow::{bail, Result};
 pub use kestrel_core::vm::{
     CodeModeVm as CoreCodeModeVm, VmExecutionReport, VmHost, VmLimits, VmToolOutput,
-    VmToolSearchHit,
+    VmToolSearchHit, RECOMMENDED_STACK_BYTES,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 struct NativeVmHost<'a> {
     ctx: &'a ToolContext,
     start: Instant,
+    hook_context: Vec<String>,
 }
 
 impl<'a> VmHost for NativeVmHost<'a> {
@@ -21,10 +23,14 @@ impl<'a> VmHost for NativeVmHost<'a> {
         let Some(tool) = catalog.get(name) else {
             bail!("unknown tool '{name}' (use search_tools() to discover tools)");
         };
-        let out = tool.execute(args, self.ctx);
+        let out = self
+            .ctx
+            .gate
+            .execute(name, Some(tool.clone()), args, self.ctx);
+        self.hook_context.extend(out.hook_context);
         Ok(VmToolOutput {
-            is_error: out.is_error,
-            content: out.content,
+            is_error: out.output.is_error,
+            content: out.output.content,
         })
     }
 
@@ -43,35 +49,44 @@ impl<'a> VmHost for NativeVmHost<'a> {
             .iter()
             .all(|(n, _)| catalog.get(n).is_some_and(|t| t.is_read_only()));
 
-        let outputs: Vec<ToolOutput> = if all_read_only && specs.len() > 1 {
+        let gate = &self.ctx.gate;
+        let outputs: Vec<GatedOutput> = if all_read_only && gate.hooks.is_empty() && specs.len() > 1
+        {
             std::thread::scope(|s| {
                 let handles: Vec<_> = specs
                     .into_iter()
                     .map(|(name, args)| {
                         let ctx = self.ctx;
-                        s.spawn(move || match catalog.get(&name) {
-                            Some(t) => t.execute(args, ctx),
-                            None => ToolOutput::err(format!("unknown tool '{name}'")),
-                        })
+                        s.spawn(move || gate.execute(&name, catalog.get(&name).cloned(), args, ctx))
                     })
                     .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| GatedOutput {
+                            output: ToolOutput::err("internal error: tool panicked"),
+                            hook_context: Vec::new(),
+                        })
+                    })
+                    .collect()
             })
         } else {
             specs
                 .into_iter()
-                .map(|(name, args)| match catalog.get(&name) {
-                    Some(t) => t.execute(args, self.ctx),
-                    None => ToolOutput::err(format!("unknown tool '{name}'")),
+                .map(|(name, args)| {
+                    gate.execute(&name, catalog.get(&name).cloned(), args, self.ctx)
                 })
                 .collect()
         };
 
         outputs
             .into_iter()
-            .map(|o| VmToolOutput {
-                is_error: o.is_error,
-                content: o.content,
+            .map(|o| {
+                self.hook_context.extend(o.hook_context);
+                VmToolOutput {
+                    is_error: o.output.is_error,
+                    content: o.output.content,
+                }
             })
             .collect()
     }
@@ -115,10 +130,37 @@ pub struct CodeModeVm;
 
 impl CodeModeVm {
     pub fn execute(src: &str, ctx: &ToolContext, limits: VmLimits) -> Result<VmExecutionReport> {
+        // The interpreter recurses with the script, and callers may be on small worker stacks.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("codemode-vm".into())
+                .stack_size(RECOMMENDED_STACK_BYTES)
+                .spawn_scoped(scope, || Self::execute_on_this_stack(src, ctx, limits))
+                .map_err(|e| anyhow::anyhow!("cannot start Code Mode thread: {e}"))?
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error: Code Mode VM panicked")))
+        })
+    }
+
+    fn execute_on_this_stack(
+        src: &str,
+        ctx: &ToolContext,
+        limits: VmLimits,
+    ) -> Result<VmExecutionReport> {
         let mut host = NativeVmHost {
             ctx,
             start: Instant::now(),
+            hook_context: Vec::new(),
         };
-        CoreCodeModeVm::execute(src, &mut host, limits)
+        let result = CoreCodeModeVm::execute(src, &mut host, limits);
+        // Hook context is for the model, not the script, so surface it next to `console.log`.
+        match result {
+            Ok(mut report) => {
+                report.logs.extend(host.hook_context);
+                Ok(report)
+            }
+            Err(e) if host.hook_context.is_empty() => Err(e),
+            Err(e) => Err(anyhow::anyhow!("{e}\n{}", host.hook_context.join("\n"))),
+        }
     }
 }
