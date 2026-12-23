@@ -1097,17 +1097,62 @@ impl PluginManager {
             }
 
             std::fs::create_dir_all(plugins_root)?;
-            for old in colliding_dirs {
-                if old.is_dir() {
-                    std::fs::remove_dir_all(&old)?;
-                } else if old.exists() {
-                    std::fs::remove_file(&old)?;
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let stage_target = plugins_root.join(format!(
+                ".staging-{normalized_name}-{}-{stamp}",
+                std::process::id()
+            ));
+            if let Err(e) = copy_dir_safely(&stage_canon, &stage_canon, &stage_target) {
+                let _ = std::fs::remove_dir_all(&stage_target);
+                return Err(e);
+            }
+
+            // Move any existing/case-colliding installs aside into a temporary backup before
+            // swapping the staged copy into place so failures never leave the plugin missing.
+            let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut to_replace = colliding_dirs;
+            if dest_dir.exists() && !to_replace.iter().any(|p| p == &dest_dir) {
+                to_replace.push(dest_dir.clone());
+            }
+            for (idx, old) in to_replace.into_iter().enumerate() {
+                if !old.exists() {
+                    continue;
+                }
+                let backup = plugins_root.join(format!(
+                    ".backup-{normalized_name}-{}-{stamp}-{idx}",
+                    std::process::id()
+                ));
+                if let Err(e) = std::fs::rename(&old, &backup) {
+                    for (orig, bak) in backups.into_iter().rev() {
+                        let _ = std::fs::rename(&bak, &orig);
+                    }
+                    let _ = std::fs::remove_dir_all(&stage_target);
+                    return Err(e).with_context(|| {
+                        format!("failed preparing replacement for {}", old.display())
+                    });
+                }
+                backups.push((old, backup));
+            }
+
+            if let Err(e) = std::fs::rename(&stage_target, &dest_dir) {
+                for (orig, bak) in backups.into_iter().rev() {
+                    let _ = std::fs::rename(&bak, &orig);
+                }
+                let _ = std::fs::remove_dir_all(&stage_target);
+                return Err(e).with_context(|| {
+                    format!("failed swapping staged plugin into {}", dest_dir.display())
+                });
+            }
+            for (_, bak) in backups {
+                if bak.is_dir() {
+                    let _ = std::fs::remove_dir_all(&bak);
+                } else if bak.exists() {
+                    let _ = std::fs::remove_file(&bak);
                 }
             }
-            if dest_dir.exists() {
-                std::fs::remove_dir_all(&dest_dir)?;
-            }
-            copy_dir_safely(&stage_canon, &stage_canon, &dest_dir)?;
 
             let dest_canon = dest_dir.canonicalize().unwrap_or(dest_dir);
             let manifest_dest = dest_canon.join("kestrel-plugin.toml");
