@@ -469,3 +469,93 @@ fn plugin_install_skips_in_root_directory_symlink_loops() {
         .is_file());
     assert!(!plugins_root.join("cyclic-plug/loop").exists());
 }
+
+#[test]
+fn worker_only_subagent_requires_trust_and_min_kestrel_version_is_enforced() {
+    let ws = TempDir::new().unwrap();
+    let plugins_dir = ws.path().join(".kestrel/plugins");
+
+    // 1. Plugin with ONLY a write-capable worker subagent must classify as Untrusted, then
+    //    activate once trusted.
+    let worker_dir = plugins_dir.join("worker-only");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    std::fs::write(
+        worker_dir.join("kestrel-plugin.toml"),
+        r#"
+name = "worker-only"
+version = "0.1.0"
+description = "Write-capable worker preset only"
+
+[[subagents]]
+name = "fixer"
+role = "Automated Fixer"
+mode = "worker"
+"#,
+    )
+    .unwrap();
+
+    // 2. Plugin requiring a future Kestrel version must be excluded from discovery and blocked on install.
+    let future_dir = plugins_dir.join("future-plug");
+    std::fs::create_dir_all(&future_dir).unwrap();
+    std::fs::write(
+        future_dir.join("kestrel-plugin.toml"),
+        r#"
+name = "future-plug"
+version = "1.0.0"
+min_kestrel_version = "99.0.0"
+description = "Requires future Kestrel"
+"#,
+    )
+    .unwrap();
+
+    let trust_store = TrustedPluginsStore::new(ws.path().join("trusted-plugins.json"));
+    let state_store = PluginStateStore::new(ws.path().join("plugins-state.json"));
+
+    let mgr_untrusted = PluginManager::discover_from_roots(
+        &[(plugins_dir.clone(), PluginScope::Workspace, &state_store)],
+        &trust_store,
+    );
+    assert!(
+        mgr_untrusted.get("future-plug").is_none(),
+        "plugin with newer min_kestrel_version must not be loaded"
+    );
+    let rec = mgr_untrusted.get("worker-only").unwrap();
+    assert_eq!(rec.trust, PluginTrustStatus::Untrusted);
+    let mut cfg_before = HarnessConfig::default();
+    mgr_untrusted.apply_to_config(&mut cfg_before);
+    assert!(cfg_before.subagents.is_empty());
+
+    // Trust worker-only -> now its worker subagent activates with namespace.
+    trust_store
+        .trust("worker-only", &rec.manifest_path, &rec.manifest_sha256)
+        .unwrap();
+    let mgr_trusted = PluginManager::discover_from_roots(
+        &[(plugins_dir.clone(), PluginScope::Workspace, &state_store)],
+        &trust_store,
+    );
+    assert_eq!(
+        mgr_trusted.get("worker-only").unwrap().trust,
+        PluginTrustStatus::Trusted
+    );
+    let mut cfg_after = HarnessConfig::default();
+    mgr_trusted.apply_to_config(&mut cfg_after);
+    assert!(cfg_after
+        .subagents
+        .iter()
+        .any(|s| s.name == "worker-only:fixer"));
+
+    // Installing a plugin with min_kestrel_version = "99.0.0" must fail cleanly.
+    let dst = TempDir::new().unwrap();
+    let install_err = PluginManager::install(
+        &dst.path().join(".kestrel/plugins"),
+        &dst.path().join(".kestrel/plugins-lock.json"),
+        future_dir.to_str().unwrap(),
+        &trust_store,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        install_err.to_string().contains("requires Kestrel >="),
+        "unexpected error: {install_err}"
+    );
+}

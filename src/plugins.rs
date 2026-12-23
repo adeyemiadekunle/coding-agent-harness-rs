@@ -142,6 +142,10 @@ impl PluginManifest {
             || !self.hooks.is_empty()
             || !self.mcp_servers.is_empty()
             || !self.lsp_servers.is_empty()
+            || self
+                .subagents
+                .iter()
+                .any(|s| !s.mode.eq_ignore_ascii_case("explore"))
     }
 
     pub fn capability_labels(&self) -> Vec<String> {
@@ -554,6 +558,11 @@ impl PluginManager {
                 if !is_valid_plugin_name(&manifest.name) {
                     continue;
                 }
+                if let Some(ref min_ver) = manifest.min_kestrel_version {
+                    if !version_satisfies_min(env!("CARGO_PKG_VERSION"), min_ver) {
+                        continue;
+                    }
+                }
                 let key = manifest.name.to_ascii_lowercase();
                 if plugins.contains_key(&key) {
                     continue;
@@ -854,6 +863,16 @@ impl PluginManager {
                     manifest.name
                 );
             }
+            if let Some(ref min_ver) = manifest.min_kestrel_version {
+                if !version_satisfies_min(env!("CARGO_PKG_VERSION"), min_ver) {
+                    bail!(
+                        "plugin '{}' requires Kestrel >= {} (current version is {})",
+                        manifest.name,
+                        min_ver,
+                        env!("CARGO_PKG_VERSION")
+                    );
+                }
+            }
 
             std::fs::create_dir_all(plugins_root)?;
             let dest_dir = plugins_root.join(&manifest.name);
@@ -1109,6 +1128,30 @@ fn confined_subdir(root: &Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next().unwrap_or("0").parse().ok()?;
+    let patch: u64 = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Returns `true` if `current` satisfies `>= min_required` under semantic versioning.
+pub fn version_satisfies_min(current: &str, min_required: &str) -> bool {
+    match (
+        parse_semver_triplet(current),
+        parse_semver_triplet(min_required),
+    ) {
+        (Some(cur), Some(req)) => cur >= req,
+        _ => false,
+    }
+}
+
 /// Parses `https://github.com/org/repo[@ref][#subdir]` into `(url, ref, subdir)`.
 pub fn parse_git_source_spec(raw: &str) -> (String, Option<String>, Option<String>) {
     let (without_sub, subdir) = match raw.split_once('#') {
@@ -1116,15 +1159,23 @@ pub fn parse_git_source_spec(raw: &str) -> (String, Option<String>, Option<Strin
         Some((l, _)) => (l, None),
         None => (raw, None),
     };
-    // Avoid splitting `git@github.com:...` on the user `@` by looking after the last `/`.
-    let split_at = without_sub.rfind('@').and_then(|idx| {
-        let after_slash = without_sub.rfind('/').unwrap_or(0);
-        if idx > after_slash {
-            Some(idx)
-        } else {
-            None
+    // Start searching for `@<ref>` strictly after the URL authority (`scheme://host/` or
+    // SCP-style `git@host:`) so slash-containing refs like `@feature/my-branch` work while
+    // preserving userinfo `@` in `git@github.com:...` and `https://user@host/...`.
+    let search_start = if let Some(scheme_pos) = without_sub.find("://") {
+        let after_scheme = scheme_pos + 3;
+        match without_sub[after_scheme..].find('/') {
+            Some(rel_slash) => after_scheme + rel_slash + 1,
+            None => without_sub.len(),
         }
-    });
+    } else if let Some(colon_pos) = without_sub.find(':') {
+        colon_pos + 1
+    } else {
+        0
+    };
+    let split_at = without_sub[search_start..]
+        .find('@')
+        .map(|rel| search_start + rel);
     match split_at {
         Some(idx) => {
             let url = without_sub[..idx].to_string();
@@ -1272,5 +1323,25 @@ mod tests {
         assert_eq!(u2, "git@github.com:org/repo.git");
         assert_eq!(r2, None);
         assert_eq!(s2.as_deref(), Some("sub"));
+
+        let (u3, r3, s3) =
+            parse_git_source_spec("https://github.com/org/repo.git@feature/my-branch#plugins/a");
+        assert_eq!(u3, "https://github.com/org/repo.git");
+        assert_eq!(r3.as_deref(), Some("feature/my-branch"));
+        assert_eq!(s3.as_deref(), Some("plugins/a"));
+
+        let (u4, r4, s4) = parse_git_source_spec("git@github.com:org/repo.git@release/2026/q4");
+        assert_eq!(u4, "git@github.com:org/repo.git");
+        assert_eq!(r4.as_deref(), Some("release/2026/q4"));
+        assert_eq!(s4, None);
+
+        let (u5, r5, _) = parse_git_source_spec("https://user@github.com/org/repo.git");
+        assert_eq!(u5, "https://user@github.com/org/repo.git");
+        assert_eq!(r5, None);
+
+        assert!(version_satisfies_min("0.7.0", "0.6.0"));
+        assert!(version_satisfies_min("0.7.0", "v0.7.0"));
+        assert!(!version_satisfies_min("0.7.0", "0.8.0"));
+        assert!(!version_satisfies_min("0.7.0", "1.0.0"));
     }
 }
