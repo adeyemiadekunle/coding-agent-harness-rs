@@ -46,30 +46,36 @@ pub fn unknown_tool(name: &str, ctx: &ToolContext) -> String {
     text
 }
 
-/// Turns `"true"` and `"5"` into the boolean or number the tool declares. Models send such text, and
-/// tools would ignore it and quietly use their default.
-fn fix_argument_types(tool: &dyn Tool, args: &mut Value) {
-    let Some(args) = args.as_object_mut() else {
-        return;
-    };
-    if !args.values().any(Value::is_string) {
-        return;
-    }
-    let schema = tool.definition().parameters;
-    for (name, value) in args.iter_mut() {
-        let Some(text) = value.as_str().map(|s| s.trim().to_ascii_lowercase()) else {
-            continue;
-        };
-        let parsed = serde_json::from_str::<Value>(&text).ok();
-        let fixed = match schema["properties"][name.as_str()]["type"].as_str() {
-            Some("boolean") => parsed.filter(Value::is_boolean),
-            Some("integer") => parsed.filter(|v| v.is_i64() || v.is_u64()),
-            Some("number") => parsed.filter(Value::is_number),
+/// Turns text such as `"true"`, `"5"` or `"[1, 2]"` into the type the tool declares. Models send such
+/// text, and tools would ignore it and quietly use their default, or call the argument missing.
+pub(crate) fn fix_types(schema: &Value, value: &mut Value) {
+    if let Some(text) = value.as_str().map(str::trim) {
+        let word = || serde_json::from_str::<Value>(&text.to_ascii_lowercase()).ok();
+        let json = || serde_json::from_str::<Value>(text).ok();
+        let fixed = match schema["type"].as_str() {
+            Some("boolean") => word().filter(Value::is_boolean),
+            Some("integer") => word().filter(|v| v.is_i64() || v.is_u64()),
+            Some("number") => word().filter(Value::is_number),
+            Some("array") => json().filter(Value::is_array),
+            Some("object") => json().filter(Value::is_object),
             _ => None,
         };
         if let Some(fixed) = fixed {
             *value = fixed;
         }
+    }
+    match value {
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                fix_types(&schema["properties"][name.as_str()], field);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                fix_types(&schema["items"], item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -95,7 +101,7 @@ impl ToolGate {
             };
         }
         if let Some(tool) = &tool {
-            fix_argument_types(tool.as_ref(), &mut args);
+            fix_types(&tool.definition().parameters, &mut args);
         }
         let root = &ctx.policy.canonical_root;
         let pre = self.hooks.run_event(

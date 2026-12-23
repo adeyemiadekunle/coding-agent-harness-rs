@@ -379,6 +379,8 @@ const reports = tools.subagents_parallel({
 });
 ```
 
+`explore` subagents only read. `worker` subagents can edit; give each `isolation: "worktree"` to run several at once. A worktree starts with your uncommitted work, including new files that are not ignored. With `auto_merge: true` the changes come back as commits, or as uncommitted changes if you had uncommitted work. Each step is shown while it runs, and tokens count towards the session.
+
 #### Adding User Custom Tools (`kestrel tools`)
 Extend the built-in toolset with sandboxed shell commands (`{{arg}}` single-quote escaped + `KESTREL_TOOL_ARGS_JSON` / `KESTREL_ARG_*`, plus legacy `HARNESS_*` compatibility) or HTTP(S) webhooks — merged automatically into `ToolCatalog`:
 

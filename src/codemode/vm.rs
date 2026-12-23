@@ -8,7 +8,8 @@ pub use kestrel_core::vm::{
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct NativeVmHost<'a> {
@@ -57,7 +58,8 @@ impl<'a> VmHost for NativeVmHost<'a> {
     }
 
     fn call_tools_parallel(&mut self, specs: Vec<(String, Value)>) -> Vec<VmToolOutput> {
-        let Some(ref catalog) = self.ctx.catalog else {
+        const AT_ONCE: usize = 8;
+        if self.ctx.catalog.is_none() {
             return specs
                 .into_iter()
                 .map(|_| VmToolOutput {
@@ -65,42 +67,56 @@ impl<'a> VmHost for NativeVmHost<'a> {
                     content: "host tool catalog unavailable".into(),
                 })
                 .collect();
-        };
-
-        let all_read_only = specs
-            .iter()
-            .all(|(n, _)| catalog.get(n).is_some_and(|t| t.is_read_only()));
+        }
 
         let start = Instant::now();
-        let gate = &self.ctx.gate;
+        let (gate, ctx) = (&self.ctx.gate, self.ctx);
         let specs: Vec<_> = specs
             .into_iter()
             .map(|(name, args)| (self.tool(&name), name, args))
             .collect();
-        let outputs: Vec<GatedOutput> = if all_read_only && gate.hooks.is_empty() && specs.len() > 1
+        let at_once = if gate.hooks.is_empty()
+            && specs
+                .iter()
+                .all(|(tool, _, args)| tool.as_ref().is_some_and(|t| t.runs_alongside(args, ctx)))
         {
+            AT_ONCE.min(specs.len())
+        } else {
+            1
+        };
+        let outputs: Vec<GatedOutput> = if at_once > 1 {
+            let next = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<GatedOutput>>> =
+                specs.iter().map(|_| Mutex::new(None)).collect();
             std::thread::scope(|s| {
-                let handles: Vec<_> = specs
-                    .into_iter()
-                    .map(|(tool, name, args)| {
-                        let ctx = self.ctx;
-                        s.spawn(move || gate.execute(&name, tool, args, ctx))
+                let work = || {
+                    while let Some((n, (tool, name, args))) = {
+                        let n = next.fetch_add(1, Ordering::Relaxed);
+                        specs.get(n).map(|spec| (n, spec))
+                    } {
+                        let out = gate.execute(name, tool.clone(), args.clone(), ctx);
+                        *slots[n].lock().unwrap() = Some(out);
+                    }
+                };
+                let workers: Vec<_> = (0..at_once).map(|_| s.spawn(work)).collect();
+                for worker in workers {
+                    // A tool that panicked left its slot empty.
+                    let _ = worker.join();
+                }
+            });
+            slots
+                .into_iter()
+                .map(|slot| {
+                    slot.into_inner().unwrap().unwrap_or_else(|| GatedOutput {
+                        output: ToolOutput::err("internal error: tool panicked"),
+                        hook_context: Vec::new(),
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| GatedOutput {
-                            output: ToolOutput::err("internal error: tool panicked"),
-                            hook_context: Vec::new(),
-                        })
-                    })
-                    .collect()
-            })
+                })
+                .collect()
         } else {
             specs
                 .into_iter()
-                .map(|(tool, name, args)| gate.execute(&name, tool, args, self.ctx))
+                .map(|(tool, name, args)| gate.execute(&name, tool, args, ctx))
                 .collect()
         };
 

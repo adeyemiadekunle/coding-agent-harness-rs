@@ -69,6 +69,7 @@ pub fn render_codemode_system_section(catalog: &ToolCatalog, mode: ExecutionMode
          declare function assert(cond: any, msg?: string): void;\n\
          ```\n\
          Calls finish before the script goes on, so `await` is optional; use `parallel` to run them at the same time. \
+         That works for reads, `bash` and read-only subagents; edits, and commands that need approval, still run one after another. \
          There are no classes, imports, timers, `fetch` or Node.js modules: use `tools.*`.\n\
          Scripts run atomically by default (`atomic: true`): any unhandled error or `assert()` failure automatically rolls back file writes.\n\
          </code_mode_sdk>\n",

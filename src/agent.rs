@@ -5,7 +5,7 @@ use crate::context::{
     build_system_prompt, compact_conversation, estimate_request_tokens, prune_old_tool_outputs,
     workspace_state,
 };
-use crate::llm::capabilities::{compaction_threshold, ModelCapabilities, ProviderKind};
+use crate::llm::capabilities::{compaction_threshold, ModelCapabilities, ModelSpec, ProviderKind};
 use crate::llm::transport::LlmError;
 use crate::llm::types::{
     strip_signed_reasoning, CompletionRequest, ContentPart, Message, Role, StopReason, StreamEvent,
@@ -76,6 +76,41 @@ pub enum HarnessEvent {
         steps: usize,
         usage: TokenUsage,
     },
+    /// Something a subagent did while a tool call of the main agent was running.
+    Subagent {
+        /// The same for all events of one subagent.
+        id: u64,
+        role: String,
+        event: Box<HarnessEvent>,
+    },
+}
+
+impl HarnessEvent {
+    /// One line about what a subagent did, or nothing if it is of no interest.
+    pub(crate) fn summary(&self) -> Option<String> {
+        let short = |text: &str| -> String {
+            let line = text.lines().next().unwrap_or("");
+            line.chars().take(100).collect()
+        };
+        Some(match self {
+            Self::ToolCallRequested {
+                name, arguments, ..
+            } => format!("{name}({})", short(&arguments.to_string())),
+            Self::ToolCallCompleted {
+                name,
+                is_error: true,
+                preview,
+                ..
+            } => format!("{name} failed: {}", short(preview)),
+            Self::RetryScheduled { reason, .. } => format!("trying again: {}", short(reason)),
+            Self::ModelFailover { from, to, .. } => format!("switched from {from} to {to}"),
+            Self::TurnFinished { steps, usage } => format!(
+                "done: {steps} step(s), tokens in={} out={}",
+                usage.input_tokens, usage.output_tokens
+            ),
+            _ => return None,
+        })
+    }
 }
 
 impl Serialize for HarnessEvent {
@@ -137,6 +172,11 @@ impl Serialize for HarnessEvent {
             TurnFinished {
                 steps: usize,
                 usage: &'a TokenUsage,
+            },
+            Subagent {
+                id: u64,
+                role: &'a str,
+                event: &'a HarnessEvent,
             },
         }
 
@@ -207,6 +247,11 @@ impl Serialize for HarnessEvent {
                 steps: *steps,
                 usage,
             },
+            Self::Subagent { id, role, event } => Wire::Subagent {
+                id: *id,
+                role,
+                event,
+            },
         };
         wire.serialize(serializer)
     }
@@ -214,6 +259,31 @@ impl Serialize for HarnessEvent {
 
 pub trait EventSink: Send + Sync {
     fn on_event(&self, event: &HarnessEvent);
+}
+
+/// Passes an event of a subagent on, and returns once it was shown.
+type SubagentReporter = Arc<dyn Fn(HarnessEvent) + Send + Sync>;
+
+/// Passes on what a subagent does, but not what it says: that comes back as its report.
+struct SubagentSink {
+    id: u64,
+    role: String,
+    report: SubagentReporter,
+}
+
+impl EventSink for SubagentSink {
+    fn on_event(&self, event: &HarnessEvent) {
+        let event = match event {
+            HarnessEvent::TextDelta(_) | HarnessEvent::ThinkingDelta(_) => return,
+            HarnessEvent::Subagent { .. } => event.clone(),
+            _ => HarnessEvent::Subagent {
+                id: self.id,
+                role: self.role.clone(),
+                event: Box::new(event.clone()),
+            },
+        };
+        (self.report)(event);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -372,6 +442,15 @@ impl EventSink for TerminalEventSink {
                     usage.input_tokens, usage.output_tokens, usage.reasoning_tokens
                 );
             }
+            HarnessEvent::Subagent { role, event, .. } => {
+                if let Some(line) = event.summary() {
+                    eprintln!(
+                        "  \x1b[2m[{}] {}\x1b[0m",
+                        terminal_safe(role),
+                        terminal_safe(&line)
+                    );
+                }
+            }
         }
     }
 }
@@ -465,6 +544,8 @@ pub struct AgentHarness {
     pub hooks: Arc<crate::hooks::HookRunner>,
     pub audit: Arc<crate::hooks::AuditLogger>,
     pub subagent_presets: Vec<SubagentPreset>,
+    /// Tokens and cost of subagents that are not in the session's totals yet.
+    subagent_usage: Arc<Mutex<(TokenUsage, f64)>>,
     pub harness_config: Option<Arc<crate::config::HarnessConfig>>,
     pub depth: usize,
     session_start_fired: bool,
@@ -542,6 +623,7 @@ impl AgentHarness {
             hooks,
             audit,
             subagent_presets: Vec::new(),
+            subagent_usage: Default::default(),
             harness_config: None,
             depth: 0,
             session_start_fired: false,
@@ -966,6 +1048,9 @@ impl AgentHarness {
             }
 
             let outputs = self.execute_tool_calls(&tool_calls, sink);
+            let (usage, cost) = std::mem::take(&mut *self.subagent_usage.lock().unwrap());
+            self.session.total_usage.accumulate(&usage);
+            self.session.total_cost_usd += cost;
             let mut extra_image_parts = Vec::new();
 
             for (tc, mut out) in tool_calls.into_iter().zip(outputs) {
@@ -1343,6 +1428,10 @@ impl AgentHarness {
     }
 
     pub fn make_tool_context(&self) -> ToolContext {
+        self.tool_context(None)
+    }
+
+    fn tool_context(&self, report: Option<SubagentReporter>) -> ToolContext {
         let runner: Option<Arc<dyn SubagentRunner>> = if self.depth < self.config.max_subagent_depth
         {
             Some(Arc::new(HarnessSubagentSpawner {
@@ -1360,6 +1449,8 @@ impl AgentHarness {
                 presets: self.subagent_presets.clone(),
                 harness_config: self.harness_config.clone(),
                 config: self.config.clone(),
+                report,
+                usage: self.subagent_usage.clone(),
             }))
         } else {
             None
@@ -1416,7 +1507,44 @@ impl AgentHarness {
     }
 
     fn execute_tool_calls(&self, calls: &[ToolCall], sink: &dyn EventSink) -> Vec<ToolOutput> {
-        let ctx = self.make_tool_context();
+        use std::sync::mpsc::{channel, Sender};
+        type Reported = Option<(HarnessEvent, Sender<()>)>;
+        /// Ends the thread below, even if a tool panics.
+        struct End(Sender<Reported>);
+        impl Drop for End {
+            fn drop(&mut self) {
+                let _ = self.0.send(None);
+            }
+        }
+        // Tools cannot borrow the sink, so a thread that can shows what subagents report.
+        let (events, incoming) = channel::<Reported>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while let Ok(Some((event, shown))) = incoming.recv() {
+                    sink.on_event(&event);
+                    let _ = shown.send(());
+                }
+            });
+            let end = End(events);
+            let events = Mutex::new(end.0.clone());
+            let report: SubagentReporter = Arc::new(move |event| {
+                let (shown, wait) = channel();
+                let sent = events.lock().unwrap().send(Some((event, shown)));
+                if sent.is_ok() {
+                    // Keeps events in order with those of the main agent.
+                    let _ = wait.recv();
+                }
+            });
+            self.run_tool_calls(calls, sink, self.tool_context(Some(report)))
+        })
+    }
+
+    fn run_tool_calls(
+        &self,
+        calls: &[ToolCall],
+        sink: &dyn EventSink,
+        ctx: ToolContext,
+    ) -> Vec<ToolOutput> {
         for tc in calls {
             sink.on_event(&HarnessEvent::ToolCallRequested {
                 id: tc.id.clone(),
@@ -1508,28 +1636,37 @@ struct HarnessSubagentSpawner {
     presets: Vec<SubagentPreset>,
     harness_config: Option<Arc<crate::config::HarnessConfig>>,
     config: AgentConfig,
+    report: Option<SubagentReporter>,
+    usage: Arc<Mutex<(TokenUsage, f64)>>,
 }
 
 impl HarnessSubagentSpawner {
-    fn resolve_spec(&self, raw: &SubagentSpec) -> SubagentSpec {
-        let without_preset = || {
-            let mut spec = raw.clone();
-            if spec.mode.is_empty() {
-                spec.mode = "explore".into();
-            }
-            spec
+    fn resolve_spec(&self, raw: &SubagentSpec) -> Result<SubagentSpec> {
+        let mut spec = match raw.preset.as_deref() {
+            Some(name) => self.with_preset(raw, name)?,
+            None => raw.clone(),
         };
-        let Some(ref preset_name) = raw.preset else {
-            return without_preset();
+        spec.check()?;
+        if spec.mode.is_empty() {
+            spec.mode = "explore".into();
+        }
+        Ok(spec)
+    }
+
+    fn with_preset(&self, raw: &SubagentSpec, name: &str) -> Result<SubagentSpec> {
+        let known = |p: &&SubagentPreset| p.name.eq_ignore_ascii_case(name);
+        let Some(p) = self.presets.iter().find(known) else {
+            let names: Vec<&str> = self.presets.iter().map(|p| p.name.as_str()).collect();
+            anyhow::bail!(
+                "unknown subagent preset '{name}': {}",
+                if names.is_empty() {
+                    "none are configured, so leave `preset` out".to_string()
+                } else {
+                    format!("use {}", names.join(" or "))
+                }
+            );
         };
-        let Some(p) = self
-            .presets
-            .iter()
-            .find(|pr| pr.name.eq_ignore_ascii_case(preset_name))
-        else {
-            return without_preset();
-        };
-        SubagentSpec {
+        Ok(SubagentSpec {
             prompt: raw.prompt.clone(),
             preset: raw.preset.clone(),
             role: raw
@@ -1555,18 +1692,20 @@ impl HarnessSubagentSpawner {
             max_steps: raw.max_steps.or(p.max_steps),
             isolation: raw.isolation.clone().or_else(|| p.isolation.clone()),
             auto_merge: raw.auto_merge || p.auto_merge,
-        }
+        })
     }
 }
 
 impl SubagentRunner for HarnessSubagentSpawner {
     fn run_subagent(&self, raw_spec: &SubagentSpec, next_depth: usize) -> Result<String> {
-        let spec = self.resolve_spec(raw_spec);
-        let is_explore = spec.mode.eq_ignore_ascii_case("explore");
-        let use_worktree = spec
-            .isolation
-            .as_deref()
-            .is_some_and(|i| i.eq_ignore_ascii_case("worktree"));
+        let spec = self.resolve_spec(raw_spec)?;
+        let is_explore = spec.is_explore();
+        let explain = |e: anyhow::Error| match spec.model.as_deref() {
+            Some(m) => e.context(format!(
+                "model '{m}' did not work (leave `model` out to use the usual one)"
+            )),
+            None => e,
+        };
 
         let child_client = match spec.model.as_deref() {
             Some(m) => {
@@ -1574,6 +1713,10 @@ impl SubagentRunner for HarnessSubagentSpawner {
                     Some(cfg) => cfg.resolve_model_and_options(m, None, None, None),
                     None => (m.to_string(), ClientOptions::default()),
                 };
+                if crate::llm::is_key_missing(&resolved, &opts) {
+                    let provider = ModelSpec::parse(&resolved).provider;
+                    return Err(explain(crate::llm::auth_missing(provider).into()));
+                }
                 let client = LlmClient::from_spec(&resolved, opts);
                 // `cmd://` models run a local command, so an agent choosing one needs shell rights.
                 if client.spec.provider == crate::llm::capabilities::ProviderKind::Command {
@@ -1588,12 +1731,14 @@ impl SubagentRunner for HarnessSubagentSpawner {
             None => self.client.clone(),
         };
 
-        let created_worktree = if use_worktree {
-            Some(crate::worktree::WorktreeManager::create(
+        let mut has_uncommitted = false;
+        let created_worktree = if spec.uses_worktree() {
+            let (wt, uncommitted) = crate::worktree::WorktreeManager::create_with_current_work(
                 &self.policy.canonical_root,
                 spec.role.as_deref().or(spec.preset.as_deref()),
-                None,
-            )?)
+            )?;
+            has_uncommitted = uncommitted;
+            Some(wt)
         } else {
             None
         };
@@ -1636,9 +1781,14 @@ impl SubagentRunner for HarnessSubagentSpawner {
         }
         if let Some(ref wt) = created_worktree {
             custom_instr.push(format!(
-                "Isolated Git Worktree: branch '{}' at '{}'. Edit and test freely; changes stay isolated from the parent workspace.",
+                "Isolated Git Worktree: branch '{}' at '{}'. Edit and test freely; changes stay isolated from the parent workspace.{}",
                 wt.branch,
-                wt.path.display()
+                wt.path.display(),
+                if has_uncommitted {
+                    " It starts with the uncommitted work of the parent workspace, as a commit that is not yours."
+                } else {
+                    ""
+                }
             ));
         }
         if let Some(ref sp) = spec.system_prompt {
@@ -1685,8 +1835,37 @@ impl SubagentRunner for HarnessSubagentSpawner {
         child.tools = t;
         child.catalog = c;
 
-        let sink = CollectingEventSink::default();
-        let mut report = child.run_prompt(&spec.prompt, Vec::new(), &sink)?;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let role = spec.role.as_deref().or(spec.preset.as_deref());
+        let sink = SubagentSink {
+            id: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            role: role.unwrap_or("subagent").to_string(),
+            report: self.report.clone().unwrap_or_else(|| Arc::new(|_| {})),
+        };
+        let result = child.run_prompt(&spec.prompt, Vec::new(), &sink);
+        {
+            // Also after a failure, which may have come late.
+            let mut spent = self.usage.lock().unwrap();
+            spent.0.accumulate(&child.session.total_usage);
+            spent.1 += child.session.total_cost_usd;
+        }
+        let mut report = match (result, &created_worktree) {
+            (Ok(report), _) => report,
+            (Err(e), None) => return Err(explain(e)),
+            (Err(e), Some(wt)) => {
+                use crate::worktree::WorktreeManager;
+                let e = explain(e);
+                if WorktreeManager::remove_if_unchanged(&self.policy.canonical_root, &wt.id)
+                    .unwrap_or(false)
+                {
+                    return Err(e);
+                }
+                return Err(e.context(format!(
+                    "stopped early; its unfinished work is kept in worktree {}",
+                    wt.id
+                )));
+            }
+        };
 
         if let Some(wt) = created_worktree {
             let commit_msg = format!(
@@ -1708,10 +1887,11 @@ impl SubagentRunner for HarnessSubagentSpawner {
                         wt.branch
                     ));
                 } else {
-                    match crate::worktree::WorktreeManager::merge_into_workspace(
+                    match crate::worktree::WorktreeManager::merge_recording(
                         &self.policy.canonical_root,
                         &wt.id,
                         true,
+                        &|path| self.checkpoints.record_before_write(path),
                     ) {
                         Ok(outcome) => {
                             let json_out = serde_json::to_string_pretty(&outcome)
@@ -1756,16 +1936,14 @@ impl SubagentRunner for HarnessSubagentSpawner {
         specs: &[SubagentSpec],
         next_depth: usize,
     ) -> Vec<Result<String>> {
-        let resolved: Vec<SubagentSpec> = specs.iter().map(|s| self.resolve_spec(s)).collect();
-        let can_run_concurrently = resolved.iter().all(|s| {
-            s.mode.eq_ignore_ascii_case("explore")
-                || s.isolation
-                    .as_deref()
-                    .is_some_and(|i| i.eq_ignore_ascii_case("worktree"))
+        // One that cannot be resolved does nothing but report why.
+        let can_run_concurrently = specs.iter().all(|s| {
+            self.resolve_spec(s)
+                .map_or(true, |s| s.is_explore() || s.uses_worktree())
         });
-        if can_run_concurrently && resolved.len() > 1 {
+        if can_run_concurrently && specs.len() > 1 {
             std::thread::scope(|s| {
-                let handles: Vec<_> = resolved
+                let handles: Vec<_> = specs
                     .iter()
                     .map(|spec| s.spawn(move || self.run_subagent(spec, next_depth)))
                     .collect();
@@ -1778,7 +1956,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
                     .collect()
             })
         } else {
-            resolved
+            specs
                 .iter()
                 .map(|spec| self.run_subagent(spec, next_depth))
                 .collect()

@@ -1,6 +1,8 @@
 use crate::llm::types::ToolDefinition;
+use crate::policy::PermissionMode;
+use crate::tools::gate::fix_types;
 use crate::tools::{Tool, ToolContext, ToolOutput};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -24,6 +26,43 @@ pub struct SubagentPreset {
     pub isolation: Option<String>,
     #[serde(default)]
     pub auto_merge: bool,
+}
+
+impl SubagentSpec {
+    pub fn is_explore(&self) -> bool {
+        self.mode.is_empty() || self.mode.eq_ignore_ascii_case("explore")
+    }
+
+    pub fn uses_worktree(&self) -> bool {
+        self.isolation
+            .as_deref()
+            .is_some_and(|i| i.eq_ignore_ascii_case("worktree"))
+    }
+
+    /// Whether it can run next to other tools without a question for approval.
+    fn leaves_workspace_alone(&self, ctx: &ToolContext) -> bool {
+        self.is_explore()
+            || self.uses_worktree() && ctx.policy.mode == PermissionMode::WorkspaceWrite
+    }
+
+    /// Refuses a mode or isolation it does not know: guessing could give a subagent that was meant
+    /// to look around write access, or let it edit the workspace itself.
+    pub fn check(&self) -> Result<()> {
+        let is =
+            |value: &str, known: [&str; 2]| known.iter().any(|k| value.eq_ignore_ascii_case(k));
+        if !self.mode.is_empty() && !is(&self.mode, ["explore", "worker"]) {
+            bail!(
+                "unknown subagent mode '{}': use 'explore' (read-only) or 'worker' (can edit)",
+                self.mode
+            );
+        }
+        match self.isolation.as_deref() {
+            Some(i) if !i.is_empty() && !is(i, ["none", "worktree"]) => {
+                bail!("unknown subagent isolation '{i}': use 'none' or 'worktree'")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 fn default_subagent_mode() -> String {
@@ -80,27 +119,16 @@ fn parse_subagent_spec(args: &Value) -> Result<SubagentSpec, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing required argument: prompt".to_string())?
         .to_string();
-    let preset = args
-        .get("preset")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
-    let role = args
-        .get("role")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
-    let system_prompt = args
-        .get("system_prompt")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
-    let mode = args
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let model = args
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
+    // Models fill in optional fields with empty text.
+    let text = |name: &str| {
+        let value = args.get(name)?.as_str()?.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    };
+    let preset = text("preset");
+    let role = text("role");
+    let system_prompt = text("system_prompt");
+    let mode = text("mode").unwrap_or_default();
+    let model = text("model");
     let allowed_tools: Vec<String> = args
         .get("allowed_tools")
         .and_then(|v| v.as_array())
@@ -114,10 +142,7 @@ fn parse_subagent_spec(args: &Value) -> Result<SubagentSpec, String> {
         .get("max_steps")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
-    let isolation = args
-        .get("isolation")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
+    let isolation = text("isolation");
     let auto_merge = args
         .get("auto_merge")
         .and_then(|v| v.as_bool())
@@ -155,12 +180,17 @@ impl Tool for SubagentTool {
                     "model": { "type": "string", "description": "Optional model spec or alias override" },
                     "allowed_tools": { "type": "array", "items": { "type": "string" }, "description": "Optional tool name allowlist restricting the child agent's tools" },
                     "max_steps": { "type": "integer", "description": "Optional max step budget for this child (1..20)" },
-                    "isolation": { "type": "string", "enum": ["none", "worktree"], "description": "Set 'worktree' to run the child inside an isolated ephemeral git worktree (.harness/worktrees/<id>)" },
+                    "isolation": { "type": "string", "enum": ["none", "worktree"], "description": "Set 'worktree' to run the child inside an isolated ephemeral git worktree (.kestrel/worktrees/<id>), which starts with the uncommitted work of this one" },
                     "auto_merge": { "type": "boolean", "description": "When isolation='worktree', automatically merge back if conflict-free (preserves branch on conflict; default false)" }
                 },
                 "required": ["prompt"]
             }),
         }
+    }
+
+    fn runs_alongside(&self, args: &Value, ctx: &ToolContext) -> bool {
+        // A preset may allow edits.
+        parse_subagent_spec(args).is_ok_and(|s| s.preset.is_none() && s.leaves_workspace_alone(ctx))
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
@@ -180,7 +210,7 @@ impl Tool for SubagentTool {
 
         match runner.run_subagent(&spec, ctx.depth + 1) {
             Ok(report) => ToolOutput::ok(report),
-            Err(e) => ToolOutput::err(format!("subagent failed: {e}")),
+            Err(e) => ToolOutput::err(format!("subagent failed: {e:#}")),
         }
     }
 }
@@ -214,7 +244,10 @@ impl Tool for ParallelSubagentsTool {
             ));
         }
         let Some(arr) = args.get("tasks").and_then(|v| v.as_array()) else {
-            return ToolOutput::err("missing required array argument: tasks");
+            return ToolOutput::err(match args.get("tasks") {
+                None => "missing required argument: tasks",
+                Some(_) => "tasks must be an array of objects, each with a prompt",
+            });
         };
         if arr.is_empty() {
             return ToolOutput::ok("[]");
@@ -223,8 +256,11 @@ impl Tool for ParallelSubagentsTool {
             return ToolOutput::err("subagents_parallel supports at most 6 tasks per call");
         }
         let mut specs = Vec::with_capacity(arr.len());
+        let schema = SubagentTool.definition().parameters;
         for item in arr {
-            match parse_subagent_spec(item) {
+            let mut item = item.clone();
+            fix_types(&schema, &mut item);
+            match parse_subagent_spec(&item) {
                 Ok(s) => specs.push(s),
                 Err(e) => return ToolOutput::err(format!("invalid task in tasks: {e}")),
             }
@@ -246,7 +282,7 @@ impl Tool for ParallelSubagentsTool {
                 Err(e) => json!({
                     "role": spec.role.as_deref().or(spec.preset.as_deref()).unwrap_or("subagent"),
                     "ok": false,
-                    "error": e.to_string(),
+                    "error": format!("{e:#}"),
                 }),
             })
             .collect();

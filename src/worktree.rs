@@ -69,6 +69,112 @@ impl WorktreeManager {
         Ok((out.status.success(), stdout, stderr))
     }
 
+    /// For merges and commits that Kestrel makes for itself: the user's hooks and signing key are for
+    /// their own commits.
+    const OWN_COMMIT: [&'static str; 8] = [
+        "-c",
+        "user.name=kestrel",
+        "-c",
+        "user.email=kestrel@local",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ];
+
+    /// Like [`Self::git_run`], for commands that have to succeed. Returns what was printed.
+    fn git_ok(dir: &Path, args: &[&str]) -> Result<String> {
+        let (ok, stdout, stderr) = Self::git_run(dir, args)?;
+        if !ok {
+            bail!("git {} failed: {}", args.join(" "), stderr.trim());
+        }
+        Ok(stdout.trim().to_string())
+    }
+
+    fn index_path(root: &Path) -> Result<PathBuf> {
+        Ok(root.join(Self::git_ok(root, &["rev-parse", "--git-path", "index"])?))
+    }
+
+    /// A new name for a temporary file, where Git keeps its own.
+    fn own_file(root: &Path, kind: &str) -> Result<PathBuf> {
+        let seq = WT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("kestrel-{kind}-{}-{seq}", std::process::id());
+        Ok(Self::index_path(root)?.with_file_name(name))
+    }
+
+    /// Commits the files as they are now, with new ones but without ignored ones, on no branch and
+    /// without touching the index or the files.
+    fn snapshot(root: &Path, parents: &[&str]) -> Result<String> {
+        let index = Self::index_path(root)?;
+        let own_index = Self::own_file(root, "index")?;
+        // A copy, because it tells Git which files it need not read again.
+        if index.exists() {
+            std::fs::copy(&index, &own_index).context("could not copy the Git index")?;
+        }
+        let with_own_index = |args: &[&str]| -> Result<String> {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_INDEX_FILE", &own_index)
+                .output()?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                bail!("could not record uncommitted work: {stderr}");
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let tree = with_own_index(&["add", "-A"]).and_then(|_| with_own_index(&["write-tree"]));
+        let _ = std::fs::remove_file(&own_index);
+        let tree = tree?;
+        let mut args = Self::OWN_COMMIT.to_vec();
+        args.extend(["commit-tree", &tree, "-m", "uncommitted work"]);
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        Self::git_ok(root, &args)
+    }
+
+    /// Like [`Self::create`], but starts with the uncommitted work of the workspace, if there is
+    /// any. Returns whether there was.
+    pub fn create_with_current_work(
+        workspace_root: &Path,
+        label: Option<&str>,
+    ) -> Result<(WorktreeInfo, bool)> {
+        let root = workspace_root
+            .canonical()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        if !Self::is_git_repo(&root) {
+            return Ok((Self::create(&root, label, None)?, false));
+        }
+        let snapshot = {
+            let _guard = GIT_WORKTREE_LOCK.lock().unwrap();
+            Self::ensure_local_git_exclude(&root);
+            if Self::git_ok(&root, &["status", "--porcelain"])?.is_empty() {
+                None
+            } else {
+                let head = Self::git_ok(&root, &["rev-parse", "--verify", "HEAD"])
+                    .context("a worktree needs a repository with at least one commit")?;
+                Some(Self::snapshot(&root, &[&head])?)
+            }
+        };
+        let info = Self::create(&root, label, snapshot.as_deref())?;
+        if let Some(base) = &snapshot {
+            let _guard = GIT_WORKTREE_LOCK.lock().unwrap();
+            // Git removes this together with the branch.
+            Self::git_ok(&root, &["config", &Self::base_key(&info.branch), base])?;
+        }
+        Ok((info, snapshot.is_some()))
+    }
+
+    fn base_key(branch: &str) -> String {
+        format!("branch.{branch}.kestrelBase")
+    }
+
+    /// The commit holding the user's uncommitted work that this worktree started with.
+    fn uncommitted_base(root: &Path, branch: &str) -> Option<String> {
+        Self::git_ok(root, &["config", "--get", &Self::base_key(branch)]).ok()
+    }
+
     /// Returns the workspace's relative path inside the Git repository root, if nested.
     pub fn repo_relative_subdir(workspace_root: &Path) -> Option<PathBuf> {
         let canon = workspace_root
@@ -367,11 +473,10 @@ impl WorktreeManager {
             wt.branch,
             wt.path.display()
         ));
+        let base = Self::uncommitted_base(&canon_root, &wt.branch).unwrap_or("HEAD".into());
+        let range = format!("{base}...{}", wt.branch);
 
-        if let Ok((true, stat, _)) = Self::git_run(
-            &canon_root,
-            &["diff", "--stat", &format!("HEAD...{}", wt.branch)],
-        ) {
+        if let Ok((true, stat, _)) = Self::git_run(&canon_root, &["diff", "--stat", &range]) {
             if !stat.trim().is_empty() {
                 sections.push(format!(
                     "--- Committed Diff Stat (HEAD...{}) ---\n{}",
@@ -380,9 +485,7 @@ impl WorktreeManager {
                 ));
             }
         }
-        if let Ok((true, committed, _)) =
-            Self::git_run(&canon_root, &["diff", &format!("HEAD...{}", wt.branch)])
-        {
+        if let Ok((true, committed, _)) = Self::git_run(&canon_root, &["diff", &range]) {
             if !committed.trim().is_empty() {
                 sections.push(format!("--- Committed Diff ---\n{}", committed.trim()));
             }
@@ -409,10 +512,29 @@ impl WorktreeManager {
     /// - If conflict-free, completes the merge and optionally cleans up the worktree and branch.
     /// - If conflicts occur, aborts the merge cleanly so the parent workspace stays intact,
     ///   and preserves the worktree + branch while returning the conflicted files and diff.
+    ///
+    /// A worktree that started with uncommitted work is merged into the files only, as further
+    /// uncommitted changes.
     pub fn merge_into_workspace(
         workspace_root: &Path,
         id_or_branch: &str,
         cleanup_on_success: bool,
+    ) -> Result<WorktreeMergeOutcome> {
+        Self::merge_recording(
+            workspace_root,
+            id_or_branch,
+            cleanup_on_success,
+            &|_| Ok(()),
+        )
+    }
+
+    /// Like [`Self::merge_into_workspace`]. Calls `before_write` for each file it is about to change
+    /// without a commit, because Git could not bring back what was there.
+    pub fn merge_recording(
+        workspace_root: &Path,
+        id_or_branch: &str,
+        cleanup_on_success: bool,
+        before_write: &dyn Fn(&Path) -> Result<()>,
     ) -> Result<WorktreeMergeOutcome> {
         let _guard = GIT_WORKTREE_LOCK.lock().unwrap();
         let canon_root = workspace_root
@@ -423,9 +545,11 @@ impl WorktreeManager {
         let _ =
             Self::commit_all_if_dirty(&wt.path, &format!("harness worktree changes ({})", wt.id))?;
 
+        let uncommitted_base = Self::uncommitted_base(&canon_root, &wt.branch);
+        let base = uncommitted_base.as_deref().unwrap_or("HEAD");
         let (cnt_ok, cnt_out, cnt_err) = Self::git_run(
             &canon_root,
-            &["rev-list", "--count", &format!("HEAD..{}", wt.branch)],
+            &["rev-list", "--count", &format!("{base}..{}", wt.branch)],
         )?;
         if !cnt_ok {
             bail!("git rev-list failed: {}", cnt_err.trim());
@@ -444,17 +568,51 @@ impl WorktreeManager {
                 had_changes: false,
                 cleaned_up: cleaned,
                 conflicts: Vec::new(),
-                summary: "Worktree had no new commits relative to HEAD.".into(),
+                summary: "The worktree has no changes to merge.".into(),
                 diff: String::new(),
             });
         }
 
         let diff_stat = Self::git_run(
             &canon_root,
-            &["diff", "--stat", &format!("HEAD...{}", wt.branch)],
+            &["diff", "--stat", &format!("{base}...{}", wt.branch)],
         )
         .map(|(_, s, _)| s.trim().to_string())
         .unwrap_or_default();
+
+        if let Some(base) = &uncommitted_base {
+            // Merged inside the worktree first, so a conflict never touches the user's files.
+            let now = Self::snapshot(&canon_root, &["HEAD", base])?;
+            let mut args = Self::OWN_COMMIT.to_vec();
+            args.extend(["merge", "--no-ff", "--no-edit", &now]);
+            let (ok, stdout, stderr) = Self::git_run(&wt.path, &args)?;
+            if !ok {
+                return Ok(Self::abort_merge(&wt.path, &wt, &stdout, &stderr));
+            }
+            Self::apply_to_files(&canon_root, &wt, &now, before_write).with_context(|| {
+                format!(
+                    "nothing was changed, and the work is kept on branch '{}'",
+                    wt.branch
+                )
+            })?;
+            let cleaned_up =
+                cleanup_on_success && Self::remove_unlocked(&canon_root, &wt, true).is_ok();
+            return Ok(WorktreeMergeOutcome {
+                summary: format!(
+                    "Applied the changes of '{}' to the workspace without committing them, because \
+                     the workspace had uncommitted work.",
+                    wt.branch
+                ),
+                id: wt.id,
+                branch: wt.branch,
+                path: wt.path,
+                merged: true,
+                had_changes: true,
+                cleaned_up,
+                conflicts: Vec::new(),
+                diff: diff_stat,
+            });
+        }
 
         let (merge_ok, merge_stdout, merge_stderr) = Self::git_run(
             &canon_root,
@@ -497,9 +655,63 @@ impl WorktreeManager {
             });
         }
 
+        Ok(Self::abort_merge(
+            &canon_root,
+            &wt,
+            &merge_stdout,
+            &merge_stderr,
+        ))
+    }
+
+    /// Changes the user's files from the snapshot `now` to what the worktree's branch holds.
+    fn apply_to_files(
+        root: &Path,
+        wt: &WorktreeInfo,
+        now: &str,
+        before_write: &dyn Fn(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let top = PathBuf::from(Self::git_ok(root, &["rev-parse", "--show-toplevel"])?);
+        let top = top.canonical().unwrap_or(top);
+        let changed = ["diff-tree", "-r", "--no-renames", "--name-only", "-z"];
+        let names = Self::git_ok(&top, &[&changed[..], &[now, &wt.branch]].concat())?;
+        for name in names.split('\0').filter(|n| !n.is_empty()) {
+            before_write(&top.join(name))?;
+        }
+        let patch = Self::own_file(&top, "patch")?;
+        let output = format!("--output={}", patch.display());
+        let as_patch = [
+            "diff-tree",
+            "-r",
+            "-p",
+            "--binary",
+            "--full-index",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            &output,
+        ];
+        // Applies all of it or nothing, for instance when a file changed since the snapshot.
+        let result = Self::git_ok(&top, &[&as_patch[..], &[now, &wt.branch]].concat())
+            .and_then(|_| Ok(patch.metadata()?.len() > 0))
+            .and_then(|any| {
+                let file = patch.to_string_lossy();
+                let apply = ["apply", "--whitespace=nowarn", &file];
+                any.then(|| Self::git_ok(&top, &apply)).transpose()
+            });
+        let _ = std::fs::remove_file(&patch);
+        result.map(|_| ())
+    }
+
+    /// Notes what a failed merge in `dir` ran into, and undoes it.
+    fn abort_merge(
+        dir: &Path,
+        wt: &WorktreeInfo,
+        merge_stdout: &str,
+        merge_stderr: &str,
+    ) -> WorktreeMergeOutcome {
         // Capture conflict details, then abort cleanly so parent workspace is never left dirty/half-merged.
         let conflicts: Vec<String> =
-            Self::git_run(&canon_root, &["diff", "--name-only", "--diff-filter=U"])
+            Self::git_run(dir, &["diff", "--name-only", "--diff-filter=U"])
                 .map(|(_, out, _)| {
                     out.lines()
                         .map(|l| l.trim().to_string())
@@ -508,11 +720,11 @@ impl WorktreeManager {
                 })
                 .unwrap_or_default();
 
-        let conflict_diff = Self::git_run(&canon_root, &["diff"])
+        let conflict_diff = Self::git_run(dir, &["diff"])
             .map(|(_, out, _)| out)
             .unwrap_or_default();
 
-        let _ = Self::git_run(&canon_root, &["merge", "--abort"]);
+        let _ = Self::git_run(dir, &["merge", "--abort"]);
 
         let summary = if conflicts.is_empty() {
             format!(
@@ -532,17 +744,17 @@ impl WorktreeManager {
             )
         };
 
-        Ok(WorktreeMergeOutcome {
-            id: wt.id,
-            branch: wt.branch,
-            path: wt.path,
+        WorktreeMergeOutcome {
+            id: wt.id.clone(),
+            branch: wt.branch.clone(),
+            path: wt.path.clone(),
             merged: false,
             had_changes: true,
             cleaned_up: false,
             conflicts,
             summary,
             diff: conflict_diff,
-        })
+        }
     }
 
     fn remove_unlocked(canon_root: &Path, wt: &WorktreeInfo, force: bool) -> Result<()> {
@@ -560,6 +772,24 @@ impl WorktreeManager {
         let _ = Self::git_run(canon_root, &["branch", branch_flag, &wt.branch]);
         let _ = Self::git_run(canon_root, &["worktree", "prune"]);
         Ok(())
+    }
+
+    /// Removes a worktree in which nothing was done. Returns false, and keeps it, if something was.
+    pub fn remove_if_unchanged(workspace_root: &Path, id_or_branch: &str) -> Result<bool> {
+        let _guard = GIT_WORKTREE_LOCK.lock().unwrap();
+        let root = workspace_root
+            .canonical()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let wt = Self::resolve(&root, id_or_branch)?;
+        let base = Self::uncommitted_base(&root, &wt.branch).unwrap_or("HEAD".into());
+        let new_commits = format!("{base}..{}", wt.branch);
+        if Self::git_ok(&root, &["rev-list", "--count", &new_commits])? != "0"
+            || !Self::git_ok(&wt.path, &["status", "--porcelain"])?.is_empty()
+        {
+            return Ok(false);
+        }
+        Self::remove_unlocked(&root, &wt, true)?;
+        Ok(true)
     }
 
     /// Removes a harness-managed worktree and deletes its ephemeral `harness/*` branch.

@@ -79,6 +79,10 @@ pub trait Tool: Send + Sync {
     fn is_read_only(&self) -> bool {
         false
     }
+    /// Whether a script may run this call at the same time as others.
+    fn runs_alongside(&self, _args: &Value, _ctx: &ToolContext) -> bool {
+        self.is_read_only()
+    }
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput;
     /// The variant scripts use, if they need other output than the model does.
     fn for_scripts(&self) -> Option<Arc<dyn Tool>> {

@@ -17,7 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Code Mode** runs much more everyday JavaScript: `async` functions, `Promise.all`, `new Error`, `Set`, `Map`, `switch`, default, rest and destructured parameters, and more array and `Math` methods.
 
+- **Subagents** show their steps while they run, in the terminal, the TUI and as `subagent` events in JSON output. Their tokens and cost count towards the session.
+
 ### Security
+- A subagent with a mistyped `mode` or `isolation`, such as `exploer`, is refused. Before, it got write access to the workspace.
 - `KESTREL_API_KEY` and `KESTREL_BASE_URL` now apply only to the main model and to other models from the same provider. Before, planner, fast, fallback and subagent models from other providers received that key too. Switching models over JSON-RPC no longer carries a key to a different provider.
 - `compatible/` models no longer receive `OPENAI_API_KEY`. If your server needs it, set `api_key_env = "OPENAI_API_KEY"` in a profile.
 - API keys in `.env` files, and those Kestrel uses, are hidden from the model in file, search and shell tool output. Sandboxed commands cannot read Kestrel's own key files.
@@ -50,10 +53,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ollama** is asked for the whole `context_window` you configure. It was silently limited to 131,072 tokens.
 
 ### Fixed
+- **Subagents** in a worktree start with your uncommitted work, including new files that are not ignored. Before, they silently worked from the last commit. Their changes then come back as uncommitted changes, which `/undo` can revert.
+- **Subagents** say why they failed, such as a missing API key, and an unknown preset is an error instead of being ignored. A failed one no longer leaves an empty worktree behind.
+- **Code Mode**: `parallel()` runs shell commands and subagents at the same time, up to eight at once. Commands that need approval still run one after another.
+- The TUI counted the tokens of earlier turns again with each turn.
 - **Code Mode**: a script that read a file and wrote it back put line numbers into it, and cut out the middle of files over 500 lines.
 - **Code Mode**: errors name the line and keep what the script logged, `e.message` works in `catch`, and images a script reads reach the model.
 - A tool that the model calls directly instead of from a script now runs, with the usual permission checks, instead of failing as unknown.
-- Numbers and booleans that a model sends as text, such as `"replace_all": "True"`, are no longer ignored.
+- Numbers, booleans, lists and objects that a model sends as text, such as `"replace_all": "True"`, are no longer ignored or called missing.
 - `write_file` no longer overwrites a file that something else changed after the model read it.
 - The hint about a repeated failing call also covers calls that alternate, and leaves out retries after an edit.
 - `edit_file` could not replace several lines at once in files with Windows line endings, and left mixed endings when it added lines. It now keeps the file's own endings.

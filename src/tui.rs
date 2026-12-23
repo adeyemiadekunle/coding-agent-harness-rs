@@ -371,13 +371,29 @@ impl TuiApp {
                     let txt = std::mem::take(&mut self.streaming_text);
                     self.chat.push(ChatEntry::Assistant(txt));
                 }
-                self.total_in_tokens += usage.input_tokens;
-                self.total_out_tokens += usage.output_tokens;
-                self.status_message = format!(
-                    "Done ({steps} step(s), +{} in / +{} out tokens)",
-                    usage.input_tokens, usage.output_tokens
-                );
+                // The usage is that of the whole session.
+                let added_in = usage.input_tokens.saturating_sub(self.total_in_tokens);
+                let added_out = usage.output_tokens.saturating_sub(self.total_out_tokens);
+                self.total_in_tokens = usage.input_tokens;
+                self.total_out_tokens = usage.output_tokens;
+                self.status_message =
+                    format!("Done ({steps} step(s), +{added_in} in / +{added_out} out tokens)");
             }
+            HarnessEvent::Subagent { role, event, .. } => match *event {
+                HarnessEvent::ToolCallRequested { name, .. } => {
+                    self.status_message = format!("{role}: {name}...");
+                }
+                event => {
+                    if let Some(detail) = event.summary() {
+                        self.tools_log.push(ToolLogEntry {
+                            name: role,
+                            status: "agent".into(),
+                            detail: detail.chars().take(72).collect(),
+                            is_error: matches!(event, HarnessEvent::ToolCallCompleted { .. }),
+                        });
+                    }
+                }
+            },
             _ => {}
         }
     }
