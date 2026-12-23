@@ -383,3 +383,15 @@ fn skill_resource_listing_caps_at_100_and_read_bounds_memory() {
     assert!(big_out.contains("[resource truncated at 64 KiB]"));
     assert!(big_out.len() < 70 * 1024);
 }
+
+#[test]
+fn scaffold_quotes_yaml_punctuation_in_description() {
+    let ws = TempDir::new().unwrap();
+    let skills_root = ws.path().join(".kestrel/skills");
+    let desc = "Check #1: run \"smoke\" tests";
+    SkillManager::scaffold_skill(&skills_root, "yaml-punct", desc).unwrap();
+
+    let mgr = SkillManager::discover_from_roots(&[(skills_root, SkillSource::WorkspaceKestrel)]);
+    let rec = mgr.get("yaml-punct").expect("scaffolded skill should load");
+    assert_eq!(rec.meta.description, desc);
+}

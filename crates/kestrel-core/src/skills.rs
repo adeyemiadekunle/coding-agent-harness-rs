@@ -57,9 +57,19 @@ impl From<&SkillFrontmatter> for SkillSummary {
 fn strip_yaml_comment(raw: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     let mut prev_ws = true;
     for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            prev_ws = false;
+            continue;
+        }
         match ch {
+            '\\' if in_double => {
+                escaped = true;
+                prev_ws = false;
+            }
             '\'' if !in_double => {
                 in_single = !in_single;
                 prev_ws = false;
@@ -81,10 +91,14 @@ fn strip_yaml_comment(raw: &str) -> &str {
 
 fn unquote_yaml_scalar(raw: &str) -> String {
     let s = strip_yaml_comment(raw).trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        if let Ok(decoded) = serde_json::from_str::<String>(s) {
+            return decoded;
+        }
         return s[1..s.len() - 1].to_string();
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return s[1..s.len() - 1].replace("''", "'");
     }
     s.to_string()
 }

@@ -727,6 +727,9 @@ impl AgentHarness {
             compact_conversation(Some(self.router.fast_client()), &self.session.messages, 6)?;
         let after = estimate_messages_tokens(&compacted);
         self.session.messages = compacted;
+        // Compaction may summarize away earlier auto-activated skill bodies; allow matching
+        // skills to re-activate cleanly on subsequent turns.
+        self.activated_skills.clear();
         sink.on_event(&HarnessEvent::ContextCompacted {
             before_est_tokens: before,
             after_est_tokens: after,

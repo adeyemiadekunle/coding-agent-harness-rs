@@ -374,10 +374,11 @@ impl SkillManager {
         } else {
             description.trim().to_string()
         };
+        let desc_quoted = serde_json::to_string(&desc).unwrap_or_else(|_| format!("\"{desc}\""));
         let content = format!(
             "---\n\
 name: {clean}\n\
-description: {desc}\n\
+description: {desc_quoted}\n\
 # Optional automatic activation filters:\n\
 # globs: [\"**/*.rs\"]\n\
 # triggers: [\"{clean}\"]\n\
