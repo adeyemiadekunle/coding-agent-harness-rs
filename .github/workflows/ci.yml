@@ -104,6 +104,33 @@ jobs:
           ./target/release/kestrel eval --suite real-repo --report-md eval-leaderboard.md --assert-pass
           cat eval-leaderboard.md >> "$GITHUB_STEP_SUMMARY"
 
+  sdk-node-and-python:
+    name: Node/TS & Python SDK E2E Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sdk-e2e
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build Kestrel Binary
+        run: cargo build --bin kestrel
+      - name: Run Node/TypeScript SDK E2E Tests (@kestrel-code/sdk)
+        env:
+          KESTREL_BIN: ${{ github.workspace }}/target/debug/kestrel
+        run: node --test sdks/node/test/sdk.test.mjs
+      - name: Run Python SDK E2E Tests (kestrel-sdk)
+        env:
+          KESTREL_BIN: ${{ github.workspace }}/target/debug/kestrel
+          PYTHONPATH: ${{ github.workspace }}/sdks/python/src
+        run: python -m unittest discover -s sdks/python/tests -v
+
   ci-gate:
     name: CI / All Checks
     runs-on: ubuntu-latest
@@ -113,6 +140,7 @@ jobs:
       - integration-tests
       - wasm-target
       - bench-and-eval
+      - sdk-node-and-python
     if: always()
     steps:
       - name: Verify All Required CI Jobs Passed
@@ -123,6 +151,7 @@ jobs:
             "${{ needs.integration-tests.result }}"
             "${{ needs.wasm-target.result }}"
             "${{ needs.bench-and-eval.result }}"
+            "${{ needs.sdk-node-and-python.result }}"
           )
           for r in "${REQUIRED[@]}"; do
             if [ "$r" != "success" ]; then
@@ -130,4 +159,4 @@ jobs:
               exit 1
             fi
           done
-          echo "All 5 parallel CI jobs succeeded!"
+          echo "All 6 parallel CI jobs succeeded!"

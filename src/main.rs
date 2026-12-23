@@ -227,7 +227,7 @@ fn main() -> Result<()> {
     let (resolved_spec, client_opts) = config.resolve_model_and_options(
         &requested_model,
         cli.base_url.clone(),
-        cli.api_key.clone(),
+        cli.effective_api_key(),
         tool_override,
     );
 
@@ -456,14 +456,14 @@ fn cmd_models(
                         .resolve_model_and_options(
                             raw,
                             cli.base_url.clone(),
-                            cli.api_key.clone(),
+                            cli.effective_api_key(),
                             None,
                         )
                         .1
                 } else {
                     ClientOptions {
                         base_url: cli.base_url.clone(),
-                        api_key: cli.api_key.clone(),
+                        api_key: cli.effective_api_key(),
                         ..Default::default()
                     }
                 }
@@ -511,8 +511,12 @@ fn cmd_models(
     }
 
     if let Some(raw) = spec_opt {
-        let (resolved, opts) =
-            config.resolve_model_and_options(raw, cli.base_url.clone(), cli.api_key.clone(), None);
+        let (resolved, opts) = config.resolve_model_and_options(
+            raw,
+            cli.base_url.clone(),
+            cli.effective_api_key(),
+            None,
+        );
         let client = LlmClient::from_spec(&resolved, opts);
         let caps = &client.capabilities;
         println!("Model Spec:        {}", client.spec.canonical_id());

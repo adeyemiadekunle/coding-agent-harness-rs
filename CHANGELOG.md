@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+### Added
+- **Portable `SKILL.md` Skills System (`crates/kestrel-core/src/skills.rs`, `src/skills.rs`, `src/tools/skill_tools.rs`, `kestrel skill`)**:
+  - Zero-filesystem YAML frontmatter + Markdown parser and recursive glob matcher in `kestrel-core` (native + `wasm32`).
+  - Multi-root discovery with strict precedence across `.kestrel/skills/`, read-only `.agents/skills/` & `.claude/skills/`, enabled plugins, and user config directories.
+  - Progressive disclosure (`<available_skills>` compact index), hybrid frontmatter `globs`/`triggers` auto-activation (deduplicated per session), read-only `skill_list` / `skill_load` / `skill_read_resource` tools with strict symlink-escape protection, and `kestrel skill list|show|new` CLI.
+- **Unified Plugin Bundles & Tiered SHA-256 Trust Model (`src/plugins.rs`, `kestrel plugin`)**:
+  - `kestrel-plugin.toml` bundles `skills/`, `commands/`, `[[custom_tools]]`, `[[hooks]]`, `[[subagents]]`, `[[mcp_servers]]`, and `[[lsp_servers]]` with `<plugin>:<name>` namespacing and enable/disable state (`plugins-state.json`).
+  - Pure-Rust FIPS 180-4 SHA-256 manifest trust store (`trusted-plugins.json`): prompt-only components auto-load while executable capabilities require explicit trust and auto-invalidate on manifest modification.
+  - Local path, Git URL (`@ref` + `#subdir` with commit SHA pinned in `plugins-lock.json`), and static JSON/TOML catalog search (`plugin_catalogs` / `kestrel plugin search`).
+- **Custom `/commands`, 4 Overridable Built-in Starters & TUI `F3` Palette (`src/commands.rs`, `src/tui.rs`, `src/repl.rs`, `kestrel-sdk`, `kestrel-wasm`)**:
+  - Discovers Markdown slash commands (`$ARGUMENTS` / `$1..$N` expansion) across workspace, plugins, user config, and 4 built-in overridable starters (`/review`, `/fix`, `/test`, `/refactor`), with `/<skill>` fallback.
+  - Added interactive `F3` / `Ctrl+K` Skills & Commands Palette to `TuiApp`, `/skills` / `/plugins` / `/commands` in TUI & REPL, `skill_dir`/`plugin_dir` builders in `kestrel-sdk`, and portable skill methods on `WasmHarness`.
+- **Official Node.js/TypeScript (`@kestrel-code/sdk`) & Python (`kestrel-sdk`) SDKs (`sdks/node`, `sdks/python`, `src/server.rs`)**:
+  - Upgraded `kestrel serve --stdio` to a full bidirectional JSON-RPC 2.0 control plane supporting live `harness/event` streaming, `tools.register` -> `tool.invoke` reverse-RPC host callbacks, and `skills.*`, `plugins.*`, `commands.*`, `memory.*`, `worktree.*`, `models.*` RPC & HTTP endpoints.
+  - Shipped zero-dependency `@kestrel-code/sdk` (Node 18+, ESM + CommonJS + TypeScript `.d.ts`) and zero-dependency `kestrel-sdk` (Python 3.9+, sync `KestrelClient` + async `AsyncKestrelClient` + `KestrelHttpClient`, `py.typed`), verified end-to-end in CI (`sdk-node-and-python`) with optional secret-gated npm/PyPI publish jobs in `.github/workflows/release.yml`.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

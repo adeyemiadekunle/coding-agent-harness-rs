@@ -25,6 +25,10 @@ cargo install kestrel
 
 # 4. WebAssembly / npm (browsers & Edge runtimes)
 npm install @kestrel-code/wasm
+
+# 5. Official Node.js / TypeScript & Python SDKs
+npm install @kestrel-code/sdk
+pip install kestrel-sdk
 ```
 
 Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `kestrel-wasm`) plus `SHA256SUMS.txt` are published automatically on every `v*.*.*` tag via [`.github/workflows/release.yml`](.github/workflows/release.yml).
@@ -397,6 +401,44 @@ cargo build --target wasm32-unknown-unknown --release -p kestrel-wasm
 # Or build a JS/TS ESM web bundle with wasm-pack (demo in crates/kestrel-wasm/web/index.html)
 wasm-pack build crates/kestrel-wasm --target web --out-dir web/pkg
 ```
+
+#### Official Node.js / TypeScript / JavaScript SDK (`sdks/node`, `@kestrel-code/sdk`)
+Zero runtime dependencies (`Node.js >= 18`, ESM + CommonJS + strict TypeScript definitions) with streaming events and bidirectional JS/TS host tool callbacks callable directly from the LLM and Code Mode:
+
+```ts
+import { KestrelClient } from "@kestrel-code/sdk";
+
+const client = await KestrelClient.connect({ workspace: ".", model: "gemini/gemini-3.5-flash" });
+await client.registerTool(
+  { name: "ticket_lookup", description: "Lookup ticket status", parameters: { type: "object", properties: { id: { type: "string" } } } },
+  async ({ id }) => ({ content: `TICKET-${id}: open` })
+);
+for await (const ev of client.streamPrompt("/review src/lib.rs")) {
+  console.log(ev);
+}
+await client.close();
+```
+
+#### Official Python SDK (`sdks/python`, `kestrel-sdk`)
+Zero mandatory runtime dependencies (Python `3.9+` stdlib, sync `KestrelClient` + async `AsyncKestrelClient` + `KestrelHttpClient`, `py.typed`) with `@client.tool` bidirectional callbacks:
+
+```python
+from kestrel_sdk import KestrelClient
+
+with KestrelClient(workspace=".", model="gemini/gemini-3.5-flash") as client:
+    @client.tool(description="Lookup ticket status")
+    def ticket_lookup(args: dict) -> str:
+        return f"TICKET-{args['id']}: open"
+
+    for ev in client.stream_prompt("/fix failing tests"):
+        print(ev)
+```
+
+### 8b. Skills (`SKILL.md`), Unified Plugins & Custom `/commands`
+
+- **Open `SKILL.md` Skills (`kestrel skill list|show|new`)**: Discovers workspace `.kestrel/skills/`, user `~/.config/kestrel/skills/`, enabled plugin skills, and read-only `.agents/skills/` & `.claude/skills/`. Uses progressive disclosure (`<available_skills>` index in system prompt) plus on-demand `skill_load` / `skill_read_resource` (symlink-confined) and frontmatter `globs`/`triggers` auto-activation.
+- **Unified Plugins & Tiered SHA-256 Trust (`kestrel plugin list|search|install|remove|enable|disable|trust|new`)**: `kestrel-plugin.toml` bundles `skills/`, `commands/`, `[[custom_tools]]`, `[[hooks]]`, `[[subagents]]`, `[[mcp_servers]]`, and `[[lsp_servers]]` with `<plugin>:<name>` namespacing. Executable capabilities require explicit SHA-256 manifest trust (`trusted-plugins.json`, auto-invalidated on tamper). Supports local dirs, Git URLs (`@ref` + `#subdir` pinned in `plugins-lock.json`), and static JSON/TOML catalogs.
+- **Custom `/commands` & TUI `F3` Palette**: Discover Markdown slash commands from `.kestrel/commands/`, plugins, and `~/.config/kestrel/commands/` (`$ARGUMENTS` / `$1..$N` expansion), plus 4 overridable built-in starters (`/review`, `/fix`, `/test`, `/refactor`) and the searchable `F3` / `Ctrl+K` TUI Skills & Commands Palette.
 
 ### 9. Production Capabilities: Git Worktrees, Lazy LSP, Lifecycle Hooks & Background Tasks
 
