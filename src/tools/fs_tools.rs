@@ -175,6 +175,10 @@ impl Tool for WriteFileTool {
     }
 }
 
+fn with_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
 pub struct EditFileTool;
 
 impl Tool for EditFileTool {
@@ -228,6 +232,14 @@ impl Tool for EditFileTool {
         if old_str.is_empty() {
             return ToolOutput::err("old_string must not be empty; use write_file to create files");
         }
+        // read_file does not show line endings, so the model writes `\n` for files that use `\r\n`.
+        let all_crlf = original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
+        let (old_crlf, new_crlf) = (with_crlf(old_str), with_crlf(new_str));
+        let (old_str, new_str) = if all_crlf || !original.contains(old_str) {
+            (old_crlf.as_str(), new_crlf.as_str())
+        } else {
+            (old_str, new_str)
+        };
         let count = original.matches(old_str).count();
         if count == 0 {
             let first_line = old_str.lines().next().unwrap_or("").trim();

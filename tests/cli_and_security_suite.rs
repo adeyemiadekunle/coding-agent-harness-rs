@@ -633,3 +633,35 @@ fn kestrel_primary_and_legacy_harness_fallback_compatibility() {
         .iter()
         .all(|t| t.name != "legacy_tool"));
 }
+
+#[test]
+fn edit_file_keeps_the_line_endings_of_the_file() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_ctx(&tmp);
+    let file = tmp.path().join("a.txt");
+    // The model always writes `\n`, because read_file does not show line endings.
+    for (before, old, new, all, after) in [
+        (
+            "a\r\nb\r\nc\r\n",
+            "a\nb\n",
+            "A\nB\n",
+            false,
+            "A\r\nB\r\nc\r\n",
+        ),
+        ("a\r\nb\r\n", "b", "b\nc", false, "a\r\nb\r\nc\r\n"),
+        ("a\r\nb\r\n", "a\r\nb", "x\r\ny", false, "x\r\ny\r\n"),
+        ("a\r\nb\r\na\r\nb\r\n", "a\nb", "c", true, "c\r\nc\r\n"),
+        ("a\nb\n", "a\nb", "c\nd", false, "c\nd\n"),
+        // In a file with both kinds, only the edited lines count.
+        ("x\na\r\nb\r\n", "a\nb", "c\nd", false, "x\nc\r\nd\r\n"),
+        ("x\ny\na\r\n", "x\ny", "c\nd", false, "c\nd\na\r\n"),
+    ] {
+        std::fs::write(&file, before).unwrap();
+        let out = EditFileTool.execute(
+            json!({ "path": "a.txt", "old_string": old, "new_string": new, "replace_all": all }),
+            &ctx,
+        );
+        assert!(!out.is_error, "{before:?}: {}", out.content);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), after, "{before:?}");
+    }
+}
