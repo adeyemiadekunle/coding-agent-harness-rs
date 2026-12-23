@@ -661,4 +661,67 @@ allowed_tools = ["read_file", "scan"]
         "hook command should resolve against plugin root, got: {}",
         cfg.hooks[0].command
     );
+
+    // 3. Whitespace-padded plugin names are rejected cleanly.
+    assert!(!kestrel::plugins::is_valid_plugin_name(" padded "));
+    assert!(!kestrel::plugins::is_valid_plugin_name("padded "));
+    assert!(kestrel::plugins::is_valid_plugin_name("valid-name_1"));
+
+    // 4. Bundled MCP/LSP relative server paths resolve against plugin_root.
+    let srv_parent = TempDir::new().unwrap();
+    let srv_dir = srv_parent.path().join("srv-plug");
+    std::fs::create_dir_all(srv_dir.join("bin")).unwrap();
+    let mcp_bin = srv_dir.join("bin/mcp.sh");
+    let lsp_bin = srv_dir.join("bin/lsp.sh");
+    std::fs::write(&mcp_bin, "#!/bin/sh\n").unwrap();
+    std::fs::write(&lsp_bin, "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        srv_dir.join("kestrel-plugin.toml"),
+        r#"
+name = "srv-plug"
+version = "0.1.0"
+description = "Bundled MCP and LSP servers"
+
+[[mcp_servers]]
+name = "docs"
+command = "./bin/mcp.sh"
+args = ["--stdio"]
+
+[[lsp_servers]]
+language = "rust"
+command = "sh"
+args = ["./bin/lsp.sh"]
+"#,
+    )
+    .unwrap();
+    let srv_mgr0 = PluginManager::discover_from_roots(
+        &[(
+            srv_parent.path().to_path_buf(),
+            PluginScope::User,
+            &state_store,
+        )],
+        &trust_store,
+    );
+    let srv_rec = srv_mgr0.get("srv-plug").unwrap();
+    trust_store
+        .trust("srv-plug", &srv_rec.manifest_path, &srv_rec.manifest_sha256)
+        .unwrap();
+    let srv_mgr = PluginManager::discover_from_roots(
+        &[(
+            srv_parent.path().to_path_buf(),
+            PluginScope::User,
+            &state_store,
+        )],
+        &trust_store,
+    );
+    let mut srv_cfg = HarnessConfig::default();
+    srv_mgr.apply_to_config(&mut srv_cfg);
+    assert_eq!(
+        srv_cfg.mcp_servers[0].command.as_deref(),
+        Some(mcp_bin.canonicalize().unwrap().to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        srv_cfg.lsp_servers[0].args[0],
+        lsp_bin.canonicalize().unwrap().display().to_string()
+    );
 }

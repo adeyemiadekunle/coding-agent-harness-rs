@@ -761,14 +761,30 @@ impl PluginManager {
             for mcp in &plugin.manifest.mcp_servers {
                 let mut namespaced = mcp.clone();
                 namespaced.name = namespace_identifier(prefix, &mcp.name);
+                namespaced.command = mcp
+                    .command
+                    .as_deref()
+                    .map(|c| resolve_plugin_arg_path(c, &plugin_root));
+                namespaced.args = mcp
+                    .args
+                    .iter()
+                    .map(|a| resolve_plugin_arg_path(a, &plugin_root))
+                    .collect();
                 cfg.mcp_servers.retain(|e| e.name != namespaced.name);
                 cfg.mcp_servers.push(namespaced);
             }
 
             for lsp in &plugin.manifest.lsp_servers {
+                let mut resolved_lsp = lsp.clone();
+                resolved_lsp.command = resolve_plugin_arg_path(&lsp.command, &plugin_root);
+                resolved_lsp.args = lsp
+                    .args
+                    .iter()
+                    .map(|a| resolve_plugin_arg_path(a, &plugin_root))
+                    .collect();
                 cfg.lsp_servers
-                    .retain(|e| !e.language.eq_ignore_ascii_case(&lsp.language));
-                cfg.lsp_servers.push(lsp.clone());
+                    .retain(|e| !e.language.eq_ignore_ascii_case(&resolved_lsp.language));
+                cfg.lsp_servers.push(resolved_lsp);
             }
         }
     }
@@ -904,7 +920,8 @@ impl PluginManager {
             let stage_canon = stage_dir
                 .canonicalize()
                 .unwrap_or_else(|_| stage_dir.clone());
-            let dest_dir = plugins_root.join(&manifest.name);
+            let normalized_name = manifest.name.to_ascii_lowercase();
+            let dest_dir = plugins_root.join(&normalized_name);
             let dest_resolved = resolve_path_for_overlap(&dest_dir);
             if dest_resolved == stage_canon
                 || dest_resolved.starts_with(&stage_canon)
@@ -917,7 +934,40 @@ impl PluginManager {
                 );
             }
 
+            // Collect any existing directories matching the normalized plugin name (handles
+            // case-only collisions like `Foo` vs `foo` on case-sensitive filesystems).
+            let mut colliding_dirs: Vec<PathBuf> = Vec::new();
+            if plugins_root.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(plugins_root) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                        if fname == normalized_name {
+                            let resolved_existing = resolve_path_for_overlap(&p);
+                            if resolved_existing == stage_canon
+                                || resolved_existing.starts_with(&stage_canon)
+                                || stage_canon.starts_with(&resolved_existing)
+                            {
+                                bail!(
+                                    "plugin source '{}' overlaps existing install '{}'",
+                                    stage_canon.display(),
+                                    resolved_existing.display()
+                                );
+                            }
+                            colliding_dirs.push(p);
+                        }
+                    }
+                }
+            }
+
             std::fs::create_dir_all(plugins_root)?;
+            for old in colliding_dirs {
+                if old.is_dir() {
+                    std::fs::remove_dir_all(&old)?;
+                } else if old.exists() {
+                    std::fs::remove_file(&old)?;
+                }
+            }
             if dest_dir.exists() {
                 std::fs::remove_dir_all(&dest_dir)?;
             }
@@ -1128,11 +1178,30 @@ Execute the `{name}` checklist for: $ARGUMENTS\n"
 }
 
 pub fn is_valid_plugin_name(name: &str) -> bool {
-    let s = name.trim();
-    !s.is_empty()
-        && s.len() <= 64
-        && s.chars()
+    !name.is_empty()
+        && name.len() <= 64
+        && name == name.trim()
+        && name
+            .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn resolve_plugin_arg_path(token: &str, plugin_root: &Path) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('$')
+        || Path::new(trimmed).is_absolute()
+        || !(trimmed.starts_with("./") || trimmed.contains('/') || trimmed.contains('\\'))
+    {
+        return token.to_string();
+    }
+    if let Ok(canon) = plugin_root.join(trimmed).canonicalize() {
+        if canon.starts_with(plugin_root) && canon.is_file() {
+            return canon.display().to_string();
+        }
+    }
+    token.to_string()
 }
 
 fn namespace_identifier(plugin: &str, name: &str) -> String {
