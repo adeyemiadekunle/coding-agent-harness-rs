@@ -27,6 +27,8 @@ fn init_temp_git_repo() -> TempDir {
         );
     };
     run(&["init"]);
+    // Git for Windows turns this on by default, which would change the line endings below.
+    run(&["config", "core.autocrlf", "false"]);
     std::fs::write(tmp.path().join("shared.txt"), "line1\nline2\n").unwrap();
     run(&["add", "."]);
     run(&[
