@@ -1079,7 +1079,13 @@ pub fn handle_http_daemon_request(
                         }
                         sse.push_str(&format!(
                             "event: done\ndata: {}\n\n",
-                            json!({ "reply": reply, "usage": harness.session.total_usage })
+                            json!({
+                                "reply": reply,
+                                "usage": harness.session.total_usage,
+                                "estimated_cost_usd": harness.session.total_cost_usd,
+                                "turns_completed": harness.session.turns_completed,
+                                "session_id": harness.session.id,
+                            })
                         ));
                         (200, "text/event-stream", sse)
                     } else {
@@ -1089,6 +1095,8 @@ pub fn handle_http_daemon_request(
                             json!({
                                 "reply": reply,
                                 "usage": harness.session.total_usage,
+                                "estimated_cost_usd": harness.session.total_cost_usd,
+                                "turns_completed": harness.session.turns_completed,
                                 "session_id": harness.session.id,
                             })
                             .to_string(),
@@ -1137,6 +1145,7 @@ pub fn handle_http_daemon_request(
                         "scope": p.scope.label(),
                         "enabled": p.enabled,
                         "trust": p.trust.label(),
+                        "capabilities": p.manifest.capability_labels(),
                     })
                 })
                 .collect();
