@@ -317,7 +317,7 @@ pub enum ModelAction {
         /// Short alias name used with `-m <alias>` (e.g. my-qwen, local-coder)
         alias: String,
 
-        /// Provider/model spec (e.g. compatible/qwen4-35b-a3b, gemini/gemini-4-neon, nvidia/z-ai/glm-5.3-flash)
+        /// Provider/model spec (e.g. compatible/qwen4-35b-a3b, gemini/gemini-4-neon, nvidia/nemotron-3.5-super-vl-120b-a12b)
         #[arg(long)]
         spec: String,
 

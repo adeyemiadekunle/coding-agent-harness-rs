@@ -648,27 +648,6 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             "NVIDIA's coding and agent model; quick on the free tier",
         ),
         entry(
-            "nvidia/nemotron-3-ultra-550b-a55b",
-            ProviderKind::Nvidia,
-            "NVIDIA NIM",
-            1_048_576,
-            "NVIDIA's largest model; can be slow on the free tier",
-        ),
-        entry(
-            "nvidia/z-ai/glm-5.3-flash",
-            ProviderKind::Nvidia,
-            "NVIDIA NIM",
-            1_048_576,
-            "Strong open coding model; often queued on the free tier",
-        ),
-        entry(
-            "nvidia/moonshotai/kimi-k3.1-pro",
-            ProviderKind::Nvidia,
-            "NVIDIA NIM",
-            1_048_576,
-            "Strong open coding model; often queued on the free tier",
-        ),
-        entry(
             "meta/muse-spark-1.3",
             ProviderKind::Meta,
             "Meta Model API",

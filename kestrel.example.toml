@@ -38,7 +38,7 @@ thinking_budget_tokens = 4096
 # Custom profile for NVIDIA NIM
 [profiles.nvidia-nemotron]
 provider = "nvidia"
-model = "nvidia/nemotron-3-ultra-550b-a55b"
+model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 api_key_env = "NVIDIA_API_KEY"
 
 # Optional declarative user custom tools merged alongside built-in tools
