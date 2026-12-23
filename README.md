@@ -512,6 +512,6 @@ Config files load in priority order (with automatic backward-compatible fallback
 
 **Web access.** With `web = true` in your own config, the model can read public web pages with `web_fetch`, and search with `web_search` if `BRAVE_SEARCH_API_KEY` is set. This is off by default, because web pages can contain instructions aimed at the model. A workspace cannot turn it on until you trust it.
 
-Long conversations are compacted automatically: old tool output is shortened, then older messages are summarized by the fast model. This starts at 200,000 tokens, or at 80% of the model's window if that is less. Change it with `compact_at_tokens` or `--compact-at`, up to that 80%. If Kestrel has a model's window wrong, set `context_window` in a profile; `kestrel models <spec>` shows both values.
+Long conversations are compacted automatically: old tool output is shortened, then older messages are summarized by the fast model. Your own messages stay word for word (only very long ones are shortened), and the files in use are loaded again. This starts at 200,000 tokens, or at 80% of the model's window if that is less. Change it with `compact_at_tokens` or `--compact-at`, up to that 80%. If Kestrel has a model's window wrong, set `context_window` in a profile; `kestrel models <spec>` shows both values.
 
 Workspace rule files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`) are automatically discovered and injected into the system prompt. See [kestrel.example.toml](kestrel.example.toml) and [CHANGELOG.md](CHANGELOG.md).

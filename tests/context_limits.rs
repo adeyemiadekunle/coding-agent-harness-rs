@@ -12,6 +12,7 @@ use kestrel::llm::types::{
 use kestrel::llm::{LlmClient, LlmProvider};
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 fn window(spec: &str) -> usize {
@@ -66,7 +67,8 @@ fn the_threshold_is_configurable_within_the_window() {
 struct Scripted {
     replies: Mutex<VecDeque<Result<(Message, u64), LlmError>>>,
     request_sizes: Mutex<Vec<usize>>,
-    summaries: Mutex<Vec<usize>>,
+    /// The text sent to be summarized, per summary.
+    summaries: Mutex<Vec<String>>,
 }
 
 impl LlmProvider for Scripted {
@@ -81,8 +83,8 @@ impl LlmProvider for Scripted {
             .text_content()
             .contains("Summarize the following coding session");
         let (message, input_tokens) = if summary {
-            let size = messages.iter().map(|m| m.text_content().len()).sum();
-            self.summaries.lock().unwrap().push(size);
+            let text = messages.last().unwrap().text_content();
+            self.summaries.lock().unwrap().push(text);
             (Message::assistant_text("SUMMARY"), 10)
         } else {
             self.request_sizes.lock().unwrap().push(messages.len());
@@ -121,12 +123,11 @@ fn done(input_tokens: u64) -> Result<(Message, u64), LlmError> {
     Ok((Message::assistant_text("DONE"), input_tokens))
 }
 
-/// Runs one prompt after a 30-message conversation with a 1M-token model.
-fn run(
+/// A harness for a 1M-token model that answers from a script.
+fn scripted(
+    dir: &Path,
     replies: Vec<Result<(Message, u64), LlmError>>,
-    message_chars: usize,
-) -> (Arc<Scripted>, Vec<(usize, usize)>, AgentHarness, String) {
-    let dir = tempfile::tempdir().unwrap();
+) -> (Arc<Scripted>, AgentHarness) {
     let provider = Arc::new(Scripted {
         replies: Mutex::new(replies.into()),
         request_sizes: Mutex::default(),
@@ -135,18 +136,32 @@ fn run(
     let spec = ModelSpec::parse("anthropic/claude-opus-5-6");
     let caps = ModelCapabilities::infer(&spec);
     let client = LlmClient::with_custom_provider(spec, caps, provider.clone());
-    let policy = WorkspacePolicy::new(dir.path().into(), PermissionMode::WorkspaceWrite).unwrap();
+    let policy = WorkspacePolicy::new(dir.into(), PermissionMode::WorkspaceWrite).unwrap();
     let config = AgentConfig {
         stream: false,
         execution_mode: kestrel::codemode::ExecutionMode::Classic,
         ..Default::default()
     };
-    let mut harness = AgentHarness::new(Arc::new(client), policy, config);
-    for i in 0..15 {
+    let harness = AgentHarness::new(Arc::new(client), policy, config);
+    (provider, harness)
+}
+
+fn add_turns(harness: &mut AgentHarness, count: usize, message_chars: usize) {
+    for i in 0..count {
         let text = format!("{i} {}", "x".repeat(message_chars));
         harness.session.messages.push(Message::user(text.clone()));
         harness.session.messages.push(Message::assistant_text(text));
     }
+}
+
+/// Runs one prompt after a 30-message conversation.
+fn run(
+    replies: Vec<Result<(Message, u64), LlmError>>,
+    message_chars: usize,
+) -> (Arc<Scripted>, Vec<(usize, usize)>, AgentHarness, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let (provider, mut harness) = scripted(dir.path(), replies);
+    add_turns(&mut harness, 15, message_chars);
     let sink = CollectingEventSink::default();
     let reply = harness.run_prompt("go", Vec::new(), &sink).unwrap();
     let compactions = sink
@@ -212,7 +227,7 @@ fn the_text_to_summarize_fits_the_summarizer() {
     // 30 messages of 80,000 characters: more than fits in half of the window.
     let (provider, compactions, _, _) = run(vec![done(100)], 80_000);
     assert_eq!(compactions.len(), 1);
-    let size = provider.summaries.lock().unwrap()[0];
+    let size = provider.summaries.lock().unwrap()[0].len();
     assert!((900_000..1_001_000).contains(&size), "{size}");
 }
 
@@ -226,4 +241,102 @@ fn only_size_errors_count_as_overflow() {
     assert!(http(400, r#"{"code":"context_length_exceeded"}"#).is_context_overflow());
     assert!(!http(400, "invalid tool schema").is_context_overflow());
     assert!(!http(500, "context window").is_context_overflow());
+}
+
+fn conversation(harness: &AgentHarness) -> String {
+    let texts = harness.session.messages.iter().map(Message::text_content);
+    texts.collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn what_the_user_said_survives_repeated_compaction() {
+    const RULE: &str = "Rename the parser.\nNever touch legacy.rs, and use tabs.";
+    const CORRECTION: &str = "No, keep the old name as an alias.";
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut harness) = scripted(dir.path(), vec![done(100), done(100)]);
+    let sink = CollectingEventSink::default();
+    harness.run_prompt(RULE, Vec::new(), &sink).unwrap();
+    harness.run_prompt(CORRECTION, Vec::new(), &sink).unwrap();
+    let paste = format!("PASTE {} END", "log line\n".repeat(100_000));
+    harness.session.messages.push(Message::user(paste));
+    harness.session.messages.push(Message::user(
+        "[harness] Your edits were checked before finishing",
+    ));
+    for _ in 0..3 {
+        add_turns(&mut harness, 6, 100);
+        let (before, after) = harness.compact_now(0).unwrap();
+        assert!(after < before, "{before} -> {after}");
+    }
+    let text = conversation(&harness);
+    for kept in [RULE, CORRECTION, "PASTE", "END"] {
+        assert_eq!(text.matches(kept).count(), 1, "{kept}");
+    }
+    assert!(!text.contains("Your edits were checked"));
+    // A long paste is shortened, so that it cannot fill the context again.
+    assert!(harness.context_tokens() < 60_000);
+}
+
+#[test]
+fn the_summarizer_sees_the_end_of_long_tool_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (provider, mut harness) = scripted(dir.path(), Vec::new());
+    let output = format!("START {} error[E0425]: line 42", "ok\n".repeat(20_000));
+    let (call, _) = tool_step(1).unwrap();
+    harness.session.messages.push(Message::user("Build it"));
+    harness.session.messages.push(call);
+    let result = Message::tool_result("call_1", "bash", output, true);
+    harness.session.messages.push(result);
+    add_turns(&mut harness, 6, 100);
+    harness.compact_now(0).unwrap();
+    let summaries = provider.summaries.lock().unwrap();
+    assert!(summaries[0].contains("START"));
+    assert!(summaries[0].contains("error[E0425]: line 42"));
+}
+
+#[test]
+fn files_in_use_are_loaded_again_after_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write("a.py", "old = 1\n");
+    write("big.py", &"filler = 1\n".repeat(20_000));
+    write("gone.py", "gone = 1\n");
+    write(".env", "SERVICE_PASSWORD=correct-horse-battery\n");
+    let (_, mut harness) = scripted(dir.path(), Vec::new());
+    for path in ["gone.py", "big.py", ".env", "a.py"] {
+        let args = serde_json::json!({ "path": path });
+        assert!(!harness.execute_tool("read_file", args).is_error, "{path}");
+    }
+    write("a.py", "new = 2\n");
+    std::fs::remove_file(dir.path().join("gone.py")).unwrap();
+    for _ in 0..2 {
+        add_turns(&mut harness, 15, 4_000);
+        harness.compact_now(0).unwrap();
+    }
+    let text = conversation(&harness);
+    assert_eq!(
+        text.matches("new = 2").count(),
+        1,
+        "loaded once, as it is now"
+    );
+    assert!(!text.contains("old = 1") && !text.contains("gone.py"));
+    assert!(text.contains("big.py") && !text.contains("filler = 1"));
+    assert!(!text.contains("correct-horse-battery"));
+
+    // The model has now seen the new content, so it may write the file.
+    let args = serde_json::json!({ "path": "a.py", "content": "new = 3\n" });
+    let out = harness.execute_tool("write_file", args);
+    assert!(!out.is_error, "{}", out.content);
+}
+
+#[test]
+fn compacting_a_short_conversation_does_not_make_it_longer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.py"), "value = 1\n".repeat(1_000)).unwrap();
+    for message_chars in [1, 200] {
+        let (_, mut harness) = scripted(dir.path(), Vec::new());
+        harness.execute_tool("read_file", serde_json::json!({ "path": "a.py" }));
+        add_turns(&mut harness, 6, message_chars);
+        let (before, after) = harness.compact_now(0).unwrap();
+        assert!(after <= before, "{before} -> {after}");
+    }
 }

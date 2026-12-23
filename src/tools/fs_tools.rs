@@ -93,17 +93,16 @@ impl Tool for ReadFileTool {
             ));
         }
 
-        let mut numbered = String::new();
-        for (idx, line) in lines
-            .iter()
-            .enumerate()
-            .take(end.min(total))
-            .skip(start - 1)
-        {
-            numbered.push_str(&format!("{:>4} | {}\n", idx + 1, line));
-        }
-        ToolOutput::ok(truncate_output(&numbered, 32_000, 500))
+        let shown = &lines[start - 1..end.min(total).max(start - 1)];
+        ToolOutput::ok(truncate_output(&number_lines(shown, start), 32_000, 500))
     }
+}
+
+pub(crate) fn number_lines(lines: &[&str], first: usize) -> String {
+    let numbered = lines.iter().zip(first..);
+    numbered
+        .map(|(line, n)| format!("{n:>4} | {line}\n"))
+        .collect()
 }
 
 fn detect_image_mime(path: &Path) -> Option<&'static str> {

@@ -28,8 +28,9 @@ pub struct CheckpointManager {
     /// Files edited since the project was last checked.
     unchecked: Mutex<BTreeSet<PathBuf>>,
     edits: AtomicUsize,
-    /// Hash of each file as the model last read or wrote it.
-    seen: Mutex<HashMap<PathBuf, u64>>,
+    /// Hash of each file as the model last read or wrote it, and when that was.
+    seen: Mutex<HashMap<PathBuf, (u64, usize)>>,
+    clock: AtomicUsize,
 }
 
 fn content_hash(bytes: &[u8]) -> u64 {
@@ -45,13 +46,22 @@ impl CheckpointManager {
 
     /// Notes the content of a file that the model now knows.
     pub fn mark_seen(&self, path: &Path, bytes: &[u8]) {
-        let hash = content_hash(bytes);
-        self.seen.lock().unwrap().insert(path.to_path_buf(), hash);
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        let entry = (content_hash(bytes), now);
+        self.seen.lock().unwrap().insert(path.to_path_buf(), entry);
+    }
+
+    /// Files the model read or wrote, the latest first.
+    pub fn recent_files(&self) -> Vec<PathBuf> {
+        let seen = self.seen.lock().unwrap();
+        let mut files: Vec<_> = seen.iter().map(|(path, (_, at))| (*at, path)).collect();
+        files.sort_unstable_by(|a, b| b.cmp(a));
+        files.into_iter().map(|(_, path)| path.clone()).collect()
     }
 
     /// Whether something else changed the file since the model last read or wrote it.
     pub fn changed_since_seen(&self, path: &Path) -> bool {
-        let Some(seen) = self.seen.lock().unwrap().get(path).copied() else {
+        let Some((seen, _)) = self.seen.lock().unwrap().get(path).copied() else {
             return false;
         };
         std::fs::read(path).is_ok_and(|now| content_hash(&now) != seen)

@@ -202,7 +202,7 @@ fn compaction_preserves_tool_call_and_tool_result_pairs() {
 
     // keep_recent = 2 would land right on ToolResult; compaction must shift boundary so
     // ToolResult is never orphaned from its Assistant ToolCall.
-    let compacted = compact_conversation(None, &msgs, 2).unwrap();
+    let compacted = compact_conversation(None, &msgs, 2, 10_000).unwrap();
     assert_eq!(compacted[0].role, Role::System);
     assert_eq!(compacted[1].role, Role::User);
     assert!(compacted[1]
