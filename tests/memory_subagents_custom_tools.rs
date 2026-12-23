@@ -459,6 +459,7 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
         })),
         read_only: true,
         expose_directly: false,
+        plugin_root: None,
     };
     HarnessConfig::add_custom_tool(&toml_path, shell_cfg).unwrap();
 
@@ -534,6 +535,7 @@ return { tool: hits[0].name, safe: safe.content, hasReadme: readme.includes("bui
             parameters: None,
             read_only: false,
             expose_directly: false,
+            plugin_root: None,
         },
         Arc::new(http_transport),
     );
@@ -584,6 +586,7 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         parameters: None,
         read_only: true,
         expose_directly: false,
+        plugin_root: None,
     }
     .build_tool()
     .unwrap();
@@ -597,6 +600,7 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         parameters: None,
         read_only: false,
         expose_directly: false,
+        plugin_root: None,
     }
     .build_tool()
     .unwrap();

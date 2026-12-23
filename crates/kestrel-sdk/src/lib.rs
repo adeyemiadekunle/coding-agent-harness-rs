@@ -619,6 +619,7 @@ return { ticket: ticket.content, hasText: file.includes("rust sdk ready") };
                 parameters: None,
                 read_only: true,
                 expose_directly: false,
+                plugin_root: None,
             })
             .add_subagent_preset(SubagentPreset {
                 name: "reviewer".into(),

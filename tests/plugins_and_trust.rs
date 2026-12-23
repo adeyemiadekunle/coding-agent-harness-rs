@@ -302,3 +302,170 @@ fn cli_plugin_new_install_list_trust_disable_enable_remove() {
     assert!(rm.status.success());
     assert!(!dst_ws.path().join(".kestrel/plugins/demo-plug").exists());
 }
+
+#[test]
+fn bundled_plugin_tool_resolves_against_plugin_root_and_commands_expand() {
+    use kestrel::checkpoint::CheckpointManager;
+    use kestrel::intel::lsp::LspManager;
+    use kestrel::memory::MemoryStore;
+    use kestrel::policy::{PermissionMode, WorkspacePolicy};
+    use kestrel::sandbox::SandboxMode;
+    use kestrel::skills::SkillManager;
+    use kestrel::tasks::BackgroundTaskManager;
+    use kestrel::tools::ToolContext;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("workspace-marker.txt"), "WS_OK").unwrap();
+
+    // Place plugin outside workspace (like a user-global plugin) so relative script resolution
+    // MUST resolve against plugin_root while still executing with workspace cwd.
+    let plugin_parent = TempDir::new().unwrap();
+    let plug_dir = plugin_parent.path().join("bundle-plug");
+    std::fs::create_dir_all(plug_dir.join("scripts")).unwrap();
+    std::fs::create_dir_all(plug_dir.join("commands")).unwrap();
+    std::fs::write(
+        plug_dir.join("scripts/inspect.sh"),
+        "#!/bin/sh\nprintf 'arg=%s|ws=%s|proot=%s' \"$1\" \"$(cat workspace-marker.txt)\" \"$KESTREL_PLUGIN_ROOT\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plug_dir.join("commands/scan.md"),
+        "---\ndescription: Scan a target module\n---\nAudit target: $ARGUMENTS\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plug_dir.join("kestrel-plugin.toml"),
+        r#"
+name = "bundle-plug"
+version = "0.1.0"
+description = "Bundled script and command plugin"
+
+[[custom_tools]]
+name = "inspect"
+description = "Run bundled inspect script"
+command = "sh ./scripts/inspect.sh {{target}}"
+read_only = true
+"#,
+    )
+    .unwrap();
+
+    let trust_dir = TempDir::new().unwrap();
+    let store = TrustedPluginsStore::new(trust_dir.path().join("trusted-plugins.json"));
+    let state_store = PluginStateStore::new(trust_dir.path().join("plugins-state.json"));
+    let mgr_before = PluginManager::discover_from_roots(
+        &[(
+            plugin_parent.path().to_path_buf(),
+            PluginScope::User,
+            &state_store,
+        )],
+        &store,
+    );
+    let plug = mgr_before.get("bundle-plug").unwrap();
+    store
+        .trust("bundle-plug", &plug.manifest_path, &plug.manifest_sha256)
+        .unwrap();
+
+    let mgr = PluginManager::discover_from_roots(
+        &[(
+            plugin_parent.path().to_path_buf(),
+            PluginScope::User,
+            &state_store,
+        )],
+        &store,
+    );
+    let mut cfg = HarnessConfig::default();
+    mgr.apply_to_config(&mut cfg);
+    let tools = cfg.build_custom_tools();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].definition().name, "bundle-plug:inspect");
+
+    let mut policy =
+        WorkspacePolicy::new(ws.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
+    policy.sandbox_mode = SandboxMode::EnvScrub;
+    let ctx = ToolContext {
+        policy,
+        checkpoints: Arc::new(CheckpointManager::new()),
+        plan: Arc::new(Mutex::new(Vec::new())),
+        subagent_runner: None,
+        catalog: None,
+        vm_state: Arc::new(Mutex::new(BTreeMap::new())),
+        memory: Arc::new(MemoryStore::with_paths(
+            ws.path().join(".kestrel/memory.json"),
+            None,
+        )),
+        lsp: Arc::new(LspManager::new(ws.path().to_path_buf(), Vec::new())),
+        tasks: Arc::new(BackgroundTaskManager::new(ws.path().to_path_buf())),
+        skills: Arc::new(SkillManager::empty()),
+        depth: 0,
+        max_depth: 1,
+    };
+
+    let out = tools[0].execute(json!({ "target": "src/lib.rs" }), &ctx);
+    assert!(!out.is_error, "bundled script failed: {}", out.content);
+    assert!(
+        out.content.contains("arg=src/lib.rs"),
+        "got: {}",
+        out.content
+    );
+    assert!(out.content.contains("ws=WS_OK"), "got: {}", out.content);
+    assert!(
+        out.content.contains("bundle-plug"),
+        "expected KESTREL_PLUGIN_ROOT, got: {}",
+        out.content
+    );
+
+    // Enabled plugin command resolves by both namespaced and short slash names.
+    let (cname, expanded) = mgr
+        .expand_plugin_command("/bundle-plug:scan src/plugins.rs")
+        .expect("namespaced command should resolve");
+    assert_eq!(cname, "bundle-plug:scan");
+    assert!(expanded.contains("Audit target: src/plugins.rs"));
+
+    let (short_name, short_expanded) = mgr
+        .expand_plugin_command("/scan Cargo.toml")
+        .expect("short plugin command should resolve");
+    assert_eq!(short_name, "bundle-plug:scan");
+    assert!(short_expanded.contains("Audit target: Cargo.toml"));
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_install_skips_in_root_directory_symlink_loops() {
+    let src_parent = TempDir::new().unwrap();
+    let plug_src = src_parent.path().join("cyclic-plug");
+    std::fs::create_dir_all(plug_src.join("skills/demo")).unwrap();
+    std::fs::write(
+        plug_src.join("kestrel-plugin.toml"),
+        "name = \"cyclic-plug\"\nversion = \"0.1.0\"\ndescription = \"Has loop symlink\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plug_src.join("skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\nSafe body.\n",
+    )
+    .unwrap();
+    // Self-referential directory symlink pointing back to the plugin root.
+    std::os::unix::fs::symlink(".", plug_src.join("loop")).unwrap();
+
+    let dst = TempDir::new().unwrap();
+    let plugins_root = dst.path().join(".kestrel/plugins");
+    let lockfile = dst.path().join(".kestrel/plugins-lock.json");
+    let store = TrustedPluginsStore::new(dst.path().join("trusted-plugins.json"));
+
+    let installed = PluginManager::install(
+        &plugins_root,
+        &lockfile,
+        plug_src.to_str().unwrap(),
+        &store,
+        false,
+    )
+    .expect("install must succeed without infinite recursion on directory symlink loops");
+    assert_eq!(installed.manifest.name, "cyclic-plug");
+    assert!(plugins_root
+        .join("cyclic-plug/skills/demo/SKILL.md")
+        .is_file());
+    assert!(!plugins_root.join("cyclic-plug/loop").exists());
+}

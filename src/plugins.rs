@@ -7,7 +7,7 @@ use crate::tools::custom_tools::CustomToolConfig;
 use crate::tools::subagent_tool::SubagentPreset;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -626,6 +626,56 @@ impl PluginManager {
             .collect()
     }
 
+    /// Resolves and expands an enabled plugin's Markdown slash command (`/<plugin>:<cmd>` or
+    /// `/<cmd>`) from `enabled_command_dirs()`. Returns `(canonical_name, expanded_prompt)`.
+    pub fn expand_plugin_command(&self, slash_input: &str) -> Option<(String, String)> {
+        let trimmed = slash_input.trim();
+        let rest = trimmed.strip_prefix('/')?;
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let raw_name = parts.next()?.trim().to_ascii_lowercase();
+        if raw_name.is_empty() {
+            return None;
+        }
+        let args = parts.next().unwrap_or("").trim();
+
+        for (dir, plugin_name) in self.enabled_command_dirs() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                })
+                .collect();
+            files.sort();
+            for path in files {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if stem.is_empty() {
+                    continue;
+                }
+                let namespaced = format!("{}:{}", plugin_name.to_ascii_lowercase(), stem);
+                if raw_name == namespaced || raw_name == stem {
+                    let Ok(raw) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let parsed = kestrel_core::skills::parse_skill_markdown(&raw, &stem);
+                    let expanded = expand_command_placeholders(&parsed.body, args);
+                    return Some((namespaced, expanded));
+                }
+            }
+        }
+        None
+    }
+
     /// Merges enabled plugins into `HarnessConfig` with strict `<plugin>:<name>` namespacing.
     ///
     /// - Prompt-only `[[subagents]]` presets in `explore` mode merge for all enabled plugins.
@@ -658,6 +708,12 @@ impl PluginManager {
             for ct in &plugin.manifest.custom_tools {
                 let mut namespaced = ct.clone();
                 namespaced.name = namespace_identifier(prefix, &ct.name);
+                namespaced.plugin_root = Some(
+                    plugin
+                        .root_dir
+                        .canonicalize()
+                        .unwrap_or_else(|_| plugin.root_dir.clone()),
+                );
                 cfg.custom_tools.retain(|e| e.name != namespaced.name);
                 cfg.custom_tools.push(namespaced);
             }
@@ -1084,11 +1140,72 @@ pub fn parse_git_source_spec(raw: &str) -> (String, Option<String>, Option<Strin
     }
 }
 
+fn expand_command_placeholders(template: &str, args: &str) -> String {
+    let positional: Vec<&str> = args.split_whitespace().collect();
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len() + args.len());
+    let mut used_placeholder = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let rest = &template[i + 1..];
+            if rest.starts_with("ARGUMENTS") {
+                let after = i + 1 + "ARGUMENTS".len();
+                let boundary = after >= bytes.len()
+                    || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                if boundary {
+                    out.push_str(args);
+                    used_placeholder = true;
+                    i = after;
+                    continue;
+                }
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                if let Ok(n) = template[i + 1..j].parse::<usize>() {
+                    if n >= 1 && n <= positional.len() {
+                        out.push_str(positional[n - 1]);
+                        used_placeholder = true;
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !used_placeholder && !args.trim().is_empty() {
+        out.push_str("\n\nUser request: ");
+        out.push_str(args.trim());
+    }
+    out
+}
+
 fn copy_dir_safely(root_canon: &Path, src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
     let root_c = root_canon
         .canonicalize()
         .unwrap_or_else(|_| root_canon.to_path_buf());
+    let mut visited_dirs = HashSet::new();
+    if let Ok(src_c) = src.canonicalize() {
+        visited_dirs.insert(src_c);
+    }
+    copy_dir_safely_inner(&root_c, src, dst, &mut visited_dirs)
+}
+
+fn copy_dir_safely_inner(
+    root_c: &Path,
+    src: &Path,
+    dst: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -1098,18 +1215,29 @@ fn copy_dir_safely(root_canon: &Path, src: &Path, dst: &Path) -> Result<()> {
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
-            // Skip symlinks that point outside the plugin source root.
+            // Skip broken symlinks, symlinks pointing outside the plugin root, and all directory
+            // symlinks (prevents ancestor loops like `loop -> .` and exponential tree duplication).
             let Ok(target_canon) = path.canonicalize() else {
                 continue;
             };
-            if !target_canon.starts_with(&root_c) {
+            if !target_canon.starts_with(root_c) || target_canon.is_dir() {
                 continue;
             }
+            let dst_path = dst.join(&name);
+            if target_canon.is_file() {
+                std::fs::copy(&target_canon, &dst_path)?;
+            }
+            continue;
         }
         let dst_path = dst.join(&name);
-        if path.is_dir() {
-            copy_dir_safely(&root_c, &path, &dst_path)?;
-        } else if path.is_file() {
+        if meta.is_dir() {
+            if let Ok(dir_c) = path.canonicalize() {
+                if !dir_c.starts_with(root_c) || !visited_dirs.insert(dir_c) {
+                    continue;
+                }
+            }
+            copy_dir_safely_inner(root_c, &path, &dst_path, visited_dirs)?;
+        } else if meta.is_file() {
             std::fs::copy(&path, &dst_path)?;
         }
     }

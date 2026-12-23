@@ -5,11 +5,12 @@ use crate::tools::{Tool, ToolContext, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Declarative user-defined tool registered in `harness.toml` (`[[custom_tools]]`)
 /// or via `harness tools add`, backed by either a sandboxed shell command or an HTTP webhook.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CustomToolConfig {
     pub name: String,
     pub description: String,
@@ -27,6 +28,9 @@ pub struct CustomToolConfig {
     pub read_only: bool,
     #[serde(default)]
     pub expose_directly: bool,
+    /// Optional plugin root directory for resolving bundled script paths (set at load time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_root: Option<PathBuf>,
 }
 
 impl CustomToolConfig {
@@ -85,6 +89,64 @@ fn interpolate_template(template: &str, args: &Value, shell_escape: bool) -> Str
 
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Resolves `{{plugin_root}}` placeholders and relative script paths bundled inside `plugin_root`
+/// before argument interpolation, while strictly confining resolved paths within `plugin_root`.
+fn resolve_plugin_command_template(cmd_tmpl: &str, plugin_root: &Path) -> String {
+    let root_canon = plugin_root
+        .canonicalize()
+        .unwrap_or_else(|_| plugin_root.to_path_buf());
+    let root_quoted = shell_single_quote(&root_canon.display().to_string());
+    let with_root = cmd_tmpl.replace("{{plugin_root}}", &root_quoted);
+
+    let mut out = String::with_capacity(with_root.len());
+    let mut chars = with_root.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            out.push(ch);
+            chars.next();
+            continue;
+        }
+        // Preserve single- or double-quoted segments verbatim.
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            out.push(ch);
+            chars.next();
+            for (_, c) in chars.by_ref() {
+                out.push(c);
+                if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        let mut end = with_root.len();
+        while let Some(&(idx, c)) = chars.peek() {
+            if c.is_whitespace() {
+                end = idx;
+                break;
+            }
+            chars.next();
+        }
+        let tok = &with_root[start..end];
+        let should_resolve = !tok.is_empty()
+            && !tok.starts_with('-')
+            && !tok.starts_with('$')
+            && !tok.contains("{{")
+            && (tok.starts_with("./") || tok.contains('/') || tok.contains('\\'))
+            && !Path::new(tok).is_absolute();
+        if should_resolve {
+            if let Ok(canon) = root_canon.join(tok).canonicalize() {
+                if canon.starts_with(&root_canon) && canon.is_file() {
+                    out.push_str(&shell_single_quote(&canon.display().to_string()));
+                    continue;
+                }
+            }
+        }
+        out.push_str(tok);
+    }
+    out
 }
 
 impl Tool for DeclarativeUserTool {
@@ -151,7 +213,11 @@ impl Tool for DeclarativeUserTool {
         }
 
         if let Some(ref cmd_tmpl) = self.cfg.command {
-            let cmd_str = interpolate_template(cmd_tmpl, &args, true);
+            let resolved_tmpl = match &self.cfg.plugin_root {
+                Some(root) => resolve_plugin_command_template(cmd_tmpl, root),
+                None => cmd_tmpl.clone(),
+            };
+            let cmd_str = interpolate_template(&resolved_tmpl, &args, true);
             let mut cmd = match build_sandboxed_command(
                 &cmd_str,
                 &ctx.policy.canonical_root,
@@ -165,6 +231,10 @@ impl Tool for DeclarativeUserTool {
             let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
             cmd.env("KESTREL_TOOL_ARGS_JSON", &args_json);
             cmd.env("HARNESS_TOOL_ARGS_JSON", &args_json);
+            cmd.env("KESTREL_WORKSPACE_ROOT", &ctx.policy.canonical_root);
+            if let Some(ref root) = self.cfg.plugin_root {
+                cmd.env("KESTREL_PLUGIN_ROOT", root);
+            }
             if let Some(obj) = args.as_object() {
                 for (k, v) in obj {
                     let normalized = k

@@ -863,6 +863,7 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
                 parameters,
                 read_only: *read_only,
                 expose_directly: false,
+                plugin_root: None,
             };
             let target = HarnessConfig::default_user_config_path(workspace, *local);
             HarnessConfig::add_custom_tool(&target, cfg)?;

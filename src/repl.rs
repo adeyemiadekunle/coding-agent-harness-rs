@@ -43,10 +43,18 @@ pub fn run_repl(
         }
 
         if input.starts_with('/') {
-            if !handle_slash_command(input, harness, config)? {
-                break;
+            match handle_slash_command(input, harness, config)? {
+                SlashAction::Continue => continue,
+                SlashAction::Quit => break,
+                SlashAction::RunPrompt(label, expanded) => {
+                    println!("\x1b[2m[/{label}]\x1b[0m");
+                    match harness.run_prompt(&expanded, Vec::new(), &sink) {
+                        Ok(_) => {}
+                        Err(e) => eprintln!("\x1b[31m[error]\x1b[0m {e:#}"),
+                    }
+                    continue;
+                }
             }
-            continue;
         }
 
         match harness.run_prompt(input, Vec::new(), &sink) {
@@ -58,11 +66,17 @@ pub fn run_repl(
     Ok(())
 }
 
+enum SlashAction {
+    Continue,
+    Quit,
+    RunPrompt(String, String),
+}
+
 fn handle_slash_command(
     input: &str,
     harness: &mut AgentHarness,
     config: &mut HarnessConfig,
-) -> Result<bool> {
+) -> Result<SlashAction> {
     let mut parts = input.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
@@ -89,7 +103,7 @@ fn handle_slash_command(
                  /quit | /exit         Exit REPL"
             );
         }
-        "/quit" | "/exit" => return Ok(false),
+        "/quit" | "/exit" => return Ok(SlashAction::Quit),
         "/model" => {
             if arg.is_empty() {
                 println!("Active model: {}", harness.client.spec.canonical_id());
@@ -340,8 +354,13 @@ fn handle_slash_command(
             harness.session.messages.clear();
             println!("Cleared conversation history.");
         }
-        other => println!("Unknown command `{other}`. Type `/help` for available commands."),
+        other => {
+            if let Some((name, prompt)) = harness.plugins.expand_plugin_command(input) {
+                return Ok(SlashAction::RunPrompt(name, prompt));
+            }
+            println!("Unknown command `{other}`. Type `/help` for available commands.");
+        }
     }
 
-    Ok(true)
+    Ok(SlashAction::Continue)
 }

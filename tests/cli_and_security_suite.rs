@@ -519,6 +519,7 @@ fn kestrel_primary_and_legacy_harness_fallback_compatibility() {
         })),
         read_only: true,
         expose_directly: false,
+        plugin_root: None,
     }
     .build_tool()
     .unwrap();
