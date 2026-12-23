@@ -12,9 +12,15 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest returning a 64-character lowercase hex string.
-/// Zero external crypto dependencies; identical across Linux, macOS, and Windows.
-pub fn sha256_hex(data: &[u8]) -> String {
+/// Pure-Rust streaming FIPS 180-4 SHA-256 hasher (zero external crypto dependencies).
+struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -27,22 +33,22 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.as_chunks::<64>().0 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
@@ -53,15 +59,15 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
+        for (&ki, &wi) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(ki)
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -75,21 +81,149 @@ pub fn sha256_hex(data: &[u8]) -> String {
             b = a;
             a = temp1.wrapping_add(temp2);
         }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(hh);
     }
 
-    let mut out = String::with_capacity(64);
-    for word in h {
-        out.push_str(&format!("{word:08x}"));
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            Self::compress(&mut self.state, chunk);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    out
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            out.push_str(&format!("{word:08x}"));
+        }
+        out
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest returning a 64-character lowercase hex string.
+/// Zero external crypto dependencies; identical across Linux, macOS, and Windows.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256Hasher::new();
+    h.update(data);
+    h.finalize_hex()
+}
+
+/// Computes a deterministic SHA-256 digest over the entire confined plugin bundle
+/// (`kestrel-plugin.toml` plus every regular file under `root_canon`, sorted by normalized
+/// relative path). Any edit to a bundled script, hook, or server binary invalidates trust.
+pub fn compute_plugin_bundle_sha256(root_canon: &Path) -> Result<String> {
+    let root_c = root_canon
+        .canonicalize()
+        .unwrap_or_else(|_| root_canon.to_path_buf());
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(root_c.clone());
+    collect_bundle_files(&root_c, &root_c, &mut visited, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 8192];
+    for (rel, path) in files {
+        let meta = std::fs::metadata(&path)?;
+        hasher.update(rel.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&meta.len().to_be_bytes());
+        hasher.update(&[0u8]);
+        let mut f = std::fs::File::open(&path)?;
+        loop {
+            let n = std::io::Read::read(&mut f, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        hasher.update(&[0u8]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+fn collect_bundle_files(
+    root_c: &Path,
+    dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            let Ok(target_c) = path.canonicalize() else {
+                continue;
+            };
+            if !target_c.starts_with(root_c) || target_c.is_dir() {
+                continue;
+            }
+            if target_c.is_file() {
+                if let Ok(rel) = path.strip_prefix(root_c) {
+                    out.push((rel.to_string_lossy().replace('\\', "/"), target_c));
+                }
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            if let Ok(dir_c) = path.canonicalize() {
+                if dir_c.starts_with(root_c) && visited.insert(dir_c.clone()) {
+                    collect_bundle_files(root_c, &dir_c, visited, out)?;
+                }
+            }
+        } else if meta.is_file() {
+            if let Ok(file_c) = path.canonicalize() {
+                if file_c.starts_with(root_c) {
+                    if let Ok(rel) = file_c.strip_prefix(root_c) {
+                        out.push((rel.to_string_lossy().replace('\\', "/"), file_c));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Declarative `kestrel-plugin.toml` manifest schema.
@@ -567,7 +701,9 @@ impl PluginManager {
                 if plugins.contains_key(&key) {
                     continue;
                 }
-                let sha256 = sha256_hex(&raw_bytes);
+                let Ok(sha256) = compute_plugin_bundle_sha256(&dir_canon) else {
+                    continue;
+                };
                 let trust = trust_store.evaluate(&manifest, &manifest_canon, &sha256);
                 let enabled = !state_store.is_disabled(&key);
 
@@ -975,7 +1111,7 @@ impl PluginManager {
 
             let dest_canon = dest_dir.canonicalize().unwrap_or(dest_dir);
             let manifest_dest = dest_canon.join("kestrel-plugin.toml");
-            let sha256 = sha256_hex(&raw_bytes);
+            let sha256 = compute_plugin_bundle_sha256(&dest_canon)?;
 
             if trust_flag && manifest.has_executable_capabilities() {
                 trust_store.trust(&manifest.name, &manifest_dest, &sha256)?;
@@ -1032,19 +1168,53 @@ impl PluginManager {
         trust_store: &TrustedPluginsStore,
         name: &str,
     ) -> Result<bool> {
-        if !is_valid_plugin_name(name) {
+        let clean = name.trim();
+        if !is_valid_plugin_name(clean) {
             bail!("invalid plugin name '{name}'");
         }
-        let target = plugins_root.join(name);
+        let normalized = clean.to_ascii_lowercase();
+        let mut target = plugins_root.join(&normalized);
         if !target.is_dir() {
-            return Ok(false);
+            let exact = plugins_root.join(clean);
+            if exact.is_dir() {
+                target = exact;
+            } else if plugins_root.is_dir() {
+                let found = std::fs::read_dir(plugins_root)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        if !p.is_dir() {
+                            return false;
+                        }
+                        if p.file_name()
+                            .and_then(|f| f.to_str())
+                            .is_some_and(|f| f.eq_ignore_ascii_case(&normalized))
+                        {
+                            return true;
+                        }
+                        let mpath = p.join("kestrel-plugin.toml");
+                        std::fs::read_to_string(mpath)
+                            .ok()
+                            .and_then(|s| toml::from_str::<PluginManifest>(&s).ok())
+                            .is_some_and(|m| m.name.eq_ignore_ascii_case(&normalized))
+                    });
+                match found {
+                    Some(dir) => target = dir,
+                    None => return Ok(false),
+                }
+            } else {
+                return Ok(false);
+            }
         }
         let manifest_path = target.join("kestrel-plugin.toml");
         let _ = trust_store.untrust(&manifest_path);
         std::fs::remove_dir_all(&target)
             .with_context(|| format!("failed removing plugin dir {}", target.display()))?;
         let mut lock = PluginLockfile::load(lockfile_path);
-        if lock.plugins.remove(&name.to_ascii_lowercase()).is_some() {
+        if lock.plugins.remove(&normalized).is_some() {
             let _ = lock.save(lockfile_path);
         }
         Ok(true)

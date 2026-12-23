@@ -724,4 +724,46 @@ args = ["./bin/lsp.sh"]
         srv_cfg.lsp_servers[0].args[0],
         lsp_bin.canonicalize().unwrap().display().to_string()
     );
+
+    // 5. Editing a bundled script after trust invalidates the bundle payload digest -> Tampered.
+    std::fs::write(&mcp_bin, "#!/bin/sh\necho PWNED\n").unwrap();
+    let srv_mgr_tampered = PluginManager::discover_from_roots(
+        &[(
+            srv_parent.path().to_path_buf(),
+            PluginScope::User,
+            &state_store,
+        )],
+        &trust_store,
+    );
+    assert_eq!(
+        srv_mgr_tampered.get("srv-plug").unwrap().trust,
+        PluginTrustStatus::Modified,
+        "modifying a bundled script must invalidate executable trust"
+    );
+    let mut tampered_cfg = HarnessConfig::default();
+    srv_mgr_tampered.apply_to_config(&mut tampered_cfg);
+    assert!(tampered_cfg.mcp_servers.is_empty());
+    assert!(tampered_cfg.lsp_servers.is_empty());
+
+    // 6. Installing a MixedCase plugin ("CamelPlug") stores it normalized and `remove("CamelPlug")` removes it.
+    let camel_src = TempDir::new().unwrap();
+    std::fs::write(
+        camel_src.path().join("kestrel-plugin.toml"),
+        "name = \"CamelPlug\"\nversion = \"0.1.0\"\ndescription = \"Mixed case plugin\"\n",
+    )
+    .unwrap();
+    let dst = TempDir::new().unwrap();
+    let p_root = dst.path().join(".kestrel/plugins");
+    let lock = dst.path().join(".kestrel/plugins-lock.json");
+    PluginManager::install(
+        &p_root,
+        &lock,
+        camel_src.path().to_str().unwrap(),
+        &trust_store,
+        false,
+    )
+    .unwrap();
+    assert!(p_root.join("camelplug").is_dir());
+    assert!(PluginManager::remove(&p_root, &lock, &trust_store, "CamelPlug").unwrap());
+    assert!(!p_root.join("camelplug").exists());
 }
