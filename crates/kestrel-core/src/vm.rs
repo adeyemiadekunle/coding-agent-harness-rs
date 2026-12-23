@@ -742,7 +742,7 @@ enum Stmt {
         cases: Vec<(Option<Expr>, Vec<Stmt>)>,
     },
     Block(Vec<Stmt>),
-    Let(Pattern, Expr),
+    Let(Vec<(Pattern, Expr)>),
     Noop,
     Expr(Expr),
     If {
@@ -961,6 +961,18 @@ impl Parser {
         Ok(Stmt::Block(stmts))
     }
 
+    /// What `if`, `for` and `while` run: a block, or one statement.
+    fn parse_body(&mut self) -> Result<Stmt> {
+        match self.peek().kind {
+            TokKind::LBrace => self.parse_block(),
+            TokKind::Semi => {
+                self.bump();
+                Ok(Stmt::Noop)
+            }
+            _ => self.parse_stmt(),
+        }
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt> {
         let line = self.peek().line;
         let stmt = self.nested(Self::parse_stmt_inner)?;
@@ -1123,17 +1135,24 @@ impl Parser {
             }
             TokKind::KwLet => {
                 self.bump();
-                let pat = self.parse_let_pattern()?;
-                if self.eat(&TokKind::Colon) {
-                    self.skip_ts_type();
+                let mut declared = Vec::new();
+                loop {
+                    let pat = self.parse_let_pattern()?;
+                    if self.eat(&TokKind::Colon) {
+                        self.skip_ts_type();
+                    }
+                    let init = if self.eat(&TokKind::Eq) {
+                        self.parse_expr()?
+                    } else {
+                        Expr::Null
+                    };
+                    declared.push((pat, init));
+                    if !self.eat(&TokKind::Comma) {
+                        break;
+                    }
                 }
-                let init = if self.eat(&TokKind::Eq) {
-                    self.parse_expr()?
-                } else {
-                    Expr::Null
-                };
                 self.eat(&TokKind::Semi);
-                Ok(Stmt::Let(pat, init))
+                Ok(Stmt::Let(declared))
             }
             TokKind::KwIf => {
                 self.bump();
@@ -1142,17 +1161,9 @@ impl Parser {
                 if has_paren {
                     self.expect(&TokKind::RParen, "`)`")?;
                 }
-                let then_br = Box::new(if self.peek().kind == TokKind::LBrace {
-                    self.parse_block()?
-                } else {
-                    self.parse_stmt()?
-                });
+                let then_br = Box::new(self.parse_body()?);
                 let else_br = if self.eat(&TokKind::KwElse) {
-                    Some(Box::new(if self.peek().kind == TokKind::LBrace {
-                        self.parse_block()?
-                    } else {
-                        self.parse_stmt()?
-                    }))
+                    Some(Box::new(self.parse_body()?))
                 } else {
                     None
                 };
@@ -1169,7 +1180,7 @@ impl Parser {
                 if has_paren {
                     self.expect(&TokKind::RParen, "`)`")?;
                 }
-                let body = Box::new(self.parse_block()?);
+                let body = Box::new(self.parse_body()?);
                 Ok(Stmt::While { cond, body })
             }
             TokKind::KwFor => self.parse_for(),
@@ -1276,7 +1287,7 @@ impl Parser {
                     if has_paren {
                         self.expect(&TokKind::RParen, "`)`")?;
                     }
-                    let body = Box::new(self.parse_block()?);
+                    let body = Box::new(self.parse_body()?);
                     // `for (const k in v)` is JavaScript; the bare `for x in v` form walks values.
                     return Ok(Stmt::ForOf {
                         pat,
@@ -1311,7 +1322,7 @@ impl Parser {
         if has_paren {
             self.expect(&TokKind::RParen, "`)`")?;
         }
-        let body = Box::new(self.parse_block()?);
+        let body = Box::new(self.parse_body()?);
         Ok(Stmt::ForC {
             init,
             cond,
@@ -2293,9 +2304,11 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 Ok(Flow::None(last))
             }
             Stmt::Noop => Ok(Flow::None(VmVal::Null)),
-            Stmt::Let(pat, expr) => {
-                let val = self.eval_expr(expr, env)?;
-                self.bind_pattern(pat, val, env)?;
+            Stmt::Let(declared) => {
+                for (pat, expr) in declared {
+                    let val = self.eval_expr(expr, env)?;
+                    self.bind_pattern(pat, val, env)?;
+                }
                 Ok(Flow::None(VmVal::Null))
             }
             Stmt::Expr(expr) => {
@@ -2734,6 +2747,32 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 args.push(self.eval_expr(ae, env)?);
             }
             return self.eval_method_call(recv, method, args);
+        }
+
+        if let Expr::Member(recv_expr, method) = callee {
+            // Models that think in Python write `tools.bash(command="ls")`. Tools take an object, so
+            // this can only mean one thing.
+            let named: Option<Vec<_>> = arg_exprs
+                .iter()
+                .map(|arg| match arg {
+                    Expr::Assign(target, AssignOp::Set, value) => match &**target {
+                        Expr::Ident(name) => Some((name, value)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            if let Some(named) =
+                named.filter(|n| !n.is_empty() && matches!(**recv_expr, Expr::Ident(_)))
+            {
+                if matches!(self.eval_expr(recv_expr, env)?, VmVal::ToolsNamespace) {
+                    let mut fields = serde_json::Map::new();
+                    for (name, value) in named {
+                        fields.insert(name.clone(), vm_to_json(&self.eval_expr(value, env)?)?);
+                    }
+                    return self.invoke_host_tool(method, Value::Object(fields));
+                }
+            }
         }
 
         let mut args = Vec::with_capacity(arg_exprs.len());

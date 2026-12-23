@@ -1,7 +1,9 @@
 use crate::codemode::vm::{describe_failed_calls, CodeModeVm, VmLimits};
 use crate::llm::types::ToolDefinition;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
+use regex::Regex;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 
 pub struct CodeExecuteTool;
 
@@ -108,8 +110,24 @@ impl Tool for CodeExecuteTool {
                     String::new()
                 };
                 let err = truncate_output(&err.to_string(), max_output_bytes, 300);
-                ToolOutput::err(format!("CodeMode execution error: {err}{rollback_note}"))
+                let hint = if looks_like_python(code) {
+                    "\nThis looks like Python, but scripts are JavaScript. To run Python, use \
+                     tools.bash({command: \"python3 ...\"})."
+                } else {
+                    ""
+                };
+                ToolOutput::err(format!(
+                    "CodeMode execution error: {err}{hint}{rollback_note}"
+                ))
             }
         }
     }
+}
+
+fn looks_like_python(code: &str) -> bool {
+    static PYTHON: OnceLock<Regex> = OnceLock::new();
+    let python = r"(?m)^\s*(import [\w.]+$|from [\w.]+ import |def \w+\(.*:$|(for|if|while|with|elif) .*:$|(else|try):$)";
+    PYTHON
+        .get_or_init(|| Regex::new(python).expect("valid"))
+        .is_match(code)
 }

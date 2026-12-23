@@ -4,10 +4,11 @@ use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEven
 use kestrel::codemode::ExecutionMode;
 use kestrel::llm::capabilities::{ModelCapabilities, ModelSpec};
 use kestrel::llm::normalize::PreparedRequest;
+use kestrel::llm::transport::{classify_http_error, LlmError};
 use kestrel::llm::types::{
     CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
 };
-use kestrel::llm::{transport::LlmError, LlmClient, LlmProvider};
+use kestrel::llm::{LlmClient, LlmProvider};
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -19,8 +20,12 @@ use tempfile::TempDir;
 enum Reply {
     Say(&'static str),
     Call(&'static str, Value),
+    /// Text and thinking that end at the output limit.
+    Cut(&'static str),
+    /// A tool call that the provider could not read, with its error.
+    Garbled(u16, &'static str),
 }
-use Reply::{Call, Say};
+use Reply::{Call, Cut, Garbled, Say};
 
 struct Scripted {
     replies: Mutex<VecDeque<Reply>>,
@@ -37,6 +42,7 @@ impl LlmProvider for Scripted {
         let mut requests = self.requests.lock().unwrap();
         requests.push((prep.request.messages.clone(), prep.request.tools.len()));
         let mut message = Message::assistant_text("");
+        let mut cut = false;
         match self.replies.lock().unwrap().pop_front() {
             Some(Say(text)) => message = Message::assistant_text(text),
             Some(Call(name, arguments)) => {
@@ -47,10 +53,23 @@ impl LlmProvider for Scripted {
                     thought_signature: None,
                 })]
             }
+            Some(Cut(text)) => {
+                cut = true;
+                message.parts = vec![ContentPart::Thinking {
+                    text: "hmm ".repeat(9),
+                    signature: None,
+                }];
+                if !text.is_empty() {
+                    message.parts.push(ContentPart::text(text));
+                }
+            }
+            Some(Garbled(status, body)) => return Err(classify_http_error(status, &[], body)),
             None => panic!("the script has no reply left"),
         }
         Ok(CompletionResponse {
-            stop_reason: if message.has_tool_calls() {
+            stop_reason: if cut {
+                StopReason::MaxTokens
+            } else if message.has_tool_calls() {
                 StopReason::ToolUse
             } else {
                 StopReason::EndTurn
@@ -463,4 +482,77 @@ fn code_mode_runs_known_tools_that_are_called_directly() {
     assert_eq!(read, "   1 | hello\n");
     assert!(written.contains("read-only"), "{written}");
     assert!(!dir.path().join("b.txt").exists());
+}
+
+#[test]
+fn a_reply_cut_off_by_the_output_limit_is_continued() {
+    let dir = TempDir::new().unwrap();
+    let go = |replies: Vec<Reply>| {
+        let (provider, mut h) = harness(dir.path(), replies, AgentConfig::default());
+        let sink = CollectingEventSink::default();
+        let reply = h.run_prompt("go", Vec::new(), &sink).unwrap();
+        (provider, h, reply)
+    };
+
+    // Cut off while thinking: the work goes on, without the thoughts that led nowhere.
+    let (provider, h, reply) = go(vec![Cut(""), write("a.txt", "x"), Say("done")]);
+    assert_eq!(reply, "done");
+    assert!(dir.path().join("a.txt").exists());
+    assert!(provider.last_message(1).contains("cut off"));
+    assert!(!format!("{:?}", h.session.messages).contains("hmm hmm"));
+
+    // Cut off in the middle of the answer: the caller gets all of it.
+    let (provider, _, reply) = go(vec![Cut("first half, "), Say("second half")]);
+    assert_eq!(reply, "first half, second half");
+    assert!(provider.last_message(1).contains("cut off"));
+
+    // Text before a tool call is not part of the answer.
+    let (_, _, reply) = go(vec![Cut("let me "), write("b.txt", "x"), Say("done")]);
+    assert_eq!(reply, "done");
+
+    // A model that never gets anywhere is stopped.
+    let (provider, _, reply) = go(vec![Cut("a"), Cut("b"), Cut("c"), Cut("d")]);
+    assert_eq!(provider.count(), 4);
+    assert!(
+        reply.starts_with("abcd") && reply.contains("cut off"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_tool_call_the_provider_cannot_read_is_tried_again() {
+    let dir = TempDir::new().unwrap();
+    // As sent by Ollama for two kinds of models, and by Groq.
+    for (status, error) in [
+        (400, "XML syntax error on line 5: unexpected EOF"),
+        (
+            500,
+            "error parsing tool call: raw='{\"a' err=unexpected end of JSON input",
+        ),
+        (400, "Failed to call a function. Please adjust your prompt."),
+    ] {
+        let replies = vec![Garbled(status, error), write("a.txt", "x"), Say("done")];
+        let (provider, mut h) = harness(dir.path(), replies, AgentConfig::default());
+        let reply = h.run_prompt("go", Vec::new(), &CollectingEventSink::default());
+        assert_eq!(reply.unwrap(), "done", "{error}");
+        let told = provider.last_message(1);
+        assert!(
+            told.contains("could not be read") && told.contains(error),
+            "{told}"
+        );
+    }
+
+    let bad = Garbled(400, "XML syntax error on line 5: unexpected EOF");
+    let (provider, mut h) = harness(dir.path(), vec![bad; 4], AgentConfig::default());
+    let reply = h.run_prompt("go", Vec::new(), &CollectingEventSink::default());
+    assert!(format!("{:#}", reply.unwrap_err()).contains("XML syntax error"));
+    assert_eq!(provider.count(), 4);
+
+    // Other bad requests would fail again.
+    let bad = Garbled(400, "invalid model name");
+    let (provider, mut h) = harness(dir.path(), vec![bad], AgentConfig::default());
+    assert!(h
+        .run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .is_err());
+    assert_eq!(provider.count(), 1);
 }

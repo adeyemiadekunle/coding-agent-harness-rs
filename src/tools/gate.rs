@@ -79,6 +79,21 @@ pub(crate) fn fix_types(schema: &Value, value: &mut Value) {
     }
 }
 
+/// The error for `write_file("a.txt", "x")` and the like.
+fn takes_an_object(name: &str, schema: &Value) -> String {
+    let fields: Vec<String> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|field| format!("{field}: ..."))
+        .collect();
+    format!(
+        "{name} takes one object with named fields, so it was not run. Write {name}({{{}}})",
+        fields.join(", ")
+    )
+}
+
 impl ToolGate {
     pub fn execute(
         &self,
@@ -101,7 +116,19 @@ impl ToolGate {
             };
         }
         if let Some(tool) = &tool {
-            fix_types(&tool.definition().parameters, &mut args);
+            let schema = tool.definition().parameters;
+            if args.is_null() {
+                args = serde_json::json!({});
+            }
+            fix_types(&schema, &mut args);
+            if !args.is_object() {
+                let msg = takes_an_object(name, &schema);
+                self.record("tool_call", name, &args, false, true, start, &msg);
+                return GatedOutput {
+                    output: ToolOutput::err(msg),
+                    hook_context: Vec::new(),
+                };
+            }
         }
         let root = &ctx.policy.canonical_root;
         let pre = self.hooks.run_event(

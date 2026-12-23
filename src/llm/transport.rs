@@ -32,6 +32,28 @@ pub enum LlmError {
 }
 
 impl LlmError {
+    /// True when the provider could not read a tool call that the model wrote. The request itself was
+    /// fine, so another attempt can work.
+    pub fn is_unreadable_tool_call(&self) -> bool {
+        let Self::HttpStatus {
+            status: 400 | 422 | 500,
+            body,
+        } = self
+        else {
+            return false;
+        };
+        let body = body.to_ascii_lowercase();
+        [
+            "xml syntax error",
+            "error parsing tool call",
+            "tool call parsing failed",
+            "failed to call a function",
+            "tool_use_failed",
+        ]
+        .iter()
+        .any(|t| body.contains(t))
+    }
+
     /// True when the provider refused the request for being larger than the model's window.
     pub fn is_context_overflow(&self) -> bool {
         let text = match self {

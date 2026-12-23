@@ -53,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ollama** is asked for the whole `context_window` you configure. It was silently limited to 131,072 tokens.
 
 ### Fixed
+- A reply cut off at the output limit no longer ends the task. The model is asked to go on, up to three times in a row, and a long answer is put together from its parts.
+- A tool call that the provider cannot read, which Ollama reports as "XML syntax error", no longer ends the task. The model hears what was wrong and tries again.
+- **Code Mode**: `tools.write_file(path="a.txt", content="x")`, as written in Python, works. Other calls without an object say which fields to use, instead of calling them missing. A script in Python is told that scripts are JavaScript.
+- **Code Mode**: `let a = 1, b = 2` and loops without braces work.
 - **Subagents** in a worktree start with your uncommitted work, including new files that are not ignored. Before, they silently worked from the last commit. Their changes then come back as uncommitted changes, which `/undo` can revert.
 - **Subagents** say why they failed, such as a missing API key, and an unknown preset is an error instead of being ignored. A failed one no longer leaves an empty worktree behind.
 - **Code Mode**: `parallel()` runs shell commands and subagents at the same time, up to eight at once. Commands that need approval still run one after another.

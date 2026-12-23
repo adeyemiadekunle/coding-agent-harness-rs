@@ -496,6 +496,8 @@ pub struct AgentConfig {
 
 /// How often one turn sends failed checks back to the model.
 const MAX_CHECK_ROUNDS: usize = 3;
+/// How often in a row the model may try again after a reply that was cut off or could not be read.
+const MAX_BROKEN_REPLIES: usize = 3;
 /// Steps left when the model is told to wrap up.
 const WRAP_UP_STEPS: usize = 5;
 /// Recent failures to look through for a repeated call.
@@ -958,6 +960,9 @@ impl AgentHarness {
 
         let mut failures: VecDeque<(usize, String)> = VecDeque::new();
         let mut check_rounds = 0usize;
+        let mut broken_replies = 0usize;
+        // The start of an answer that was cut off by the output limit.
+        let mut answer_so_far = String::new();
         let mut final_text = String::new();
         let mut steps_taken = 0usize;
 
@@ -1001,6 +1006,26 @@ impl AgentHarness {
                     result = self.call_with_retries(&req, sink);
                 }
             }
+            let may_try_again = broken_replies < MAX_BROKEN_REPLIES && step < self.config.max_steps;
+            if let Err(err) = &result {
+                let unreadable = err
+                    .downcast_ref::<LlmError>()
+                    .filter(|e| e.is_unreadable_tool_call());
+                if let Some(error) = unreadable.filter(|_| may_try_again) {
+                    broken_replies += 1;
+                    sink.on_event(&HarnessEvent::RetryScheduled {
+                        attempt: broken_replies,
+                        wait_ms: 0,
+                        reason: format!("the model's tool call could not be read: {error}"),
+                    });
+                    self.session.messages.push(Message::user(format!(
+                        "[harness] Your last tool call could not be read, so nothing was run: \
+                         {error}\n\nMake the call again with complete, valid arguments. If it was \
+                         long, split it into smaller calls."
+                    )));
+                    continue;
+                }
+            }
             let (resp, used_fallback, step_cost_usd, failed_over) = result?;
             // Another model counts tokens differently.
             if !failed_over && resp.usage.input_tokens > 0 {
@@ -1024,10 +1049,35 @@ impl AgentHarness {
             let tool_calls: Vec<ToolCall> =
                 resp.message.tool_calls().into_iter().cloned().collect();
             let text = resp.message.text_content();
+            let cut_off = resp.stop_reason == StopReason::MaxTokens && tool_calls.is_empty();
+            if cut_off && may_try_again {
+                broken_replies += 1;
+                sink.on_event(&HarnessEvent::RetryScheduled {
+                    attempt: broken_replies,
+                    wait_ms: 0,
+                    reason: "the reply was cut off at the output limit; asking for the rest".into(),
+                });
+                let how = if text.trim().is_empty() {
+                    // Half a thought is of no use, and some providers refuse it.
+                    "before it said or did anything. Think less, and take the next small step now."
+                } else {
+                    self.session.messages.push(resp.message);
+                    "at the output limit. Go on exactly where it stopped, without repeating anything."
+                };
+                answer_so_far.push_str(&text);
+                self.session.messages.push(Message::user(format!(
+                    "[harness] Your reply was cut off {how}"
+                )));
+                continue;
+            }
             self.session.messages.push(resp.message);
+            if !tool_calls.is_empty() {
+                broken_replies = 0;
+                answer_so_far.clear();
+            }
 
             if tool_calls.is_empty() {
-                final_text = text;
+                final_text = std::mem::take(&mut answer_so_far) + &text;
                 if resp.stop_reason == StopReason::MaxTokens {
                     let note = "\n[response cut off: the model reached its token limit]";
                     sink.on_event(&HarnessEvent::TextDelta(note.into()));
@@ -1365,6 +1415,10 @@ impl AgentHarness {
             );
 
             match res {
+                // The model has to hear about it before it tries again.
+                Err(err) if err.is_unreadable_tool_call() => {
+                    return Err(err).context("LLM completion failed");
+                }
                 Ok((resp, used_xml, failover)) => {
                     let step_cost_usd = if let Some((ref from, ref to)) = failover {
                         let cost = self

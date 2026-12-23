@@ -219,3 +219,16 @@ fn missing_features_say_what_to_use_instead() {
         fails(code, "tools.");
     }
 }
+
+#[test]
+fn several_declarations_and_loops_without_braces_work() {
+    returns(
+        "let a, b = 2, {c, d = 4} = {c: 3}, e = b + d;
+         const rows = [];
+         for (let i = 0, n = 3; i < n; i++) rows.push(i);
+         for (const r of [7, 8]) if (r > 7) rows.push(r); else continue;
+         while (rows.length < 5) rows.push(9);
+         return [a, b, c, d, e, rows];",
+        json!([null, 2, 3, 4, 6, [0, 1, 2, 8, 9]]),
+    );
+}

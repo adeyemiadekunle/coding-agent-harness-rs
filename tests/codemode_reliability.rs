@@ -215,3 +215,49 @@ fn numbers_and_booleans_sent_as_text_are_understood() {
     let args = json!({ "path": "a.txt", "start_line": "3", "end_line": "3" });
     assert_eq!(h.execute_tool("read_file", args).content, "   3 | 5\n");
 }
+
+#[test]
+fn arguments_written_the_python_way_work_or_say_what_to_do() {
+    let dir = TempDir::new().unwrap();
+    let out = exec(
+        dir.path(),
+        "const text = 'b = 1'; let path = 'keep';
+         const r = tools.write_file(path='a.txt', content=text + '!');
+         return [r.ok, path, tools.read_file(path='a.txt').content];",
+    );
+    assert!(out.content.contains("true"), "{}", out.content);
+    assert!(out.content.contains("\"keep\""), "{}", out.content);
+    assert!(out.content.contains("b = 1!"), "{}", out.content);
+
+    for call in [
+        "tools.write_file('b.txt', 'x')",
+        "tools.write_file(['b.txt', 'x'])",
+        "parallel([{tool: 'write_file', args: 'b.txt'}])[0]",
+    ] {
+        let out = exec(dir.path(), &format!("return {call}.content;"));
+        let hint = "write_file({path: ..., content: ...})";
+        assert!(out.content.contains(hint), "{call}: {}", out.content);
+        assert!(!dir.path().join("b.txt").exists());
+    }
+
+    // Without arguments a tool still runs, and assigning is still allowed elsewhere.
+    let out = exec(dir.path(), "return tools.list_dir().ok;");
+    assert!(out.content.contains("true"), "{}", out.content);
+    let out = exec(dir.path(), "let a, n = 0; const make = () => { n += 1; return [1]; }; make().includes(a = 5); return 'n' + n + 'a' + a;");
+    assert!(out.content.contains("n1a5"), "{}", out.content);
+
+    // A whole script in Python gets told, one in JavaScript that merely contains some does not.
+    let python = "import os\nfor root, dirs in os.walk('.'):\n    print(root)";
+    let out = exec(dir.path(), python);
+    assert!(
+        out.content.contains("scripts are JavaScript"),
+        "{}",
+        out.content
+    );
+    let out = exec(dir.path(), "const x = {a: 1};\nif (x.a) { nope(); }");
+    assert!(
+        out.is_error && !out.content.contains("Python"),
+        "{}",
+        out.content
+    );
+}
