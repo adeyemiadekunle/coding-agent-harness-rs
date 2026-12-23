@@ -333,15 +333,18 @@ impl SkillManager {
             bail!("resource '{}' is not a regular file", rel_path);
         }
 
-        let bytes = std::fs::read(&target_canon)
+        use std::io::Read;
+        let file = std::fs::File::open(&target_canon)
+            .with_context(|| format!("failed opening resource {}", target_canon.display()))?;
+        let mut bytes = Vec::with_capacity(MAX_SKILL_RESOURCE_BYTES.min(8192) + 1);
+        file.take((MAX_SKILL_RESOURCE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
             .with_context(|| format!("failed reading resource {}", target_canon.display()))?;
         let truncated = bytes.len() > MAX_SKILL_RESOURCE_BYTES;
-        let slice = if truncated {
-            &bytes[..MAX_SKILL_RESOURCE_BYTES]
-        } else {
-            &bytes
-        };
-        let mut text = String::from_utf8_lossy(slice).to_string();
+        if truncated {
+            bytes.truncate(MAX_SKILL_RESOURCE_BYTES);
+        }
+        let mut text = String::from_utf8_lossy(&bytes).to_string();
         if truncated {
             text.push_str("\n...[resource truncated at 64 KiB]");
         }
@@ -397,7 +400,13 @@ fn collect_confined_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= 100 {
+            break;
+        }
         let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
         let Ok(canon) = path.canonicalize() else {
             continue;
         };
@@ -405,6 +414,9 @@ fn collect_confined_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut
             continue;
         }
         if canon.is_dir() {
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             collect_confined_files(root_canon, &canon, depth + 1, out);
         } else if canon.is_file() {
             if let Ok(rel) = canon.strip_prefix(root_canon) {

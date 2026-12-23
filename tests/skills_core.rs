@@ -351,3 +351,35 @@ fn auto_activation_enforces_budget_on_first_oversized_skill() {
     let names: Vec<&str> = selected.iter().map(|s| s.meta.name.as_str()).collect();
     assert_eq!(names, vec!["b-small-skill"]);
 }
+
+#[test]
+fn skill_resource_listing_caps_at_100_and_read_bounds_memory() {
+    let ws = TempDir::new().unwrap();
+    let sk_dir = ws.path().join(".kestrel/skills/many-files");
+    std::fs::create_dir_all(sk_dir.join("refs")).unwrap();
+    std::fs::write(
+        sk_dir.join("SKILL.md"),
+        "---\nname: many-files\ndescription: Large resource bundle\n---\nBody.\n",
+    )
+    .unwrap();
+    for i in 0..120 {
+        std::fs::write(sk_dir.join(format!("refs/file_{i:03}.txt")), "ok").unwrap();
+    }
+    let big = "A".repeat(80 * 1024);
+    std::fs::write(sk_dir.join("refs/big.txt"), big).unwrap();
+
+    let mgr = SkillManager::discover_from_roots(&[(
+        ws.path().join(".kestrel/skills"),
+        SkillSource::WorkspaceKestrel,
+    )]);
+    let resources = mgr.list_resources("many-files").unwrap();
+    assert_eq!(
+        resources.len(),
+        100,
+        "list_resources must strictly stop at 100 entries"
+    );
+
+    let big_out = mgr.read_resource("many-files", "refs/big.txt").unwrap();
+    assert!(big_out.contains("[resource truncated at 64 KiB]"));
+    assert!(big_out.len() < 70 * 1024);
+}

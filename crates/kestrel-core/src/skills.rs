@@ -54,8 +54,33 @@ impl From<&SkillFrontmatter> for SkillSummary {
     }
 }
 
+fn strip_yaml_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_ws = true;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                prev_ws = false;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                prev_ws = false;
+            }
+            '#' if !in_single && !in_double && prev_ws => {
+                return raw[..idx].trim_end();
+            }
+            c => {
+                prev_ws = c.is_whitespace();
+            }
+        }
+    }
+    raw.trim()
+}
+
 fn unquote_yaml_scalar(raw: &str) -> String {
-    let s = raw.trim();
+    let s = strip_yaml_comment(raw).trim();
     if s.len() >= 2
         && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
     {
@@ -65,7 +90,7 @@ fn unquote_yaml_scalar(raw: &str) -> String {
 }
 
 fn parse_inline_yaml_list(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
+    let trimmed = strip_yaml_comment(raw).trim();
     let inner = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -479,14 +504,14 @@ mod tests {
     fn parses_frontmatter_inline_and_block_lists_and_crlf() {
         let doc = "---\r\n\
 name: \"sql-migrations\"\r\n\
-description: Write safe reversible SQL migrations\r\n\
+description: Write safe reversible SQL migrations # inline comment\r\n\
 globs:\r\n\
-  - \"migrations/**/*.sql\"\r\n\
+  - \"migrations/**/*.sql\" # glob comment\r\n\
   - \"schema.sql\"\r\n\
-triggers: [migration, alter table]\r\n\
+triggers: [migration, alter table] # trigger comment\r\n\
 allowed-tools: [read_file, edit_file]\r\n\
-tags: [database, sql]\r\n\
-disable-model-invocation: false\r\n\
+tags: [database, \"sql#v2\"] # trailing comment\r\n\
+disable-model-invocation: false # allow auto\r\n\
 ---\r\n\r\n\
 # SQL Rules\r\n\
 Always include a rollback section.\r\n";
@@ -509,7 +534,7 @@ Always include a rollback section.\r\n";
             parsed.frontmatter.allowed_tools,
             vec!["read_file", "edit_file"]
         );
-        assert_eq!(parsed.frontmatter.tags, vec!["database", "sql"]);
+        assert_eq!(parsed.frontmatter.tags, vec!["database", "sql#v2"]);
         assert!(!parsed.frontmatter.disable_model_invocation);
         assert!(parsed.body.contains("Always include a rollback section."));
     }
