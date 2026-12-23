@@ -907,10 +907,17 @@ fn handle_key(
             }
             app.history.push(line.clone());
 
-            if line.starts_with('/') {
-                handle_tui_slash(app, &line, harness_slot, config);
-                return;
-            }
+            let effective_prompt = if line.starts_with('/') {
+                match handle_tui_slash(app, &line, harness_slot, config) {
+                    Some((label, expanded)) => {
+                        app.status_message = format!("Running /{label}...");
+                        expanded
+                    }
+                    None => return,
+                }
+            } else {
+                line.clone()
+            };
 
             if let Some(mut h) = harness_slot.take() {
                 app.chat.push(ChatEntry::User(line.clone()));
@@ -923,7 +930,7 @@ fn handle_key(
                 std::thread::spawn(move || {
                     let sink = ChannelEventSink(tx.clone());
                     let res = h
-                        .run_prompt(&line, Vec::new(), &sink)
+                        .run_prompt(&effective_prompt, Vec::new(), &sink)
                         .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(WorkerMsg::Finished(Box::new(h), res));
                 });
@@ -938,7 +945,7 @@ fn handle_tui_slash(
     line: &str,
     harness_slot: &mut Option<AgentHarness>,
     config: &mut HarnessConfig,
-) {
+) -> Option<(String, String)> {
     let mut parts = line.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
@@ -1069,11 +1076,17 @@ fn handle_tui_slash(
             }
         }
         _ => {
+            if let Some(h) = harness_slot.as_ref() {
+                if let Some(expanded) = h.plugins.expand_plugin_command(line) {
+                    return Some(expanded);
+                }
+            }
             app.chat.push(ChatEntry::System(format!(
                 "Unknown command `{cmd}`. Type /help."
             )));
         }
     }
+    None
 }
 
 #[cfg(test)]

@@ -257,7 +257,7 @@ impl HeadlessHarnessBuilder {
     }
 
     pub fn build(self) -> Result<HeadlessHarness> {
-        let config = HarnessConfig::load(self.config_path.as_deref(), &self.workspace)?;
+        let mut config = HarnessConfig::load(self.config_path.as_deref(), &self.workspace)?;
         let requested_model = self.model.unwrap_or_else(|| config.default_model.clone());
         let (resolved_spec, opts) = config.resolve_model_and_options(
             &requested_model,
@@ -316,6 +316,7 @@ impl HeadlessHarnessBuilder {
         };
 
         let mut harness = AgentHarness::with_router(router, policy, agent_cfg);
+        harness.plugins.apply_to_config(&mut config);
         harness.set_harness_config(config.clone());
         let mut presets = config.subagents.clone();
         presets.extend(self.subagent_presets);
@@ -619,6 +620,7 @@ return { ticket: ticket.content, hasText: file.includes("rust sdk ready") };
                 parameters: None,
                 read_only: true,
                 expose_directly: false,
+                plugin_root: None,
             })
             .add_subagent_preset(SubagentPreset {
                 name: "reviewer".into(),
