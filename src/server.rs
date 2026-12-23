@@ -1066,9 +1066,22 @@ pub fn handle_http_daemon_request(
         }
         ("POST", "/v1/prompt") => {
             let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-            let prompt = args.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
+            let raw_prompt = args.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
+            let expand_cmds = args
+                .get("expand_commands")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let prompt = if expand_cmds && raw_prompt.trim().starts_with('/') {
+                harness
+                    .commands
+                    .expand_slash_input(raw_prompt, &harness.skills)
+                    .map(|(_, exp)| exp)
+                    .unwrap_or_else(|| raw_prompt.to_string())
+            } else {
+                raw_prompt.to_string()
+            };
             let sink = CollectingEventSink::default();
-            match harness.run_prompt(prompt, Vec::new(), &sink) {
+            match harness.run_prompt(&prompt, Vec::new(), &sink) {
                 Ok(reply) => {
                     if accept_sse {
                         let mut sse = String::new();

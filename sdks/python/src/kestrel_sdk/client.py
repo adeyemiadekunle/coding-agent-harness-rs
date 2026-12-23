@@ -685,9 +685,13 @@ class KestrelHttpClient:
     def commands(self) -> List[Dict[str, Any]]:
         return list(self._request("GET", "/v1/commands").get("commands", []))
 
-    def prompt(self, prompt_text: str) -> PromptResult:
+    def prompt(self, prompt_text: str, *, expand_commands: bool = True) -> PromptResult:
         return PromptResult.from_dict(
-            self._request("POST", "/v1/prompt", {"prompt": prompt_text})
+            self._request(
+                "POST",
+                "/v1/prompt",
+                {"prompt": prompt_text, "expand_commands": expand_commands},
+            )
         )
 
     def exec_code(

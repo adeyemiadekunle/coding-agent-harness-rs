@@ -189,7 +189,7 @@ export class KestrelHttpClient {
   skills(): Promise<SkillSummary[]>;
   plugins(): Promise<PluginSummary[]>;
   commands(): Promise<SlashCommandSummary[]>;
-  prompt(promptText: string): Promise<PromptResult>;
+  prompt(promptText: string, opts?: { expandCommands?: boolean }): Promise<PromptResult>;
   execCode(code: string, opts?: { dryRun?: boolean; atomic?: boolean }): Promise<CodeExecResult>;
   repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;
 }

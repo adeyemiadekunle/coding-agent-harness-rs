@@ -459,8 +459,11 @@ class KestrelHttpClient {
     return this._json("GET", "/v1/commands").then((r) => r.commands || []);
   }
 
-  prompt(promptText) {
-    return this._json("POST", "/v1/prompt", { prompt: promptText });
+  prompt(promptText, opts = {}) {
+    return this._json("POST", "/v1/prompt", {
+      prompt: promptText,
+      expand_commands: opts.expandCommands ?? true,
+    });
   }
 
   execCode(code, opts = {}) {
