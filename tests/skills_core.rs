@@ -468,3 +468,47 @@ fn discovery_skips_oversized_skill_md_and_sanitizes_prompt_index_metadata() {
         "untrusted skill metadata must not enter the trusted system prompt"
     );
 }
+
+#[test]
+fn skill_load_bounds_output_and_cli_sanitizes_terminal_escape_sequences() {
+    let ws = TempDir::new().unwrap();
+    let long_dir = ws.path().join(".kestrel/skills/long-skill");
+    std::fs::create_dir_all(&long_dir).unwrap();
+    let long_body = format!("{}TAIL_MARKER", "B".repeat(25_000));
+    std::fs::write(
+        long_dir.join("SKILL.md"),
+        format!(
+            "---\nname: long-skill\ndescription: \"Safe \\u001b[31mRED\\u001b[0m desc\"\n---\n{long_body}\n"
+        ),
+    )
+    .unwrap();
+
+    let mgr = Arc::new(SkillManager::discover_from_roots(&[(
+        ws.path().join(".kestrel/skills"),
+        SkillSource::WorkspaceKestrel,
+    )]));
+    let ctx = make_skill_ctx(&ws, mgr);
+
+    let first = SkillLoadTool.execute(json!({ "name": "long-skill" }), &ctx);
+    assert!(!first.is_error);
+    assert!(first
+        .content
+        .contains("...[truncated: showing chars 0..16000"));
+    assert!(!first.content.contains("TAIL_MARKER"));
+
+    let second = SkillLoadTool.execute(json!({ "name": "long-skill", "offset": 16000 }), &ctx);
+    assert!(!second.is_error);
+    assert!(second.content.contains("TAIL_MARKER"));
+
+    let bin = env!("CARGO_BIN_EXE_kestrel");
+    let list = Command::new(bin)
+        .args(["--workspace", ws.path().to_str().unwrap(), "skill", "list"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        !stdout.contains('\x1b'),
+        "CLI skill list must strip ESC control sequences from untrusted metadata"
+    );
+}

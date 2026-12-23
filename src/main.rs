@@ -592,11 +592,34 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
     for sk in skills.list().into_iter().take(12) {
         println!(
             "  {:<26} [{}] {}",
-            sk.meta.name,
-            sk.source.label(),
-            sk.meta.description
+            sanitize_terminal_inline(&sk.meta.name),
+            sanitize_terminal_inline(&sk.source.label()),
+            sanitize_terminal_inline(&sk.meta.description)
         );
     }
+}
+
+fn sanitize_terminal_inline(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn sanitize_terminal_multiline(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            c == '\n'
+                || c == '\t'
+                || (!c.is_control()
+                    && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        })
+        .collect()
 }
 
 fn cmd_demo() -> Result<()> {
@@ -902,13 +925,16 @@ fn cmd_skill(action: Option<&SkillAction>, workspace: &Path) -> Result<()> {
             for sk in mgr.list() {
                 let mut hints = sk.meta.triggers.clone();
                 hints.extend(sk.meta.globs.clone());
-                let hint_str: String = hints.join(", ").chars().take(22).collect();
+                let hint_str: String = sanitize_terminal_inline(&hints.join(", "))
+                    .chars()
+                    .take(22)
+                    .collect();
                 println!(
                     "{:<24} {:<20} {:<24} {}",
-                    sk.meta.name,
-                    sk.source.label(),
+                    sanitize_terminal_inline(&sk.meta.name),
+                    sanitize_terminal_inline(&sk.source.label()),
                     hint_str,
-                    sk.meta.description
+                    sanitize_terminal_inline(&sk.meta.description)
                 );
             }
         }
@@ -917,24 +943,42 @@ fn cmd_skill(action: Option<&SkillAction>, workspace: &Path) -> Result<()> {
             let Some(sk) = mgr.get(name) else {
                 anyhow::bail!("skill '{name}' not found");
             };
-            println!("Name:        {}", sk.meta.name);
-            println!("Source:      {}", sk.source.label());
+            println!("Name:        {}", sanitize_terminal_inline(&sk.meta.name));
+            println!(
+                "Source:      {}",
+                sanitize_terminal_inline(&sk.source.label())
+            );
             println!("Path:        {}", sk.skill_file.display());
-            println!("Description: {}", sk.meta.description);
+            println!(
+                "Description: {}",
+                sanitize_terminal_inline(&sk.meta.description)
+            );
             if !sk.meta.globs.is_empty() {
-                println!("Globs:       {}", sk.meta.globs.join(", "));
+                println!(
+                    "Globs:       {}",
+                    sanitize_terminal_inline(&sk.meta.globs.join(", "))
+                );
             }
             if !sk.meta.triggers.is_empty() {
-                println!("Triggers:    {}", sk.meta.triggers.join(", "));
+                println!(
+                    "Triggers:    {}",
+                    sanitize_terminal_inline(&sk.meta.triggers.join(", "))
+                );
             }
             if !sk.meta.allowed_tools.is_empty() {
-                println!("Tools:       {}", sk.meta.allowed_tools.join(", "));
+                println!(
+                    "Tools:       {}",
+                    sanitize_terminal_inline(&sk.meta.allowed_tools.join(", "))
+                );
             }
             let resources = mgr.list_resources(&sk.meta.name).unwrap_or_default();
             if !resources.is_empty() {
-                println!("Resources:   {}", resources.join(", "));
+                println!(
+                    "Resources:   {}",
+                    sanitize_terminal_inline(&resources.join(", "))
+                );
             }
-            println!("\n---\n\n{}", sk.body);
+            println!("\n---\n\n{}", sanitize_terminal_multiline(&sk.body));
         }
         Some(SkillAction::New {
             name,

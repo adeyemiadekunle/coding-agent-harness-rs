@@ -59,30 +59,58 @@ fn strip_yaml_comment(raw: &str) -> &str {
     let mut in_double = false;
     let mut escaped = false;
     let mut prev_ws = true;
-    for (idx, ch) in raw.char_indices() {
+    let mut at_scalar_start = true;
+    let mut chars = raw.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
         if escaped {
             escaped = false;
             prev_ws = false;
             continue;
         }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            prev_ws = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                if matches!(chars.peek(), Some(&(_, '\''))) {
+                    chars.next();
+                } else {
+                    in_single = false;
+                }
+            }
+            prev_ws = false;
+            continue;
+        }
         match ch {
-            '\\' if in_double => {
-                escaped = true;
+            '\'' if at_scalar_start => {
+                in_single = true;
+                at_scalar_start = false;
                 prev_ws = false;
             }
-            '\'' if !in_double => {
-                in_single = !in_single;
+            '"' if at_scalar_start => {
+                in_double = true;
+                at_scalar_start = false;
                 prev_ws = false;
             }
-            '"' if !in_single => {
-                in_double = !in_double;
-                prev_ws = false;
-            }
-            '#' if !in_single && !in_double && prev_ws => {
+            '#' if prev_ws => {
                 return raw[..idx].trim_end();
             }
-            c => {
-                prev_ws = c.is_whitespace();
+            '[' | ',' => {
+                at_scalar_start = true;
+                prev_ws = false;
+            }
+            c if c.is_whitespace() => {
+                prev_ws = true;
+            }
+            _ => {
+                at_scalar_start = false;
+                prev_ws = false;
             }
         }
     }
@@ -113,24 +141,61 @@ fn parse_inline_yaml_list(raw: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
-    for ch in inner.chars() {
+    let mut escaped = false;
+    let mut at_item_start = true;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            cur.push(ch);
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            continue;
+        }
+        if in_single {
+            cur.push(ch);
+            if ch == '\'' {
+                if matches!(chars.peek(), Some(&'\'')) {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
         match ch {
-            '\'' if !in_double => {
-                in_single = !in_single;
+            '\'' if at_item_start => {
+                in_single = true;
+                at_item_start = false;
                 cur.push(ch);
             }
-            '"' if !in_single => {
-                in_double = !in_double;
+            '"' if at_item_start => {
+                in_double = true;
+                at_item_start = false;
                 cur.push(ch);
             }
-            ',' if !in_single && !in_double => {
+            ',' => {
                 let item = unquote_yaml_scalar(&cur);
                 if !item.is_empty() {
                     out.push(item);
                 }
                 cur.clear();
+                at_item_start = true;
             }
-            _ => cur.push(ch),
+            c if c.is_whitespace() && at_item_start => {
+                cur.push(c);
+            }
+            _ => {
+                at_item_start = false;
+                cur.push(ch);
+            }
         }
     }
     let last = unquote_yaml_scalar(&cur);
@@ -595,7 +660,7 @@ description: Write safe reversible SQL migrations # inline comment\r\n\
 globs:\r\n\
   - \"migrations/**/*.sql\" # glob comment\r\n\
   - \"schema.sql\"\r\n\
-triggers: [migration, alter table] # trigger comment\r\n\
+triggers: [migration, don't, \"alter, table\"] # trigger comment\r\n\
 allowed-tools: [read_file, edit_file]\r\n\
 tags: [database, \"sql#v2\"] # trailing comment\r\n\
 disable-model-invocation: false # allow auto\r\n\
@@ -615,7 +680,7 @@ Always include a rollback section.\r\n";
         );
         assert_eq!(
             parsed.frontmatter.triggers,
-            vec!["migration", "alter table"]
+            vec!["migration", "don't", "alter, table"]
         );
         assert_eq!(
             parsed.frontmatter.allowed_tools,

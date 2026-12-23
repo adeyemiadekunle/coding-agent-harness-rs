@@ -66,15 +66,20 @@ impl Tool for SkillListTool {
 
 pub struct SkillLoadTool;
 
+const DEFAULT_SKILL_LOAD_CHARS: usize = 16_000;
+const MAX_SKILL_LOAD_CHARS: usize = 24_000;
+
 impl Tool for SkillLoadTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "skill_load".into(),
-            description: "Load the full SKILL.md instructions and bundled resource list for a discovered skill by name.".into(),
+            description: "Load the SKILL.md instructions and bundled resource list for a discovered skill by name (bounded to a model-safe chunk size; pass `offset` to paginate long skills).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Skill name (from <available_skills> or skill_list)" }
+                    "name": { "type": "string", "description": "Skill name (from <available_skills> or skill_list)" },
+                    "offset": { "type": "integer", "description": "Optional character offset into the skill body (default: 0)" },
+                    "max_chars": { "type": "integer", "description": "Maximum body characters to return (default: 16000, max: 24000)" }
                 },
                 "required": ["name"]
             }),
@@ -122,7 +127,23 @@ impl Tool for SkillLoadTool {
             ));
         }
         out.push_str("\n---\n\n");
-        out.push_str(&rec.body);
+        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let max_chars = args
+            .get("max_chars")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(512, MAX_SKILL_LOAD_CHARS))
+            .unwrap_or(DEFAULT_SKILL_LOAD_CHARS);
+        let total_chars = rec.body.chars().count();
+        let start = offset.min(total_chars);
+        let chunk: String = rec.body.chars().skip(start).take(max_chars).collect();
+        let end = start + chunk.chars().count();
+        out.push_str(&chunk);
+        if end < total_chars {
+            out.push_str(&format!(
+                "\n\n...[truncated: showing chars {start}..{end} of {total_chars}; call `skill_load({{ name: \"{}\", offset: {end} }})` to read more]",
+                rec.meta.name
+            ));
+        }
         ToolOutput::ok(out)
     }
 }
