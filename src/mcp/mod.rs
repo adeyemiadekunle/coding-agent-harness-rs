@@ -36,6 +36,7 @@ struct StdioSession {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     use_content_length: bool,
+    _group: crate::process::GroupRegistration,
 }
 
 impl Drop for StdioSession {
@@ -77,6 +78,8 @@ impl McpClient {
             cmd.env(k, v);
         }
 
+        // A Ctrl-C that only stops the turn must not reach the server.
+        crate::process::isolate_process_group(&mut cmd);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed spawning MCP server '{name}' ({command})"))?;
@@ -86,6 +89,7 @@ impl McpClient {
         let client = Arc::new(Self {
             server_name: name.to_string(),
             transport: McpTransport::Stdio(Mutex::new(StdioSession {
+                _group: crate::process::register_group(child.id()),
                 child,
                 stdin,
                 stdout,
@@ -319,9 +323,13 @@ impl Tool for McpBridgedTool {
         {
             return ToolOutput::err(e.to_string());
         }
-        match self.client.call_tool(&self.remote_name, args) {
-            Ok(out) => out,
-            Err(e) => ToolOutput::err(format!("MCP tool '{}' failed: {e}", self.remote_name)),
+        let (client, name) = (self.client.clone(), self.remote_name.clone());
+        match crate::turn::run_or_leave(move || client.call_tool(&name, args)) {
+            None => ToolOutput::err(
+                "[the user stopped the turn; the MCP server may still be working on this call]",
+            ),
+            Some(Ok(out)) => out,
+            Some(Err(e)) => ToolOutput::err(format!("MCP tool '{}' failed: {e}", self.remote_name)),
         }
     }
 }

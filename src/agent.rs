@@ -18,6 +18,7 @@ use crate::router::{ModelRole, ModelRouter};
 use crate::session::{PlanStep, Session};
 use crate::tools::subagent_tool::{SubagentPreset, SubagentRunner, SubagentSpec};
 use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
+use crate::turn::{StopSignal, TurnControl};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -72,6 +73,16 @@ pub enum HarnessEvent {
         passed: bool,
         report: String,
     },
+    /// The model is given a message that the user sent during the turn.
+    Steered {
+        text: String,
+    },
+    /// A hook refused a message that the user sent during the turn.
+    SteeringBlocked {
+        reason: String,
+    },
+    /// The user stopped the turn. `TurnFinished` follows.
+    TurnStopped,
     TurnFinished {
         steps: usize,
         usage: TokenUsage,
@@ -169,6 +180,13 @@ impl Serialize for HarnessEvent {
                 passed: bool,
                 report: &'a str,
             },
+            Steered {
+                text: &'a str,
+            },
+            SteeringBlocked {
+                reason: &'a str,
+            },
+            TurnStopped,
             TurnFinished {
                 steps: usize,
                 usage: &'a TokenUsage,
@@ -243,6 +261,9 @@ impl Serialize for HarnessEvent {
                 passed: *passed,
                 report,
             },
+            Self::Steered { text } => Wire::Steered { text },
+            Self::SteeringBlocked { reason } => Wire::SteeringBlocked { reason },
+            Self::TurnStopped => Wire::TurnStopped,
             Self::TurnFinished { steps, usage } => Wire::TurnFinished {
                 steps: *steps,
                 usage,
@@ -428,6 +449,13 @@ impl EventSink for TerminalEventSink {
             } => {
                 eprintln!("\x1b[34m[planner:{model}]\x1b[0m {plan_preview}");
             }
+            HarnessEvent::Steered { .. } => {
+                eprintln!("\x1b[36m[you]\x1b[0m the model has your message")
+            }
+            HarnessEvent::SteeringBlocked { reason } => {
+                eprintln!("\x1b[33m[you]\x1b[0m your message was blocked: {reason}")
+            }
+            HarnessEvent::TurnStopped => eprintln!("\n\x1b[33m[stopped]\x1b[0m"),
             HarnessEvent::TurnFinished { steps, usage } => {
                 if st.in_thinking {
                     eprintln!("\x1b[0m");
@@ -557,6 +585,35 @@ pub struct AgentHarness {
     token_ratio: Option<f64>,
     /// Raised when compaction cannot get far below the threshold, so it does not run every step.
     compact_floor: usize,
+    /// Stops or steers a running turn. Clone it to use it from another thread.
+    pub control: TurnControl,
+    /// Whether the user stopped the last turn.
+    pub was_stopped: bool,
+}
+
+/// How far a turn came.
+#[derive(Default)]
+struct Progress {
+    /// The user's message, with what hooks added to it.
+    prompt: String,
+    steps: usize,
+    /// What the model has said in a reply that is not in the conversation yet.
+    unsaved_text: Mutex<String>,
+}
+
+/// Remembers the text of the current reply, in case the turn is stopped halfway through it.
+struct RememberText<'a>(&'a dyn EventSink, &'a Mutex<String>);
+
+impl EventSink for RememberText<'_> {
+    fn on_event(&self, event: &HarnessEvent) {
+        match event {
+            HarnessEvent::TextDelta(text) => self.1.lock().unwrap().push_str(text),
+            // The reply starts again.
+            HarnessEvent::RetryScheduled { .. } => self.1.lock().unwrap().clear(),
+            _ => {}
+        }
+        self.0.on_event(event);
+    }
 }
 
 impl AgentHarness {
@@ -633,6 +690,8 @@ impl AgentHarness {
             skill_index_sent: false,
             token_ratio: None,
             compact_floor: 0,
+            control: TurnControl::default(),
+            was_stopped: false,
         }
     }
 
@@ -803,6 +862,113 @@ impl AgentHarness {
         images: Vec<ContentPart>,
         sink: &dyn EventSink,
     ) -> Result<String> {
+        let turn = self.control.run();
+        self.was_stopped = false;
+        let mut progress = Progress::default();
+        let result = self.run_turn(user_prompt, images, sink, &mut progress, &turn.signal);
+        let final_text = if turn.signal.is_stopped() && !progress.prompt.is_empty() {
+            // Whatever failed did so because it was stopped.
+            self.was_stopped = true;
+            sink.on_event(&HarnessEvent::TurnStopped);
+            self.close_stopped_turn(&progress)
+        } else {
+            result?
+        };
+
+        self.session.turns_completed += 1;
+        self.session.plan = self.plan.lock().unwrap().clone();
+        self.session.vm_state = self.vm_state.lock().unwrap().clone();
+        sink.on_event(&HarnessEvent::TurnFinished {
+            steps: progress.steps,
+            usage: self.session.total_usage,
+        });
+        let _ = self.hooks.run_event(
+            crate::hooks::HookEvent::TurnFinished,
+            &self.policy.canonical_root,
+            &self.session.id,
+            None,
+            None,
+            Some(&final_text.chars().take(500).collect::<String>()),
+            Some(false),
+            Some(&progress.prompt),
+        );
+        Ok(final_text)
+    }
+
+    /// Leaves the conversation in a state that the next turn can go on from.
+    fn close_stopped_turn(&mut self, progress: &Progress) -> String {
+        let last = self.session.messages.last();
+        if let Some(answer) = last.filter(|m| m.role == Role::Assistant) {
+            return answer.text_content(); // it had just finished
+        }
+        let said = progress.unsaved_text.lock().unwrap();
+        let text = format!("{}\n\n[Stopped by the user.]", said.trim())
+            .trim()
+            .to_string();
+        self.session.messages.push(Message::assistant_text(&text));
+        text
+    }
+
+    /// Adds messages the user sent during the turn. Returns whether there were any. If not, and
+    /// the turn is `ending`, it takes no more.
+    fn add_steering(&mut self, sink: &dyn EventSink, ending: bool) -> bool {
+        let mut added = false;
+        if crate::turn::stopped() {
+            return false; // the user gets the messages back
+        }
+        for text in self.control.take_messages(ending) {
+            let hook = self.hooks.run_event(
+                crate::hooks::HookEvent::PrePrompt,
+                &self.policy.canonical_root,
+                &self.session.id,
+                None,
+                None,
+                None,
+                None,
+                Some(&text),
+            );
+            if !hook.allow {
+                let reason = hook
+                    .block_reason
+                    .unwrap_or_else(|| "blocked by PrePrompt hook".into());
+                self.audit.log(
+                    &self.session.id,
+                    "hook_block",
+                    None,
+                    None,
+                    false,
+                    true,
+                    None,
+                    Some(reason.clone()),
+                );
+                sink.on_event(&HarnessEvent::SteeringBlocked { reason });
+                continue;
+            }
+            let mut parts = vec![ContentPart::text(&text)];
+            if let Some(context) = hook.additional_context {
+                parts.push(ContentPart::text(format!(
+                    "<hook_context>\n{context}\n</hook_context>"
+                )));
+            }
+            self.session.messages.push(Message {
+                role: Role::User,
+                parts,
+            });
+            sink.on_event(&HarnessEvent::Steered { text });
+            added = true;
+        }
+        added
+    }
+
+    /// Runs the steps of a turn, which end early with an error if it is stopped.
+    fn run_turn(
+        &mut self,
+        user_prompt: &str,
+        images: Vec<ContentPart>,
+        sink: &dyn EventSink,
+        progress: &mut Progress,
+        signal: &StopSignal,
+    ) -> Result<String> {
         self.checkpoints.begin_turn();
 
         if !self.session_start_fired {
@@ -850,6 +1016,7 @@ impl AgentHarness {
             None => user_prompt.to_string(),
         };
         let user_prompt = prompt_with_hook_ctx.as_str();
+        let _turn = crate::turn::join(Some(signal.clone()));
 
         let mut sys = build_system_prompt(
             &self.policy.workspace_root,
@@ -957,6 +1124,9 @@ impl AgentHarness {
             role: Role::User,
             parts: user_parts,
         });
+        progress.prompt = user_prompt.to_string();
+        let unsaved_text = &progress.unsaved_text;
+        let sink: &dyn EventSink = &RememberText(sink, unsaved_text);
 
         let mut failures: VecDeque<(usize, String)> = VecDeque::new();
         let mut check_rounds = 0usize;
@@ -964,10 +1134,13 @@ impl AgentHarness {
         // The start of an answer that was cut off by the output limit.
         let mut answer_so_far = String::new();
         let mut final_text = String::new();
-        let mut steps_taken = 0usize;
 
         for step in 1..=self.config.max_steps {
-            steps_taken = step;
+            if signal.is_stopped() {
+                anyhow::bail!("the user stopped the turn");
+            }
+            progress.steps = step;
+            self.add_steering(sink, false);
             sink.on_event(&HarnessEvent::StepStarted {
                 step,
                 max_steps: self.config.max_steps,
@@ -1026,7 +1199,12 @@ impl AgentHarness {
                     continue;
                 }
             }
+            if signal.is_stopped() {
+                // A connection that was cut can look like the regular end of a reply.
+                anyhow::bail!("the user stopped the turn");
+            }
             let (resp, used_fallback, step_cost_usd, failed_over) = result?;
+            unsaved_text.lock().unwrap().clear();
             // Another model counts tokens differently.
             if !failed_over && resp.usage.input_tokens > 0 {
                 let estimate = estimate_request_tokens(&req.messages, &req.tools).max(1);
@@ -1083,7 +1261,8 @@ impl AgentHarness {
                     sink.on_event(&HarnessEvent::TextDelta(note.into()));
                     final_text.push_str(note);
                 } else if step < self.config.max_steps && check_rounds < MAX_CHECK_ROUNDS {
-                    if let Some(problems) = self.check_edits(sink) {
+                    if let Some(problems) = self.check_edits(sink).filter(|_| !signal.is_stopped())
+                    {
                         check_rounds += 1;
                         self.session.messages.push(Message::user(format!(
                             "[harness] Your edits were checked before finishing, and the check failed:\n\n\
@@ -1093,6 +1272,10 @@ impl AgentHarness {
                         )));
                         continue;
                     }
+                }
+                // The user may have written something while the model gave its answer.
+                if self.add_steering(sink, true) {
+                    continue;
                 }
                 break;
             }
@@ -1104,7 +1287,7 @@ impl AgentHarness {
             let mut extra_image_parts = Vec::new();
 
             for (tc, mut out) in tool_calls.into_iter().zip(outputs) {
-                if out.is_error {
+                if out.is_error && !signal.is_stopped() {
                     // Trying again after an edit is progress, so only count failures since then.
                     let failure = (
                         self.checkpoints.edit_count(),
@@ -1158,6 +1341,7 @@ impl AgentHarness {
             }
         }
 
+        self.add_steering(sink, true); // for the report
         if self
             .session
             .messages
@@ -1167,23 +1351,6 @@ impl AgentHarness {
             final_text = self.summarize_unfinished(sink);
         }
 
-        self.session.turns_completed += 1;
-        self.session.plan = self.plan.lock().unwrap().clone();
-        self.session.vm_state = self.vm_state.lock().unwrap().clone();
-        sink.on_event(&HarnessEvent::TurnFinished {
-            steps: steps_taken,
-            usage: self.session.total_usage,
-        });
-        let _ = self.hooks.run_event(
-            crate::hooks::HookEvent::TurnFinished,
-            &self.policy.canonical_root,
-            &self.session.id,
-            None,
-            None,
-            Some(&final_text.chars().take(500).collect::<String>()),
-            Some(false),
-            Some(user_prompt),
-        );
         Ok(final_text)
     }
 
@@ -1444,6 +1611,7 @@ impl AgentHarness {
                     }
                     return Ok((resp, used_xml, step_cost_usd, failover.is_some()));
                 }
+                Err(err) if crate::turn::stopped() => return Err(err.into()),
                 Err(err) => {
                     let retry_ms = match &err {
                         LlmError::RateLimited { retry_after_ms, .. } => {
@@ -1471,7 +1639,10 @@ impl AgentHarness {
                                 wait_ms,
                                 reason: err.to_string(),
                             });
-                            std::thread::sleep(Duration::from_millis(wait_ms.min(10_000)));
+                            crate::turn::sleep(Duration::from_millis(wait_ms.min(10_000)));
+                            if crate::turn::stopped() {
+                                return Err(err.into());
+                            }
                             continue;
                         }
                     }
@@ -1549,6 +1720,10 @@ impl AgentHarness {
 
     /// Runs a Code Mode script regardless of which tools the current execution mode exposes.
     pub fn execute_code(&self, args: serde_json::Value) -> ToolOutput {
+        // It can be stopped like a turn, but there is no model to steer.
+        let run = self.control.run();
+        self.control.take_messages(true);
+        let _turn = crate::turn::join(Some(run.signal.clone()));
         let ctx = self.make_tool_context();
         ctx.gate
             .execute(
@@ -1615,13 +1790,16 @@ impl AgentHarness {
                 .all(|tc| self.find_tool(&tc.name).is_some_and(|t| t.is_read_only()));
 
         if all_read_only {
+            let turn = crate::turn::current();
             let results: Vec<(ToolOutput, u64)> = std::thread::scope(|s| {
                 let handles: Vec<_> = calls
                     .iter()
                     .map(|tc| {
                         let tool = self.find_tool(&tc.name);
                         let ctx_ref = &ctx;
+                        let turn = turn.clone();
                         s.spawn(move || {
+                            let _turn = crate::turn::join(turn);
                             let start = Instant::now();
                             let out = ctx_ref
                                 .gate
@@ -1903,6 +2081,11 @@ impl SubagentRunner for HarnessSubagentSpawner {
             spent.0.accumulate(&child.session.total_usage);
             spent.1 += child.session.total_cost_usd;
         }
+        let result = match child.was_stopped {
+            // Half-finished work is not merged.
+            true => Err(anyhow::anyhow!("the user stopped the turn")),
+            false => result,
+        };
         let mut report = match (result, &created_worktree) {
             (Ok(report), _) => report,
             (Err(e), None) => return Err(explain(e)),
@@ -1996,10 +2179,17 @@ impl SubagentRunner for HarnessSubagentSpawner {
                 .map_or(true, |s| s.is_explore() || s.uses_worktree())
         });
         if can_run_concurrently && specs.len() > 1 {
+            let turn = crate::turn::current();
             std::thread::scope(|s| {
                 let handles: Vec<_> = specs
                     .iter()
-                    .map(|spec| s.spawn(move || self.run_subagent(spec, next_depth)))
+                    .map(|spec| {
+                        let turn = turn.clone();
+                        s.spawn(move || {
+                            let _turn = crate::turn::join(turn);
+                            self.run_subagent(spec, next_depth)
+                        })
+                    })
                     .collect();
                 handles
                     .into_iter()

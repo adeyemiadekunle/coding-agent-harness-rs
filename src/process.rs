@@ -22,13 +22,15 @@ pub struct ProcessOutcome {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    /// The user stopped the turn that ran this.
+    pub stopped: bool,
     /// Background descendants still held the output pipes after exit and were terminated.
     pub killed_leftovers: bool,
 }
 
 impl ProcessOutcome {
     pub fn success(&self) -> bool {
-        !self.timed_out && self.status.is_some_and(|s| s.success())
+        !self.timed_out && !self.stopped && self.status.is_some_and(|s| s.success())
     }
 
     pub fn code(&self) -> i32 {
@@ -140,10 +142,16 @@ pub fn run_captured(
     let err = spawn_reader(child.stderr.take(), done_tx);
 
     let mut timed_out = false;
+    let mut stopped = false;
     let mut poll = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
+            Ok(None) if crate::turn::stopped() => {
+                stopped = true;
+                kill_tree(&mut child);
+                break child.wait().ok();
+            }
             Ok(None) if Instant::now() >= deadline => {
                 timed_out = true;
                 kill_tree(&mut child);
@@ -162,7 +170,7 @@ pub fn run_captured(
 
     let mut killed_leftovers = false;
     if !wait_for_readers(&done_rx, 2, PIPE_GRACE) {
-        killed_leftovers = !timed_out;
+        killed_leftovers = !timed_out && !stopped;
         kill_tree(&mut child);
         // A descendant that left the group may still hold a pipe; return what was captured.
         wait_for_readers(&done_rx, 1, PIPE_GRACE);
@@ -175,6 +183,7 @@ pub fn run_captured(
         stdout,
         stderr,
         timed_out,
+        stopped,
         killed_leftovers,
     })
 }
@@ -211,6 +220,52 @@ pub fn register_group(pid: u32) -> GroupRegistration {
     GroupRegistration(slot)
 }
 
+/// 0: Ctrl-C ends the program. 1: the next Ctrl-C is only noted. 2: one was noted.
+static INTERRUPT: AtomicI32 = AtomicI32::new(0);
+
+/// While this lives, the first Ctrl-C does not end the program, so that it can stop a turn.
+/// Needs `install_signal_forwarding`.
+pub struct CatchInterrupt(());
+
+impl CatchInterrupt {
+    pub fn new() -> Self {
+        INTERRUPT.store(1, Ordering::SeqCst);
+        Self(())
+    }
+
+    pub fn interrupted(&self) -> bool {
+        INTERRUPT.load(Ordering::SeqCst) == 2
+    }
+}
+
+impl Default for CatchInterrupt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for CatchInterrupt {
+    fn drop(&mut self) {
+        INTERRUPT.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Held by whoever reads what the user types, so that an answer to a question is not taken for a
+/// message to the model.
+pub(crate) static TERMINAL_INPUT: Mutex<()> = Mutex::new(());
+
+/// Whether a line can be read from the terminal, waiting for one at most this long.
+#[cfg(unix)]
+pub(crate) fn line_ready(wait: Duration) -> bool {
+    let mut input = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: a plain syscall on one valid `pollfd`.
+    unsafe { libc::poll(&mut input, 1, wait.as_millis() as libc::c_int) > 0 }
+}
+
 /// Forwards SIGINT/SIGTERM/SIGHUP to running child groups before exiting. Children live in
 /// their own groups, so without this a Ctrl-C in the terminal would orphan them.
 /// Only the CLI binary installs this; embedding applications keep their own handlers.
@@ -220,6 +275,13 @@ pub fn install_signal_forwarding() {
         extern "C" fn forward(sig: libc::c_int) {
             // SAFETY: atomics, kill, signal and raise are all async-signal-safe.
             unsafe {
+                if sig == libc::SIGINT
+                    && INTERRUPT
+                        .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    return;
+                }
                 for slot in &ACTIVE_GROUPS {
                     let pgid = slot.load(Ordering::SeqCst);
                     if pgid > 0 {

@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Subagents** show their steps while they run, in the terminal, the TUI and as `subagent` events in JSON output. Their tokens and cost count towards the session.
 
+- **Steer, queue and stop**: while the model works, you can send it a message for its next step, queue one for afterwards, stop the turn, or choose the model to use next. This works in the TUI, the REPL (macOS and Linux), JSON-RPC and both SDKs. In the REPL, `Ctrl+C` now stops the turn, and a second one quits.
+
 ### Security
 - A subagent with a mistyped `mode` or `isolation`, such as `exploer`, is refused. Before, it got write access to the workspace.
 - `KESTREL_API_KEY` and `KESTREL_BASE_URL` now apply only to the main model and to other models from the same provider. Before, planner, fast, fallback and subagent models from other providers received that key too. Switching models over JSON-RPC no longer carries a key to a different provider.
@@ -53,6 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ollama** is asked for the whole `context_window` you configure. It was silently limited to 131,072 tokens.
 
 ### Fixed
+- Answering an approval question in the REPL no longer hangs Kestrel.
+- Quitting the TUI during a turn keeps the conversation of that turn.
 - A reply cut off at the output limit no longer ends the task. The model is asked to go on, up to three times in a row, and a long answer is put together from its parts.
 - A tool call that the provider cannot read, which Ollama reports as "XML syntax error", no longer ends the task. The model hears what was wrong and tries again.
 - **Code Mode**: `tools.write_file(path="a.txt", content="x")`, as written in Python, works. Other calls without an object say which fields to use, instead of calling them missing. A script in Python is told that scripts are JavaScript.

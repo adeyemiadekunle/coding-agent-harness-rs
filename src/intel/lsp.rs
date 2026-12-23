@@ -255,6 +255,7 @@ struct LspSession {
     language_id: String,
     timeout: Duration,
     alive: Arc<AtomicBool>,
+    _group: crate::process::GroupRegistration,
 }
 
 type PendingRequests = Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>;
@@ -286,6 +287,8 @@ impl LspSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
+        // A Ctrl-C that only stops the turn must not reach the server.
+        crate::process::isolate_process_group(&mut cmd);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed spawning LSP server '{}'", cfg.command))?;
@@ -362,6 +365,7 @@ impl LspSession {
         });
 
         let session = Self {
+            _group: crate::process::register_group(child.id()),
             child: Mutex::new(child),
             stdin: stdin_arc,
             next_id: AtomicU64::new(1),

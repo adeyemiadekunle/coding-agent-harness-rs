@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -180,4 +181,50 @@ test("tools need approval unless marked read-only, and exits reject cleanly", as
   }
   await assert.rejects(client.info(), /not connected/);
   await assert.rejects(KestrelClient.connect({ binaryPath: "/nonexistent/kestrel" }));
+});
+
+test("a running turn can be steered and stopped, and requests can wait for it", async () => {
+  // Holds every answer until the test gives it.
+  const held = [];
+  let arrived = () => {};
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (part) => (body += part));
+    req.on("end", () => {
+      held.push({ body: JSON.parse(body), res });
+      arrived();
+    });
+  });
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  const next = async () => {
+    while (held.length === 0) await new Promise((r) => (arrived = r));
+    return held.shift();
+  };
+  const client = await KestrelClient.connect({
+    workspace: fs.mkdtempSync(path.join(os.tmpdir(), "kestrel-steer-")),
+    model: "openai/a",
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    apiKey: "test-key",
+    binaryPath: resolveKestrelBinary(),
+  });
+  try {
+    const first = client.prompt("hi");
+    const request = await next();
+    assert.equal(await client.steer("be brief"), true);
+    await assert.rejects(client.switchModel("openai/b"), /queue/);
+    const switched = client.switchModel("openai/b", { queue: true });
+    const dropped = assert.rejects(client.prompt("later", { queue: true }), /stopped/);
+    assert.equal(await client.stop(), true);
+    const result = await first;
+    assert.equal(result.stopped, true);
+    assert.deepEqual(result.unsent, ["be brief"]);
+    assert.equal((await switched).model, "openai/b");
+    await dropped;
+    assert.equal(await client.stop(), false);
+    request.res.destroy();
+  } finally {
+    await client.close();
+    server.closeAllConnections();
+    server.close();
+  }
 });

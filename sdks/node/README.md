@@ -49,6 +49,18 @@ console.log(out.content);
 await client.close();
 ```
 
+## Steer, stop and queue
+
+```ts
+const running = client.prompt("Refactor the parser");
+await client.steer("Leave the tests alone"); // the model sees it at its next step
+const switched = client.switchModel("openai/gpt-6.2-sol", { queue: true }); // waits for the turn to end
+await client.stop(); // ends the turn
+console.log((await running).stopped, (await switched).model);
+```
+
+`client.prompt(text, { queue: true })` also waits for the running turn, and is dropped if that turn is stopped. Do not queue from inside a host tool: the turn waits for the tool, so neither would end.
+
 ## HTTP daemon
 
 `kestrel serve --http` requires a bearer token. It prints one at startup unless `KESTREL_HTTP_TOKEN` is set, which this client also reads:

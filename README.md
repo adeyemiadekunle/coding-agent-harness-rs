@@ -247,6 +247,17 @@ cargo run -- repl --model ollama/qwen4:35b-a3b --execution-mode classic
 | `/save` / `/sessions` | Save current session or list saved sessions in `.kestrel/sessions/` |
 | `/clear` / `/quit` | Clear history or exit REPL |
 
+**While the model works**, you can send it messages, line up the next one, stop it or change the model:
+
+| Action | Full-screen TUI | REPL (macOS and Linux) | What happens |
+| :--- | :--- | :--- | :--- |
+| Steer | Type, then `Enter` | Type, then `Enter` | The model sees your message at its next step |
+| Queue | Type, then `Tab` | `/queue <text>` | Sent when the turn ends |
+| Stop | `Esc` | `Ctrl+C` or `/stop` | Ends the turn, its commands and its subagents. The conversation and finished edits stay, and `/undo` reverts the edits |
+| Change model | `F2` or `/model <spec>` | `/model <spec>` | Switches when the turn ends, before queued messages are sent |
+
+After a stop, messages that were not sent are not sent later: the TUI puts them back in the input box, and the REPL prints them. Background tasks started with `task_start` keep running.
+
 ### 3. Headless CLI Automation (`kestrel run`)
 
 ```bash
@@ -450,6 +461,8 @@ for await (const ev of client.streamPrompt("/review src/lib.rs")) {
 }
 await client.close();
 ```
+
+While a prompt runs, `client.steer("...")` gives the model a message and `client.stop()` ends the turn. `client.prompt("...", { queue: true })` and `client.switchModel("...", { queue: true })` wait for the turn to end. Python has the same methods, called from another thread or with `AsyncKestrelClient`. Over JSON-RPC they are `session.steer`, `session.stop` and the `queue` parameter. The HTTP daemon handles one request at a time, so it has none of these.
 
 #### Official Python SDK (`sdks/python`, `kestrel-code-sdk`)
 Zero mandatory runtime dependencies (Python `3.9+` stdlib, sync `KestrelClient` + async `AsyncKestrelClient` + `KestrelHttpClient`, `py.typed`) with `@client.tool` bidirectional callbacks:

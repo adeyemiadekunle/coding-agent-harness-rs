@@ -62,6 +62,15 @@ impl ApprovalHandler for StdinApprovalHandler {
     fn confirm(&self, action_summary: &str) -> bool {
         eprint!("[approval] Allow {action_summary}? [y/N]: ");
         let _ = io::stderr().flush();
+        let _reading = crate::process::TERMINAL_INPUT.lock().unwrap();
+        #[cfg(unix)]
+        if io::IsTerminal::is_terminal(&io::stdin()) {
+            while !crate::process::line_ready(std::time::Duration::from_millis(100)) {
+                if crate::turn::stopped() {
+                    return false;
+                }
+            }
+        }
         let mut line = String::new();
         if io::stdin().lock().read_line(&mut line).is_ok() {
             let trimmed = line.trim().to_ascii_lowercase();
@@ -126,13 +135,13 @@ impl ApprovalHandler for ChannelApprovalHandler {
         if self.req_tx.lock().unwrap().send(req).is_err() {
             return false;
         }
-        match reply_rx.recv() {
-            Ok(ApprovalDecision::AllowOnce) => true,
-            Ok(ApprovalDecision::AlwaysAllowCategory) => {
+        match crate::turn::receive(&reply_rx, None) {
+            Some(ApprovalDecision::AllowOnce) => true,
+            Some(ApprovalDecision::AlwaysAllowCategory) => {
                 self.always_allowed.lock().unwrap().insert(cat);
                 true
             }
-            Ok(ApprovalDecision::Deny) | Err(_) => false,
+            Some(ApprovalDecision::Deny) | None => false,
         }
     }
 }

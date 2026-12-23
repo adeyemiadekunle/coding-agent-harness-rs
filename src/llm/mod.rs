@@ -326,14 +326,15 @@ impl LlmClient {
                     prep_req,
                     &self.capabilities,
                     if has_cb { Some(&mut forward) } else { None },
-                )?
+                )
             };
+            // Also after an error, because the reply may have been stopped on purpose.
             if let Some(ref mut cb) = on_event {
                 for flushed in xml_filter.finish() {
                     cb(flushed);
                 }
             }
-            Ok(r)
+            r
         };
 
         let mut resp = match run_attempt(&prep) {

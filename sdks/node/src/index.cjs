@@ -275,10 +275,19 @@ class KestrelClient {
       return await this.rpc("session.prompt", {
         prompt: promptText,
         expand_commands: opts.expandCommands ?? true,
+        queue: opts.queue ?? false,
       });
     } finally {
       if (off) off();
     }
+  }
+
+  async steer(message) {
+    return (await this.rpc("session.steer", { message })).accepted;
+  }
+
+  async stop() {
+    return (await this.rpc("session.stop")).stopped;
   }
 
   /**
@@ -365,8 +374,8 @@ class KestrelClient {
     });
   }
 
-  async switchModel(model) {
-    return this.rpc("session.switch_model", { model });
+  async switchModel(model, opts = {}) {
+    return this.rpc("session.switch_model", { model, queue: opts.queue ?? false });
   }
 
   async setExecutionMode(mode) {

@@ -39,6 +39,10 @@ class PromptResult:
     estimated_cost_usd: float = 0.0
     turns_completed: int = 0
     session_id: str = ""
+    stopped: bool = False
+    """Whether `stop()` ended the turn early."""
+    unsent: List[str] = field(default_factory=list)
+    """Messages given to `steer()` that the model never saw, because the turn was stopped."""
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PromptResult":
@@ -48,6 +52,8 @@ class PromptResult:
             estimated_cost_usd=float(data.get("estimated_cost_usd", 0.0)),
             turns_completed=int(data.get("turns_completed", 0)),
             session_id=str(data.get("session_id", "")),
+            stopped=bool(data.get("stopped", False)),
+            unsent=list(data.get("unsent", [])),
         )
 
 
@@ -453,15 +459,19 @@ class KestrelClient:
         *,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         expand_commands: bool = True,
+        queue: bool = False,
         timeout: Optional[float] = None,
     ) -> PromptResult:
+        """Runs a turn and returns its result. While another turn runs, this fails unless `queue`
+        is set: then it waits, and is dropped if that turn is stopped. Never queue from inside a
+        host tool, which the running turn waits for."""
         if on_event is not None:
             with self._state_lock:
                 self._event_listeners.append(on_event)
         try:
             res = self.rpc(
                 "session.prompt",
-                {"prompt": prompt_text, "expand_commands": expand_commands},
+                {"prompt": prompt_text, "expand_commands": expand_commands, "queue": queue},
                 timeout=timeout,
             )
             return PromptResult.from_dict(res)
@@ -470,6 +480,16 @@ class KestrelClient:
                 with self._state_lock:
                     if on_event in self._event_listeners:
                         self._event_listeners.remove(on_event)
+
+    def steer(self, message: str) -> bool:
+        """Gives the running turn a message, which the model sees at its next step. Call it from
+        another thread than the prompt. Returns False if no turn takes it any more."""
+        return bool(self.rpc("session.steer", {"message": message}).get("accepted", False))
+
+    def stop(self) -> bool:
+        """Stops the running turn, which then returns what it has with `stopped` set. Queued
+        prompts are dropped. Returns False if no turn was running."""
+        return bool(self.rpc("session.stop", {}).get("stopped", False))
 
     def stream_prompt(
         self, prompt_text: str, *, expand_commands: bool = True
@@ -567,8 +587,14 @@ class KestrelClient:
 
         return decorator
 
-    def switch_model(self, model: str) -> Dict[str, Any]:
-        return self.rpc("session.switch_model", {"model": model})
+    def switch_model(self, model: str, *, queue: bool = False) -> Dict[str, Any]:
+        """Switches the model. While a turn runs, this fails unless `queue` is set: then it waits
+        for the turn to end."""
+        return self.rpc(
+            "session.switch_model",
+            {"model": model, "queue": queue},
+            timeout=None if queue else _DEFAULT_TIMEOUT,
+        )
 
     def set_execution_mode(self, mode: str) -> Dict[str, Any]:
         return self.rpc("session.set_execution_mode", {"mode": mode})
@@ -631,11 +657,20 @@ class AsyncKestrelClient:
         return await asyncio.to_thread(self._sync.info)
 
     async def prompt(
-        self, prompt_text: str, *, expand_commands: bool = True
+        self, prompt_text: str, *, expand_commands: bool = True, queue: bool = False
     ) -> PromptResult:
         return await asyncio.to_thread(
-            self._sync.prompt, prompt_text, expand_commands=expand_commands
+            self._sync.prompt, prompt_text, expand_commands=expand_commands, queue=queue
         )
+
+    async def steer(self, message: str) -> bool:
+        return await asyncio.to_thread(self._sync.steer, message)
+
+    async def stop(self) -> bool:
+        return await asyncio.to_thread(self._sync.stop)
+
+    async def switch_model(self, model: str, *, queue: bool = False) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.switch_model, model, queue=queue)
 
     async def stream_prompt(
         self, prompt_text: str, *, expand_commands: bool = True

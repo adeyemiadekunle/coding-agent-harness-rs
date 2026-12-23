@@ -131,6 +131,8 @@ impl HookRunner {
         is_error: Option<bool>,
         prompt: Option<&str>,
     ) -> HookDecision {
+        // Hooks have time limits of their own, and also run after a turn was stopped.
+        let _outside = crate::turn::join(None);
         let mut decision = HookDecision::allowed();
         if self.hooks.is_empty() {
             return decision;

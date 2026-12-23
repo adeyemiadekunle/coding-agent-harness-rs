@@ -29,6 +29,7 @@ pub mod tasks;
 pub mod tools;
 pub mod trust;
 pub mod tui;
+pub mod turn;
 pub mod verify;
 pub mod worktree;
 

@@ -86,10 +86,12 @@ impl<'a> VmHost for NativeVmHost<'a> {
         };
         let outputs: Vec<GatedOutput> = if at_once > 1 {
             let next = AtomicUsize::new(0);
+            let turn = crate::turn::current();
             let slots: Vec<Mutex<Option<GatedOutput>>> =
                 specs.iter().map(|_| Mutex::new(None)).collect();
             std::thread::scope(|s| {
                 let work = || {
+                    let _turn = crate::turn::join(turn.clone());
                     while let Some((n, (tool, name, args))) = {
                         let n = next.fetch_add(1, Ordering::Relaxed);
                         specs.get(n).map(|spec| (n, spec))
@@ -154,7 +156,7 @@ impl<'a> VmHost for NativeVmHost<'a> {
     }
 
     fn is_timed_out(&self, timeout: Duration) -> bool {
-        self.start.elapsed().saturating_sub(self.in_tools) > timeout
+        crate::turn::stopped() || self.start.elapsed().saturating_sub(self.in_tools) > timeout
     }
 }
 
@@ -173,11 +175,15 @@ impl CodeModeVm {
         limits: VmLimits,
     ) -> Result<(VmExecutionReport, Vec<ContentPart>)> {
         // The interpreter recurses with the script, and callers may be on small worker stacks.
+        let turn = crate::turn::current();
         std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("codemode-vm".into())
                 .stack_size(RECOMMENDED_STACK_BYTES)
-                .spawn_scoped(scope, || Self::execute_on_this_stack(src, ctx, limits))
+                .spawn_scoped(scope, || {
+                    let _turn = crate::turn::join(turn);
+                    Self::execute_on_this_stack(src, ctx, limits)
+                })
                 .map_err(|e| anyhow::anyhow!("cannot start Code Mode thread: {e}"))?
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error: Code Mode VM panicked")))

@@ -73,6 +73,9 @@ impl Tool for BashTool {
         if run.timed_out {
             combined.push_str(&format!("[timed out after {timeout_secs}s]\n"));
         }
+        if run.stopped {
+            combined.push_str("[ended early: the user stopped the turn]\n");
+        }
         if run.killed_leftovers {
             combined.push_str(
                 "[background processes left by this command were stopped; use task_start for long-running processes]\n",

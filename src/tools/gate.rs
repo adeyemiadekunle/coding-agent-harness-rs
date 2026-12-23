@@ -103,6 +103,12 @@ impl ToolGate {
         ctx: &ToolContext,
     ) -> GatedOutput {
         let start = Instant::now();
+        if crate::turn::stopped() {
+            return GatedOutput {
+                output: ToolOutput::err("not run: the user stopped the turn"),
+                hook_context: Vec::new(),
+            };
+        }
         if let Some(raw) = malformed_arguments(&args) {
             let shown: String = raw.chars().take(300).collect();
             let msg = format!(
