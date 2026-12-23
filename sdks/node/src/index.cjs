@@ -108,11 +108,13 @@ class KestrelClient {
     if (this.options.executionMode) args.push("--execution-mode", String(this.options.executionMode));
     if (this.options.sandbox) args.push("--sandbox", String(this.options.sandbox));
     if (this.options.baseUrl) args.push("--base-url", String(this.options.baseUrl));
-    if (this.options.apiKey) args.push("--api-key", String(this.options.apiKey));
     if (this.options.configPath) args.push("--config", String(this.options.configPath));
     args.push("serve", "--stdio");
 
     const env = { ...process.env, ...(this.options.env || {}) };
+    if (this.options.apiKey) {
+      env.KESTREL_API_KEY = String(this.options.apiKey);
+    }
     this._proc = spawn(bin, args, {
       stdio: ["pipe", "pipe", "pipe"],
       env,

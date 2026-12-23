@@ -76,11 +76,28 @@ class TestPythonKestrelSdk(unittest.TestCase):
                 self.assertFalse(cm.is_error, cm.content)
                 self.assertIn("PY-TICKET-99: verified (mem=1)", cm.content)
 
-                # Streaming prompt + slash command expansion
+                # Streaming prompt + slash command expansion + flat event payload shape
                 events = list(client.stream_prompt("/test README.md"))
                 done = [e for e in events if e.get("type") == "PromptCompleted"]
                 self.assertEqual(len(done), 1)
                 self.assertIn("README.md", done[0]["result"].reply)
+                step_events = [e for e in events if e.get("type") == "step_started"]
+                self.assertTrue(step_events and isinstance(step_events[0].get("step"), int))
+
+                # Synchronous on_event listener runs off the RPC reader thread and can call RPCs safely
+                import threading
+
+                ev_done = threading.Event()
+                nested_mem_hits = []
+
+                def on_ev(ev: dict) -> None:
+                    if ev.get("type") == "step_started" and not ev_done.is_set():
+                        nested_mem_hits.append(len(client.memory.search("Ticket 99")))
+                        ev_done.set()
+
+                client.prompt("Check event callback", on_event=on_ev)
+                self.assertTrue(ev_done.wait(timeout=5.0), "on_event callback did not complete")
+                self.assertEqual(nested_mem_hits, [1])
 
                 # Skills & commands
                 skills = client.skills.list("typing")

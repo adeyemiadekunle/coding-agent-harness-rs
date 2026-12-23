@@ -23,8 +23,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum HarnessEvent {
     StepStarted {
         step: usize,
@@ -70,6 +69,132 @@ pub enum HarnessEvent {
         steps: usize,
         usage: TokenUsage,
     },
+}
+
+impl Serialize for HarnessEvent {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Wire<'a> {
+            StepStarted {
+                step: usize,
+                max_steps: usize,
+                model: &'a str,
+            },
+            ThinkingDelta {
+                text: &'a str,
+            },
+            TextDelta {
+                text: &'a str,
+            },
+            FallbackActivated {
+                reason: &'a str,
+            },
+            ToolCallRequested {
+                id: &'a str,
+                name: &'a str,
+                arguments: &'a serde_json::Value,
+            },
+            ToolCallCompleted {
+                id: &'a str,
+                name: &'a str,
+                is_error: bool,
+                preview: &'a str,
+                duration_ms: u64,
+            },
+            ContextCompacted {
+                before_est_tokens: usize,
+                after_est_tokens: usize,
+            },
+            RetryScheduled {
+                attempt: usize,
+                wait_ms: u64,
+                reason: &'a str,
+            },
+            ModelFailover {
+                from: &'a str,
+                to: &'a str,
+                reason: &'a str,
+            },
+            ArchitectPlanGenerated {
+                model: &'a str,
+                plan_preview: &'a str,
+            },
+            TurnFinished {
+                steps: usize,
+                usage: &'a TokenUsage,
+            },
+        }
+
+        let wire = match self {
+            Self::StepStarted {
+                step,
+                max_steps,
+                model,
+            } => Wire::StepStarted {
+                step: *step,
+                max_steps: *max_steps,
+                model,
+            },
+            Self::ThinkingDelta(text) => Wire::ThinkingDelta { text },
+            Self::TextDelta(text) => Wire::TextDelta { text },
+            Self::FallbackActivated { reason } => Wire::FallbackActivated { reason },
+            Self::ToolCallRequested {
+                id,
+                name,
+                arguments,
+            } => Wire::ToolCallRequested {
+                id,
+                name,
+                arguments,
+            },
+            Self::ToolCallCompleted {
+                id,
+                name,
+                is_error,
+                preview,
+                duration_ms,
+            } => Wire::ToolCallCompleted {
+                id,
+                name,
+                is_error: *is_error,
+                preview,
+                duration_ms: *duration_ms,
+            },
+            Self::ContextCompacted {
+                before_est_tokens,
+                after_est_tokens,
+            } => Wire::ContextCompacted {
+                before_est_tokens: *before_est_tokens,
+                after_est_tokens: *after_est_tokens,
+            },
+            Self::RetryScheduled {
+                attempt,
+                wait_ms,
+                reason,
+            } => Wire::RetryScheduled {
+                attempt: *attempt,
+                wait_ms: *wait_ms,
+                reason,
+            },
+            Self::ModelFailover { from, to, reason } => Wire::ModelFailover { from, to, reason },
+            Self::ArchitectPlanGenerated {
+                model,
+                plan_preview,
+            } => Wire::ArchitectPlanGenerated {
+                model,
+                plan_preview,
+            },
+            Self::TurnFinished { steps, usage } => Wire::TurnFinished {
+                steps: *steps,
+                usage,
+            },
+        };
+        wire.serialize(serializer)
+    }
 }
 
 pub trait EventSink: Send + Sync {

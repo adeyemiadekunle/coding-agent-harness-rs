@@ -208,7 +208,11 @@ class KestrelClient:
         self._pending: Dict[int, "queue.Queue[Dict[str, Any]]"] = {}
         self._tool_handlers: Dict[str, Callable[[Dict[str, Any]], Any]] = {}
         self._event_listeners: List[Callable[[Dict[str, Any]], None]] = []
+        self._event_queue: "queue.Queue[Optional[Tuple[Dict[str, Any], List[Callable[[Dict[str, Any]], None]]]]]" = (
+            queue.Queue()
+        )
         self._reader_thread: Optional[threading.Thread] = None
+        self._event_thread: Optional[threading.Thread] = None
         self._closed = False
 
         self.skills = _SkillsApi(self)
@@ -234,14 +238,14 @@ class KestrelClient:
             args.extend(["--sandbox", str(self._sandbox)])
         if self._base_url:
             args.extend(["--base-url", str(self._base_url)])
-        if self._api_key:
-            args.extend(["--api-key", str(self._api_key)])
         if self._config_path:
             args.extend(["--config", str(self._config_path)])
         args.extend(["serve", "--stdio"])
 
         proc_env = os.environ.copy()
         proc_env.update(self._extra_env)
+        if self._api_key:
+            proc_env["KESTREL_API_KEY"] = str(self._api_key)
 
         self._proc = subprocess.Popen(
             args,
@@ -253,6 +257,10 @@ class KestrelClient:
             bufsize=1,
             env=proc_env,
         )
+        self._event_thread = threading.Thread(
+            target=self._event_loop, name="kestrel-rpc-events", daemon=True
+        )
+        self._event_thread.start()
         self._reader_thread = threading.Thread(
             target=self._read_loop, name="kestrel-rpc-reader", daemon=True
         )
@@ -279,11 +287,34 @@ class KestrelClient:
                     continue
                 self._handle_incoming(msg)
         finally:
+            self._event_queue.put(None)
             with self._state_lock:
                 pending = list(self._pending.values())
                 self._pending.clear()
             for q in pending:
                 q.put({"error": {"code": -32001, "message": "Kestrel stdio process exited"}})
+
+    def _event_loop(self) -> None:
+        while True:
+            item = self._event_queue.get()
+            if item is None:
+                break
+            ev, listeners = item
+            if ev is None and isinstance(listeners, threading.Event):
+                listeners.set()
+                continue
+            for fn in listeners:
+                try:
+                    fn(ev)
+                except Exception:
+                    pass
+
+    def _flush_events(self, timeout: float = 2.0) -> None:
+        if threading.current_thread() is self._event_thread:
+            return
+        done = threading.Event()
+        self._event_queue.put((None, done))  # type: ignore[arg-type]
+        done.wait(timeout=timeout)
 
     def _handle_incoming(self, msg: Dict[str, Any]) -> None:
         method = msg.get("method")
@@ -291,11 +322,8 @@ class KestrelClient:
             ev = msg.get("params") or {}
             with self._state_lock:
                 listeners = list(self._event_listeners)
-            for fn in listeners:
-                try:
-                    fn(ev)
-                except Exception:
-                    pass
+            if listeners:
+                self._event_queue.put((ev, listeners))
             return
 
         if method == "tool.invoke" and "id" in msg:
@@ -416,8 +444,10 @@ class KestrelClient:
                 res = self.prompt(
                     prompt_text, on_event=listener, expand_commands=expand_commands
                 )
+                self._flush_events()
                 ev_queue.put(("done", res))
             except Exception as exc:
+                self._flush_events()
                 ev_queue.put(("error", exc))
 
         t = threading.Thread(target=runner, daemon=True)
@@ -510,6 +540,7 @@ class KestrelClient:
         if self._closed:
             return
         self._closed = True
+        self._event_queue.put(None)
         if self._proc is not None:
             try:
                 if self._proc.stdin is not None:

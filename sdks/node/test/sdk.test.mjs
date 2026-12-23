@@ -63,6 +63,10 @@ test("Node/TS SDK end-to-end: stdio RPC, streaming, bidirectional JS tool callba
     const done = events.find((e) => e.type === "PromptCompleted");
     assert.ok(done, "expected PromptCompleted event");
     assert.ok(done.result.reply.includes("README.md"));
+    const stepStarted = events.find((e) => e.type === "step_started");
+    assert.ok(stepStarted && typeof stepStarted.step === "number", "flat step_started shape preserved");
+    const turnFinished = events.find((e) => e.type === "turn_finished");
+    assert.ok(turnFinished && turnFinished.usage, "flat turn_finished usage shape preserved");
 
     // 3. Bidirectional JS host tool callback (including nested client RPC during callback!)
     await client.memory.save("Ticket 77 belongs to checkout-service", {

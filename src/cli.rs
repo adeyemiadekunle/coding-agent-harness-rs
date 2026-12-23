@@ -39,7 +39,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub base_url: Option<String>,
 
-    /// Override provider API key
+    /// Override provider API key (prefer KESTREL_API_KEY env var over CLI argv)
     #[arg(long, global = true)]
     pub api_key: Option<String>,
 
@@ -106,6 +106,18 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+impl Cli {
+    /// Returns `--api-key` if passed explicitly, or falls back to the `KESTREL_API_KEY` env var
+    /// so SDKs and scripts can pass provider secrets without exposing them in process argv.
+    pub fn effective_api_key(&self) -> Option<String> {
+        self.api_key.clone().or_else(|| {
+            std::env::var("KESTREL_API_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+    }
 }
 
 #[derive(Debug, Subcommand)]
