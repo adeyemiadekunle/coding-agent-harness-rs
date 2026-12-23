@@ -2,6 +2,14 @@ use crate::llm::types::ToolDefinition;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use serde_json::{json, Value};
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
 pub struct SkillListTool;
 
 impl Tool for SkillListTool {
@@ -43,14 +51,15 @@ impl Tool for SkillListTool {
             .into_iter()
             .map(|r| {
                 let resources = ctx.skills.list_resources(&r.meta.name).unwrap_or_default();
+                let res_preview: Vec<String> = resources.into_iter().take(20).collect();
                 json!({
-                    "name": r.meta.name,
-                    "description": r.meta.description,
+                    "name": truncate_chars(&r.meta.name, 64),
+                    "description": truncate_chars(&r.meta.description, 240),
                     "source": r.source.label(),
-                    "globs": r.meta.globs,
-                    "triggers": r.meta.triggers,
-                    "tags": r.meta.tags,
-                    "resources": resources,
+                    "globs": r.meta.globs.iter().take(16).map(|g| truncate_chars(g, 128)).collect::<Vec<_>>(),
+                    "triggers": r.meta.triggers.iter().take(16).map(|t| truncate_chars(t, 64)).collect::<Vec<_>>(),
+                    "tags": r.meta.tags.iter().take(16).map(|t| truncate_chars(t, 64)).collect::<Vec<_>>(),
+                    "resources": res_preview,
                 })
             })
             .collect();
@@ -110,20 +119,24 @@ impl Tool for SkillLoadTool {
             .unwrap_or_default();
         let mut out = format!(
             "# Skill: {}\nSource: {}\nDescription: {}\n",
-            rec.meta.name,
+            truncate_chars(&rec.meta.name, 64),
             rec.source.label(),
-            rec.meta.description
+            truncate_chars(&rec.meta.description, 240)
         );
         if !rec.meta.allowed_tools.is_empty() {
-            out.push_str(&format!(
-                "Recommended tools: {}\n",
-                rec.meta.allowed_tools.join(", ")
-            ));
+            let tools_preview = truncate_chars(&rec.meta.allowed_tools.join(", "), 512);
+            out.push_str(&format!("Recommended tools: {tools_preview}\n"));
         }
         if !resources.is_empty() {
+            let shown: Vec<&str> = resources.iter().take(32).map(String::as_str).collect();
+            let suffix = if resources.len() > shown.len() {
+                format!(" (+{} more)", resources.len() - shown.len())
+            } else {
+                String::new()
+            };
+            let res_preview = truncate_chars(&shown.join(", "), 1024);
             out.push_str(&format!(
-                "Bundled resources (read via `skill_read_resource`): {}\n",
-                resources.join(", ")
+                "Bundled resources (read via `skill_read_resource`): {res_preview}{suffix}\n"
             ));
         }
         out.push_str("\n---\n\n");

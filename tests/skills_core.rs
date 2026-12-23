@@ -511,4 +511,17 @@ fn skill_load_bounds_output_and_cli_sanitizes_terminal_escape_sequences() {
         !stdout.contains('\x1b'),
         "CLI skill list must strip ESC control sequences from untrusted metadata"
     );
+
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().unwrap();
+        let skills_root = ws.path().join(".kestrel/skills");
+        std::os::unix::fs::symlink(outside.path(), skills_root.join("escape-skill")).unwrap();
+        let err = SkillManager::scaffold_skill(&skills_root, "escape-skill", "Nope").unwrap_err();
+        assert!(
+            err.to_string().contains("symlinked destination"),
+            "unexpected error: {err}"
+        );
+        assert!(!outside.path().join("SKILL.md").exists());
+    }
 }

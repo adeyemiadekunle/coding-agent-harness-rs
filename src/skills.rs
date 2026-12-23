@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_DISCOVERED_SKILLS: usize = 128;
+const MAX_EXAMINED_SKILL_DIRS: usize = 256;
 const MAX_DISCOVERED_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SKILL_MD_BYTES: u64 = 128 * 1024;
 const MAX_SKILL_RESOURCE_BYTES: usize = 64 * 1024;
@@ -124,9 +125,13 @@ impl SkillManager {
     /// Useful for isolated tests and SDK `skill_dir(...)` customization.
     pub fn discover_from_roots(roots: &[(PathBuf, SkillSource)]) -> Self {
         let mut skills: BTreeMap<String, SkillRecord> = BTreeMap::new();
+        let mut examined_dirs = 0usize;
         let mut total_bytes = 0usize;
         'roots: for (root, source) in roots {
-            if skills.len() >= MAX_DISCOVERED_SKILLS || total_bytes >= MAX_DISCOVERED_TOTAL_BYTES {
+            if skills.len() >= MAX_DISCOVERED_SKILLS
+                || examined_dirs >= MAX_EXAMINED_SKILL_DIRS
+                || total_bytes >= MAX_DISCOVERED_TOTAL_BYTES
+            {
                 break;
             }
             if !root.is_dir() {
@@ -147,10 +152,12 @@ impl SkillManager {
 
             for dir in dirs {
                 if skills.len() >= MAX_DISCOVERED_SKILLS
+                    || examined_dirs >= MAX_EXAMINED_SKILL_DIRS
                     || total_bytes >= MAX_DISCOVERED_TOTAL_BYTES
                 {
                     break 'roots;
                 }
+                examined_dirs += 1;
                 let Ok(dir_canon) = dir.canonicalize() else {
                     continue;
                 };
@@ -187,10 +194,12 @@ impl SkillManager {
                 {
                     continue;
                 }
-                if total_bytes.saturating_add(raw_bytes.len()) > MAX_DISCOVERED_TOTAL_BYTES {
-                    continue;
+                // Charge examined bytes against the aggregate discovery budget BEFORE duplicate
+                // checks so repeated duplicate-name files cannot force unbounded I/O.
+                total_bytes = total_bytes.saturating_add(raw_bytes.len());
+                if total_bytes > MAX_DISCOVERED_TOTAL_BYTES {
+                    break 'roots;
                 }
-                let raw_len = raw_bytes.len();
                 let Ok(raw) = String::from_utf8(raw_bytes) else {
                     continue;
                 };
@@ -203,7 +212,6 @@ impl SkillManager {
                 if key.is_empty() || skills.contains_key(&key) {
                     continue;
                 }
-                total_bytes = total_bytes.saturating_add(raw_len);
                 skills.insert(
                     key,
                     SkillRecord {
@@ -397,13 +405,52 @@ impl SkillManager {
         {
             bail!("invalid skill name '{name}': use 1-64 ASCII letters, digits, '-' or '_'");
         }
-        let skill_dir = base_dir.join(clean);
+        std::fs::create_dir_all(base_dir)
+            .with_context(|| format!("failed creating skills root {}", base_dir.display()))?;
+        let base_canon = base_dir
+            .canonicalize()
+            .with_context(|| format!("failed canonicalizing skills root {}", base_dir.display()))?;
+        let skill_dir = base_canon.join(clean);
+        if let Ok(meta) = std::fs::symlink_metadata(&skill_dir) {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to scaffold skill into symlinked destination {}",
+                    skill_dir.display()
+                );
+            }
+            if let Ok(dir_canon) = skill_dir.canonicalize() {
+                if !dir_canon.starts_with(&base_canon) {
+                    bail!(
+                        "refusing to scaffold skill outside root {}",
+                        base_canon.display()
+                    );
+                }
+            }
+        }
         let skill_file = skill_dir.join("SKILL.md");
-        if skill_file.exists() {
+        if std::fs::symlink_metadata(&skill_file).is_ok() {
             bail!("skill already exists at {}", skill_file.display());
         }
-        std::fs::create_dir_all(skill_dir.join("references"))
+        let refs_dir = skill_dir.join("references");
+        if let Ok(meta) = std::fs::symlink_metadata(&refs_dir) {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to scaffold skill into symlinked references dir {}",
+                    refs_dir.display()
+                );
+            }
+        }
+        std::fs::create_dir_all(&refs_dir)
             .with_context(|| format!("failed creating skill dir {}", skill_dir.display()))?;
+        let skill_dir_canon = skill_dir
+            .canonicalize()
+            .with_context(|| format!("failed canonicalizing {}", skill_dir.display()))?;
+        if !skill_dir_canon.starts_with(&base_canon) {
+            bail!(
+                "refusing to scaffold skill outside root {}",
+                base_canon.display()
+            );
+        }
         let desc = if description.trim().is_empty() {
             format!("Specialized workflow instructions for {clean}")
         } else {
