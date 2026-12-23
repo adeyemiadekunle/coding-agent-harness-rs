@@ -293,16 +293,36 @@ fn glob_match_slice(pat: &[char], text: &[char]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
-    let mut star_is_double = false;
 
     while ti < text.len() {
         if pi + 1 < pat.len() && pat[pi] == '*' && pat[pi + 1] == '*' {
-            // Collapse consecutive `**` and optional following `/`.
-            pi += 2;
-            if pi < pat.len() && pat[pi] == '/' {
-                pi += 1;
+            // Collapse consecutive `**` and track whether it ended with a `/` segment separator.
+            let at_segment_start = ti == 0 || text[ti - 1] == '/';
+            let mut followed_by_slash = false;
+            while pi + 1 < pat.len() && pat[pi] == '*' && pat[pi + 1] == '*' {
+                pi += 2;
+                if pi < pat.len() && pat[pi] == '/' {
+                    pi += 1;
+                    followed_by_slash = true;
+                } else {
+                    followed_by_slash = false;
+                }
             }
-            // Recursively check suffix matches at every boundary (handles `a/**/b` and `**/foo.rs`).
+            if followed_by_slash {
+                // `**/` matches zero or more complete path segments, so the suffix can only
+                // match at a path-segment boundary (current position if at segment start, or
+                // immediately after any `/`).
+                if at_segment_start && glob_match_slice(&pat[pi..], &text[ti..]) {
+                    return true;
+                }
+                for k in ti..text.len() {
+                    if text[k] == '/' && glob_match_slice(&pat[pi..], &text[k + 1..]) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            // Bare `**` (e.g. `src/**` or `**.rs`) matches any sequence of characters.
             for next_ti in ti..=text.len() {
                 if glob_match_slice(&pat[pi..], &text[next_ti..]) {
                     return true;
@@ -312,13 +332,12 @@ fn glob_match_slice(pat: &[char], text: &[char]) -> bool {
         } else if pi < pat.len() && pat[pi] == '*' {
             star_pi = Some(pi);
             star_ti = ti;
-            star_is_double = false;
             pi += 1;
         } else if pi < pat.len() && (pat[pi] == '?' && text[ti] != '/' || pat[pi] == text[ti]) {
             pi += 1;
             ti += 1;
         } else if let Some(sp) = star_pi {
-            if !star_is_double && text[star_ti] == '/' {
+            if text[star_ti] == '/' {
                 return false;
             }
             star_ti += 1;
@@ -498,6 +517,13 @@ Always include a rollback section.\r\n";
     #[test]
     fn glob_and_trigger_matching_work_across_nested_paths() {
         assert!(glob_matches("**/*.rs", "src/tools/skill_tools.rs"));
+        assert!(glob_matches("**/foo.rs", "foo.rs"));
+        assert!(glob_matches("**/foo.rs", "a/b/foo.rs"));
+        assert!(!glob_matches("**/foo.rs", "notfoo.rs"));
+        assert!(!glob_matches("**/foo.rs", "a/notfoo.rs"));
+        assert!(glob_matches("a/**/b.rs", "a/b.rs"));
+        assert!(glob_matches("a/**/b.rs", "a/x/y/b.rs"));
+        assert!(!glob_matches("a/**/b.rs", "a/notb.rs"));
         assert!(glob_matches("*.rs", "src/main.rs"));
         assert!(glob_matches(
             "migrations/**/*.sql",

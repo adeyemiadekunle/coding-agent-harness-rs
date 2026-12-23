@@ -255,8 +255,8 @@ impl SkillManager {
                 if selected.len() >= MAX_AUTO_ACTIVATED_SKILLS {
                     break;
                 }
-                if !selected.is_empty() && total_chars + rec.body.len() > MAX_AUTO_ACTIVATED_CHARS {
-                    break;
+                if total_chars + rec.body.len() > MAX_AUTO_ACTIVATED_CHARS {
+                    continue;
                 }
                 total_chars += rec.body.len();
                 selected.push(rec);

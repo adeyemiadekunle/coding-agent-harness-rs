@@ -322,3 +322,32 @@ fn cli_skill_new_list_and_show_end_to_end() {
     assert!(show_out.contains("Name:        deploy-check"));
     assert!(show_out.contains("workspace(.kestrel)"));
 }
+
+#[test]
+fn auto_activation_enforces_budget_on_first_oversized_skill() {
+    let ws = TempDir::new().unwrap();
+    let huge_dir = ws.path().join(".kestrel/skills/a-huge-skill");
+    let small_dir = ws.path().join(".kestrel/skills/b-small-skill");
+    std::fs::create_dir_all(&huge_dir).unwrap();
+    std::fs::create_dir_all(&small_dir).unwrap();
+
+    let huge_body = "x".repeat(13_000);
+    std::fs::write(
+        huge_dir.join("SKILL.md"),
+        format!("---\nname: a-huge-skill\ndescription: Oversized skill\ntriggers: [deploy]\n---\n{huge_body}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        small_dir.join("SKILL.md"),
+        "---\nname: b-small-skill\ndescription: Compact deploy checklist\ntriggers: [deploy]\n---\nRun smoke tests.\n",
+    )
+    .unwrap();
+
+    let mgr = SkillManager::discover_from_roots(&[(
+        ws.path().join(".kestrel/skills"),
+        SkillSource::WorkspaceKestrel,
+    )]);
+    let selected = mgr.select_auto_activated("please deploy now", &[], &HashSet::new());
+    let names: Vec<&str> = selected.iter().map(|s| s.meta.name.as_str()).collect();
+    assert_eq!(names, vec!["b-small-skill"]);
+}
