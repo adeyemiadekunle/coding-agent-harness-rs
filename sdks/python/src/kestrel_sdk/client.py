@@ -211,6 +211,7 @@ class KestrelClient:
         self._event_queue: "queue.Queue[Optional[Tuple[Dict[str, Any], List[Callable[[Dict[str, Any]], None]]]]]" = (
             queue.Queue()
         )
+        self._event_loop_stopped = threading.Event()
         self._reader_thread: Optional[threading.Thread] = None
         self._event_thread: Optional[threading.Thread] = None
         self._closed = False
@@ -295,26 +296,30 @@ class KestrelClient:
                 q.put({"error": {"code": -32001, "message": "Kestrel stdio process exited"}})
 
     def _event_loop(self) -> None:
-        while True:
-            item = self._event_queue.get()
-            if item is None:
-                break
-            ev, listeners = item
-            if ev is None and isinstance(listeners, threading.Event):
-                listeners.set()
-                continue
-            for fn in listeners:
-                try:
-                    fn(ev)
-                except Exception:
-                    pass
+        try:
+            while True:
+                item = self._event_queue.get()
+                if item is None:
+                    break
+                ev, listeners = item
+                if ev is None and isinstance(listeners, threading.Event):
+                    listeners.set()
+                    continue
+                for fn in listeners:
+                    try:
+                        fn(ev)
+                    except Exception:
+                        pass
+        finally:
+            self._event_loop_stopped.set()
 
-    def _flush_events(self, timeout: float = 2.0) -> None:
+    def _flush_events(self) -> None:
         if threading.current_thread() is self._event_thread:
             return
         done = threading.Event()
         self._event_queue.put((None, done))  # type: ignore[arg-type]
-        done.wait(timeout=timeout)
+        while not done.is_set() and not self._event_loop_stopped.is_set():
+            done.wait(timeout=0.1)
 
     def _handle_incoming(self, msg: Dict[str, Any]) -> None:
         method = msg.get("method")
