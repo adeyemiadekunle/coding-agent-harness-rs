@@ -328,73 +328,102 @@ pub fn glob_matches(pattern: &str, path: &str) -> bool {
     false
 }
 
-fn glob_match_slice(pat: &[char], text: &[char]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobToken {
+    DoubleStarSlash,
+    DoubleStar,
+    Star,
+    Question,
+    Lit(char),
+}
 
-    while ti < text.len() {
-        if pi + 1 < pat.len() && pat[pi] == '*' && pat[pi + 1] == '*' {
-            // Collapse consecutive `**` and track whether it ended with a `/` segment separator.
-            let at_segment_start = ti == 0 || text[ti - 1] == '/';
+fn tokenize_glob(pat: &[char]) -> Vec<GlobToken> {
+    let mut tokens = Vec::with_capacity(pat.len());
+    let mut i = 0usize;
+    while i < pat.len() {
+        if i + 1 < pat.len() && pat[i] == '*' && pat[i + 1] == '*' {
             let mut followed_by_slash = false;
-            while pi + 1 < pat.len() && pat[pi] == '*' && pat[pi + 1] == '*' {
-                pi += 2;
-                if pi < pat.len() && pat[pi] == '/' {
-                    pi += 1;
+            while i + 1 < pat.len() && pat[i] == '*' && pat[i + 1] == '*' {
+                i += 2;
+                if i < pat.len() && pat[i] == '/' {
+                    i += 1;
                     followed_by_slash = true;
                 } else {
                     followed_by_slash = false;
                 }
             }
-            if followed_by_slash {
-                // `**/` matches zero or more complete path segments, so the suffix can only
-                // match at a path-segment boundary (current position if at segment start, or
-                // immediately after any `/`).
-                if at_segment_start && glob_match_slice(&pat[pi..], &text[ti..]) {
-                    return true;
-                }
-                for k in ti..text.len() {
-                    if text[k] == '/' && glob_match_slice(&pat[pi..], &text[k + 1..]) {
-                        return true;
-                    }
-                }
-                return false;
+            tokens.push(if followed_by_slash {
+                GlobToken::DoubleStarSlash
+            } else {
+                GlobToken::DoubleStar
+            });
+        } else if pat[i] == '*' {
+            if !matches!(tokens.last(), Some(GlobToken::Star)) {
+                tokens.push(GlobToken::Star);
             }
-            // Bare `**` (e.g. `src/**` or `**.rs`) matches any sequence of characters.
-            for next_ti in ti..=text.len() {
-                if glob_match_slice(&pat[pi..], &text[next_ti..]) {
-                    return true;
-                }
-            }
-            return false;
-        } else if pi < pat.len() && pat[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < pat.len() && (pat[pi] == '?' && text[ti] != '/' || pat[pi] == text[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_pi {
-            if text[star_ti] == '/' {
-                return false;
-            }
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
+            i += 1;
+        } else if pat[i] == '?' {
+            tokens.push(GlobToken::Question);
+            i += 1;
         } else {
-            return false;
+            tokens.push(GlobToken::Lit(pat[i]));
+            i += 1;
         }
+    }
+    tokens
+}
+
+/// Linear-space, O(|P| * |T|) iterative dynamic-programming glob matcher (immune to ReDoS).
+fn glob_match_slice(pat: &[char], text: &[char]) -> bool {
+    let tokens = tokenize_glob(pat);
+    let n = text.len();
+    let mut next_row = vec![false; n + 1];
+    next_row[n] = true;
+    let mut cur_row = vec![false; n + 1];
+
+    for &tok in tokens.iter().rev() {
+        cur_row.fill(false);
+        match tok {
+            GlobToken::DoubleStarSlash => {
+                // `**/` matches zero or more whole path segments, so the remainder may start
+                // at `ti` (when `ti` is a segment boundary) or immediately after any `/` >= `ti`.
+                let mut any_after_slash = false;
+                for ti in (0..=n).rev() {
+                    if ti < n && text[ti] == '/' {
+                        any_after_slash |= next_row[ti + 1];
+                    }
+                    let at_segment_start = ti == 0 || text[ti - 1] == '/';
+                    cur_row[ti] = (at_segment_start && next_row[ti]) || any_after_slash;
+                }
+            }
+            GlobToken::DoubleStar => {
+                let mut any_suffix = false;
+                for ti in (0..=n).rev() {
+                    any_suffix |= next_row[ti];
+                    cur_row[ti] = any_suffix;
+                }
+            }
+            GlobToken::Star => {
+                cur_row[n] = next_row[n];
+                for ti in (0..n).rev() {
+                    cur_row[ti] = next_row[ti] || (text[ti] != '/' && cur_row[ti + 1]);
+                }
+            }
+            GlobToken::Question => {
+                for ti in 0..n {
+                    cur_row[ti] = text[ti] != '/' && next_row[ti + 1];
+                }
+            }
+            GlobToken::Lit(c) => {
+                for ti in 0..n {
+                    cur_row[ti] = text[ti] == c && next_row[ti + 1];
+                }
+            }
+        }
+        std::mem::swap(&mut next_row, &mut cur_row);
     }
 
-    while pi < pat.len() {
-        if pat[pi] == '*' || (pat[pi] == '/' && pi > 0 && pat[pi - 1] == '*') {
-            pi += 1;
-        } else {
-            break;
-        }
-    }
-    pi == pat.len()
+    next_row[0]
 }
 
 /// Portable in-memory catalog of skills for progressive-disclosure prompt rendering and matching.
@@ -600,6 +629,8 @@ Always include a rollback section.\r\n";
         assert!(glob_matches("a/**/b.rs", "a/b.rs"));
         assert!(glob_matches("a/**/b.rs", "a/x/y/b.rs"));
         assert!(!glob_matches("a/**/b.rs", "a/notb.rs"));
+        // Pathological multi-`**` pattern must complete in polynomial time without backtracking blowup.
+        assert!(!glob_matches("**a**a**a**a**a**a**a**ab", &"a".repeat(120)));
         assert!(glob_matches("*.rs", "src/main.rs"));
         assert!(glob_matches(
             "migrations/**/*.sql",
