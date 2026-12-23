@@ -1,6 +1,7 @@
 use crate::config::HarnessConfig;
 use crate::hooks::HookConfig;
 use crate::intel::lsp::LspServerConfig;
+use crate::llm::capabilities::{ModelSpec, ProviderKind};
 use crate::mcp::McpServerConfig;
 use crate::skills::SkillSource;
 use crate::tools::custom_tools::{resolve_plugin_command_template, CustomToolConfig};
@@ -145,6 +146,24 @@ pub fn sha256_hex(data: &[u8]) -> String {
     h.finalize_hex()
 }
 
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether a subagent only adds a prompt. A `cmd://` model runs a local command, so it needs trust
+/// even for a read-only agent.
+fn subagent_is_prompt_only(preset: &SubagentPreset) -> bool {
+    let runs_command = preset
+        .model
+        .as_deref()
+        .is_some_and(|m| ModelSpec::parse(m).provider == ProviderKind::Command);
+    preset.mode.eq_ignore_ascii_case("explore") && !runs_command
+}
+
 /// Computes a deterministic SHA-256 digest over the entire confined plugin bundle
 /// (`kestrel-plugin.toml` plus every regular file under `root_canon`, sorted by normalized
 /// relative path). Any edit to a bundled script, hook, or server binary invalidates trust.
@@ -197,13 +216,20 @@ fn collect_bundle_files(
             let Ok(target_c) = path.canonicalize() else {
                 continue;
             };
-            if !target_c.starts_with(root_c) || target_c.is_dir() {
+            let Ok(rel) = path.strip_prefix(root_c) else {
                 continue;
-            }
+            };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            // The scripts of a plugin used in place can sit behind links that leave it. Their
+            // content cannot be left out of what the user trusts.
             if target_c.is_file() {
-                if let Ok(rel) = path.strip_prefix(root_c) {
-                    out.push((rel.to_string_lossy().replace('\\', "/"), target_c));
-                }
+                out.push((rel, target_c));
+            } else if target_c.is_dir() && !target_c.starts_with(root_c) {
+                bail!(
+                    "plugin directory link '{rel}' points outside the plugin ({}); \
+                     copy the files into the plugin instead",
+                    target_c.display()
+                );
             }
             continue;
         }
@@ -276,10 +302,7 @@ impl PluginManifest {
             || !self.hooks.is_empty()
             || !self.mcp_servers.is_empty()
             || !self.lsp_servers.is_empty()
-            || self
-                .subagents
-                .iter()
-                .any(|s| !s.mode.eq_ignore_ascii_case("explore"))
+            || self.subagents.iter().any(|s| !subagent_is_prompt_only(s))
     }
 
     pub fn capability_labels(&self) -> Vec<String> {
@@ -366,6 +389,9 @@ pub struct PluginRecord {
 struct TrustFile {
     #[serde(default)]
     trusted: BTreeMap<String, TrustEntry>,
+    /// Workspace root -> digest of its vetted `kestrel.toml` / `.env` settings (`kestrel trust`).
+    #[serde(default)]
+    workspaces: BTreeMap<String, TrustEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,9 +440,8 @@ impl TrustedPluginsStore {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&self.path, serde_json::to_string_pretty(file)?)
-            .with_context(|| format!("failed writing trust store {}", self.path.display()))?;
-        Ok(())
+        crate::session::write_atomically(&self.path, &serde_json::to_string_pretty(file)?)
+            .with_context(|| format!("failed writing trust store {}", self.path.display()))
     }
 
     fn key_for_manifest(manifest_path: &Path) -> String {
@@ -461,6 +486,41 @@ impl TrustedPluginsStore {
             },
         );
         self.save(&store)
+    }
+
+    pub fn is_workspace_trusted(&self, workspace_root: &Path, digest: &str) -> bool {
+        self.load()
+            .workspaces
+            .get(&Self::key_for_manifest(workspace_root))
+            .is_some_and(|e| e.sha256 == digest)
+    }
+
+    pub fn trust_workspace(&self, workspace_root: &Path, digest: &str) -> Result<()> {
+        let mut store = self.load();
+        store.workspaces.insert(
+            Self::key_for_manifest(workspace_root),
+            TrustEntry {
+                sha256: digest.to_string(),
+                trusted_at: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                plugin_name: String::new(),
+            },
+        );
+        self.save(&store)
+    }
+
+    pub fn untrust_workspace(&self, workspace_root: &Path) -> Result<bool> {
+        let mut store = self.load();
+        let removed = store
+            .workspaces
+            .remove(&Self::key_for_manifest(workspace_root))
+            .is_some();
+        if removed {
+            self.save(&store)?;
+        }
+        Ok(removed)
     }
 
     pub fn untrust(&self, manifest_path: &Path) -> Result<bool> {
@@ -860,8 +920,7 @@ impl PluginManager {
                 .collect();
 
             for sa in &plugin.manifest.subagents {
-                let is_read_only = sa.mode.eq_ignore_ascii_case("explore");
-                if !is_read_only && !exec_allowed {
+                if !subagent_is_prompt_only(sa) && !exec_allowed {
                     continue;
                 }
                 let mut namespaced = sa.clone();
@@ -972,11 +1031,13 @@ impl PluginManager {
                         .as_nanos()
                 ));
                 std::fs::create_dir_all(&tmp)?;
+                let guard = RemoveOnDrop(tmp.clone());
                 let mut args = vec!["clone", "--depth", "1"];
                 if let Some(ref r) = git_ref {
                     args.push("--branch");
                     args.push(r.as_str());
                 }
+                args.push("--"); // the URL must not be read as an option
                 args.push(repo_url.as_str());
                 let tmp_str = tmp.to_string_lossy().to_string();
                 args.push(tmp_str.as_str());
@@ -986,7 +1047,6 @@ impl PluginManager {
                     .output()
                     .with_context(|| format!("failed spawning git clone for '{repo_url}'"))?;
                 if !out.status.success() {
-                    let _ = std::fs::remove_dir_all(&tmp);
                     bail!(
                         "git clone failed for '{repo_url}': {}",
                         String::from_utf8_lossy(&out.stderr).trim()
@@ -1004,14 +1064,13 @@ impl PluginManager {
 
                 let src_dir = match &subdir {
                     Some(sub) => confined_subdir(&tmp, sub).ok_or_else(|| {
-                        let _ = std::fs::remove_dir_all(&tmp);
                         anyhow::anyhow!("plugin subdirectory '{sub}' not found in cloned repo")
                     })?,
                     None => tmp.clone(),
                 };
                 (
                     src_dir,
-                    Some(tmp),
+                    Some(guard),
                     "git".to_string(),
                     repo_url,
                     git_ref,
@@ -1214,9 +1273,6 @@ impl PluginManager {
             })
         })();
 
-        if let Some(tmp) = _temp_guard {
-            let _ = std::fs::remove_dir_all(tmp);
-        }
         result
     }
 

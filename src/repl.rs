@@ -31,8 +31,10 @@ pub fn run_repl(
         print!("\x1b[1;34m>\x1b[0m ");
         let _ = io::stdout().flush();
 
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        // Bytes, because pasted text that is not valid UTF-8 should not end the session.
+        let mut raw = Vec::new();
+        let n = reader.read_until(b'\n', &mut raw)?;
+        let line = String::from_utf8_lossy(&raw);
         if n == 0 {
             println!();
             break;
@@ -43,7 +45,11 @@ pub fn run_repl(
         }
 
         if input.starts_with('/') {
-            match handle_slash_command(input, harness, config)? {
+            let outcome = handle_slash_command(input, harness, config).unwrap_or_else(|e| {
+                eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
+                SlashOutcome::Continue
+            });
+            match outcome {
                 SlashOutcome::Continue => continue,
                 SlashOutcome::Quit => break,
                 SlashOutcome::RunPrompt(expanded) => {
@@ -205,7 +211,10 @@ fn handle_slash_command(
                         ));
                         let mut removed_any = false;
                         for cfg_path in &paths {
-                            if HarnessConfig::remove_custom_model(cfg_path, alias)? {
+                            if crate::trust::preserving_trust(
+                                &harness.policy.canonical_root,
+                                || HarnessConfig::remove_custom_model(cfg_path, alias),
+                            )? {
                                 removed_any = true;
                             }
                         }

@@ -33,6 +33,8 @@ pub enum ActionKind {
     ReadFile(PathBuf),
     WriteFile(PathBuf),
     ShellCommand(String),
+    /// A side-effecting tool implemented outside the harness (MCP server, webhook, SDK host).
+    ExternalTool(String),
 }
 
 pub trait ApprovalHandler: Send + Sync {
@@ -93,7 +95,12 @@ impl ChannelApprovalHandler {
         }
     }
 
+    /// "Always allow" category. External tools are categorised per tool, so approving one never
+    /// approves the others.
     pub fn category_for_summary(summary: &str) -> String {
+        if summary.starts_with("use external tool ") {
+            return summary.to_ascii_lowercase();
+        }
         summary
             .split_whitespace()
             .next()
@@ -231,6 +238,19 @@ impl WorkspacePolicy {
                         Ok(())
                     } else {
                         bail!("user denied write to {}", path.display())
+                    }
+                }
+            },
+            ActionKind::ExternalTool(name) => match self.mode {
+                PermissionMode::ReadOnly => {
+                    bail!("external tool '{name}' blocked in read-only mode")
+                }
+                PermissionMode::WorkspaceWrite | PermissionMode::Yolo => Ok(()),
+                PermissionMode::Interactive => {
+                    if self.approval.confirm(&format!("use external tool {name}")) {
+                        Ok(())
+                    } else {
+                        bail!("user denied external tool '{name}'")
                     }
                 }
             },

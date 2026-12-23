@@ -20,15 +20,15 @@ brew install adeyemiadekunle/kestrel/kestrel
 # Or build from main prior to a tagged release:
 brew install --HEAD adeyemiadekunle/kestrel/kestrel
 
-# 3. Cargo / crates.io (all platforms, from source)
-cargo install kestrel
+# 3. Cargo (all platforms, from source; the `kestrel` crate on crates.io is a different project)
+cargo install --git https://github.com/adeyemiadekunle/kestrel kestrel
 
-# 4. WebAssembly / npm (browsers & Edge runtimes)
-npm install @kestrel-code/wasm
+# 4. WebAssembly (browsers & Edge runtimes), from a checkout
+./scripts/build-wasm-npm.sh
 
-# 5. Official Node.js / TypeScript & Python SDKs
-npm install @kestrel-code/sdk
-pip install kestrel-sdk
+# 5. Official Node.js / TypeScript & Python SDKs (not on npm / PyPI yet)
+npm install ./sdks/node   # from a checkout
+pip install "git+https://github.com/adeyemiadekunle/kestrel#subdirectory=sdks/python"
 ```
 
 Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `kestrel-wasm`) plus `SHA256SUMS.txt` are published automatically on every `v*.*.*` tag via [`.github/workflows/release.yml`](.github/workflows/release.yml).
@@ -160,7 +160,7 @@ Pass any model via `--model <spec>` or `KESTREL_MODEL` (with automatic fallback 
 | `gemini/gemini-3.5-flash` | Google Gemini | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | 1M context, `thoughtSignature`, JSON schema sanitizer, auto `thinkingBudget`/`thinkingLevel`, SSE |
 | `openai/gpt-5` / `openai/o3` | OpenAI Chat | `OPENAI_API_KEY` | `developer` system role, `max_completion_tokens`, `reasoning_effort`, self-healing params |
 | `openai-responses/gpt-5-codex` | OpenAI Responses | `OPENAI_API_KEY` | `/v1/responses`, `reasoning.effort` + summaries, `function_call_output` |
-| `anthropic/claude-sonnet-4-6` | Anthropic Messages | `ANTHROPIC_API_KEY` | Ephemeral `cache_control` (system + last tool), extended `thinking`, strict alternation |
+| `anthropic/claude-sonnet-5-6` | Anthropic Messages | `ANTHROPIC_API_KEY` | Ephemeral `cache_control` (system + last tool), `thinking` (adaptive on Claude 4.6+), strict alternation |
 | `grok/grok-4` | Grok (xAI) | `XAI_API_KEY` / `GROK_API_KEY` | `api.x.ai/v1`, OpenAI Chat streaming & tools |
 | `nvidia/qwen/qwen4-35b-a3b` | NVIDIA NIM | `NVIDIA_API_KEY` / `NGC_API_KEY` | `integrate.api.nvidia.com/v1`, preserves `<org>/<model>` IDs |
 | `meta/Llama-4-Maverick-17B-128E-Instruct-FP8` | Meta Llama API | `META_API_KEY` / `LLAMA_API_KEY` | `api.llama.com/compat/v1`, 1M context multimodal & coding |
@@ -238,7 +238,7 @@ cargo run -- --model openai/gpt-4o --mode workspace-write \
   run "Refactor src/lib.rs to return Result and verify with cargo test"
 
 # Emit structured JSONL events for CI/CD pipelines and attach an image
-cargo run -- --model anthropic/claude-sonnet-4-20250514 \
+cargo run -- --model anthropic/claude-sonnet-5-6 \
   run --image ui_bug.png --json-events "Fix the layout alignment issue"
 
 # Resume a saved session
@@ -274,7 +274,7 @@ Route high-level planning to a reasoning model, execution to a coding model, com
 ```bash
 cargo run -- \
   --planner-model openai/o3 \
-  --model anthropic/claude-sonnet-4-20250514 \
+  --model anthropic/claude-sonnet-5-6 \
   --fast-model gemini/gemini-2.5-flash \
   --fallback-model openai/gpt-4o \
   --fallback-model ollama/qwen2.5-coder:32b \
@@ -305,13 +305,26 @@ cargo run --offline -- serve --stdio
 cargo run --offline -- serve --http 127.0.0.1:7788
 ```
 
-Example HTTP requests against `kestrel serve --http 127.0.0.1:7788`:
+Every request except `/health` needs a bearer token. The daemon prints a new one at startup, or uses `KESTREL_HTTP_TOKEN` if you set it. Requests from web pages on other origins are refused.
 
 ```bash
+export KESTREL_HTTP_TOKEN="$(openssl rand -hex 32)"   # set it before starting the daemon
+AUTH="Authorization: Bearer $KESTREL_HTTP_TOKEN"
+
 curl -s http://127.0.0.1:7788/health
-curl -s http://127.0.0.1:7788/v1/codemode -d '{"code":"return tools.repo_map({ max_tokens: 400 });"}'
-curl -N -H "Accept: text/event-stream" http://127.0.0.1:7788/v1/prompt -d '{"prompt":"Check diagnostics"}'
+curl -s -H "$AUTH" http://127.0.0.1:7788/v1/codemode -d '{"code":"return tools.repo_map({ max_tokens: 400 });"}'
+curl -N -H "$AUTH" -H "Accept: text/event-stream" http://127.0.0.1:7788/v1/prompt -d '{"prompt":"Check diagnostics"}'
 ```
+
+#### Trusting a workspace
+
+A repository's own `kestrel.toml` can define hooks, tools, MCP servers and other commands. They stay off, and are listed as a warning, until you have reviewed the file and run this in the workspace:
+
+```bash
+kestrel trust
+```
+
+Trust is tied to the file's contents, so any later edit turns those settings off again.
 
 ### 7. Durable Cross-Session Memory, Dynamic Subagents & Custom Tools
 

@@ -31,7 +31,7 @@ impl From<CliToolMode> for ToolCallMode {
     about = "Kestrel — Universal Rust coding agent harness with Code Mode, TUI, WASM, and Headless SDK"
 )]
 pub struct Cli {
-    /// Model spec (e.g. openai/gpt-4o, openai/o3, anthropic/claude-sonnet-4-20250514, gemini/gemini-2.5-pro, ollama/qwen2.5-coder:32b, cmd://..., mock://demo) or profile name
+    /// Model spec (e.g. openai/gpt-4o, openai/o3, anthropic/claude-sonnet-5-6, gemini/gemini-2.5-pro, ollama/qwen2.5-coder:32b, cmd://..., mock://demo) or profile name
     #[arg(long, short = 'm', global = true)]
     pub model: Option<String>,
 
@@ -168,6 +168,16 @@ pub enum Commands {
 
     /// Run a self-contained offline multi-turn coding agent repair demo
     Demo,
+
+    /// Allow this workspace's kestrel.toml and .env to run programs, loosen permissions, and set API endpoints
+    Trust {
+        /// Withdraw trust instead of granting it
+        #[arg(long)]
+        revoke: bool,
+        /// Only list the settings that are waiting for trust
+        #[arg(long, conflicts_with = "revoke")]
+        list: bool,
+    },
 
     /// List saved sessions in .kestrel/sessions/
     Sessions,

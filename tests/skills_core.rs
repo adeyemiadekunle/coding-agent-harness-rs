@@ -73,6 +73,7 @@ fn make_skill_ctx(ws: &TempDir, skills: Arc<SkillManager>) -> ToolContext {
         skills,
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     }
 }
 

@@ -401,6 +401,7 @@ read_only = true
         skills: Arc::new(SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     };
 
     let out = tools[0].execute(json!({ "target": "src/lib.rs" }), &ctx);

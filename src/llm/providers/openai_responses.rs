@@ -1,8 +1,9 @@
 use crate::llm::capabilities::ModelCapabilities;
 use crate::llm::normalize::PreparedRequest;
-use crate::llm::transport::{HttpTransport, LlmError, SseReader};
+use crate::llm::transport::{provider_error, HttpTransport, LlmError, SseReader};
 use crate::llm::types::{
-    CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
+    parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
+    TokenUsage, ToolCall, ToolChoice,
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
@@ -137,6 +138,15 @@ impl OpenAiResponsesProvider {
                 })
                 .collect();
             body.insert("tools".into(), Value::Array(tools_json));
+            body.insert(
+                "tool_choice".into(),
+                match &req.tool_choice {
+                    ToolChoice::Auto => json!("auto"),
+                    ToolChoice::None => json!("none"),
+                    ToolChoice::Required => json!("required"),
+                    ToolChoice::Specific(name) => json!({"type": "function", "name": name}),
+                },
+            );
         }
 
         Value::Object(body)
@@ -147,6 +157,9 @@ impl OpenAiResponsesProvider {
         v: &Value,
         model: &str,
     ) -> Result<CompletionResponse, LlmError> {
+        if let Some(err) = provider_error(v) {
+            return Err(err);
+        }
         let mut parts = Vec::new();
         if let Some(outputs) = v.get("output").and_then(|o| o.as_array()) {
             for item in outputs {
@@ -193,8 +206,7 @@ impl OpenAiResponsesProvider {
                             .get("arguments")
                             .and_then(|s| s.as_str())
                             .unwrap_or("{}");
-                        let arguments =
-                            serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                        let arguments = parse_tool_arguments(args_str);
                         if !name.is_empty() {
                             parts.push(ContentPart::ToolCall(ToolCall {
                                 id,
@@ -212,6 +224,12 @@ impl OpenAiResponsesProvider {
         let usage = parse_responses_usage(v.get("usage"));
         let stop_reason = if parts.iter().any(|p| matches!(p, ContentPart::ToolCall(_))) {
             StopReason::ToolUse
+        } else if v
+            .pointer("/incomplete_details/reason")
+            .and_then(|r| r.as_str())
+            == Some("max_output_tokens")
+        {
+            StopReason::MaxTokens
         } else {
             StopReason::EndTurn
         };
@@ -300,13 +318,13 @@ impl LlmProvider for OpenAiResponsesProvider {
         let mut usage = TokenUsage::default();
         let mut cb = on_event;
 
-        let mut handle_event = |ev: Option<String>, data: &str| {
+        let mut handle_event = |ev: Option<String>, data: &str| -> Result<(), LlmError> {
             let trimmed = data.trim();
             if trimmed.is_empty() || trimmed == "[DONE]" {
-                return;
+                return Ok(());
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                return;
+                return Ok(());
             };
             let kind = ev
                 .as_deref()
@@ -370,7 +388,20 @@ impl LlmProvider for OpenAiResponsesProvider {
                         }
                     }
                 }
-                "response.completed" => {
+                "error" => {
+                    // The fields sit at the top level here, or under `error`.
+                    let wrapped = json!({ "error": v });
+                    return Err(provider_error(&v)
+                        .or_else(|| provider_error(&wrapped))
+                        .unwrap_or_else(|| LlmError::Transport(trimmed.to_string())));
+                }
+                "response.failed" => {
+                    return Err(v
+                        .get("response")
+                        .and_then(provider_error)
+                        .unwrap_or_else(|| LlmError::Transport("response failed".into())));
+                }
+                "response.completed" | "response.incomplete" => {
                     if let Some(resp) = v.get("response") {
                         usage = parse_responses_usage(resp.get("usage"));
                         completed_resp = Some(resp.clone());
@@ -378,6 +409,7 @@ impl LlmProvider for OpenAiResponsesProvider {
                 }
                 _ => {}
             }
+            Ok(())
         };
 
         self.transport.send_stream(
@@ -388,20 +420,22 @@ impl LlmProvider for OpenAiResponsesProvider {
             300,
             &mut |chunk| {
                 for (ev, data) in sse.feed(chunk) {
-                    handle_event(ev, &data);
+                    handle_event(ev, &data)?;
                 }
                 Ok(())
             },
         )?;
         for (ev, data) in sse.finish() {
-            handle_event(ev, &data);
+            handle_event(ev, &data)?;
         }
 
+        let mut stopped_early = false;
         if let Some(resp) = completed_resp {
             let parsed = self.parse_response_object(&resp, &prep.request.model)?;
             if !parsed.message.parts.is_empty() {
                 return Ok(parsed);
             }
+            stopped_early = parsed.stop_reason == StopReason::MaxTokens;
         }
 
         let mut parts = Vec::new();
@@ -416,7 +450,7 @@ impl LlmProvider for OpenAiResponsesProvider {
         }
         for (_, (id, name, args)) in calls {
             if !name.is_empty() {
-                let arguments = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+                let arguments = parse_tool_arguments(&args);
                 parts.push(ContentPart::ToolCall(ToolCall {
                     id,
                     name,
@@ -427,6 +461,8 @@ impl LlmProvider for OpenAiResponsesProvider {
         }
         let stop_reason = if parts.iter().any(|p| matches!(p, ContentPart::ToolCall(_))) {
             StopReason::ToolUse
+        } else if stopped_early {
+            StopReason::MaxTokens
         } else {
             StopReason::EndTurn
         };

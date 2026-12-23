@@ -297,7 +297,8 @@ impl ModelCapabilities {
                 tool_call_mode: ToolCallMode::Auto,
                 system_role_mode: SystemRoleMode::System,
                 supports_streaming: true,
-                supports_temperature: true,
+                // Claude 4.7 and later reject any temperature other than 1.
+                supports_temperature: claude_version(&m).is_none_or(|(_, a, b)| (a, b) < (4, 7)),
                 supports_thinking: true,
                 supports_vision: true,
                 supports_parallel_tools: true,
@@ -306,10 +307,16 @@ impl ModelCapabilities {
                     || m.contains("opus-4")
                     || m.contains("sonnet-4")
                     || m.contains("haiku-4")
+                    || claude_version(&m).is_some_and(|(_, major, _)| major >= 5)
                     || m.contains("3-7")
                     || m.contains("3.7"),
                 context_window: 200_000,
-                default_max_tokens: 8_192,
+                // Thinking counts against this limit, and Claude 5 models think by default.
+                default_max_tokens: if claude_version(&m).is_some_and(|(_, major, _)| major >= 5) {
+                    32_000
+                } else {
+                    8_192
+                },
             },
             ProviderKind::Gemini => Self {
                 provider: spec.provider,
@@ -520,32 +527,32 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
         },
         // Anthropic
         CatalogEntry {
-            spec: "anthropic/claude-opus-4-6",
+            spec: "anthropic/claude-opus-5-6",
             provider: ProviderKind::Anthropic,
             family: "Anthropic Claude",
             context_window: 200_000,
-            notes: "Frontier architecture, extended thinking & ephemeral prompt caching",
+            notes: "Most capable Opus, adaptive thinking & ephemeral prompt caching",
         },
         CatalogEntry {
-            spec: "anthropic/claude-sonnet-4-6",
+            spec: "anthropic/claude-sonnet-5-6",
             provider: ProviderKind::Anthropic,
             family: "Anthropic Claude",
             context_window: 200_000,
             notes: "Primary coding agent workhorse with prompt caching",
         },
         CatalogEntry {
-            spec: "anthropic/claude-haiku-4-5",
+            spec: "anthropic/claude-haiku-5-5",
             provider: ProviderKind::Anthropic,
             family: "Anthropic Claude",
             context_window: 200_000,
             notes: "Fast subagent & context-compaction tier",
         },
         CatalogEntry {
-            spec: "anthropic/claude-sonnet-4-20250514",
+            spec: "anthropic/claude-sonnet-4-6",
             provider: ProviderKind::Anthropic,
             family: "Anthropic Claude",
             context_window: 200_000,
-            notes: "Pinned Claude Sonnet 4 release snapshot",
+            notes: "Previous-generation Sonnet with extended thinking",
         },
         // Grok (xAI)
         CatalogEntry {
@@ -667,20 +674,65 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
     ]
 }
 
+/// Family and version of a Claude model ID, for both `claude-opus-4-6` and `claude-3-7-sonnet`.
+pub fn claude_version(model: &str) -> Option<(&'static str, u32, u32)> {
+    let lower = model.to_ascii_lowercase();
+    let rest = &lower[lower.find("claude-")? + "claude-".len()..];
+    let tokens: Vec<&str> = rest.split(['-', '.', ':', '@']).collect();
+    let (pos, family) = tokens.iter().enumerate().find_map(|(i, t)| {
+        ["opus", "sonnet", "haiku", "fable", "mythos"]
+            .into_iter()
+            .find(|f| f == t)
+            .map(|f| (i, f))
+    })?;
+    // Release dates such as `20250514` are not version numbers.
+    let number = |t: &&str| (t.len() <= 2).then(|| t.parse::<u32>().ok()).flatten();
+    let after: Vec<u32> = tokens[pos + 1..].iter().map_while(number).collect();
+    let nums = if after.is_empty() {
+        tokens[..pos].iter().map_while(number).collect()
+    } else {
+        after
+    };
+    Some((family, *nums.first()?, nums.get(1).copied().unwrap_or(0)))
+}
+
+/// Claude list prices: ($ per 1M input, $ per 1M output, cache-read multiplier).
+/// Source: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-23).
+fn claude_rates(model: &str, prompt_tokens: u64) -> (f64, f64, f64) {
+    let Some((family, major, minor)) = claude_version(model) else {
+        return (3.0, 15.0, 0.1);
+    };
+    let v = (major, minor);
+    match family {
+        "fable" | "mythos" if v >= (5, 2) => (8.0, 40.0, 0.025),
+        "fable" | "mythos" if v == (5, 1) => (10.0, 50.0, 0.025),
+        "fable" | "mythos" => (10.0, 50.0, 0.1),
+        "opus" if v >= (5, 5) => (4.0, 20.0, 0.05),
+        "opus" if v >= (4, 5) => (5.0, 25.0, 0.1),
+        "opus" => (15.0, 75.0, 0.1),
+        "haiku" if v >= (5, 5) && prompt_tokens > 100_000 => (0.5, 2.5, 0.1),
+        "haiku" if v >= (5, 5) => (0.1, 0.5, 0.1),
+        "haiku" if v >= (4, 5) => (1.0, 5.0, 0.1),
+        "haiku" => (0.8, 4.0, 0.1),
+        _ if v >= (5, 5) => (2.0, 10.0, 0.05),
+        _ if v >= (5, 0) => (2.0, 10.0, 0.1),
+        _ => (3.0, 15.0, 0.1),
+    }
+}
+
 /// Estimates USD cost from `ModelSpec` and `TokenUsage` using published list rates
 /// ($ per 1M input / output tokens). Returns `0.0` for local/offline models.
+/// Cache reads are discounted for Claude; for other providers they are counted at the full input
+/// rate, so the estimate is an upper bound.
 pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
     let m = spec.model.to_ascii_lowercase();
     let (in_per_m, out_per_m) = match spec.provider {
         ProviderKind::Ollama | ProviderKind::Command | ProviderKind::Mock => (0.0, 0.0),
         ProviderKind::Anthropic => {
-            if m.contains("opus") {
-                (15.0, 75.0)
-            } else if m.contains("haiku") {
-                (0.8, 4.0)
-            } else {
-                (3.0, 15.0)
-            }
+            let (input, output, cache_mult) = claude_rates(&m, usage.input_tokens);
+            let cached = usage.cached_tokens.min(usage.input_tokens);
+            let billed_input = (usage.input_tokens - cached) as f64 + cached as f64 * cache_mult;
+            return (billed_input * input + usage.output_tokens as f64 * output) / 1_000_000.0;
         }
         ProviderKind::Gemini => {
             if m.contains("flash") {

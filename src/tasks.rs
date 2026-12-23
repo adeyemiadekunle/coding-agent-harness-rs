@@ -11,9 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
 static TASK_SEQ: AtomicU64 = AtomicU64::new(1);
 const RING_CAP: usize = 500;
 
@@ -47,6 +44,7 @@ struct ManagedTask {
     log_path: PathBuf,
     started_at: u64,
     child: Mutex<Child>,
+    _group: crate::process::GroupRegistration,
     state: Mutex<(BackgroundTaskState, Option<i32>, Option<u64>)>,
     ring: Arc<Mutex<VecDeque<String>>>,
 }
@@ -207,13 +205,7 @@ impl BackgroundTaskManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
+        crate::process::isolate_process_group(&mut cmd);
 
         // Prepare task ID, directory, and log file BEFORE spawning the child so setup
         // failures can never leave behind an unmanaged orphan process.
@@ -253,6 +245,7 @@ impl BackgroundTaskManager {
             log_path,
             started_at: now,
             child: Mutex::new(child),
+            _group: crate::process::register_group(pid),
             state: Mutex::new((BackgroundTaskState::Running, None, None)),
             ring,
         });

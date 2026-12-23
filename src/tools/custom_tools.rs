@@ -1,12 +1,15 @@
 use crate::llm::transport::{DefaultHttpTransport, HttpTransport};
 use crate::llm::types::ToolDefinition;
+use crate::policy::ActionKind;
+use crate::process::run_captured;
 use crate::sandbox::build_sandboxed_command;
-use crate::tools::{Tool, ToolContext, ToolOutput};
+use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Declarative user-defined tool registered in `harness.toml` (`[[custom_tools]]`)
 /// or via `harness tools add`, backed by either a sandboxed shell command or an HTTP webhook.
@@ -28,6 +31,9 @@ pub struct CustomToolConfig {
     pub read_only: bool,
     #[serde(default)]
     pub expose_directly: bool,
+    /// Shell command timeout in seconds (default 120, max 600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     /// Optional plugin root directory for resolving bundled script paths (set at load time).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_root: Option<PathBuf>,
@@ -197,6 +203,14 @@ impl Tool for DeclarativeUserTool {
             ));
         }
         if let Some(ref url_tmpl) = self.cfg.http_url {
+            if !self.cfg.read_only {
+                if let Err(e) = ctx
+                    .policy
+                    .check_action(&ActionKind::ExternalTool(self.cfg.name.clone()))
+                {
+                    return ToolOutput::err(e.to_string());
+                }
+            }
             let url = interpolate_template(url_tmpl, &args, false);
             let method = self
                 .cfg
@@ -240,6 +254,15 @@ impl Tool for DeclarativeUserTool {
                 None => cmd_tmpl.clone(),
             };
             let cmd_str = interpolate_template(&resolved_tmpl, &args, true);
+            // Tools the user declared `read_only` skip approval, like the built-in read tools.
+            if !self.cfg.read_only {
+                if let Err(e) = ctx
+                    .policy
+                    .check_action(&ActionKind::ShellCommand(cmd_str.clone()))
+                {
+                    return ToolOutput::err(e.to_string());
+                }
+            }
             let mut cmd = match build_sandboxed_command(
                 &cmd_str,
                 &ctx.policy.canonical_root,
@@ -277,25 +300,23 @@ impl Tool for DeclarativeUserTool {
                     cmd.env(format!("HARNESS_ARG_{normalized}"), &env_v);
                 }
             }
-            return match cmd.output() {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let combined = if stderr.trim().is_empty() {
-                        stdout.to_string()
-                    } else if stdout.trim().is_empty() {
-                        stderr.to_string()
+            let timeout_secs = self.cfg.timeout_secs.unwrap_or(120).clamp(1, 600);
+            return match run_captured(cmd, None, Duration::from_secs(timeout_secs)) {
+                Ok(run) => {
+                    let combined = if run.stderr.trim().is_empty() {
+                        run.stdout.clone()
+                    } else if run.stdout.trim().is_empty() {
+                        run.stderr.clone()
                     } else {
-                        format!("{stdout}\n[stderr]\n{stderr}")
+                        format!("{}\n[stderr]\n{}", run.stdout, run.stderr)
                     };
-                    if out.status.success() {
+                    let combined = truncate_output(&combined, 32_000, 600);
+                    if run.success() {
                         ToolOutput::ok(combined)
+                    } else if run.timed_out {
+                        ToolOutput::err(format!("[timed out after {timeout_secs}s]\n{combined}"))
                     } else {
-                        ToolOutput::err(format!(
-                            "exit {}: {}",
-                            out.status.code().unwrap_or(-1),
-                            combined
-                        ))
+                        ToolOutput::err(format!("exit {}: {combined}", run.code()))
                     }
                 }
                 Err(e) => {

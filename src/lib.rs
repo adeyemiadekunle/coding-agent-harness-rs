@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod memory;
 pub mod plugins;
 pub mod policy;
+pub mod process;
 pub mod repl;
 pub mod router;
 pub mod sandbox;
@@ -22,6 +23,7 @@ pub mod session;
 pub mod skills;
 pub mod tasks;
 pub mod tools;
+pub mod trust;
 pub mod tui;
 pub mod worktree;
 

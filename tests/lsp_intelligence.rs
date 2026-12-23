@@ -126,6 +126,7 @@ fn lazy_lsp_bridge_handles_definition_references_hover_symbols_and_diagnostics()
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     };
 
     // Execute all 5 LSP tools inside Code Mode (even under ReadOnly mode!)
@@ -181,6 +182,7 @@ fn missing_lsp_binary_degrades_gracefully_with_fallback() {
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     };
 
     let out = CodeExecuteTool.execute(

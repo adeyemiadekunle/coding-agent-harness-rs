@@ -252,3 +252,38 @@ pub enum StreamEvent {
     },
     Usage(TokenUsage),
 }
+
+/// Key under which tool arguments that were not valid JSON are kept, so execution can refuse them.
+pub const MALFORMED_ARGUMENTS_KEY: &str = "__malformed_arguments";
+
+/// Parses the JSON arguments of a tool call. Invalid JSON (typically cut off by an output limit)
+/// is marked rather than replaced by `{}`, which would run the tool with arguments the model never
+/// chose.
+pub fn parse_tool_arguments(raw: &str) -> serde_json::Value {
+    if raw.trim().is_empty() {
+        return serde_json::Value::Object(Default::default());
+    }
+    serde_json::from_str(raw)
+        .unwrap_or_else(|_| serde_json::json!({ MALFORMED_ARGUMENTS_KEY: raw }))
+}
+
+/// The raw text of arguments that `parse_tool_arguments` could not parse.
+pub fn malformed_arguments(args: &serde_json::Value) -> Option<&str> {
+    args.get(MALFORMED_ARGUMENTS_KEY)?.as_str()
+}
+
+/// Removes reasoning that only the provider which signed it can read, or that is no longer valid
+/// because the messages before it changed.
+pub fn strip_signed_reasoning(messages: &mut [Message]) {
+    for msg in messages {
+        msg.parts.retain(|p| {
+            !matches!(
+                p,
+                ContentPart::Thinking {
+                    signature: Some(_),
+                    ..
+                }
+            )
+        });
+    }
+}

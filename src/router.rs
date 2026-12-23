@@ -1,5 +1,7 @@
 use crate::llm::transport::LlmError;
-use crate::llm::types::{CompletionRequest, CompletionResponse, StreamEvent};
+use crate::llm::types::{
+    strip_signed_reasoning, CompletionRequest, CompletionResponse, StreamEvent,
+};
 use crate::llm::LlmClient;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -101,6 +103,9 @@ impl ModelRouter {
                 for fb in &self.fallbacks {
                     let mut fb_req = req.clone();
                     fb_req.model = fb.spec.model.clone();
+                    if fb.spec.provider != primary.spec.provider {
+                        strip_signed_reasoning(&mut fb_req.messages);
+                    }
                     fb_req.stream = stream && fb.capabilities.supports_streaming;
                     let fb_has_cb = fb_req.stream && cb_present;
                     match fb.complete(&fb_req, if fb_has_cb { Some(&mut forward) } else { None }) {

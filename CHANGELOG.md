@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- A workspace's own config can no longer run commands, redirect API traffic or loosen permissions until you approve it with `kestrel trust`. Approval lapses when the config changes.
+- `kestrel serve --http` requires a bearer token (`KESTREL_HTTP_TOKEN`, or one generated at startup) and refuses foreign `Origin` and `Host` headers.
+- Hooks, approvals and the audit log now cover tools called from Code Mode, and custom shell tools and the diagnostics command respect the permission mode.
+- Plugin subagents that use a `cmd://` model need plugin trust, and plugin content behind symbolic links counts towards the trusted digest.
+- Session ids can no longer point outside the sessions directory, language servers no longer receive API keys, and control characters in model output are not sent to the terminal by the REPL.
+
+### Changed
+- **SDKs and JSON-RPC**: host tools are no longer read-only by default. Pass `read_only=True` / `readOnly: true` for tools that change nothing; others need approval.
+- **SDKs**: `KestrelHttpClient` takes a `token`. Prompts and Code Mode runs have no default time limit in Python.
+- **TUI**: approving a request takes `y`; Enter no longer approves.
+- Claude 4.6 and later use adaptive thinking, and the model catalog lists current Claude models. Anthropic input token counts now include cache reads.
+
+### Fixed
+- **Code Mode**: scripts could crash the process (cyclic values, deep nesting, self-mutating methods, runaway strings). These are now errors, and scripts cannot catch their own resource limits. Compound assignment to elements, `finally`, escapes, number literals, `parseInt` and regular expression replacement follow JavaScript.
+- **Providers**: errors sent inside a stream, cut-off streams and malformed tool arguments are reported instead of being treated as complete answers. Claude's signed and redacted thinking is sent back unchanged.
+- **Shell commands**: timeouts apply to child processes too. Multi-file patches apply completely or not at all.
+- **TUI**: non-ASCII input no longer crashes, long conversations scroll to the end, multi-line pastes are kept whole, and the terminal is restored after a crash.
+- **Language servers**: a crashed server fails at once and is restarted, rather than timing out on every request.
+- **Subagents**: an explicit `explore` mode is no longer overridden by a preset.
+- Memory saved by several processes at once is no longer lost, memory search works for non-Latin text, session files are replaced in one step, and undo restores every file it can.
+- **Python SDK**: a harness that writes a lot to stderr no longer hangs the client. **Node SDK**: a harness that exits no longer crashes the host process.
+- Install instructions no longer name packages that belong to other projects or are not published.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added

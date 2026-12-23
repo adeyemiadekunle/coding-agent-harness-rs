@@ -1,4 +1,4 @@
-use crate::llm::types::{CompletionRequest, ContentPart, Message, Role};
+use crate::llm::types::{strip_signed_reasoning, CompletionRequest, ContentPart, Message, Role};
 use crate::llm::LlmClient;
 use crate::policy::PermissionMode;
 use anyhow::Result;
@@ -64,7 +64,10 @@ pub fn build_system_prompt(
         if rule_path.is_file() {
             if let Ok(content) = std::fs::read_to_string(&rule_path) {
                 let capped = if content.len() > 8000 {
-                    format!("{}...\n[truncated]", &content[..8000])
+                    format!(
+                        "{}...\n[truncated]",
+                        &content[..crate::tools::floor_char_boundary(&content, 8000)]
+                    )
                 } else {
                     content
                 };
@@ -135,6 +138,9 @@ pub fn prune_old_tool_outputs(
             }
         }
     }
+    if pruned > 0 {
+        strip_signed_reasoning(messages);
+    }
     pruned
 }
 
@@ -191,6 +197,8 @@ pub fn compact_conversation(
         "<conversation_summary>\n{summary_text}\n</conversation_summary>"
     )));
     compacted.extend_from_slice(recent_slice);
+    // Signed reasoning is only valid after the exact messages it followed.
+    strip_signed_reasoning(&mut compacted);
     Ok(compacted)
 }
 
@@ -228,7 +236,7 @@ fn summarize_with_llm(client: &LlmClient, old_messages: &[Message]) -> Result<St
         ],
     );
     req.stream = false;
-    req.max_tokens = Some(1024);
+    req.max_tokens = Some(4096);
 
     let (resp, _) = client.complete(&req, None)?;
     let out = resp.message.text_content();

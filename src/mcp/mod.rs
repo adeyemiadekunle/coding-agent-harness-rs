@@ -1,5 +1,6 @@
 use crate::llm::transport::{DefaultHttpTransport, HttpTransport};
 use crate::llm::types::ToolDefinition;
+use crate::policy::ActionKind;
 use crate::sandbox::is_secret_env_var;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use anyhow::{bail, Context, Result};
@@ -311,7 +312,13 @@ impl Tool for McpBridgedTool {
         self.definition.clone()
     }
 
-    fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        if let Err(e) = ctx
+            .policy
+            .check_action(&ActionKind::ExternalTool(self.definition.name.clone()))
+        {
+            return ToolOutput::err(e.to_string());
+        }
         match self.client.call_tool(&self.remote_name, args) {
             Ok(out) => out,
             Err(e) => ToolOutput::err(format!("MCP tool '{}' failed: {e}", self.remote_name)),

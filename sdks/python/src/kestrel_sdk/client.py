@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import os
 import queue
@@ -13,6 +14,7 @@ from typing import (
     Any,
     AsyncIterator,
     Callable,
+    Deque,
     Dict,
     Iterator,
     List,
@@ -53,6 +55,10 @@ class PromptResult:
 class CodeExecResult:
     content: str
     is_error: bool
+
+
+# Marks "use the client's default timeout", because None means "no timeout".
+_DEFAULT_TIMEOUT: Any = object()
 
 
 class _SkillsApi:
@@ -187,8 +193,10 @@ class KestrelClient:
         config_path: Optional[str] = None,
         binary_path: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
-        timeout: float = 120.0,
+        timeout: Optional[float] = 120.0,
     ) -> None:
+        """`timeout` limits each RPC in seconds, except prompts and Code Mode runs, which take
+        their own `timeout` argument and by default may run as long as they need."""
         self._workspace = workspace
         self._model = model
         self._mode = mode
@@ -215,6 +223,8 @@ class KestrelClient:
         self._reader_thread: Optional[threading.Thread] = None
         self._event_thread: Optional[threading.Thread] = None
         self._closed = False
+        self._exited = False
+        self._stderr_tail: "Deque[str]" = collections.deque(maxlen=50)
 
         self.skills = _SkillsApi(self)
         self.plugins = _PluginsApi(self)
@@ -255,9 +265,14 @@ class KestrelClient:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             bufsize=1,
             env=proc_env,
         )
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, name="kestrel-rpc-stderr", daemon=True
+        )
+        self._stderr_thread.start()
         self._event_thread = threading.Thread(
             target=self._event_loop, name="kestrel-rpc-events", daemon=True
         )
@@ -267,13 +282,27 @@ class KestrelClient:
         )
         self._reader_thread.start()
 
+    def _drain_stderr(self) -> None:
+        # Unread output would fill the pipe and block the harness.
+        assert self._proc is not None and self._proc.stderr is not None
+        for line in self._proc.stderr:
+            self._stderr_tail.append(line)
+
+    def _exit_message(self) -> str:
+        self._stderr_thread.join(timeout=1.0)
+        detail = "".join(list(self._stderr_tail)).strip()
+        return "Kestrel stdio process exited" + (f": {detail}" if detail else "")
+
     def _write_json(self, payload: Dict[str, Any]) -> None:
         if self._closed or self._proc is None or self._proc.stdin is None:
             raise KestrelRpcError("Kestrel client is closed", -32001)
         raw = json.dumps(payload, separators=(",", ":")) + "\n"
-        with self._write_lock:
-            self._proc.stdin.write(raw)
-            self._proc.stdin.flush()
+        try:
+            with self._write_lock:
+                self._proc.stdin.write(raw)
+                self._proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise KestrelRpcError(self._exit_message(), -32001) from exc
 
     def _read_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -290,10 +319,12 @@ class KestrelClient:
         finally:
             self._event_queue.put(None)
             with self._state_lock:
+                self._exited = True
                 pending = list(self._pending.values())
                 self._pending.clear()
+            message = self._exit_message()
             for q in pending:
-                q.put({"error": {"code": -32001, "message": "Kestrel stdio process exited"}})
+                q.put({"error": {"code": -32001, "message": message}})
 
     def _event_loop(self) -> None:
         try:
@@ -347,43 +378,46 @@ class KestrelClient:
                 waiter.put(msg)
 
     def _dispatch_host_tool(self, req_id: Any, params: Dict[str, Any]) -> None:
+        reply: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id}
         name = str(params.get("name", ""))
-        args = params.get("arguments") or {}
         with self._state_lock:
             handler = self._tool_handlers.get(name)
         if handler is None:
-            self._write_json(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"host tool '{name}' is not registered"},
-                }
-            )
-            return
+            reply["error"] = {
+                "code": -32601,
+                "message": f"host tool '{name}' is not registered",
+            }
+        else:
+            try:
+                out = handler(params.get("arguments") or {})
+                if isinstance(out, dict) and "content" in out:
+                    reply["result"] = {
+                        "content": str(out["content"]),
+                        "is_error": bool(out.get("is_error", False)),
+                    }
+                else:
+                    content = out if isinstance(out, str) else json.dumps(out)
+                    reply["result"] = {"content": content, "is_error": False}
+            except Exception as exc:
+                reply["result"] = {"content": str(exc) or repr(exc), "is_error": True}
         try:
-            out = handler(args)
-            if isinstance(out, dict) and "content" in out:
-                result = {
-                    "content": str(out["content"]),
-                    "is_error": bool(out.get("is_error", False)),
-                }
-            elif isinstance(out, str):
-                result = {"content": out, "is_error": False}
-            else:
-                result = {"content": json.dumps(out), "is_error": False}
-            self._write_json({"jsonrpc": "2.0", "id": req_id, "result": result})
-        except Exception as exc:
-            self._write_json(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"content": str(exc), "is_error": True},
-                }
-            )
+            self._write_json(reply)
+        except KestrelRpcError:
+            pass  # the client was closed while the tool ran
 
-    def rpc(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def rpc(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        timeout: Optional[float] = _DEFAULT_TIMEOUT,
+    ) -> Dict[str, Any]:
+        if timeout is _DEFAULT_TIMEOUT:
+            timeout = self._timeout
         waiter: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=1)
         with self._state_lock:
+            if self._exited:
+                raise KestrelRpcError(self._exit_message(), -32001)
             req_id = self._next_id
             self._next_id += 1
             self._pending[req_id] = waiter
@@ -396,7 +430,7 @@ class KestrelClient:
                 self._pending.pop(req_id, None)
             raise
         try:
-            resp = waiter.get(timeout=self._timeout)
+            resp = waiter.get(timeout=timeout)
         except queue.Empty as exc:
             with self._state_lock:
                 self._pending.pop(req_id, None)
@@ -419,6 +453,7 @@ class KestrelClient:
         *,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         expand_commands: bool = True,
+        timeout: Optional[float] = None,
     ) -> PromptResult:
         if on_event is not None:
             with self._state_lock:
@@ -427,6 +462,7 @@ class KestrelClient:
             res = self.rpc(
                 "session.prompt",
                 {"prompt": prompt_text, "expand_commands": expand_commands},
+                timeout=timeout,
             )
             return PromptResult.from_dict(res)
         finally:
@@ -468,9 +504,18 @@ class KestrelClient:
                 raise payload
 
     def exec_code(
-        self, code: str, *, dry_run: bool = False, atomic: bool = True
+        self,
+        code: str,
+        *,
+        dry_run: bool = False,
+        atomic: bool = True,
+        timeout: Optional[float] = None,
     ) -> CodeExecResult:
-        res = self.rpc("codemode.exec", {"code": code, "dry_run": dry_run, "atomic": atomic})
+        res = self.rpc(
+            "codemode.exec",
+            {"code": code, "dry_run": dry_run, "atomic": atomic},
+            timeout=timeout,
+        )
         return CodeExecResult(
             content=str(res.get("content", "")), is_error=bool(res.get("is_error", False))
         )
@@ -482,8 +527,10 @@ class KestrelClient:
         handler: Callable[[Dict[str, Any]], Any],
         *,
         parameters: Optional[Dict[str, Any]] = None,
-        read_only: bool = True,
+        read_only: bool = False,
     ) -> Dict[str, Any]:
+        """Registers a host tool. Pass `read_only=True` only if it changes nothing: such tools
+        run without approval, even in read-only mode."""
         with self._state_lock:
             self._tool_handlers[name] = handler
         return self.rpc(
@@ -502,7 +549,7 @@ class KestrelClient:
         *,
         description: str = "",
         parameters: Optional[Dict[str, Any]] = None,
-        read_only: bool = True,
+        read_only: bool = False,
     ) -> Callable[[Callable[[Dict[str, Any]], Any]], Callable[[Dict[str, Any]], Any]]:
         """Decorator registering a Python function as a bidirectional Kestrel host tool."""
 
@@ -557,6 +604,15 @@ class KestrelClient:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait(timeout=2.0)
+            for thread, pipe in (
+                (self._reader_thread, self._proc.stdout),
+                (self._stderr_thread, self._proc.stderr),
+            ):
+                if thread is not None and thread is not threading.current_thread():
+                    thread.join(timeout=2.0)
+                    # Closing a pipe that is still being read would block.
+                    if pipe is not None and not thread.is_alive():
+                        pipe.close()
 
     def __enter__(self) -> "KestrelClient":
         return self
@@ -621,7 +677,7 @@ class AsyncKestrelClient:
         handler: Callable[[Dict[str, Any]], Any],
         *,
         parameters: Optional[Dict[str, Any]] = None,
-        read_only: bool = True,
+        read_only: bool = False,
     ) -> Dict[str, Any]:
         return await asyncio.to_thread(
             self._sync.register_tool,
@@ -645,20 +701,38 @@ class AsyncKestrelClient:
 class KestrelHttpClient:
     """Zero-dependency HTTP client for a running `kestrel serve --http <addr>` daemon."""
 
-    def __init__(self, base_url: str, *, timeout: float = 60.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        token: Optional[str] = None,
+        timeout: Optional[float] = 60.0,
+    ) -> None:
+        """`token` is the daemon's bearer token (default: `KESTREL_HTTP_TOKEN`). `timeout` does
+        not apply to prompts and Code Mode runs, which take their own `timeout` argument."""
         self.base_url = base_url.rstrip("/")
+        self._token = token or os.environ.get("KESTREL_HTTP_TOKEN")
         self._timeout = timeout
 
     def _request(
-        self, method: str, path: str, body: Optional[Dict[str, Any]] = None
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        *,
+        timeout: Optional[float] = _DEFAULT_TIMEOUT,
     ) -> Dict[str, Any]:
+        if timeout is _DEFAULT_TIMEOUT:
+            timeout = self._timeout
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {"Content-Type": "application/json"} if data is not None else {}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
         req = urllib.request.Request(
             f"{self.base_url}{path}", data=data, headers=headers, method=method
         )
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
                 return dict(json.loads(raw))
         except urllib.error.HTTPError as exc:
@@ -685,20 +759,35 @@ class KestrelHttpClient:
     def commands(self) -> List[Dict[str, Any]]:
         return list(self._request("GET", "/v1/commands").get("commands", []))
 
-    def prompt(self, prompt_text: str, *, expand_commands: bool = True) -> PromptResult:
+    def prompt(
+        self,
+        prompt_text: str,
+        *,
+        expand_commands: bool = True,
+        timeout: Optional[float] = None,
+    ) -> PromptResult:
         return PromptResult.from_dict(
             self._request(
                 "POST",
                 "/v1/prompt",
                 {"prompt": prompt_text, "expand_commands": expand_commands},
+                timeout=timeout,
             )
         )
 
     def exec_code(
-        self, code: str, *, dry_run: bool = False, atomic: bool = True
+        self,
+        code: str,
+        *,
+        dry_run: bool = False,
+        atomic: bool = True,
+        timeout: Optional[float] = None,
     ) -> CodeExecResult:
         res = self._request(
-            "POST", "/v1/codemode", {"code": code, "dry_run": dry_run, "atomic": atomic}
+            "POST",
+            "/v1/codemode",
+            {"code": code, "dry_run": dry_run, "atomic": atomic},
+            timeout=timeout,
         )
         return CodeExecResult(
             content=str(res.get("content", "")), is_error=bool(res.get("is_error", False))

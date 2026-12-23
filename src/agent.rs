@@ -4,10 +4,11 @@ use crate::codemode::{render_codemode_system_section, ExecutionMode};
 use crate::context::{
     build_system_prompt, compact_conversation, estimate_messages_tokens, prune_old_tool_outputs,
 };
-use crate::llm::capabilities::ModelCapabilities;
+use crate::llm::capabilities::{ModelCapabilities, ProviderKind};
 use crate::llm::transport::LlmError;
 use crate::llm::types::{
-    CompletionRequest, ContentPart, Message, Role, StreamEvent, TokenUsage, ToolCall, ToolChoice,
+    strip_signed_reasoning, CompletionRequest, ContentPart, Message, Role, StopReason, StreamEvent,
+    TokenUsage, ToolCall, ToolChoice,
 };
 use crate::llm::{ClientOptions, LlmClient};
 use crate::memory::MemoryStore;
@@ -222,6 +223,17 @@ struct TerminalPrintState {
     in_text: bool,
 }
 
+/// Drops control characters (such as ESC) from model and tool text, so it cannot send commands to
+/// the user's terminal.
+fn terminal_safe(s: &str) -> std::borrow::Cow<'_, str> {
+    let unsafe_char = |c: char| c.is_control() && !matches!(c, '\n' | '\t' | '\r');
+    if s.contains(unsafe_char) {
+        s.replace(unsafe_char, "").into()
+    } else {
+        s.into()
+    }
+}
+
 impl EventSink for TerminalEventSink {
     fn on_event(&self, event: &HarnessEvent) {
         let mut st = self.state.lock().unwrap();
@@ -233,7 +245,7 @@ impl EventSink for TerminalEventSink {
                         eprint!("\x1b[2m[thinking] ");
                         st.in_thinking = true;
                     }
-                    eprint!("{d}");
+                    eprint!("{}", terminal_safe(d));
                     let _ = std::io::stderr().flush();
                 }
             }
@@ -245,7 +257,7 @@ impl EventSink for TerminalEventSink {
                 if !st.in_text {
                     st.in_text = true;
                 }
-                print!("{d}");
+                print!("{}", terminal_safe(d));
                 let _ = std::io::stdout().flush();
             }
             HarnessEvent::FallbackActivated { reason } => {
@@ -269,7 +281,11 @@ impl EventSink for TerminalEventSink {
                 }
                 let args_str = arguments.to_string();
                 let preview: String = args_str.chars().take(100).collect();
-                eprintln!("\x1b[36m[tool]\x1b[0m {name}({preview})");
+                eprintln!(
+                    "\x1b[36m[tool]\x1b[0m {}({})",
+                    terminal_safe(name),
+                    terminal_safe(&preview)
+                );
             }
             HarnessEvent::ToolCallCompleted {
                 name,
@@ -287,7 +303,11 @@ impl EventSink for TerminalEventSink {
                     .chars()
                     .take(120)
                     .collect::<String>();
-                eprintln!("  {color}[{status} {duration_ms}ms]\x1b[0m {name}: {first_line}");
+                eprintln!(
+                    "  {color}[{status} {duration_ms}ms]\x1b[0m {}: {}",
+                    terminal_safe(name),
+                    terminal_safe(&first_line)
+                );
             }
             HarnessEvent::ContextCompacted {
                 before_est_tokens,
@@ -564,6 +584,9 @@ impl AgentHarness {
     ) -> Result<ModelCapabilities> {
         let new_client = Arc::new(LlmClient::from_spec(new_model_spec, opts));
         let caps = new_client.capabilities.clone();
+        if new_client.spec.provider != self.client.spec.provider {
+            strip_signed_reasoning(&mut self.session.messages);
+        }
         self.session.model_spec = new_client.spec.canonical_id();
         self.router.executor = new_client.clone();
         self.client = new_client;
@@ -702,7 +725,12 @@ impl AgentHarness {
             .first()
             .is_some_and(|m| m.role == Role::System)
         {
-            self.session.messages[0] = Message::system(sys);
+            let new_system = Message::system(sys);
+            if self.session.messages[0] != new_system {
+                // Signed reasoning is only valid under the system prompt it was produced with.
+                strip_signed_reasoning(&mut self.session.messages);
+                self.session.messages[0] = new_system;
+            }
         } else {
             self.session.messages.insert(0, Message::system(sys));
         }
@@ -717,7 +745,8 @@ impl AgentHarness {
                     ],
                 );
                 plan_req.stream = false;
-                plan_req.max_tokens = Some(512);
+                // Leaves room for models that think before they answer.
+                plan_req.max_tokens = Some(4096);
                 if let Ok((plan_resp, _)) = planner.complete(&plan_req, None) {
                     self.session.total_usage.accumulate(&plan_resp.usage);
                     self.session.total_cost_usd += planner.estimate_cost_usd(&plan_resp.usage);
@@ -802,6 +831,11 @@ impl AgentHarness {
 
             if tool_calls.is_empty() {
                 final_text = text;
+                if resp.stop_reason == StopReason::MaxTokens {
+                    let note = "\n[response cut off: the model reached its output token limit]";
+                    sink.on_event(&HarnessEvent::TextDelta(note.into()));
+                    final_text.push_str(note);
+                }
                 break;
             }
 
@@ -951,12 +985,18 @@ impl AgentHarness {
                 Err(err) => {
                     let retry_ms = match &err {
                         LlmError::RateLimited { retry_after_ms, .. } => {
-                            Some(retry_after_ms.unwrap_or(500 * (1u64 << attempt)))
+                            Some(retry_after_ms.unwrap_or(500 * (1u64 << attempt.min(6))))
                         }
                         LlmError::HttpStatus { status, .. }
-                            if matches!(*status, 500 | 502 | 503 | 529) =>
+                            if matches!(*status, 408 | 500 | 502 | 503 | 504 | 529) =>
                         {
-                            Some(400 * (1u64 << attempt))
+                            Some(400 * (1u64 << attempt.min(6)))
+                        }
+                        // A local command is not retried: it may have done part of its work.
+                        LlmError::Transport(_)
+                            if self.client.spec.provider != ProviderKind::Command =>
+                        {
+                            Some(400 * (1u64 << attempt.min(6)))
                         }
                         _ => None,
                     };
@@ -1015,7 +1055,39 @@ impl AgentHarness {
             skills: self.skills.clone(),
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
+            gate: crate::tools::gate::ToolGate {
+                hooks: self.hooks.clone(),
+                audit: Some(self.audit.clone()),
+                session_id: self.session.id.clone(),
+            },
         }
+    }
+
+    /// Runs one tool on behalf of an external client (MCP, JSON-RPC, HTTP) through the same hook
+    /// and audit gate as model-issued calls.
+    pub fn execute_tool(&self, name: &str, args: serde_json::Value) -> ToolOutput {
+        let tool = self
+            .catalog
+            .get(name)
+            .cloned()
+            .or_else(|| self.tools.get(name));
+        let ctx = self.make_tool_context();
+        ctx.gate
+            .execute(name, tool, args, &ctx)
+            .into_output_with_context()
+    }
+
+    /// Runs a Code Mode script regardless of which tools the current execution mode exposes.
+    pub fn execute_code(&self, args: serde_json::Value) -> ToolOutput {
+        let ctx = self.make_tool_context();
+        ctx.gate
+            .execute(
+                "code_execute",
+                Some(Arc::new(crate::codemode::tool::CodeExecuteTool)),
+                args,
+                &ctx,
+            )
+            .into_output_with_context()
     }
 
     fn execute_tool_calls(&self, calls: &[ToolCall], sink: &dyn EventSink) -> Vec<ToolOutput> {
@@ -1044,10 +1116,15 @@ impl AgentHarness {
                         let ctx_ref = &ctx;
                         s.spawn(move || {
                             let start = Instant::now();
-                            let out = match tools.get(&tc.name) {
-                                Some(tool) => tool.execute(tc.arguments.clone(), ctx_ref),
-                                None => ToolOutput::err(format!("unknown tool: {}", tc.name)),
-                            };
+                            let out = ctx_ref
+                                .gate
+                                .execute(
+                                    &tc.name,
+                                    tools.get(&tc.name),
+                                    tc.arguments.clone(),
+                                    ctx_ref,
+                                )
+                                .into_output_with_context();
                             (out, start.elapsed().as_millis() as u64)
                         })
                     })
@@ -1056,16 +1133,6 @@ impl AgentHarness {
             });
 
             for (tc, (out, dur)) in calls.iter().zip(results.iter()) {
-                self.audit.log(
-                    &self.session.id,
-                    "tool_call",
-                    Some(&tc.name),
-                    Some(tc.arguments.to_string()),
-                    true,
-                    out.is_error,
-                    Some(*dur),
-                    Some(out.content.chars().take(180).collect()),
-                );
                 sink.on_event(&HarnessEvent::ToolCallCompleted {
                     id: tc.id.clone(),
                     name: tc.name.clone(),
@@ -1080,67 +1147,15 @@ impl AgentHarness {
         let mut outputs = Vec::with_capacity(calls.len());
         for tc in calls {
             let start = Instant::now();
-            let pre = self.hooks.run_event(
-                crate::hooks::HookEvent::PreToolUse,
-                &self.policy.canonical_root,
-                &self.session.id,
-                Some(&tc.name),
-                Some(tc.arguments.clone()),
-                None,
-                None,
-                None,
-            );
-            let mut out = if !pre.allow {
-                let reason = pre
-                    .block_reason
-                    .unwrap_or_else(|| "blocked by PreToolUse hook".into());
-                self.audit.log(
-                    &self.session.id,
-                    "hook_block",
-                    Some(&tc.name),
-                    Some(tc.arguments.to_string()),
-                    false,
-                    true,
-                    Some(start.elapsed().as_millis() as u64),
-                    Some(reason.clone()),
-                );
-                ToolOutput::err(format!("Blocked by PreToolUse hook: {reason}"))
-            } else {
-                let effective_args = pre.modified_args.unwrap_or_else(|| tc.arguments.clone());
-                let mut res = match self.tools.get(&tc.name) {
-                    Some(tool) => tool.execute(effective_args.clone(), &ctx),
-                    None => ToolOutput::err(format!("unknown tool: {}", tc.name)),
-                };
-                if let Some(extra_ctx) = pre.additional_context {
-                    res.content
-                        .push_str(&format!("\n\n[hook context]\n{extra_ctx}"));
-                }
-                let post = self.hooks.run_event(
-                    crate::hooks::HookEvent::PostToolUse,
-                    &self.policy.canonical_root,
-                    &self.session.id,
-                    Some(&tc.name),
-                    Some(effective_args.clone()),
-                    Some(&res.content.chars().take(500).collect::<String>()),
-                    Some(res.is_error),
-                    None,
-                );
-                if let Some(post_ctx) = post.additional_context {
-                    res.content
-                        .push_str(&format!("\n\n[post-hook context]\n{post_ctx}"));
-                }
-                self.audit.log(
-                    &self.session.id,
-                    "tool_call",
-                    Some(&tc.name),
-                    Some(effective_args.to_string()),
-                    true,
-                    res.is_error,
-                    Some(start.elapsed().as_millis() as u64),
-                    Some(res.content.chars().take(180).collect()),
-                );
-                res
-            };
+            let mut out = ctx
+                .gate
+                .execute(
+                    &tc.name,
+                    self.tools.get(&tc.name),
+                    tc.arguments.clone(),
+                    &ctx,
+                )
+                .into_output_with_context();
             let dur = start.elapsed().as_millis() as u64;
             if out.content.is_empty() && !out.is_error {
                 out.content = "(ok)".into();
@@ -1177,15 +1192,22 @@ struct HarnessSubagentSpawner {
 
 impl HarnessSubagentSpawner {
     fn resolve_spec(&self, raw: &SubagentSpec) -> SubagentSpec {
+        let without_preset = || {
+            let mut spec = raw.clone();
+            if spec.mode.is_empty() {
+                spec.mode = "explore".into();
+            }
+            spec
+        };
         let Some(ref preset_name) = raw.preset else {
-            return raw.clone();
+            return without_preset();
         };
         let Some(p) = self
             .presets
             .iter()
             .find(|pr| pr.name.eq_ignore_ascii_case(preset_name))
         else {
-            return raw.clone();
+            return without_preset();
         };
         SubagentSpec {
             prompt: raw.prompt.clone(),
@@ -1199,7 +1221,7 @@ impl HarnessSubagentSpawner {
                 .system_prompt
                 .clone()
                 .or_else(|| p.system_prompt.clone()),
-            mode: if raw.mode != "explore" {
+            mode: if !raw.mode.is_empty() {
                 raw.mode.clone()
             } else {
                 p.mode.clone()
@@ -1232,7 +1254,15 @@ impl SubagentRunner for HarnessSubagentSpawner {
                     Some(cfg) => cfg.resolve_model_and_options(m, None, None, None),
                     None => (m.to_string(), ClientOptions::default()),
                 };
-                Arc::new(LlmClient::from_spec(&resolved, opts))
+                let client = LlmClient::from_spec(&resolved, opts);
+                // `cmd://` models run a local command, so an agent choosing one needs shell rights.
+                if client.spec.provider == crate::llm::capabilities::ProviderKind::Command {
+                    self.policy
+                        .check_action(&crate::policy::ActionKind::ShellCommand(
+                            client.spec.model.clone(),
+                        ))?;
+                }
+                Arc::new(client)
             }
             None if is_explore => self.fast_client.clone(),
             None => self.client.clone(),

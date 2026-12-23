@@ -85,12 +85,59 @@ pub struct VmExecutionReport {
     pub elapsed_us: u128,
 }
 
+/// Script-wide limits that `try/catch` must not be able to swallow: otherwise a script could keep
+/// running after its fuel, time or memory budget is gone.
+#[derive(Debug)]
+struct VmAbort(String);
+
+impl std::fmt::Display for VmAbort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for VmAbort {}
+
+fn abort(msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(VmAbort(msg.into()))
+}
+
+/// Syntactic nesting accepted by the recursive-descent parser, and evaluation depth accepted by
+/// the tree walker. Both recurse on the host stack, so exceeding it would abort the process.
+#[cfg(target_arch = "wasm32")]
+const MAX_NESTING: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_NESTING: usize = 256;
+#[cfg(target_arch = "wasm32")]
+const MAX_EVAL_DEPTH: usize = 400;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_EVAL_DEPTH: usize = 4_000;
+/// Longest run of same-level operators or postfix accesses (`a + b + c ...`), which also nests.
+const MAX_CHAIN: usize = if MAX_EVAL_DEPTH < 1_000 { 300 } else { 2_000 };
+
+/// Stack the host should provide when running scripts on a thread of its own.
+pub const RECOMMENDED_STACK_BYTES: usize = 256 * 1024 * 1024;
+
+const MAX_STRING_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ARRAY_LEN: usize = 1_000_000;
+/// Copying this many bytes costs one unit of fuel.
+const BYTES_PER_STEP: usize = 32 * 1024;
+const MAX_JSON_DEPTH: usize = 100;
+const MAX_LOG_LINES: usize = 200;
+const MAX_LOG_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+enum TemplatePart {
+    Lit(String),
+    Code(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum TokKind {
     Ident(String),
     Number(f64),
     Str(String),
-    Template(String),
+    Template(Vec<TemplatePart>),
     Bool(bool),
     Null,
     KwLet,
@@ -284,38 +331,36 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
         }
 
         if b == b'"' || b == b'\'' || b == b'`' {
-            let quote = b;
+            let quote = b as char;
             let start_line = line;
             i += 1;
             let mut s = String::new();
+            let mut parts = Vec::new();
             let mut closed = false;
             while i < bytes.len() {
                 let ch = src[i..].chars().next().unwrap();
                 if ch == '\n' {
                     line += 1;
                 }
-                if ch as u32 == quote as u32 {
+                if ch == quote {
                     i += 1;
                     closed = true;
                     break;
                 }
                 if ch == '\\' {
-                    i += 1;
-                    if i >= bytes.len() {
-                        break;
+                    i = lex_escape(src, i + 1, &mut s, &mut line)?;
+                } else if quote == '`' && src[i..].starts_with("${") {
+                    let code_start = i + 2;
+                    let Some(end) = find_interpolation_end(src, code_start, 0) else {
+                        bail!("line {start_line}: unclosed template interpolation `${{...}}`");
+                    };
+                    if !s.is_empty() {
+                        parts.push(TemplatePart::Lit(std::mem::take(&mut s)));
                     }
-                    let esc = src[i..].chars().next().unwrap();
-                    i += esc.len_utf8();
-                    match esc {
-                        'n' => s.push('\n'),
-                        'r' => s.push('\r'),
-                        't' => s.push('\t'),
-                        '\\' => s.push('\\'),
-                        '"' => s.push('"'),
-                        '\'' => s.push('\''),
-                        '`' => s.push('`'),
-                        other => s.push(other),
-                    }
+                    let code = &src[code_start..end];
+                    line += code.matches('\n').count();
+                    parts.push(TemplatePart::Code(code.to_string()));
+                    i = end + 1;
                 } else {
                     i += ch.len_utf8();
                     s.push(ch);
@@ -325,8 +370,11 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
                 bail!("line {start_line}: unterminated string literal");
             }
             toks.push(Tok {
-                kind: if quote == b'`' {
-                    TokKind::Template(s)
+                kind: if quote == '`' {
+                    if !s.is_empty() {
+                        parts.push(TemplatePart::Lit(s));
+                    }
+                    TokKind::Template(parts)
                 } else {
                     TokKind::Str(s)
                 },
@@ -335,14 +383,10 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
             continue;
         }
 
-        if b.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                i += 1;
-            }
-            let num: f64 = src[start..i]
-                .parse()
-                .map_err(|_| anyhow::anyhow!("line {line}: invalid number '{}'", &src[start..i]))?;
+        if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let (num, end) = lex_number(src, i)
+                .ok_or_else(|| anyhow::anyhow!("line {line}: invalid number literal"))?;
+            i = end;
             toks.push(Tok {
                 kind: TokKind::Number(num),
                 line,
@@ -358,6 +402,22 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
                 i += 1;
             }
             let ident = &src[start..i];
+            // Reserved words are ordinary names after `.` and as object keys (`m.type`, `{ in: 1 }`).
+            let after_dot = matches!(
+                toks.last().map(|t| &t.kind),
+                Some(TokKind::Dot | TokKind::QuestionDot)
+            );
+            let is_key = matches!(
+                toks.last().map(|t| &t.kind),
+                Some(TokKind::LBrace | TokKind::Comma)
+            ) && src[i..].trim_start().starts_with(':');
+            if after_dot || is_key {
+                toks.push(Tok {
+                    kind: TokKind::Ident(ident.to_string()),
+                    line,
+                });
+                continue;
+            }
             let kind = match ident {
                 "let" | "const" | "var" => TokKind::KwLet,
                 "if" => TokKind::KwIf,
@@ -375,8 +435,8 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
                 "throw" => TokKind::KwThrow,
                 "await" => TokKind::KwAwait,
                 "typeof" => TokKind::KwTypeof,
-                "interface" => TokKind::KwInterface,
-                "type" => TokKind::KwType,
+                "interface" if declares_ts_name(&src[i..]) => TokKind::KwInterface,
+                "type" if declares_ts_name(&src[i..]) => TokKind::KwType,
                 "as" => TokKind::KwAs,
                 "true" => TokKind::Bool(true),
                 "false" => TokKind::Bool(false),
@@ -463,6 +523,174 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
     Ok(toks)
 }
 
+/// `type`/`interface` start a declaration only when a name follows; otherwise they are variables.
+fn declares_ts_name(rest: &str) -> bool {
+    let word: String = rest
+        .trim_start_matches([' ', '\t'])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    word.starts_with(|c: char| !c.is_ascii_digit()) && !matches!(word.as_str(), "of" | "in" | "as")
+}
+
+/// Decodes the escape whose first character (after the backslash) is at `i`; returns the index
+/// just past it.
+fn lex_escape(src: &str, i: usize, out: &mut String, line: &mut usize) -> Result<usize> {
+    let Some(esc) = src[i..].chars().next() else {
+        return Ok(i);
+    };
+    let next = i + esc.len_utf8();
+    let hex = |from: usize, len: usize| -> Option<u32> {
+        let digits = src.get(from..from + len)?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(digits, 16).ok()
+    };
+    match esc {
+        'n' => out.push('\n'),
+        'r' => out.push('\r'),
+        't' => out.push('\t'),
+        'b' => out.push('\u{8}'),
+        'f' => out.push('\u{c}'),
+        'v' => out.push('\u{b}'),
+        '0' => out.push('\0'),
+        '\n' => *line += 1, // line continuation
+        'x' => {
+            let Some(code) = hex(next, 2) else {
+                bail!("line {line}: invalid \\x escape in string");
+            };
+            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+            return Ok(next + 2);
+        }
+        'u' if src[next..].starts_with('{') => {
+            let end = src[next..].find('}').map(|e| next + e);
+            let code = end
+                .and_then(|e| u32::from_str_radix(&src[next + 1..e], 16).ok())
+                .and_then(char::from_u32);
+            let (Some(end), Some(c)) = (end, code) else {
+                bail!("line {line}: invalid \\u escape in string");
+            };
+            out.push(c);
+            return Ok(end + 1);
+        }
+        'u' => {
+            let Some(hi) = hex(next, 4) else {
+                bail!("line {line}: invalid \\u escape in string");
+            };
+            let after = next + 4;
+            if (0xD800..0xDC00).contains(&hi) && src[after..].starts_with("\\u") {
+                if let Some(lo) = hex(after + 2, 4).filter(|lo| (0xDC00..0xE000).contains(lo)) {
+                    let code = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                    out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    return Ok(after + 6);
+                }
+            }
+            out.push(char::from_u32(hi).unwrap_or('\u{fffd}'));
+            return Ok(after);
+        }
+        other => out.push(other),
+    }
+    Ok(next)
+}
+
+fn lex_number(src: &str, start: usize) -> Option<(f64, usize)> {
+    let bytes = src.as_bytes();
+    let radix = match (bytes[start], bytes.get(start + 1)) {
+        (b'0', Some(b'x' | b'X')) => 16,
+        (b'0', Some(b'o' | b'O')) => 8,
+        (b'0', Some(b'b' | b'B')) => 2,
+        _ => 10,
+    };
+    let word_end = |mut i: usize| {
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        i
+    };
+    if radix != 10 {
+        let end = word_end(start + 2);
+        let digits = src[start + 2..end].replace('_', "");
+        return Some((u64::from_str_radix(&digits, radix).ok()? as f64, end));
+    }
+    let digits = |mut i: usize| {
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+        i
+    };
+    let mut i = digits(start);
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_none_or(u8::is_ascii_digit) {
+        i = digits(i + 1);
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(bytes.get(i + 1), Some(b'+' | b'-')));
+        if bytes.get(i + 1 + sign).is_some_and(u8::is_ascii_digit) {
+            i = digits(i + 1 + sign);
+        }
+    }
+    if word_end(i) != i {
+        return None; // e.g. `12px`
+    }
+    Some((src[start..i].replace('_', "").parse().ok()?, i))
+}
+
+/// Finds the `}` closing a `${` interpolation, skipping strings, regexes and nested templates.
+fn find_interpolation_end(src: &str, start: usize, depth: usize) -> Option<usize> {
+    if depth > 16 {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let mut braces = 0usize;
+    let mut prev = b'(';
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'"' | b'\'' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'`' {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                        i = find_interpolation_end(src, i + 2, depth + 1)? + 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'/' if b"(,=:[!&|?{;+>".contains(&prev) => {
+                let mut in_class = false;
+                i += 1;
+                while i < bytes.len() && (in_class || bytes[i] != b'/') {
+                    match bytes[i] {
+                        b'\\' => i += 1,
+                        b'[' => in_class = true,
+                        b']' => in_class = false,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            b'{' => braces += 1,
+            b'}' if braces == 0 => return Some(i),
+            b'}' => braces -= 1,
+            _ => {}
+        }
+        if !b.is_ascii_whitespace() {
+            prev = b;
+        }
+        i += 1;
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 enum Pattern {
     Ident(String),
@@ -484,6 +712,8 @@ enum Stmt {
     ForOf {
         pat: Pattern,
         iter: Expr,
+        /// `for (const k in v)`: iterate keys/indices instead of values.
+        keys_only: bool,
         body: Box<Stmt>,
     },
     ForC {
@@ -502,13 +732,13 @@ enum Stmt {
     Throw(Expr),
     TryCatch {
         try_block: Box<Stmt>,
-        err_var: String,
-        catch_block: Box<Stmt>,
+        catch: Option<(String, Box<Stmt>)>,
+        finally_block: Option<Box<Stmt>>,
     },
     FnDecl {
         name: String,
-        params: Vec<String>,
-        body: Vec<Stmt>,
+        params: Rc<Vec<String>>,
+        body: Rc<Vec<Stmt>>,
     },
 }
 
@@ -535,8 +765,8 @@ enum Expr {
     Array(Vec<ArrayElem>),
     Object(Vec<ObjEntry>),
     Lambda {
-        params: Vec<String>,
-        body: Vec<Stmt>,
+        params: Rc<Vec<String>>,
+        body: Rc<Vec<Stmt>>,
     },
     Unary(TokKind, Box<Expr>),
     Binary(Box<Expr>, TokKind, Box<Expr>),
@@ -563,6 +793,7 @@ enum ArrayElem {
 #[derive(Debug, Clone)]
 enum ObjEntry {
     Kv(String, Expr),
+    Computed(Expr, Expr),
     Spread(Expr),
 }
 
@@ -578,11 +809,41 @@ enum AssignOp {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
-    fn new(toks: Vec<Tok>) -> Self {
-        Self { toks, pos: 0 }
+    fn new(toks: Vec<Tok>, depth: usize) -> Self {
+        Self {
+            toks,
+            pos: 0,
+            depth,
+        }
+    }
+
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_NESTING {
+            bail!(
+                "line {}: code is nested too deeply (limit {MAX_NESTING} levels)",
+                self.peek().line
+            );
+        }
+        self.depth += 1;
+        let out = parse(self);
+        self.depth -= 1;
+        out
+    }
+
+    /// Counts one more link in a left-nested chain of operators or postfix accesses.
+    fn link(&self, links: &mut usize) -> Result<()> {
+        *links += 1;
+        if *links > MAX_CHAIN {
+            bail!(
+                "line {}: expression is too long (limit {MAX_CHAIN} chained operators)",
+                self.peek().line
+            );
+        }
+        Ok(())
     }
 
     fn peek(&self) -> &Tok {
@@ -659,6 +920,10 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
+        self.nested(Self::parse_stmt_inner)
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt> {
         match &self.peek().kind {
             TokKind::LBrace => self.parse_block(),
             TokKind::KwInterface => {
@@ -779,19 +1044,36 @@ impl Parser {
             TokKind::KwTry => {
                 self.bump();
                 let try_block = Box::new(self.parse_block()?);
-                self.expect(&TokKind::KwCatch, "`catch`")?;
-                let err_var = if self.eat(&TokKind::LParen) {
-                    let v = self.expect_ident("catch variable")?;
-                    self.expect(&TokKind::RParen, "`)`")?;
-                    v
+                let catch = if self.eat(&TokKind::KwCatch) {
+                    let err_var = if self.eat(&TokKind::LParen) {
+                        let v = self.expect_ident("catch variable")?;
+                        if self.eat(&TokKind::Colon) {
+                            self.skip_ts_type();
+                        }
+                        self.expect(&TokKind::RParen, "`)`")?;
+                        v
+                    } else {
+                        "_err".to_string()
+                    };
+                    Some((err_var, Box::new(self.parse_block()?)))
                 } else {
-                    "_err".to_string()
+                    None
                 };
-                let catch_block = Box::new(self.parse_block()?);
+                let finally_block = if self.eat(&TokKind::Ident("finally".into())) {
+                    Some(Box::new(self.parse_block()?))
+                } else {
+                    None
+                };
+                if catch.is_none() && finally_block.is_none() {
+                    bail!(
+                        "line {}: expected `catch` or `finally` after `try` block",
+                        self.peek().line
+                    );
+                }
                 Ok(Stmt::TryCatch {
                     try_block,
-                    err_var,
-                    catch_block,
+                    catch,
+                    finally_block,
                 })
             }
             TokKind::KwFunction => {
@@ -816,7 +1098,11 @@ impl Parser {
                 let Stmt::Block(body) = self.parse_block()? else {
                     unreachable!();
                 };
-                Ok(Stmt::FnDecl { name, params, body })
+                Ok(Stmt::FnDecl {
+                    name,
+                    params: Rc::new(params),
+                    body: Rc::new(body),
+                })
             }
             _ => {
                 let expr = self.parse_expr()?;
@@ -832,19 +1118,26 @@ impl Parser {
 
         // Check `for (let x of expr)` / `for (const [k, v] of expr)` / `for x in expr`
         let saved_pos = self.pos;
-        let _ = self.eat(&TokKind::KwLet);
+        let declares = self.eat(&TokKind::KwLet);
         if matches!(
             self.peek().kind,
             TokKind::Ident(_) | TokKind::LBrace | TokKind::LBracket
         ) {
             if let Ok(pat) = self.parse_let_pattern() {
+                let is_in = self.peek().kind == TokKind::KwIn;
                 if self.eat(&TokKind::KwOf) || self.eat(&TokKind::KwIn) {
                     let iter = self.parse_expr()?;
                     if has_paren {
                         self.expect(&TokKind::RParen, "`)`")?;
                     }
                     let body = Box::new(self.parse_block()?);
-                    return Ok(Stmt::ForOf { pat, iter, body });
+                    // `for (const k in v)` is JavaScript; the bare `for x in v` form walks values.
+                    return Ok(Stmt::ForOf {
+                        pat,
+                        iter,
+                        keys_only: is_in && declares && has_paren,
+                        body,
+                    });
                 }
             }
         }
@@ -882,7 +1175,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
-        self.parse_assign()
+        self.nested(Self::parse_assign)
     }
 
     fn parse_assign(&mut self) -> Result<Expr> {
@@ -897,7 +1190,7 @@ impl Parser {
         };
         if let Some(op) = op {
             self.bump();
-            let rhs = self.parse_assign()?;
+            let rhs = self.nested(Self::parse_assign)?;
             return Ok(Expr::Assign(Box::new(lhs), op, Box::new(rhs)));
         }
         Ok(lhs)
@@ -908,7 +1201,7 @@ impl Parser {
         if self.eat(&TokKind::Question) {
             let t = self.parse_expr()?;
             self.expect(&TokKind::Colon, "`:`")?;
-            let f = self.parse_ternary()?;
+            let f = self.nested(Self::parse_ternary)?;
             return Ok(Expr::Ternary(Box::new(cond), Box::new(t), Box::new(f)));
         }
         Ok(cond)
@@ -916,8 +1209,10 @@ impl Parser {
 
     fn parse_nullish(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_or()?;
+        let mut links = 0;
         while self.eat(&TokKind::Nullish) {
             let rhs = self.parse_or()?;
+            self.link(&mut links)?;
             lhs = Expr::Binary(Box::new(lhs), TokKind::Nullish, Box::new(rhs));
         }
         Ok(lhs)
@@ -925,8 +1220,10 @@ impl Parser {
 
     fn parse_or(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_and()?;
+        let mut links = 0;
         while self.eat(&TokKind::OrOr) {
             let rhs = self.parse_and()?;
+            self.link(&mut links)?;
             lhs = Expr::Binary(Box::new(lhs), TokKind::OrOr, Box::new(rhs));
         }
         Ok(lhs)
@@ -934,8 +1231,10 @@ impl Parser {
 
     fn parse_and(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_eq()?;
+        let mut links = 0;
         while self.eat(&TokKind::AndAnd) {
             let rhs = self.parse_eq()?;
+            self.link(&mut links)?;
             lhs = Expr::Binary(Box::new(lhs), TokKind::AndAnd, Box::new(rhs));
         }
         Ok(lhs)
@@ -943,9 +1242,11 @@ impl Parser {
 
     fn parse_eq(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_cmp()?;
+        let mut links = 0;
         while matches!(self.peek().kind, TokKind::EqEq | TokKind::NotEq) {
             let op = self.bump().kind;
             let rhs = self.parse_cmp()?;
+            self.link(&mut links)?;
             lhs = Expr::Binary(Box::new(lhs), op, Box::new(rhs));
         }
         Ok(lhs)
@@ -953,12 +1254,14 @@ impl Parser {
 
     fn parse_cmp(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_add()?;
+        let mut links = 0;
         while matches!(
             self.peek().kind,
             TokKind::Lt | TokKind::LtEq | TokKind::Gt | TokKind::GtEq
         ) {
             let op = self.bump().kind;
             let rhs = self.parse_add()?;
+            self.link(&mut links)?;
             lhs = Expr::Binary(Box::new(lhs), op, Box::new(rhs));
         }
         Ok(lhs)
@@ -966,9 +1269,11 @@ impl Parser {
 
     fn parse_add(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_mul()?;
+        let mut links = 0;
         while matches!(self.peek().kind, TokKind::Plus | TokKind::Minus) {
             let op = self.bump().kind;
             let rhs = self.parse_mul()?;
+            self.link(&mut links)?;
             lhs = Expr::Binary(Box::new(lhs), op, Box::new(rhs));
         }
         Ok(lhs)
@@ -976,12 +1281,14 @@ impl Parser {
 
     fn parse_mul(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_unary()?;
+        let mut links = 0;
         while matches!(
             self.peek().kind,
             TokKind::Star | TokKind::Slash | TokKind::Percent
         ) {
             let op = self.bump().kind;
             let rhs = self.parse_unary()?;
+            self.link(&mut links)?;
             lhs = Expr::Binary(Box::new(lhs), op, Box::new(rhs));
         }
         Ok(lhs)
@@ -989,14 +1296,27 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr> {
         if self.eat(&TokKind::KwAwait) {
-            return self.parse_unary();
+            return self.nested(Self::parse_unary);
+        }
+        if matches!(self.peek().kind, TokKind::PlusPlus | TokKind::MinusMinus) {
+            let op = if self.bump().kind == TokKind::PlusPlus {
+                AssignOp::Add
+            } else {
+                AssignOp::Sub
+            };
+            let target = self.nested(Self::parse_unary)?;
+            return Ok(Expr::Assign(
+                Box::new(target),
+                op,
+                Box::new(Expr::Number(1.0)),
+            ));
         }
         if matches!(
             self.peek().kind,
-            TokKind::Bang | TokKind::Minus | TokKind::KwTypeof
+            TokKind::Bang | TokKind::Minus | TokKind::Plus | TokKind::KwTypeof
         ) {
             let op = self.bump().kind;
-            let rhs = self.parse_unary()?;
+            let rhs = self.nested(Self::parse_unary)?;
             return Ok(Expr::Unary(op, Box::new(rhs)));
         }
         self.parse_postfix()
@@ -1004,7 +1324,9 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
+        let mut links = 0;
         loop {
+            self.link(&mut links)?;
             if self.eat(&TokKind::Dot) {
                 let prop = self.expect_ident("property name")?;
                 expr = Expr::Member(Box::new(expr), prop);
@@ -1081,7 +1403,7 @@ impl Parser {
             TokKind::Bool(b) => Ok(Expr::Bool(b)),
             TokKind::Number(n) => Ok(Expr::Number(n)),
             TokKind::Str(s) => Ok(Expr::Str(s)),
-            TokKind::Template(raw) => self.parse_template(&raw, t.line),
+            TokKind::Template(parts) => self.parse_template(parts, t.line),
             TokKind::RegexLit { pattern, flags } => Ok(Expr::Regex {
                 pattern,
                 case_insensitive: flags.contains('i'),
@@ -1111,7 +1433,10 @@ impl Parser {
                 let Stmt::Block(body) = self.parse_block()? else {
                     unreachable!();
                 };
-                Ok(Expr::Lambda { params, body })
+                Ok(Expr::Lambda {
+                    params: Rc::new(params),
+                    body: Rc::new(body),
+                })
             }
             TokKind::Ident(s) => Ok(Expr::Ident(s)),
             TokKind::LParen => {
@@ -1144,9 +1469,20 @@ impl Parser {
                         }
                         continue;
                     }
+                    if self.eat(&TokKind::LBracket) {
+                        let key = self.parse_expr()?;
+                        self.expect(&TokKind::RBracket, "`]`")?;
+                        self.expect(&TokKind::Colon, "`:`")?;
+                        pairs.push(ObjEntry::Computed(key, self.parse_expr()?));
+                        if !self.eat(&TokKind::Comma) {
+                            break;
+                        }
+                        continue;
+                    }
                     let key_tok = self.bump();
                     let key = match key_tok.kind {
                         TokKind::Ident(s) | TokKind::Str(s) => s,
+                        TokKind::Number(n) => val_to_display(&VmVal::Num(n)),
                         other => bail!(
                             "line {}: expected object key, found {other:?}",
                             key_tok.line
@@ -1327,44 +1663,34 @@ impl Parser {
             let expr = self.parse_expr()?;
             vec![Stmt::Return(Some(expr))]
         };
-        Ok(Expr::Lambda { params, body })
+        Ok(Expr::Lambda {
+            params: Rc::new(params),
+            body: Rc::new(body),
+        })
     }
 
-    fn parse_template(&self, raw: &str, line: usize) -> Result<Expr> {
-        let mut chunks = Vec::new();
-        let mut rest = raw;
-        while let Some(idx) = rest.find("${") {
-            if idx > 0 {
-                chunks.push(TemplateChunk::Lit(rest[..idx].to_string()));
-            }
-            let after = &rest[idx + 2..];
-            let mut depth = 1usize;
-            let mut end_pos = None;
-            for (pos, ch) in after.char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end_pos = Some(pos);
-                            break;
-                        }
+    fn parse_template(&self, parts: Vec<TemplatePart>, line: usize) -> Result<Expr> {
+        let mut chunks = Vec::with_capacity(parts.len());
+        for part in parts {
+            chunks.push(match part {
+                TemplatePart::Lit(s) => TemplateChunk::Lit(s),
+                TemplatePart::Code(code) => {
+                    let mut toks = lex(&code)?;
+                    for t in &mut toks {
+                        t.line += line - 1;
                     }
-                    _ => {}
+                    let mut sub = Parser::new(toks, self.depth);
+                    let expr = sub.parse_expr()?;
+                    if sub.peek().kind != TokKind::Eof {
+                        bail!(
+                            "line {}: unexpected token in template interpolation: {:?}",
+                            sub.peek().line,
+                            sub.peek().kind
+                        );
+                    }
+                    TemplateChunk::Interp(expr)
                 }
-            }
-            let Some(end) = end_pos else {
-                bail!("line {line}: unclosed template interpolation `${{...}}`");
-            };
-            let inner_src = &after[..end];
-            let inner_toks = lex(inner_src)?;
-            let mut sub = Parser::new(inner_toks);
-            let expr = sub.parse_expr()?;
-            chunks.push(TemplateChunk::Interp(expr));
-            rest = &after[end + 1..];
-        }
-        if !rest.is_empty() {
-            chunks.push(TemplateChunk::Lit(rest.to_string()));
+            });
         }
         Ok(Expr::Template(chunks))
     }
@@ -1385,8 +1711,8 @@ enum VmVal {
     Arr(Rc<RefCell<Vec<VmVal>>>),
     Obj(Rc<RefCell<BTreeMap<String, VmVal>>>),
     Func {
-        params: Vec<String>,
-        body: Vec<Stmt>,
+        params: Rc<Vec<String>>,
+        body: Rc<Vec<Stmt>>,
         env: Env,
     },
     Builtin(String),
@@ -1414,11 +1740,17 @@ fn new_env(parent: Option<Env>) -> Env {
 }
 
 fn env_get(env: &Env, name: &str) -> Option<VmVal> {
-    let borrow = env.borrow();
-    if let Some(v) = borrow.vars.get(name) {
-        return Some(v.clone());
+    let mut cur = env.clone();
+    loop {
+        let next = {
+            let scope = cur.borrow();
+            if let Some(v) = scope.vars.get(name) {
+                return Some(v.clone());
+            }
+            scope.parent.clone()?
+        };
+        cur = next;
     }
-    borrow.parent.as_ref().and_then(|p| env_get(p, name))
 }
 
 fn env_set(env: &Env, name: &str, val: VmVal) {
@@ -1450,13 +1782,15 @@ pub struct CodeModeVm<'a, H: VmHost> {
     steps: usize,
     tool_calls: usize,
     call_depth: usize,
+    eval_depth: usize,
     logs: Vec<String>,
+    log_bytes: usize,
 }
 
 impl<'a, H: VmHost> CodeModeVm<'a, H> {
     pub fn execute(src: &str, host: &'a mut H, limits: VmLimits) -> Result<VmExecutionReport> {
         let toks = lex(src)?;
-        let mut parser = Parser::new(toks);
+        let mut parser = Parser::new(toks, 0);
         let stmts = parser.parse_program()?;
 
         let global = new_env(None);
@@ -1476,6 +1810,8 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             g.vars.insert("Math".into(), VmVal::MathNamespace);
             g.vars.insert("Array".into(), VmVal::ArrayNamespace);
             g.vars.insert("console".into(), VmVal::ConsoleNamespace);
+            g.vars.insert("NaN".into(), VmVal::Num(f64::NAN));
+            g.vars.insert("Infinity".into(), VmVal::Num(f64::INFINITY));
             for b in [
                 "call",
                 "parallel",
@@ -1498,33 +1834,29 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             steps: 0,
             tool_calls: 0,
             call_depth: 0,
+            eval_depth: 0,
             logs: Vec::new(),
+            log_bytes: 0,
         };
 
-        let mut last = VmVal::Null;
-        for st in &stmts {
-            match vm.exec_stmt(st, &global)? {
-                Flow::Return(v) => {
-                    last = v;
-                    break;
-                }
-                Flow::None(v) => last = v,
-                Flow::Break | Flow::Continue => {}
-            }
-        }
+        let outcome = vm.run_program(&stmts, &global);
+        // Functions declared at the top level point back at this scope; break that cycle so the
+        // script's values are freed.
+        global.borrow_mut().vars.clear();
+        let return_value =
+            vm_to_json(&outcome?).map_err(|e| anyhow::anyhow!("cannot return this value: {e}"))?;
 
         // Persist updated `state` back to host VM state on successful execution.
-        {
-            let mut out_state = BTreeMap::new();
-            for (k, v) in state_map.borrow().iter() {
-                out_state.insert(k.clone(), vm_to_json(v));
-            }
-            vm.host.save_state(out_state);
+        let mut out_state = BTreeMap::new();
+        for (k, v) in state_map.borrow().iter() {
+            let json = vm_to_json(v).map_err(|e| anyhow::anyhow!("cannot save state.{k}: {e}"))?;
+            out_state.insert(k.clone(), json);
         }
+        vm.host.save_state(out_state);
 
         let elapsed_us = vm.host.elapsed_us();
         Ok(VmExecutionReport {
-            return_value: vm_to_json(&last),
+            return_value,
             logs: vm.logs,
             tool_calls_executed: vm.tool_calls,
             steps_executed: vm.steps,
@@ -1532,25 +1864,92 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
         })
     }
 
+    fn run_program(&mut self, stmts: &[Stmt], global: &Env) -> Result<VmVal> {
+        hoist_functions(stmts, global);
+        let mut last = VmVal::Null;
+        for st in stmts {
+            match self.exec_stmt(st, global)? {
+                Flow::Return(v) => return Ok(v),
+                Flow::None(v) => last = v,
+                Flow::Break | Flow::Continue => {}
+            }
+        }
+        Ok(last)
+    }
+
+    /// Charges fuel for copying `v`, and rejects values too large to hold.
+    fn charge(&mut self, v: &VmVal) -> Result<()> {
+        let bytes = match v {
+            VmVal::Str(s) => {
+                if s.len() > MAX_STRING_BYTES {
+                    return Err(abort(format!(
+                        "CodeMode VM string exceeds {MAX_STRING_BYTES} bytes"
+                    )));
+                }
+                s.len()
+            }
+            _ => 0,
+        };
+        self.steps = self.steps.saturating_add(bytes / BYTES_PER_STEP);
+        Ok(())
+    }
+
+    /// Like `charge`, for a freshly built array whose elements were copied too.
+    fn charge_new(&mut self, v: &VmVal) -> Result<()> {
+        if let VmVal::Arr(arr) = v {
+            let b = arr.borrow();
+            check_array_len(b.len())?;
+            let bytes: usize = b
+                .iter()
+                .map(|x| match x {
+                    VmVal::Str(s) => 32 + s.len(),
+                    _ => 32,
+                })
+                .sum();
+            self.steps = self.steps.saturating_add(bytes / BYTES_PER_STEP);
+            return Ok(());
+        }
+        self.charge(v)
+    }
+
     fn tick(&mut self) -> Result<()> {
         self.steps += 1;
         if self.steps > self.limits.max_steps {
-            bail!(
+            return Err(abort(format!(
                 "CodeMode VM fuel exhausted (exceeded {} AST steps)",
                 self.limits.max_steps
-            );
+            )));
         }
         if self.steps.is_multiple_of(256) && self.host.is_timed_out(self.limits.timeout) {
-            bail!("CodeMode VM timed out after {:?}", self.limits.timeout);
+            return Err(abort(format!(
+                "CodeMode VM timed out after {:?}",
+                self.limits.timeout
+            )));
         }
         Ok(())
     }
 
-    fn exec_stmt(&mut self, stmt: &Stmt, env: &Env) -> Result<Flow> {
+    fn enter(&mut self) -> Result<()> {
         self.tick()?;
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            bail!("CodeMode VM evaluation is nested too deeply");
+        }
+        self.eval_depth += 1;
+        Ok(())
+    }
+
+    fn exec_stmt(&mut self, stmt: &Stmt, env: &Env) -> Result<Flow> {
+        self.enter()?;
+        let out = self.exec_stmt_inner(stmt, env);
+        self.eval_depth -= 1;
+        out
+    }
+
+    fn exec_stmt_inner(&mut self, stmt: &Stmt, env: &Env) -> Result<Flow> {
         match stmt {
             Stmt::Block(stmts) => {
                 let inner = new_env(Some(env.clone()));
+                hoist_functions(stmts, &inner);
                 let mut last = VmVal::Null;
                 for s in stmts {
                     match self.exec_stmt(s, &inner)? {
@@ -1598,9 +1997,17 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 }
                 Ok(Flow::None(VmVal::Null))
             }
-            Stmt::ForOf { pat, iter, body } => {
+            Stmt::ForOf {
+                pat,
+                iter,
+                keys_only,
+                body,
+            } => {
                 let iter_val = self.eval_expr(iter, env)?;
                 let items: Vec<VmVal> = match iter_val {
+                    VmVal::Arr(arr) if *keys_only => (0..arr.borrow().len())
+                        .map(|i| VmVal::Str(i.to_string()))
+                        .collect(),
                     VmVal::Arr(arr) => arr.borrow().clone(),
                     VmVal::Obj(obj) => obj.borrow().keys().cloned().map(VmVal::Str).collect(),
                     VmVal::Str(s) => s.chars().map(|c| VmVal::Str(c.to_string())).collect(),
@@ -1660,19 +2067,30 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             }
             Stmt::TryCatch {
                 try_block,
-                err_var,
-                catch_block,
-            } => match self.exec_stmt(try_block, env) {
-                Ok(flow) => Ok(flow),
-                Err(e) => {
-                    let catch_env = new_env(Some(env.clone()));
-                    catch_env
-                        .borrow_mut()
-                        .vars
-                        .insert(err_var.clone(), VmVal::Str(e.to_string()));
-                    self.exec_stmt(catch_block, &catch_env)
+                catch,
+                finally_block,
+            } => {
+                let mut result = self.exec_stmt(try_block, env);
+                if let (Err(e), Some((err_var, catch_block))) = (&result, catch) {
+                    if !e.is::<VmAbort>() {
+                        let catch_env = new_env(Some(env.clone()));
+                        catch_env
+                            .borrow_mut()
+                            .vars
+                            .insert(err_var.clone(), VmVal::Str(e.to_string()));
+                        result = self.exec_stmt(catch_block, &catch_env);
+                    }
                 }
-            },
+                if let Some(fin) = finally_block {
+                    if !result.as_ref().is_err_and(|e| e.is::<VmAbort>()) {
+                        match self.exec_stmt(fin, env)? {
+                            Flow::None(_) => {}
+                            other => return Ok(other),
+                        }
+                    }
+                }
+                result
+            }
             Stmt::FnDecl { name, params, body } => {
                 let func = VmVal::Func {
                     params: params.clone(),
@@ -1686,7 +2104,18 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
     }
 
     fn eval_expr(&mut self, expr: &Expr, env: &Env) -> Result<VmVal> {
-        self.tick()?;
+        self.enter()?;
+        let out = self.eval_expr_inner(expr, env);
+        self.eval_depth -= 1;
+        let v = out?;
+        match expr {
+            Expr::Array(_) | Expr::Call(..) | Expr::OptionalCall(..) => self.charge_new(&v)?,
+            _ => self.charge(&v)?,
+        }
+        Ok(v)
+    }
+
+    fn eval_expr_inner(&mut self, expr: &Expr, env: &Env) -> Result<VmVal> {
         match expr {
             Expr::Null => Ok(VmVal::Null),
             Expr::Bool(b) => Ok(VmVal::Bool(*b)),
@@ -1700,6 +2129,7 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                         TemplateChunk::Interp(e) => {
                             let v = self.eval_expr(e, env)?;
                             out.push_str(&val_to_display(&v));
+                            check_string_len(out.len())?;
                         }
                     }
                 }
@@ -1716,14 +2146,19 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 global: *global,
                 multiline: *multiline,
             }),
-            Expr::Ident(name) => Ok(env_get(env, name).unwrap_or(VmVal::Null)),
+            Expr::Ident(name) => {
+                env_get(env, name).ok_or_else(|| anyhow::anyhow!("{name} is not defined"))
+            }
             Expr::Array(items) => {
                 let mut vec = Vec::with_capacity(items.len());
                 for it in items {
                     match it {
                         ArrayElem::Single(e) => vec.push(self.eval_expr(e, env)?),
                         ArrayElem::Spread(e) => match self.eval_expr(e, env)? {
-                            VmVal::Arr(a) => vec.extend(a.borrow().iter().cloned()),
+                            VmVal::Arr(a) => {
+                                check_array_len(vec.len() + a.borrow().len())?;
+                                vec.extend(a.borrow().iter().cloned());
+                            }
                             other => vec.push(other),
                         },
                     }
@@ -1736,6 +2171,10 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     match entry {
                         ObjEntry::Kv(k, v) => {
                             map.insert(k.clone(), self.eval_expr(v, env)?);
+                        }
+                        ObjEntry::Computed(k, v) => {
+                            let key = val_to_display(&self.eval_expr(k, env)?);
+                            map.insert(key, self.eval_expr(v, env)?);
                         }
                         ObjEntry::Spread(e) => {
                             if let VmVal::Obj(src_map) = self.eval_expr(e, env)? {
@@ -1754,10 +2193,16 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 env: env.clone(),
             }),
             Expr::Unary(op, inner) => {
+                if let (TokKind::KwTypeof, Expr::Ident(name)) = (op, inner.as_ref()) {
+                    if env_get(env, name).is_none() {
+                        return Ok(VmVal::Str("undefined".into()));
+                    }
+                }
                 let v = self.eval_expr(inner, env)?;
                 match op {
                     TokKind::Bang => Ok(VmVal::Bool(!is_truthy(&v))),
                     TokKind::Minus => Ok(VmVal::Num(-as_num(&v))),
+                    TokKind::Plus => Ok(VmVal::Num(as_num(&v))),
                     TokKind::KwTypeof => Ok(VmVal::Str(type_of(&v).into())),
                     _ => unreachable!(),
                 }
@@ -1773,57 +2218,15 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             }
             Expr::Assign(target, op, rhs) => {
                 let rval = self.eval_expr(rhs, env)?;
-                match target.as_ref() {
-                    Expr::Ident(name) => {
-                        let cur = env_get(env, name).unwrap_or(VmVal::Null);
-                        let new_val = apply_assign_op(*op, cur, rval);
-                        env_set(env, name, new_val.clone());
-                        Ok(new_val)
-                    }
-                    Expr::Member(obj_expr, prop) => {
-                        let obj_val = self.eval_expr(obj_expr, env)?;
-                        if let VmVal::Obj(map) = obj_val {
-                            let cur = map.borrow().get(prop).cloned().unwrap_or(VmVal::Null);
-                            let new_val = apply_assign_op(*op, cur, rval);
-                            map.borrow_mut().insert(prop.clone(), new_val.clone());
-                            Ok(new_val)
-                        } else {
-                            bail!("cannot assign property '{prop}' on non-object");
-                        }
-                    }
-                    Expr::Index(arr_expr, idx_expr) => {
-                        let target_val = self.eval_expr(arr_expr, env)?;
-                        let idx_val = self.eval_expr(idx_expr, env)?;
-                        match target_val {
-                            VmVal::Arr(arr) => {
-                                let idx = as_num(&idx_val) as usize;
-                                let mut b = arr.borrow_mut();
-                                if idx < b.len() {
-                                    b[idx] = rval.clone();
-                                }
-                                Ok(rval)
-                            }
-                            VmVal::Obj(map) => {
-                                let k = val_to_display(&idx_val);
-                                map.borrow_mut().insert(k, rval.clone());
-                                Ok(rval)
-                            }
-                            _ => bail!("cannot index-assign non-array/object"),
-                        }
-                    }
-                    _ => bail!("invalid assignment target"),
-                }
+                let (_, new_val) =
+                    self.update_place(target, env, |cur| apply_assign_op(*op, cur, rval))?;
+                Ok(new_val)
             }
             Expr::Update { target, inc } => {
-                if let Expr::Ident(name) = target.as_ref() {
-                    let cur = env_get(env, name).unwrap_or(VmVal::Num(0.0));
-                    let n = as_num(&cur);
-                    let next = VmVal::Num(if *inc { n + 1.0 } else { n - 1.0 });
-                    env_set(env, name, next);
-                    Ok(VmVal::Num(n))
-                } else {
-                    bail!("invalid increment/decrement target");
-                }
+                let delta = if *inc { 1.0 } else { -1.0 };
+                let (old, _) =
+                    self.update_place(target, env, |cur| VmVal::Num(as_num(&cur) + delta))?;
+                Ok(VmVal::Num(as_num(&old)))
             }
             Expr::Member(obj_expr, prop) => {
                 let obj = self.eval_expr(obj_expr, env)?;
@@ -1865,6 +2268,68 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
         }
     }
 
+    /// Replaces the value stored at `target` with `f(current)`, returning `(old, new)`.
+    fn update_place(
+        &mut self,
+        target: &Expr,
+        env: &Env,
+        f: impl FnOnce(VmVal) -> VmVal,
+    ) -> Result<(VmVal, VmVal)> {
+        let set_key = |map: &Rc<RefCell<BTreeMap<String, VmVal>>>, key: String, new: VmVal| {
+            map.borrow_mut().insert(key, new);
+        };
+        match target {
+            Expr::Ident(name) => {
+                let old = env_get(env, name).unwrap_or(VmVal::Null);
+                let new = f(old.clone());
+                self.charge(&new)?;
+                env_set(env, name, new.clone());
+                Ok((old, new))
+            }
+            Expr::Member(obj_expr, prop) => {
+                let VmVal::Obj(map) = self.eval_expr(obj_expr, env)? else {
+                    bail!("cannot assign property '{prop}' on non-object");
+                };
+                let old = map.borrow().get(prop).cloned().unwrap_or(VmVal::Null);
+                let new = f(old.clone());
+                self.charge(&new)?;
+                set_key(&map, prop.clone(), new.clone());
+                Ok((old, new))
+            }
+            Expr::Index(arr_expr, idx_expr) => {
+                let container = self.eval_expr(arr_expr, env)?;
+                let idx = self.eval_expr(idx_expr, env)?;
+                match container {
+                    VmVal::Arr(arr) => {
+                        let Some(i) = array_index(&idx) else {
+                            bail!("invalid array index '{}'", val_to_display(&idx));
+                        };
+                        check_array_len(i.saturating_add(1))?;
+                        let old = arr.borrow().get(i).cloned().unwrap_or(VmVal::Null);
+                        let new = f(old.clone());
+                        self.charge(&new)?;
+                        let mut b = arr.borrow_mut();
+                        if i >= b.len() {
+                            b.resize(i + 1, VmVal::Null);
+                        }
+                        b[i] = new.clone();
+                        Ok((old, new))
+                    }
+                    VmVal::Obj(map) => {
+                        let key = val_to_display(&idx);
+                        let old = map.borrow().get(&key).cloned().unwrap_or(VmVal::Null);
+                        let new = f(old.clone());
+                        self.charge(&new)?;
+                        set_key(&map, key, new.clone());
+                        Ok((old, new))
+                    }
+                    _ => bail!("cannot index-assign non-array/object"),
+                }
+            }
+            _ => bail!("invalid assignment target"),
+        }
+    }
+
     fn eval_binary(
         &mut self,
         lhs_e: &Expr,
@@ -1903,28 +2368,14 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             TokKind::Plus => add_vals(&l, &r),
             TokKind::Minus => VmVal::Num(as_num(&l) - as_num(&r)),
             TokKind::Star => VmVal::Num(as_num(&l) * as_num(&r)),
-            TokKind::Slash => {
-                let d = as_num(&r);
-                if d == 0.0 {
-                    VmVal::Num(0.0)
-                } else {
-                    VmVal::Num(as_num(&l) / d)
-                }
-            }
-            TokKind::Percent => {
-                let d = as_num(&r);
-                if d == 0.0 {
-                    VmVal::Num(0.0)
-                } else {
-                    VmVal::Num(as_num(&l) % d)
-                }
-            }
+            TokKind::Slash => VmVal::Num(as_num(&l) / as_num(&r)),
+            TokKind::Percent => VmVal::Num(as_num(&l) % as_num(&r)),
             TokKind::EqEq => VmVal::Bool(vals_equal(&l, &r)),
             TokKind::NotEq => VmVal::Bool(!vals_equal(&l, &r)),
-            TokKind::Lt => VmVal::Bool(cmp_vals(&l, &r) < 0),
-            TokKind::LtEq => VmVal::Bool(cmp_vals(&l, &r) <= 0),
-            TokKind::Gt => VmVal::Bool(cmp_vals(&l, &r) > 0),
-            TokKind::GtEq => VmVal::Bool(cmp_vals(&l, &r) >= 0),
+            TokKind::Lt => VmVal::Bool(cmp_vals(&l, &r).is_some_and(|o| o.is_lt())),
+            TokKind::LtEq => VmVal::Bool(cmp_vals(&l, &r).is_some_and(|o| o.is_le())),
+            TokKind::Gt => VmVal::Bool(cmp_vals(&l, &r).is_some_and(|o| o.is_gt())),
+            TokKind::GtEq => VmVal::Bool(cmp_vals(&l, &r).is_some_and(|o| o.is_ge())),
             _ => unreachable!(),
         })
     }
@@ -1964,12 +2415,13 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 }
                 self.call_depth += 1;
                 let fn_env = new_env(Some(env));
+                hoist_functions(&body, &fn_env);
                 for (i, p) in params.iter().enumerate() {
                     let v = args.get(i).cloned().unwrap_or(VmVal::Null);
                     fn_env.borrow_mut().vars.insert(p.clone(), v);
                 }
                 let mut result = Ok(VmVal::Null);
-                for st in &body {
+                for st in body.iter() {
                     match self.exec_stmt(st, &fn_env) {
                         Ok(Flow::Return(v)) => {
                             result = Ok(v);
@@ -1999,8 +2451,12 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     .map(val_to_display)
                     .collect::<Vec<_>>()
                     .join(" ");
-                if self.logs.len() < 200 {
+                if self.logs.len() < MAX_LOG_LINES && self.log_bytes + line.len() <= MAX_LOG_BYTES {
+                    self.log_bytes += line.len();
                     self.logs.push(line);
+                } else if self.log_bytes <= MAX_LOG_BYTES {
+                    self.log_bytes = MAX_LOG_BYTES + 1;
+                    self.logs.push("[further log output dropped]".into());
                 }
                 Ok(VmVal::Null)
             }
@@ -2021,21 +2477,12 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             "Number" => Ok(VmVal::Num(args.first().map(as_num).unwrap_or(0.0))),
             "parseInt" => {
                 let s = args.first().map(val_to_display).unwrap_or_default();
-                let radix = args.get(1).map(as_num).unwrap_or(10.0) as u32;
-                let trimmed = s.trim();
-                let parsed = if (2..=36).contains(&radix) {
-                    i64::from_str_radix(trimmed, radix)
-                        .map(|n| n as f64)
-                        .unwrap_or(f64::NAN)
-                } else {
-                    f64::NAN
-                };
-                Ok(VmVal::Num(parsed))
+                let radix = args.get(1).map(as_num).unwrap_or(0.0) as u32;
+                Ok(VmVal::Num(parse_int_prefix(&s, radix)))
             }
             "parseFloat" => {
                 let s = args.first().map(val_to_display).unwrap_or_default();
-                let parsed = s.trim().parse::<f64>().unwrap_or(f64::NAN);
-                Ok(VmVal::Num(parsed))
+                Ok(VmVal::Num(parse_float_prefix(&s)))
             }
             "isNaN" => {
                 let n = args.first().map(as_num).unwrap_or(f64::NAN);
@@ -2046,7 +2493,7 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     .first()
                     .map(val_to_display)
                     .ok_or_else(|| anyhow::anyhow!("call(tool_name, args) requires tool_name"))?;
-                let tool_args = args.get(1).map(vm_to_json).unwrap_or_else(|| json!({}));
+                let tool_args = json_arg(args.get(1))?;
                 self.invoke_host_tool(&tool_name, tool_args)
             }
             "search_tools" => {
@@ -2073,16 +2520,16 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     let b = calls_arr.borrow();
                     b.iter()
                         .map(|item| {
-                            let j = vm_to_json(item);
+                            let j = vm_to_json(item)?;
                             let t = j
                                 .get("tool")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
                             let a = j.get("args").cloned().unwrap_or_else(|| json!({}));
-                            (t, a)
+                            Ok((t, a))
                         })
-                        .collect()
+                        .collect::<Result<_>>()?
                 };
                 self.invoke_parallel_tools(specs)
             }
@@ -2118,7 +2565,7 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
     fn eval_method_call(&mut self, recv: VmVal, method: &str, args: Vec<VmVal>) -> Result<VmVal> {
         match recv {
             VmVal::ToolsNamespace => {
-                let tool_args = args.first().map(vm_to_json).unwrap_or_else(|| json!({}));
+                let tool_args = json_arg(args.first())?;
                 self.invoke_host_tool(method, tool_args)
             }
             VmVal::ConsoleNamespace => {
@@ -2136,7 +2583,7 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     Ok(json_to_vm(&v))
                 }
                 "stringify" => {
-                    let v = args.first().map(vm_to_json).unwrap_or(Value::Null);
+                    let v = args.first().map_or(Ok(Value::Null), vm_to_json)?;
                     let pretty = args.get(2).is_some();
                     let s = if pretty {
                         serde_json::to_string_pretty(&v).unwrap_or_else(|_| "null".into())
@@ -2148,46 +2595,25 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 _ => bail!("unknown JSON method: {method}"),
             },
             VmVal::ObjectNamespace => match method {
-                "keys" => {
-                    let mut keys = Vec::new();
-                    if let Some(VmVal::Obj(m)) = args.first() {
-                        for k in m.borrow().keys() {
-                            keys.push(VmVal::Str(k.clone()));
-                        }
-                    }
-                    Ok(VmVal::Arr(Rc::new(RefCell::new(keys))))
-                }
-                "values" => {
-                    let mut vals = Vec::new();
-                    if let Some(VmVal::Obj(m)) = args.first() {
-                        for v in m.borrow().values() {
-                            vals.push(v.clone());
-                        }
-                    }
-                    Ok(VmVal::Arr(Rc::new(RefCell::new(vals))))
-                }
-                "entries" => {
-                    let mut ents = Vec::new();
-                    if let Some(VmVal::Obj(m)) = args.first() {
-                        for (k, v) in m.borrow().iter() {
-                            ents.push(VmVal::Arr(Rc::new(RefCell::new(vec![
-                                VmVal::Str(k.clone()),
-                                v.clone(),
-                            ]))));
-                        }
-                    }
-                    Ok(VmVal::Arr(Rc::new(RefCell::new(ents))))
+                "keys" | "values" | "entries" => {
+                    let entries = own_entries(args.first().unwrap_or(&VmVal::Null));
+                    let items = entries
+                        .into_iter()
+                        .map(|(k, v)| match method {
+                            "keys" => VmVal::Str(k),
+                            "values" => v,
+                            _ => VmVal::Arr(Rc::new(RefCell::new(vec![VmVal::Str(k), v]))),
+                        })
+                        .collect();
+                    Ok(VmVal::Arr(Rc::new(RefCell::new(items))))
                 }
                 "assign" => {
                     let target = args.first().cloned().unwrap_or(VmVal::Null);
                     if let VmVal::Obj(ref t_map) = target {
-                        let mut b = t_map.borrow_mut();
                         for src in args.iter().skip(1) {
-                            if let VmVal::Obj(s_map) = src {
-                                for (k, v) in s_map.borrow().iter() {
-                                    b.insert(k.clone(), v.clone());
-                                }
-                            }
+                            // Copied out first: the source may be the target itself.
+                            let entries = own_entries(src);
+                            t_map.borrow_mut().extend(entries);
                         }
                     }
                     Ok(target)
@@ -2237,14 +2663,7 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     "test" => Ok(VmVal::Bool(re.is_match(&input))),
                     "exec" => {
                         if let Some(caps) = re.captures(&input) {
-                            let items: Vec<VmVal> = caps
-                                .iter()
-                                .map(|m| match m {
-                                    Some(mm) => VmVal::Str(mm.as_str().to_string()),
-                                    None => VmVal::Null,
-                                })
-                                .collect();
-                            Ok(VmVal::Arr(Rc::new(RefCell::new(items))))
+                            Ok(regex_groups(&caps))
                         } else {
                             Ok(VmVal::Null)
                         }
@@ -2252,24 +2671,26 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     _ => bail!("regex has no method '{method}'"),
                 }
             }
-            VmVal::Str(s) => eval_string_method(&s, method, &args),
+            VmVal::Str(s) => self.call_string_method(&s, method, args),
             VmVal::Obj(ref map) => {
-                // If object has a callable property, invoke it.
-                if let Some(prop_val) = map.borrow().get(method).cloned() {
+                // If object has a callable property, invoke it. The borrow must end first: the
+                // function may modify the object it is stored on.
+                let prop_val = map.borrow().get(method).cloned();
+                if let Some(prop_val) = prop_val {
                     return self.invoke_value(prop_val, args);
                 }
                 // Auto-forward string methods to `.content` on ToolResult objects (`{ ok, is_error, content }`).
-                if let Some(VmVal::Str(content)) = map.borrow().get("content").cloned() {
-                    return eval_string_method(&content, method, &args);
+                let content = map.borrow().get("content").cloned();
+                if let Some(VmVal::Str(content)) = content {
+                    return self.call_string_method(&content, method, args);
                 }
                 bail!("object has no method '{method}'")
             }
             VmVal::Arr(arr) => match method {
                 "push" => {
                     let mut b = arr.borrow_mut();
-                    for a in args {
-                        b.push(a);
-                    }
+                    check_array_len(b.len() + args.len())?;
+                    b.extend(args);
                     Ok(VmVal::Num(b.len() as f64))
                 }
                 "pop" => Ok(arr.borrow_mut().pop().unwrap_or(VmVal::Null)),
@@ -2278,12 +2699,18 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                         .first()
                         .map(val_to_display)
                         .unwrap_or_else(|| ",".into());
-                    let joined = arr
-                        .borrow()
-                        .iter()
-                        .map(val_to_display)
-                        .collect::<Vec<_>>()
-                        .join(&sep);
+                    let mut joined = String::new();
+                    for (i, item) in arr.borrow().iter().enumerate() {
+                        if i > 0 {
+                            joined.push_str(&sep);
+                        }
+                        match item {
+                            VmVal::Null => {}
+                            VmVal::Str(s) => joined.push_str(s),
+                            other => joined.push_str(&val_to_display(other)),
+                        }
+                        check_string_len(joined.len())?;
+                    }
                     Ok(VmVal::Str(joined))
                 }
                 "slice" => {
@@ -2314,7 +2741,10 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     let mut out = Vec::new();
                     for item in arr.borrow().iter() {
                         match item {
-                            VmVal::Arr(inner) => out.extend(inner.borrow().iter().cloned()),
+                            VmVal::Arr(inner) => {
+                                check_array_len(out.len() + inner.borrow().len())?;
+                                out.extend(inner.borrow().iter().cloned());
+                            }
                             other => out.push(other.clone()),
                         }
                     }
@@ -2452,9 +2882,186 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 }
                 _ => bail!("array has no method '{method}'"),
             },
-            _ => bail!("cannot call method '{method}' on this value"),
+            other => bail!("cannot call method '{method}' on {}", type_of(&other)),
         }
     }
+
+    /// String methods, plus `replace`/`replaceAll` with a callback, which has to run script code.
+    fn call_string_method(&mut self, s: &str, method: &str, args: Vec<VmVal>) -> Result<VmVal> {
+        let callback = matches!(args.get(1), Some(VmVal::Func { .. } | VmVal::Builtin(_)));
+        if !(callback && matches!(method, "replace" | "replaceAll")) {
+            return eval_string_method(s, method, &args);
+        }
+        let (re, all) = replace_pattern(args.first(), method == "replaceAll")?;
+        let mut out = String::new();
+        let mut last = 0;
+        for caps in re.captures_iter(s).take(if all { usize::MAX } else { 1 }) {
+            let m = caps.get(0).unwrap();
+            let mut fn_args: Vec<VmVal> = caps
+                .iter()
+                .map(|g| g.map_or(VmVal::Null, |g| VmVal::Str(g.as_str().to_string())))
+                .collect();
+            fn_args.push(VmVal::Num(s[..m.start()].chars().count() as f64));
+            let rep = self.invoke_value(args[1].clone(), fn_args)?;
+            out.push_str(&s[last..m.start()]);
+            out.push_str(&val_to_display(&rep));
+            check_string_len(out.len())?;
+            last = m.end();
+        }
+        out.push_str(&s[last..]);
+        Ok(VmVal::Str(out))
+    }
+}
+
+/// Function declarations are callable before the line that declares them, as in JavaScript.
+fn hoist_functions(stmts: &[Stmt], env: &Env) {
+    for st in stmts {
+        if let Stmt::FnDecl { name, params, body } = st {
+            let func = VmVal::Func {
+                params: params.clone(),
+                body: body.clone(),
+                env: env.clone(),
+            };
+            env.borrow_mut().vars.insert(name.clone(), func);
+        }
+    }
+}
+
+fn check_string_len(len: usize) -> Result<()> {
+    if len > MAX_STRING_BYTES {
+        return Err(abort(format!(
+            "CodeMode VM string exceeds {MAX_STRING_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn check_array_len(len: usize) -> Result<()> {
+    if len > MAX_ARRAY_LEN {
+        return Err(abort(format!(
+            "CodeMode VM array exceeds {MAX_ARRAY_LEN} elements"
+        )));
+    }
+    Ok(())
+}
+
+fn array_index(idx: &VmVal) -> Option<usize> {
+    let n = as_num(idx);
+    (n >= 0.0 && n.fract() == 0.0 && n.is_finite()).then_some(n as usize)
+}
+
+fn json_arg(v: Option<&VmVal>) -> Result<Value> {
+    v.map_or_else(|| Ok(json!({})), vm_to_json)
+}
+
+fn own_entries(v: &VmVal) -> Vec<(String, VmVal)> {
+    match v {
+        VmVal::Obj(m) => m
+            .borrow()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        VmVal::Arr(a) => a
+            .borrow()
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_int_prefix(s: &str, radix: u32) -> f64 {
+    let t = s.trim();
+    let (neg, t) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"));
+    let (radix, t) = match (radix, hex) {
+        (0 | 16, Some(rest)) => (16, rest),
+        (0, None) => (10, t),
+        (r, _) => (r, t),
+    };
+    if !(2..=36).contains(&radix) {
+        return f64::NAN;
+    }
+    let mut value = None;
+    for d in t.chars().map_while(|c| c.to_digit(radix)) {
+        value = Some(value.unwrap_or(0.0) * f64::from(radix) + f64::from(d));
+    }
+    value.map_or(f64::NAN, |v: f64| if neg { -v } else { v })
+}
+
+fn parse_float_prefix(s: &str) -> f64 {
+    let t = s.trim_start();
+    let end = t
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || b"+-.eE".contains(b))
+        .count();
+    (1..=end)
+        .rev()
+        .take(64)
+        .find_map(|e| t[..e].parse::<f64>().ok())
+        .unwrap_or(f64::NAN)
+}
+
+/// Regex for the first argument of `replace`/`replaceAll`, and whether to replace every match.
+fn replace_pattern(pat: Option<&VmVal>, all: bool) -> Result<(Regex, bool)> {
+    if let Some(VmVal::Regex {
+        pattern,
+        case_insensitive,
+        global,
+        multiline,
+    }) = pat
+    {
+        let re = compile_regex(pattern, *case_insensitive, *multiline)?;
+        return Ok((re, all || *global));
+    }
+    let literal = pat.map(val_to_display).unwrap_or_default();
+    Ok((Regex::new(&regex::escape(&literal))?, all))
+}
+
+/// Expands JavaScript replacement patterns: `$$`, `$&`, `$1`..`$99` and `$<name>`.
+fn expand_replacement(to: &str, caps: &regex::Captures, out: &mut String) {
+    let mut rest = to;
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let group = |n: usize| caps.get(n).map_or("", |m| m.as_str());
+        let digits = after.bytes().take(2).take_while(u8::is_ascii_digit).count();
+        let numbered = (1..=digits)
+            .rev()
+            .filter_map(|len| Some((len, after[..len].parse::<usize>().ok()?)))
+            .find(|(_, n)| *n > 0 && *n < caps.len());
+        let used = if after.starts_with('$') {
+            out.push('$');
+            1
+        } else if after.starts_with('&') {
+            out.push_str(group(0));
+            1
+        } else if let Some((len, n)) = numbered {
+            out.push_str(group(n));
+            len
+        } else if let Some(end) = after.strip_prefix('<').and_then(|r| r.find('>')) {
+            let name = &after[1..=end];
+            out.push_str(caps.name(name).map_or("", |m| m.as_str()));
+            end + 2
+        } else {
+            out.push('$');
+            0
+        };
+        rest = &after[used..];
+    }
+    out.push_str(rest);
+}
+
+fn regex_groups(caps: &regex::Captures) -> VmVal {
+    let items = caps
+        .iter()
+        .map(|m| m.map_or(VmVal::Null, |m| VmVal::Str(m.as_str().to_string())))
+        .collect();
+    VmVal::Arr(Rc::new(RefCell::new(items)))
 }
 
 fn eval_string_method(s: &str, method: &str, args: &[VmVal]) -> Result<VmVal> {
@@ -2467,6 +3074,22 @@ fn eval_string_method(s: &str, method: &str, args: &[VmVal]) -> Result<VmVal> {
             Ok(VmVal::Arr(Rc::new(RefCell::new(lines))))
         }
         "split" => {
+            if let Some(VmVal::Regex {
+                pattern,
+                case_insensitive,
+                multiline,
+                ..
+            }) = args.first()
+            {
+                let re = compile_regex(pattern, *case_insensitive, *multiline)?;
+                let parts = re.split(s).map(|p| VmVal::Str(p.to_string())).collect();
+                return Ok(VmVal::Arr(Rc::new(RefCell::new(parts))));
+            }
+            if args.is_empty() {
+                return Ok(VmVal::Arr(Rc::new(RefCell::new(vec![VmVal::Str(
+                    s.to_string(),
+                )]))));
+            }
             let sep = args.first().map(val_to_display).unwrap_or_default();
             let parts = if sep.is_empty() {
                 s.chars().map(|c| VmVal::Str(c.to_string())).collect()
@@ -2488,44 +3111,23 @@ fn eval_string_method(s: &str, method: &str, args: &[VmVal]) -> Result<VmVal> {
             let sub = args.first().map(val_to_display).unwrap_or_default();
             Ok(VmVal::Bool(s.ends_with(&sub)))
         }
-        "replace" => {
+        "replace" | "replaceAll" => {
             let to = args.get(1).map(val_to_display).unwrap_or_default();
-            if let Some(VmVal::Regex {
-                pattern,
-                case_insensitive,
-                global,
-                multiline,
-            }) = args.first()
-            {
-                let re = compile_regex(pattern, *case_insensitive, *multiline)?;
-                if *global {
-                    Ok(VmVal::Str(re.replace_all(s, to.as_str()).to_string()))
-                } else {
-                    Ok(VmVal::Str(re.replace(s, to.as_str()).to_string()))
-                }
-            } else {
-                let from = args.first().map(val_to_display).unwrap_or_default();
-                Ok(VmVal::Str(s.replacen(&from, &to, 1)))
+            let (re, all) = replace_pattern(args.first(), method == "replaceAll")?;
+            let mut out = String::new();
+            let mut last = 0;
+            for caps in re.captures_iter(s).take(if all { usize::MAX } else { 1 }) {
+                let m = caps.get(0).unwrap();
+                out.push_str(&s[last..m.start()]);
+                expand_replacement(&to, &caps, &mut out);
+                check_string_len(out.len())?;
+                last = m.end();
             }
+            out.push_str(&s[last..]);
+            Ok(VmVal::Str(out))
         }
-        "replaceAll" => {
-            let to = args.get(1).map(val_to_display).unwrap_or_default();
-            if let Some(VmVal::Regex {
-                pattern,
-                case_insensitive,
-                multiline,
-                ..
-            }) = args.first()
-            {
-                let re = compile_regex(pattern, *case_insensitive, *multiline)?;
-                Ok(VmVal::Str(re.replace_all(s, to.as_str()).to_string()))
-            } else {
-                let from = args.first().map(val_to_display).unwrap_or_default();
-                Ok(VmVal::Str(s.replace(&from, &to)))
-            }
-        }
-        "toLowerCase" => Ok(VmVal::Str(s.to_ascii_lowercase())),
-        "toUpperCase" => Ok(VmVal::Str(s.to_ascii_uppercase())),
+        "toLowerCase" => Ok(VmVal::Str(s.to_lowercase())),
+        "toUpperCase" => Ok(VmVal::Str(s.to_uppercase())),
         "slice" => {
             let chars: Vec<char> = s.chars().collect();
             let len = chars.len() as isize;
@@ -2551,14 +3153,7 @@ fn eval_string_method(s: &str, method: &str, args: &[VmVal]) -> Result<VmVal> {
                     let re = Regex::new(&s_pat)
                         .map_err(|e| anyhow::anyhow!("invalid regex '{s_pat}': {e}"))?;
                     return if let Some(caps) = re.captures(s) {
-                        let items: Vec<VmVal> = caps
-                            .iter()
-                            .map(|m| match m {
-                                Some(mm) => VmVal::Str(mm.as_str().to_string()),
-                                None => VmVal::Null,
-                            })
-                            .collect();
-                        Ok(VmVal::Arr(Rc::new(RefCell::new(items))))
+                        Ok(regex_groups(&caps))
                     } else {
                         Ok(VmVal::Null)
                     };
@@ -2576,14 +3171,7 @@ fn eval_string_method(s: &str, method: &str, args: &[VmVal]) -> Result<VmVal> {
                     Ok(VmVal::Arr(Rc::new(RefCell::new(matches))))
                 }
             } else if let Some(caps) = re.captures(s) {
-                let items: Vec<VmVal> = caps
-                    .iter()
-                    .map(|m| match m {
-                        Some(mm) => VmVal::Str(mm.as_str().to_string()),
-                        None => VmVal::Null,
-                    })
-                    .collect();
-                Ok(VmVal::Arr(Rc::new(RefCell::new(items))))
+                Ok(regex_groups(&caps))
             } else {
                 Ok(VmVal::Null)
             }
@@ -2640,14 +3228,7 @@ fn apply_assign_op(op: AssignOp, cur: VmVal, rval: VmVal) -> VmVal {
         AssignOp::Add => add_vals(&cur, &rval),
         AssignOp::Sub => VmVal::Num(as_num(&cur) - as_num(&rval)),
         AssignOp::Mul => VmVal::Num(as_num(&cur) * as_num(&rval)),
-        AssignOp::Div => {
-            let d = as_num(&rval);
-            if d == 0.0 {
-                VmVal::Num(0.0)
-            } else {
-                VmVal::Num(as_num(&cur) / d)
-            }
-        }
+        AssignOp::Div => VmVal::Num(as_num(&cur) / as_num(&rval)),
     }
 }
 
@@ -2670,29 +3251,19 @@ fn compile_regex(pattern: &str, case_insensitive: bool, multiline: bool) -> Resu
 fn eval_index(obj: &VmVal, idx: &VmVal) -> Result<VmVal> {
     match obj {
         VmVal::Arr(arr) => {
-            let i = as_num(idx) as isize;
             let b = arr.borrow();
-            if i >= 0 && (i as usize) < b.len() {
-                Ok(b[i as usize].clone())
-            } else {
-                Ok(VmVal::Null)
-            }
+            Ok(array_index(idx)
+                .and_then(|i| b.get(i).cloned())
+                .unwrap_or(VmVal::Null))
         }
         VmVal::Obj(map) => {
             let k = val_to_display(idx);
             Ok(map.borrow().get(&k).cloned().unwrap_or(VmVal::Null))
         }
-        VmVal::Str(s) => {
-            let i = as_num(idx) as isize;
-            if i >= 0 {
-                Ok(s.chars()
-                    .nth(i as usize)
-                    .map(|c| VmVal::Str(c.to_string()))
-                    .unwrap_or(VmVal::Null))
-            } else {
-                Ok(VmVal::Null)
-            }
-        }
+        VmVal::Str(s) => Ok(array_index(idx)
+            .and_then(|i| s.chars().nth(i))
+            .map(|c| VmVal::Str(c.to_string()))
+            .unwrap_or(VmVal::Null)),
         _ => Ok(VmVal::Null),
     }
 }
@@ -2724,32 +3295,57 @@ fn tool_output_to_vm(out: &VmToolOutput) -> VmVal {
     VmVal::Obj(Rc::new(RefCell::new(map)))
 }
 
-fn vm_to_json(v: &VmVal) -> Value {
-    match v {
-        VmVal::Null => Value::Null,
-        VmVal::Bool(b) => json!(b),
-        VmVal::Num(n) => {
-            if n.is_finite()
-                && n.fract() == 0.0
-                && *n >= (i64::MIN as f64)
-                && *n <= (i64::MAX as f64)
-            {
-                json!(*n as i64)
-            } else {
-                json!(n)
+/// Converts a script value to JSON. Fails on cyclic, very deep or oversized values rather than
+/// overflowing the stack or silently truncating them.
+fn vm_to_json(v: &VmVal) -> Result<Value> {
+    fn walk(v: &VmVal, parents: &mut Vec<*const ()>, budget: &mut usize) -> Result<Value> {
+        let cost = match v {
+            VmVal::Str(s) => 16 + s.len(),
+            _ => 16,
+        };
+        *budget = budget
+            .checked_sub(cost)
+            .ok_or_else(|| anyhow::anyhow!("value is too large to convert to JSON"))?;
+        let id = match v {
+            VmVal::Arr(a) => Rc::as_ptr(a) as *const (),
+            VmVal::Obj(o) => Rc::as_ptr(o) as *const (),
+            VmVal::Null => return Ok(Value::Null),
+            VmVal::Bool(b) => return Ok(json!(b)),
+            VmVal::Str(s) => return Ok(json!(s)),
+            VmVal::Num(n) => {
+                let integral = n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0;
+                return Ok(if integral { json!(*n as i64) } else { json!(n) });
             }
+            _ => return Ok(Value::Null),
+        };
+        if parents.contains(&id) {
+            bail!("value contains a circular reference");
         }
-        VmVal::Str(s) => json!(s),
-        VmVal::Arr(arr) => Value::Array(arr.borrow().iter().map(vm_to_json).collect()),
-        VmVal::Obj(map) => {
-            let mut obj = serde_json::Map::new();
-            for (k, val) in map.borrow().iter() {
-                obj.insert(k.clone(), vm_to_json(val));
+        if parents.len() >= MAX_JSON_DEPTH {
+            bail!("value is nested more than {MAX_JSON_DEPTH} levels deep");
+        }
+        parents.push(id);
+        let out = match v {
+            VmVal::Arr(a) => Value::Array(
+                a.borrow()
+                    .iter()
+                    .map(|x| walk(x, parents, budget))
+                    .collect::<Result<_>>()?,
+            ),
+            VmVal::Obj(o) => {
+                let mut obj = serde_json::Map::new();
+                for (k, x) in o.borrow().iter() {
+                    *budget = budget.saturating_sub(k.len());
+                    obj.insert(k.clone(), walk(x, parents, budget)?);
+                }
+                Value::Object(obj)
             }
-            Value::Object(obj)
-        }
-        _ => Value::Null,
+            _ => Value::Null,
+        };
+        parents.pop();
+        Ok(out)
     }
+    walk(v, &mut Vec::new(), &mut (4 * MAX_STRING_BYTES))
 }
 
 fn json_to_vm(v: &Value) -> VmVal {
@@ -2792,8 +3388,23 @@ fn as_num(v: &VmVal) -> f64 {
                 0.0
             }
         }
-        VmVal::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
-        _ => 0.0,
+        VmVal::Str(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                0.0
+            } else if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).map_or(f64::NAN, |n| n as f64)
+            } else if t
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b))
+            {
+                t.parse().unwrap_or(f64::NAN)
+            } else {
+                f64::NAN
+            }
+        }
+        VmVal::Null => 0.0,
+        _ => f64::NAN,
     }
 }
 
@@ -2808,12 +3419,19 @@ fn val_to_display(v: &VmVal) -> String {
                 && *n <= (i64::MAX as f64)
             {
                 (*n as i64).to_string()
+            } else if n.is_infinite() {
+                if *n > 0.0 { "Infinity" } else { "-Infinity" }.into()
             } else {
                 n.to_string()
             }
         }
         VmVal::Str(s) => s.clone(),
-        other => serde_json::to_string(&vm_to_json(other)).unwrap_or_else(|_| "null".into()),
+        VmVal::Func { .. } | VmVal::Builtin(_) => "[function]".into(),
+        VmVal::Regex { pattern, .. } => format!("/{pattern}/"),
+        other => match vm_to_json(other) {
+            Ok(json) => json.to_string(),
+            Err(e) => format!("[{e}]"),
+        },
     }
 }
 
@@ -2831,26 +3449,18 @@ fn vals_equal(l: &VmVal, r: &VmVal) -> bool {
     match (l, r) {
         (VmVal::Null, VmVal::Null) => true,
         (VmVal::Bool(a), VmVal::Bool(b)) => a == b,
-        (VmVal::Num(a), VmVal::Num(b)) => (a - b).abs() < f64::EPSILON,
+        (VmVal::Num(a), VmVal::Num(b)) => a == b,
         (VmVal::Str(a), VmVal::Str(b)) => a == b,
+        (VmVal::Arr(a), VmVal::Arr(b)) => Rc::ptr_eq(a, b),
+        (VmVal::Obj(a), VmVal::Obj(b)) => Rc::ptr_eq(a, b),
         _ => false,
     }
 }
 
-fn cmp_vals(l: &VmVal, r: &VmVal) -> i8 {
+fn cmp_vals(l: &VmVal, r: &VmVal) -> Option<std::cmp::Ordering> {
     match (l, r) {
-        (VmVal::Str(a), VmVal::Str(b)) => a.cmp(b) as i8,
-        _ => {
-            let na = as_num(l);
-            let nb = as_num(r);
-            if na < nb {
-                -1
-            } else if na > nb {
-                1
-            } else {
-                0
-            }
-        }
+        (VmVal::Str(a), VmVal::Str(b)) => Some(a.cmp(b)),
+        _ => as_num(l).partial_cmp(&as_num(r)),
     }
 }
 

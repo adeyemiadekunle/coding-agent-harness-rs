@@ -3,7 +3,23 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Replaces `path` in one step, so an interrupted write never leaves half a file behind.
+pub(crate) fn write_atomically(path: &Path, data: &str) -> std::io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, data)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanStep {
@@ -33,7 +49,12 @@ impl Session {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let id = format!("sess-{now}-{}", std::process::id());
+        // One process can create several sessions within a second.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = match COUNTER.fetch_add(1, Ordering::Relaxed) {
+            0 => format!("sess-{now}-{}", std::process::id()),
+            n => format!("sess-{now}-{}-{n}", std::process::id()),
+        };
         Self {
             id,
             created_at_epoch_secs: now,
@@ -58,12 +79,15 @@ impl Session {
             .with_context(|| format!("failed creating sessions dir {}", dir.display()))?;
         let path = dir.join(format!("{}.json", self.id));
         let data = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, data)
+        write_atomically(&path, &data)
             .with_context(|| format!("failed saving session {}", path.display()))?;
         Ok(path)
     }
 
     pub fn load(workspace_root: &Path, id: &str) -> Result<Self> {
+        if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+            anyhow::bail!("invalid session id '{id}'");
+        }
         let primary = workspace_root
             .join(".kestrel")
             .join("sessions")

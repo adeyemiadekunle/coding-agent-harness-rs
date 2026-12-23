@@ -15,6 +15,7 @@ use kestrel::repl::run_repl;
 use kestrel::session::Session;
 use kestrel::tools::custom_tools::CustomToolConfig;
 use kestrel::tools::ToolRegistry;
+use kestrel::trust::{preserving_trust, workspace_digest, WorkspaceTrust};
 use kestrel::tui::run_tui;
 use kestrel::worktree::WorktreeManager;
 use std::io::IsTerminal;
@@ -23,12 +24,22 @@ use std::sync::Arc;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    kestrel::process::install_signal_forwarding();
 
     let workspace = match &cli.workspace {
         Some(w) => w.clone(),
         None => std::env::current_dir().context("failed to read current directory")?,
     };
+    if let Some(Commands::Trust { revoke, list }) = &cli.command {
+        return cmd_trust(&workspace, *revoke, *list);
+    }
     let mut config = HarnessConfig::load(cli.config.as_deref(), &workspace)?;
+    if !config.ignored_workspace_settings.is_empty() {
+        eprintln!(
+            "warning: ignored {} setting(s) from this workspace's config because it is not trusted.\n         Review them with `kestrel trust --list`, then enable with `kestrel trust`.",
+            config.ignored_workspace_settings.len()
+        );
+    }
     let trust_store = kestrel::plugins::TrustedPluginsStore::new(
         kestrel::plugins::TrustedPluginsStore::default_path(),
     );
@@ -136,6 +147,14 @@ fn main() -> Result<()> {
                 )),
                 depth: 0,
                 max_depth: 1,
+                gate: kestrel::tools::gate::ToolGate {
+                    hooks: Arc::new(kestrel::hooks::HookRunner::new(
+                        config.hooks.clone(),
+                        config.sandbox_passthrough_env.clone(),
+                    )),
+                    audit: Some(Arc::new(kestrel::hooks::AuditLogger::new(&workspace))),
+                    session_id: "exec-code".into(),
+                },
             };
             let tool = kestrel::codemode::tool::CodeExecuteTool;
             let out = kestrel::tools::Tool::execute(
@@ -269,6 +288,13 @@ fn main() -> Result<()> {
     let mut policy = WorkspacePolicy::new(workspace.clone(), mode)?;
     policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
     policy.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
+    if matches!(cli.command, Some(Commands::Serve { .. })) {
+        // stdin carries the protocol (or nobody is watching), so an approval prompt would hang.
+        policy.approval = Arc::new(kestrel::policy::AutoApprovalHandler { allow: false });
+        if mode == PermissionMode::Interactive {
+            eprintln!("note: `serve` cannot ask for approval; actions that need it will be denied in interactive mode");
+        }
+    }
 
     let agent_cfg = AgentConfig {
         max_steps: cli.max_steps.unwrap_or(config.max_steps),
@@ -394,7 +420,9 @@ fn cmd_models_action(action: &ModelAction, workspace: &Path) -> Result<()> {
                 ..Default::default()
             };
             let target_path = HarnessConfig::default_user_config_path(workspace, *local);
-            HarnessConfig::add_custom_model(&target_path, alias, profile)?;
+            preserving_trust(workspace, || {
+                HarnessConfig::add_custom_model(&target_path, alias, profile)
+            })?;
             println!(
                 "Added custom model `{alias}` -> `{}` in {}",
                 parsed.canonical_id(),
@@ -406,7 +434,9 @@ fn cmd_models_action(action: &ModelAction, workspace: &Path) -> Result<()> {
             let paths = HarnessConfig::user_config_removal_paths(workspace, *local);
             let mut removed_any = false;
             for path in &paths {
-                if HarnessConfig::remove_custom_model(path, alias)? {
+                if preserving_trust(workspace, || {
+                    HarnessConfig::remove_custom_model(path, alias)
+                })? {
                     println!("Removed custom model `{alias}` from {}", path.display());
                     removed_any = true;
                 }
@@ -629,6 +659,51 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
             pl.trust.label()
         );
     }
+}
+
+fn cmd_trust(workspace: &Path, revoke: bool, list: bool) -> Result<()> {
+    let store = kestrel::plugins::TrustedPluginsStore::new(
+        kestrel::plugins::TrustedPluginsStore::default_path(),
+    );
+    if revoke {
+        let removed = store.untrust_workspace(workspace)?;
+        println!(
+            "{} {}",
+            if removed {
+                "Revoked trust for"
+            } else {
+                "Was not trusted:"
+            },
+            workspace.display()
+        );
+        return Ok(());
+    }
+    // Take the digest first: an edit made while the list is printed must not be trusted unseen.
+    let digest = workspace_digest(workspace);
+    let mode = WorkspaceTrust::Store(store.clone());
+    let pending =
+        HarnessConfig::load_with_trust(None, workspace, &mode)?.ignored_workspace_settings;
+    if pending.is_empty() {
+        println!("Nothing in {} is waiting for trust.", workspace.display());
+        return Ok(());
+    }
+    println!(
+        "{} in {}:",
+        if list {
+            "Ignored until trusted"
+        } else {
+            "Now trusted"
+        },
+        workspace.display()
+    );
+    for item in &pending {
+        println!("  - {}", sanitize_terminal_inline(item));
+    }
+    if !list {
+        store.trust_workspace(workspace, &digest)?;
+        println!("Trust ends if these files change. Undo with `kestrel trust --revoke`.");
+    }
+    Ok(())
 }
 
 fn sanitize_terminal_inline(raw: &str) -> String {
@@ -868,9 +943,10 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
                 read_only: *read_only,
                 expose_directly: false,
                 plugin_root: None,
+                timeout_secs: None,
             };
             let target = HarnessConfig::default_user_config_path(workspace, *local);
-            HarnessConfig::add_custom_tool(&target, cfg)?;
+            preserving_trust(workspace, || HarnessConfig::add_custom_tool(&target, cfg))?;
             println!("Registered custom tool `{name}` in {}", target.display());
             println!("It is now automatically merged into the built-in ToolCatalog for Code Mode, Classic Mode, TUI, and SDK.");
         }
@@ -878,7 +954,7 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
             let paths = HarnessConfig::user_config_removal_paths(workspace, *local);
             let mut removed_any = false;
             for path in &paths {
-                if HarnessConfig::remove_custom_tool(path, name)? {
+                if preserving_trust(workspace, || HarnessConfig::remove_custom_tool(path, name))? {
                     println!("Removed custom tool `{name}` from {}", path.display());
                     removed_any = true;
                 }

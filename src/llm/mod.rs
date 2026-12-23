@@ -231,7 +231,14 @@ impl LlmClient {
 
     pub fn estimate_cost_usd(&self, usage: &TokenUsage) -> f64 {
         if let Some((in_per_m, out_per_m)) = self.cost_per_m {
-            (usage.input_tokens as f64 / 1_000_000.0) * in_per_m
+            // Configured prices have no cache rate. Claude charges at most a tenth for cache reads,
+            // which are often most of an agent's input.
+            let cached = match self.spec.provider {
+                ProviderKind::Anthropic => usage.cached_tokens.min(usage.input_tokens),
+                _ => 0,
+            };
+            let billed_input = (usage.input_tokens - cached) as f64 + cached as f64 * 0.1;
+            (billed_input / 1_000_000.0) * in_per_m
                 + (usage.output_tokens as f64 / 1_000_000.0) * out_per_m
         } else {
             default_estimate_cost_usd(&self.spec, usage)
@@ -356,7 +363,29 @@ impl LlmClient {
             }
         }
 
+        make_tool_call_ids_unique(&mut resp.message, &req.messages);
         Ok((resp, activated_fallback))
+    }
+}
+
+/// Providers without native IDs number their calls from 1 in every response. Results are matched to
+/// calls by ID, so rename any that already occur in the conversation.
+fn make_tool_call_ids_unique(message: &mut Message, history: &[Message]) {
+    let mut seen: BTreeSet<String> = history
+        .iter()
+        .flat_map(|m| m.tool_calls())
+        .map(|tc| tc.id.clone())
+        .collect();
+    for part in &mut message.parts {
+        if let ContentPart::ToolCall(tc) = part {
+            let base = if tc.id.is_empty() { "call" } else { &tc.id }.to_string();
+            let mut n = seen.len();
+            while tc.id.is_empty() || seen.contains(&tc.id) {
+                n += 1;
+                tc.id = format!("{base}_{n}");
+            }
+            seen.insert(tc.id.clone());
+        }
     }
 }
 
@@ -651,18 +680,26 @@ pub fn parse_dotenv(contents: &str) -> BTreeMap<String, String> {
 
 /// Loads variables from a `.env` file into the harness in-memory credential store.
 pub fn load_dotenv_path(path: &std::path::Path) {
+    load_dotenv_filtered(path, |_| true);
+}
+
+/// Loads only the `.env` entries whose key passes `accept`, returning the rejected keys.
+pub fn load_dotenv_filtered(path: &std::path::Path, accept: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut rejected = Vec::new();
     if !path.is_file() {
-        return;
+        return rejected;
     }
     if let Ok(raw) = std::fs::read_to_string(path) {
-        let parsed = parse_dotenv(&raw);
-        if !parsed.is_empty() {
-            let mut store = dotenv_store().lock().unwrap();
-            for (k, v) in parsed {
+        let mut store = dotenv_store().lock().unwrap();
+        for (k, v) in parse_dotenv(&raw) {
+            if accept(&k) {
                 store.insert(k, v);
+            } else {
+                rejected.push(k);
             }
         }
     }
+    rejected
 }
 
 /// Reads a variable from OS env first, falling back to loaded `.env` entries.

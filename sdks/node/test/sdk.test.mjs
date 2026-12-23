@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { KestrelClient } from "../src/index.mjs";
+import { spawn } from "node:child_process";
+import { KestrelClient, KestrelHttpClient } from "../src/index.mjs";
 
 const require = createRequire(import.meta.url);
 const cjs = require("../src/index.cjs");
@@ -127,4 +128,56 @@ test("Node/TS SDK end-to-end: stdio RPC, streaming, bidirectional JS tool callba
     await client.close();
     fs.rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test("HTTP client authenticates with the daemon's token", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "kestrel-node-http-"));
+  const daemon = spawn(
+    resolveKestrelBinary(),
+    ["-w", ws, "-m", "mock://echo", "serve", "--http", "127.0.0.1:0"],
+    { env: { ...process.env, KESTREL_HTTP_TOKEN: "test-token" }, stdio: ["ignore", "ignore", "pipe"] }
+  );
+  try {
+    const url = await new Promise((resolve, reject) => {
+      let log = "";
+      daemon.stderr.on("data", (chunk) => {
+        log += chunk;
+        const found = log.match(/http:\/\/[\d.]+:\d+/);
+        if (found) resolve(found[0]);
+      });
+      daemon.on("exit", () => reject(new Error(`daemon exited: ${log}`)));
+    });
+    const client = new KestrelHttpClient(url, { token: "test-token" });
+    assert.match((await client.execCode("return 42;")).content, /42/);
+    assert.match((await client.prompt("hé")).reply, /hé/);
+    const denied = new KestrelHttpClient(url, { token: "wrong" }).execCode("return 1;");
+    await assert.rejects(denied, { code: 401 });
+  } finally {
+    daemon.kill("SIGKILL");
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("tools need approval unless marked read-only, and exits reject cleanly", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "kestrel-node-ro-"));
+  const client = await KestrelClient.connect({
+    workspace: ws,
+    model: "mock://echo",
+    mode: "read-only",
+    binaryPath: resolveKestrelBinary(),
+  });
+  try {
+    let calls = 0;
+    await client.registerTool({ name: "deploy", description: "Deploys" }, () => {
+      calls += 1;
+      return "done";
+    });
+    await client.execCode("return tools.deploy({});");
+    assert.equal(calls, 0);
+  } finally {
+    await client.close();
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+  await assert.rejects(client.info(), /not connected/);
+  await assert.rejects(KestrelClient.connect({ binaryPath: "/nonexistent/kestrel" }));
 });

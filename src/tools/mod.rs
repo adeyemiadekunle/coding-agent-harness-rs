@@ -1,7 +1,9 @@
 pub mod bash_tool;
 pub mod custom_tools;
 pub mod fs_tools;
+pub mod gate;
 pub mod memory_tools;
+pub mod patch;
 pub mod plan_tool;
 pub mod search_tools;
 pub mod skill_tools;
@@ -67,6 +69,8 @@ pub struct ToolContext {
     pub skills: Arc<crate::skills::SkillManager>,
     pub depth: usize,
     pub max_depth: usize,
+    /// Hook + audit choke point applied to every tool call made through this context.
+    pub gate: gate::ToolGate,
 }
 
 pub trait Tool: Send + Sync {
@@ -251,16 +255,19 @@ pub fn truncate_output(text: &str, max_bytes: usize, max_lines: usize) -> String
     let head_lines_count = ((max_lines as f64) * 0.6).ceil() as usize;
     let tail_lines_count = max_lines.saturating_sub(head_lines_count);
 
+    let head_bytes = ((max_bytes as f64) * 0.6) as usize;
+    let tail_bytes = max_bytes.saturating_sub(head_bytes);
     let (head, tail, omitted_lines) = if lines.len() > max_lines && max_lines >= 4 {
         let h = lines[..head_lines_count].join("\n");
         let t = lines[lines.len() - tail_lines_count..].join("\n");
         let omitted = lines
             .len()
             .saturating_sub(head_lines_count + tail_lines_count);
-        (h, t, omitted)
+        // Long lines can still exceed the byte budget after trimming by line count.
+        let h_end = floor_char_boundary(&h, head_bytes.min(h.len()));
+        let t_start = ceil_char_boundary(&t, t.len().saturating_sub(tail_bytes));
+        (h[..h_end].to_string(), t[t_start..].to_string(), omitted)
     } else {
-        let head_bytes = ((max_bytes as f64) * 0.6) as usize;
-        let tail_bytes = max_bytes.saturating_sub(head_bytes);
         let h_end = floor_char_boundary(text, head_bytes.min(text.len()));
         let t_start = ceil_char_boundary(text, text.len().saturating_sub(tail_bytes));
         (text[..h_end].to_string(), text[t_start..].to_string(), 0)
@@ -270,7 +277,7 @@ pub fn truncate_output(text: &str, max_bytes: usize, max_lines: usize) -> String
     format!("{head}\n\n[... truncated {omitted_lines} lines / {omitted_bytes} bytes ...]\n\n{tail}")
 }
 
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+pub(crate) fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;
     }

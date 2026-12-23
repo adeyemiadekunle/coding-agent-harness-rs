@@ -12,6 +12,7 @@ use crate::sandbox::SandboxMode;
 use crate::tools::custom_tools::CustomToolConfig;
 use crate::tools::subagent_tool::SubagentPreset;
 use crate::tools::Tool;
+use crate::trust::{dotenv_key_is_credential, WorkspaceTrust};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -84,6 +85,9 @@ pub struct HarnessConfig {
     pub plugin_catalogs: Vec<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, ModelProfile>,
+    /// Workspace-supplied settings that were skipped because the workspace is not trusted.
+    #[serde(skip)]
+    pub ignored_workspace_settings: Vec<String>,
 }
 
 fn default_model_spec() -> String {
@@ -117,6 +121,7 @@ impl Default for HarnessConfig {
             hooks: Vec::new(),
             plugin_catalogs: Vec::new(),
             profiles: BTreeMap::new(),
+            ignored_workspace_settings: Vec::new(),
         }
     }
 }
@@ -150,6 +155,133 @@ struct PartialHarnessConfig {
     profiles: BTreeMap<String, ModelProfile>,
 }
 
+/// Whether a non-credential `.env` key is one Kestrel itself would act on.
+fn is_harness_env_setting(key: &str) -> bool {
+    key == "OLLAMA_HOST"
+        || key.ends_with("_BASE_URL")
+        || key.starts_with("KESTREL_")
+        || key.starts_with("HARNESS_")
+}
+
+fn runs_local_command(spec: &str) -> bool {
+    ModelSpec::parse(spec).provider == ProviderKind::Command
+}
+
+fn permission_rank(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::ReadOnly => 0,
+        PermissionMode::Interactive => 1,
+        PermissionMode::WorkspaceWrite => 2,
+        PermissionMode::Yolo => 3,
+    }
+}
+
+fn sandbox_strength(mode: SandboxMode) -> u8 {
+    match mode {
+        SandboxMode::None => 0,
+        SandboxMode::EnvScrub => 1,
+        SandboxMode::Auto => 2,
+        SandboxMode::OsEnforced => 3,
+    }
+}
+
+impl PartialHarnessConfig {
+    /// Drops every setting that could run a program, loosen permissions, or redirect API traffic,
+    /// returning a description of each. A repository may still tighten permissions.
+    fn strip_untrusted(&mut self, current: &HarnessConfig) -> Vec<String> {
+        let mut ignored = Vec::new();
+
+        if let Some(m) = self.default_model.take_if(|m| runs_local_command(m)) {
+            ignored.push(format!("default_model = {m}"));
+        }
+        if let Some(m) = self
+            .default_mode
+            .take_if(|m| permission_rank(*m) > permission_rank(current.default_mode))
+        {
+            ignored.push(format!("default_mode = {}", m.as_str()));
+        }
+        if let Some(m) = self
+            .sandbox_mode
+            .take_if(|m| sandbox_strength(*m) < sandbox_strength(current.sandbox_mode))
+        {
+            ignored.push(format!("sandbox_mode = {}", m.as_str()));
+        }
+        for var in std::mem::take(&mut self.sandbox_passthrough_env) {
+            ignored.push(format!("sandbox_passthrough_env: {var}"));
+        }
+        for (label, slot) in [
+            ("router.planner_model", &mut self.router.planner_model),
+            ("router.fast_model", &mut self.router.fast_model),
+        ] {
+            if let Some(m) = slot.take_if(|m| runs_local_command(m)) {
+                ignored.push(format!("{label} = {m}"));
+            }
+        }
+        self.router.fallback_models.retain(|m| {
+            let keep = !runs_local_command(m);
+            if !keep {
+                ignored.push(format!("router.fallback_models: {m}"));
+            }
+            keep
+        });
+        for s in std::mem::take(&mut self.mcp_servers) {
+            let target = match (&s.command, &s.url) {
+                (Some(cmd), _) => format!("{cmd} {}", s.args.join(" ")),
+                (None, Some(url)) => url.clone(),
+                (None, None) => String::new(),
+            };
+            ignored.push(format!("mcp_server {}: {}", s.name, target.trim()));
+        }
+        for t in std::mem::take(&mut self.custom_tools) {
+            let target = t.command.or(t.http_url).unwrap_or_default();
+            ignored.push(format!("custom_tool {}: {target}", t.name));
+        }
+        for l in std::mem::take(&mut self.lsp_servers) {
+            ignored.push(format!(
+                "lsp_server {}: {} {}",
+                l.language,
+                l.command,
+                l.args.join(" ")
+            ));
+        }
+        for h in std::mem::take(&mut self.hooks) {
+            ignored.push(format!("hook {}: {}", h.event.as_str(), h.command));
+        }
+        self.subagents.retain(|s| {
+            let keep = s.mode.eq_ignore_ascii_case("explore")
+                && !s.model.as_deref().is_some_and(runs_local_command);
+            if !keep {
+                ignored.push(format!("subagent {} (mode {})", s.name, s.mode));
+            }
+            keep
+        });
+        self.profiles.retain(|alias, p| {
+            let spec = match (&p.provider, &p.model) {
+                (Some(prov), Some(m)) => format!("{prov}/{m}"),
+                (_, Some(m)) => m.clone(),
+                _ => alias.clone(),
+            };
+            let redirects = p.base_url.is_some()
+                || p.api_key.is_some()
+                || p.api_key_env.is_some()
+                || !p.extra_headers.is_empty()
+                || p.provider
+                    .as_deref()
+                    .and_then(ProviderKind::from_prefix)
+                    .is_some_and(|k| k == ProviderKind::Command)
+                || runs_local_command(&spec);
+            if redirects {
+                ignored.push(format!(
+                    "profile {alias} ({})",
+                    p.base_url.as_deref().unwrap_or(&spec)
+                ));
+            }
+            !redirects
+        });
+        ignored
+    }
+}
+
 /// Returns the active Kestrel workspace data directory (`.kestrel`),
 /// automatically falling back to legacy `.harness` if `.kestrel` does not
 /// exist yet and `.harness` is already present.
@@ -166,7 +298,17 @@ pub fn workspace_data_dir(workspace_root: &Path) -> PathBuf {
 }
 
 impl HarnessConfig {
+    /// Loads layered configuration, ignoring risky workspace settings unless the user has trusted
+    /// this workspace (see [`crate::trust`]).
     pub fn load(explicit_path: Option<&Path>, workspace_root: &Path) -> Result<Self> {
+        Self::load_with_trust(explicit_path, workspace_root, &WorkspaceTrust::default())
+    }
+
+    pub fn load_with_trust(
+        explicit_path: Option<&Path>,
+        workspace_root: &Path,
+        trust: &WorkspaceTrust,
+    ) -> Result<Self> {
         let mut cfg = Self::default();
 
         if let Some(conf_dir) = dirs::config_dir() {
@@ -186,21 +328,35 @@ impl HarnessConfig {
             }
         }
 
+        let load_env = |dir: &Path, trusted: bool| {
+            crate::llm::load_dotenv_filtered(&dir.join(".env"), |k| {
+                trusted || dotenv_key_is_credential(k)
+            })
+        };
         if let Ok(cwd) = std::env::current_dir() {
             if cwd != workspace_root {
-                crate::llm::load_dotenv_path(&cwd.join(".env"));
+                load_env(&cwd, trust.is_trusted(&cwd));
             }
         }
-        crate::llm::load_dotenv_path(&workspace_root.join(".env"));
+        let trusted = trust.is_trusted(workspace_root);
+        for key in load_env(workspace_root, trusted) {
+            // Unrelated application settings are common in `.env`; only report ours.
+            if is_harness_env_setting(&key) {
+                cfg.ignored_workspace_settings.push(format!(".env: {key}"));
+            }
+        }
 
         // Load legacy local harness.toml first, then primary kestrel.toml.
-        let legacy_local_path = workspace_root.join("harness.toml");
-        if legacy_local_path.is_file() {
-            cfg.merge_file(&legacy_local_path)?;
-        }
-        let local_path = workspace_root.join("kestrel.toml");
-        if local_path.is_file() {
-            cfg.merge_file(&local_path)?;
+        for name in ["harness.toml", "kestrel.toml"] {
+            let path = workspace_root.join(name);
+            if path.is_file() {
+                let mut parsed = Self::parse_file(&path)?;
+                if !trusted {
+                    let ignored = parsed.strip_untrusted(&cfg);
+                    cfg.ignored_workspace_settings.extend(ignored);
+                }
+                cfg.merge(parsed);
+            }
         }
 
         if let Some(p) = explicit_path {
@@ -216,11 +372,18 @@ impl HarnessConfig {
         Ok(cfg)
     }
 
-    fn merge_file(&mut self, path: &Path) -> Result<()> {
+    fn parse_file(path: &Path) -> Result<PartialHarnessConfig> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed reading config file {}", path.display()))?;
-        let parsed: PartialHarnessConfig =
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))
+    }
+
+    fn merge_file(&mut self, path: &Path) -> Result<()> {
+        self.merge(Self::parse_file(path)?);
+        Ok(())
+    }
+
+    fn merge(&mut self, parsed: PartialHarnessConfig) {
         if let Some(m) = parsed.default_model {
             self.default_model = m;
         }
@@ -278,7 +441,6 @@ impl HarnessConfig {
                 self.plugin_catalogs.push(cat);
             }
         }
-        Ok(())
     }
 
     /// Instantiates all declarative `[[custom_tools]]` from config.

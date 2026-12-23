@@ -3,7 +3,6 @@
 
 use anyhow::Result;
 pub use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent};
-use kestrel::codemode::tool::CodeExecuteTool;
 pub use kestrel::codemode::ExecutionMode;
 pub use kestrel::commands::{CommandRegistry, CommandSource, SlashCommand};
 pub use kestrel::config::{CatalogItem, HarnessConfig, ModelProfile};
@@ -29,6 +28,7 @@ pub use kestrel::tasks::{BackgroundTaskManager, BackgroundTaskState, TaskSummary
 pub use kestrel::tools::custom_tools::CustomToolConfig;
 pub use kestrel::tools::subagent_tool::{SubagentPreset, SubagentSpec};
 pub use kestrel::tools::{Tool, ToolContext, ToolOutput};
+use kestrel::trust::WorkspaceTrust;
 pub use kestrel::worktree::{WorktreeInfo, WorktreeManager, WorktreeMergeOutcome};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -132,6 +132,7 @@ pub struct HeadlessHarnessBuilder {
     skill_dirs: Vec<PathBuf>,
     plugin_dirs: Vec<PathBuf>,
     trust_store_path: Option<PathBuf>,
+    trust_workspace: bool,
 }
 
 impl HeadlessHarnessBuilder {
@@ -157,6 +158,7 @@ impl HeadlessHarnessBuilder {
             skill_dirs: Vec::new(),
             plugin_dirs: Vec::new(),
             trust_store_path: None,
+            trust_workspace: false,
         }
     }
 
@@ -283,8 +285,24 @@ impl HeadlessHarnessBuilder {
         self
     }
 
+    /// Accept every setting in the workspace's own `kestrel.toml` / `.env`, including hooks, MCP
+    /// servers and permission changes. Leave off for repositories you do not control.
+    pub fn trust_workspace(mut self, trusted: bool) -> Self {
+        self.trust_workspace = trusted;
+        self
+    }
+
     pub fn build(self) -> Result<HeadlessHarness> {
-        let mut config = HarnessConfig::load(self.config_path.as_deref(), &self.workspace)?;
+        let workspace_trust = match (self.trust_workspace, &self.trust_store_path) {
+            (true, _) => WorkspaceTrust::Always,
+            (false, Some(path)) => WorkspaceTrust::Store(TrustedPluginsStore::new(path.clone())),
+            (false, None) => WorkspaceTrust::default(),
+        };
+        let mut config = HarnessConfig::load_with_trust(
+            self.config_path.as_deref(),
+            &self.workspace,
+            &workspace_trust,
+        )?;
         let trust_store = TrustedPluginsStore::new(
             self.trust_store_path
                 .unwrap_or_else(TrustedPluginsStore::default_path),
@@ -554,11 +572,8 @@ impl HeadlessHarness {
 
     /// Executes a TypeScript/JS Code Mode script directly in the workspace sandbox.
     pub fn execute_code(&self, script: &str, dry_run: bool) -> ToolOutput {
-        let ctx = self.inner.make_tool_context();
-        CodeExecuteTool.execute(
-            json!({ "code": script, "atomic": true, "dry_run": dry_run }),
-            &ctx,
-        )
+        self.inner
+            .execute_code(json!({ "code": script, "atomic": true, "dry_run": dry_run }))
     }
 
     /// Generates a ranked multi-language repository symbol map.
@@ -687,6 +702,7 @@ return { ticket: ticket.content, hasText: file.includes("rust sdk ready") };
                 read_only: true,
                 expose_directly: false,
                 plugin_root: None,
+                timeout_secs: None,
             })
             .add_subagent_preset(SubagentPreset {
                 name: "reviewer".into(),

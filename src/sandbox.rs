@@ -57,13 +57,28 @@ pub fn is_secret_env_var(key: &str) -> bool {
             | "AWS_BEARER_TOKEN_BEDROCK"
             | "AWS_SECRET_ACCESS_KEY"
             | "AWS_SESSION_TOKEN"
-            | "GITHUB_TOKEN"
+            | "AWS_ACCESS_KEY_ID"
+            | "DATABASE_URL"
+            | "REDIS_URL"
+            | "MONGODB_URI"
+            | "MONGO_URL"
+            | "PGPASSWORD"
+            | "MYSQL_PWD"
+            | "TOKEN"
+            | "PASSWORD"
+            | "SECRET"
     ) || upper.ends_with("_API_KEY")
         || upper.ends_with("_SECRET")
         || upper.ends_with("_SECRET_KEY")
         || upper.ends_with("_PRIVATE_KEY")
-        || upper.ends_with("_ACCESS_TOKEN")
-        || upper.ends_with("_BEARER_TOKEN")
+        || upper.ends_with("_ACCESS_KEY")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+        || upper.ends_with("_PASSPHRASE")
+        || upper.ends_with("_CREDENTIALS_JSON")
+        || upper.ends_with("_DATABASE_URL")
+        || upper.ends_with("_DSN")
 }
 
 /// Probes once whether OS kernel sandboxing (`sandbox-exec` on macOS, `bwrap` on Linux)
@@ -203,7 +218,20 @@ mod tests {
         assert!(is_secret_env_var("AWS_SESSION_TOKEN"));
         assert!(is_secret_env_var("NVIDIA_API_KEY"));
         assert!(is_secret_env_var("GEMINI_API_KEY"));
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "NPM_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "DATABASE_URL",
+            "APP_DATABASE_URL",
+            "DB_PASSWORD",
+            "SENTRY_DSN",
+        ] {
+            assert!(is_secret_env_var(key), "{key} must be scrubbed");
+        }
         assert!(!is_secret_env_var("PATH"));
+        assert!(!is_secret_env_var("SSH_AUTH_SOCK"));
         assert!(!is_secret_env_var("CARGO_HOME"));
     }
 }

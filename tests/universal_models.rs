@@ -951,7 +951,8 @@ fn anthropic_prompt_caching_and_custom_headers() {
     req.max_tokens = Some(128);
     let (resp, _) = client.complete(&req, None).unwrap();
 
-    assert_eq!(resp.usage.input_tokens, 120);
+    // Anthropic reports cache reads separately; `input_tokens` is the whole prompt.
+    assert_eq!(resp.usage.input_tokens, 170);
     assert_eq!(resp.usage.cached_tokens, 50);
     let body = &tr.bodies.lock().unwrap()[0];
     assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");

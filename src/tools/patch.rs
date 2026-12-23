@@ -1,0 +1,389 @@
+use crate::llm::types::ToolDefinition;
+use crate::policy::ActionKind;
+use crate::tools::{Tool, ToolContext, ToolOutput};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub struct ApplyPatchTool;
+
+impl Tool for ApplyPatchTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "apply_patch".into(),
+            description: "Apply a multi-file patch using `*** Begin Patch` (`*** Add File:`, `*** Update File:`, `*** Delete File:`) or standard unified diff (`--- a/...`, `+++ b/...`, `@@ ... @@`). All-or-nothing: no file is written unless every hunk matches.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "patch": { "type": "string", "description": "Patch content" }
+                },
+                "required": ["patch"]
+            }),
+        }
+    }
+
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(patch) = args.get("patch").and_then(|v| v.as_str()) else {
+            return ToolOutput::err("missing required argument: patch");
+        };
+        let ops = if patch.contains("*** Begin Patch") {
+            parse_structured(patch)
+        } else {
+            parse_unified(patch)
+        };
+        match ops.and_then(|ops| apply_ops(ops, ctx)) {
+            Ok(summary) => ToolOutput::ok(summary),
+            Err(e) => ToolOutput::err(format!("{e:#}")),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Hunk {
+    /// 0-indexed line the hunk header points at, when the format provides one.
+    hint: Option<usize>,
+    old: Vec<String>,
+    new: Vec<String>,
+}
+
+impl Hunk {
+    fn is_empty(&self) -> bool {
+        self.old.is_empty() && self.new.is_empty()
+    }
+
+    fn push(&mut self, line: &str) {
+        if let Some(rest) = line.strip_prefix('-') {
+            self.old.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix('+') {
+            self.new.push(rest.to_string());
+        } else {
+            // Models often emit blank context lines without the leading space.
+            let rest = line.strip_prefix(' ').unwrap_or(line);
+            self.old.push(rest.to_string());
+            self.new.push(rest.to_string());
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FileOp {
+    Add { path: String, content: String },
+    Delete { path: String },
+    Update { path: String, hunks: Vec<Hunk> },
+}
+
+/// Parses hunk bodies until `is_end` matches, returning the index of the first unconsumed line.
+fn parse_hunks(
+    lines: &[&str],
+    mut i: usize,
+    is_end: impl Fn(usize) -> bool,
+) -> Result<(Vec<Hunk>, usize)> {
+    let mut hunks: Vec<Hunk> = Vec::new();
+    while i < lines.len() && !is_end(i) {
+        let line = lines[i];
+        if line.starts_with("@@") {
+            hunks.push(Hunk {
+                hint: parse_hunk_hint(line),
+                ..Default::default()
+            });
+        } else if line.is_empty() {
+            // Blank separators before the next header are not context.
+            let next = (i..lines.len()).find(|&j| !lines[j].is_empty() || is_end(j));
+            let trailing = next.is_none_or(|j| is_end(j) || lines[j].starts_with("@@"));
+            if !trailing {
+                if let Some(h) = hunks.last_mut() {
+                    h.push(line);
+                }
+            }
+        } else if line.starts_with([' ', '+', '-']) {
+            if hunks.is_empty() {
+                hunks.push(Hunk::default());
+            }
+            hunks.last_mut().unwrap().push(line);
+        } else if !line.starts_with('\\') {
+            bail!("unexpected line in patch hunk (expected ' ', '+', '-' or '@@'): {line}");
+        }
+        i += 1;
+    }
+    hunks.retain(|h| !h.is_empty());
+    Ok((hunks, i))
+}
+
+/// Reads the original start line from `@@ -12,3 +12,4 @@`.
+fn parse_hunk_hint(header: &str) -> Option<usize> {
+    let old = header.strip_prefix("@@ -")?.split_whitespace().next()?;
+    let mut parts = old.split(',');
+    let start: usize = parts.next()?.parse().ok()?;
+    let count: usize = parts.next().map_or(Some(1), |c| c.parse().ok())?;
+    // With a zero count the header names the line *before* the insertion point.
+    Some(if count == 0 {
+        start
+    } else {
+        start.saturating_sub(1)
+    })
+}
+
+fn parse_structured(patch: &str) -> Result<Vec<FileOp>> {
+    let lines: Vec<&str> = patch.lines().collect();
+    let mut ops = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        if let Some(path) = line.strip_prefix("*** Add File: ") {
+            let mut content = String::new();
+            while i < lines.len() && !lines[i].starts_with("*** ") {
+                content.push_str(lines[i].strip_prefix('+').unwrap_or(lines[i]));
+                content.push('\n');
+                i += 1;
+            }
+            ops.push(FileOp::Add {
+                path: path.trim().to_string(),
+                content,
+            });
+        } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
+            ops.push(FileOp::Delete {
+                path: path.trim().to_string(),
+            });
+        } else if let Some(path) = line.strip_prefix("*** Update File: ") {
+            let (hunks, next) = parse_hunks(&lines, i, |j| lines[j].starts_with("*** "))?;
+            i = next;
+            ops.push(FileOp::Update {
+                path: path.trim().to_string(),
+                hunks,
+            });
+        } else if line.starts_with("*** Move to:") {
+            bail!("`*** Move to:` is not supported; add the new file and delete the old one");
+        }
+    }
+    if ops.is_empty() {
+        bail!("no file operations found in patch");
+    }
+    Ok(ops)
+}
+
+fn parse_unified(patch: &str) -> Result<Vec<FileOp>> {
+    let lines: Vec<&str> = patch.lines().collect();
+    // `--- ` alone is ambiguous: removing the line `-- note` is also spelled `--- note`.
+    let is_file_header = |j: usize| {
+        lines[j].starts_with("--- ") && lines.get(j + 1).is_some_and(|l| l.starts_with("+++ "))
+    };
+    let ends_file = |j: usize| {
+        is_file_header(j) || lines[j].starts_with("diff --git ") || lines[j].starts_with("Index: ")
+    };
+    let clean = |raw: &str, prefix: &str| {
+        // Drop the optional tab-separated timestamp, then git's a/ or b/ prefix.
+        let path = raw.split('\t').next().unwrap_or("").trim();
+        path.strip_prefix(prefix).unwrap_or(path).to_string()
+    };
+
+    let mut ops = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !is_file_header(i) {
+            i += 1;
+            continue;
+        }
+        let old_path = clean(&lines[i][4..], "a/");
+        let new_path = clean(&lines[i + 1][4..], "b/");
+        let (hunks, next) = parse_hunks(&lines, i + 2, ends_file)?;
+        i = next;
+        if new_path == "/dev/null" {
+            ops.push(FileOp::Delete { path: old_path });
+        } else if old_path == "/dev/null" {
+            let mut content = String::new();
+            for line in hunks.iter().flat_map(|h| &h.new) {
+                content.push_str(line);
+                content.push('\n');
+            }
+            ops.push(FileOp::Add {
+                path: new_path,
+                content,
+            });
+        } else if old_path != new_path {
+            bail!("renames are not supported in unified diffs ({old_path} -> {new_path})");
+        } else {
+            ops.push(FileOp::Update {
+                path: new_path,
+                hunks,
+            });
+        }
+    }
+    if ops.is_empty() {
+        bail!("no unified diff headers (`---` / `+++`) found");
+    }
+    Ok(ops)
+}
+
+/// Applies hunks by whole-line comparison, preserving line endings and the final newline.
+fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
+    let crlf = original.contains("\r\n");
+    let ends_with_newline = original.is_empty() || original.ends_with('\n');
+    let mut lines: Vec<String> = original.lines().map(ToString::to_string).collect();
+    let mut cursor = 0usize;
+    let mut shift = 0isize;
+
+    for hunk in hunks {
+        let hint = hunk
+            .hint
+            .map(|h| (h as isize + shift).clamp(0, lines.len() as isize) as usize);
+        let at = if hunk.old.is_empty() {
+            hint.unwrap_or(lines.len())
+        } else {
+            let matches: Vec<usize> = lines
+                .windows(hunk.old.len())
+                .enumerate()
+                .filter(|(_, w)| *w == hunk.old.as_slice())
+                .map(|(idx, _)| idx)
+                .collect();
+            match hint {
+                Some(h) => matches.iter().min_by_key(|m| m.abs_diff(h)),
+                None => matches.iter().find(|m| **m >= cursor).or(matches.first()),
+            }
+            .copied()
+            .ok_or_else(|| anyhow!("patch hunk did not match:\n{}", hunk.old.join("\n")))?
+        };
+        lines.splice(at..at + hunk.old.len(), hunk.new.iter().cloned());
+        cursor = at + hunk.new.len();
+        shift += hunk.new.len() as isize - hunk.old.len() as isize;
+    }
+
+    let eol = if crlf { "\r\n" } else { "\n" };
+    let mut out = lines.join(eol);
+    if ends_with_newline && !lines.is_empty() {
+        out.push_str(eol);
+    }
+    Ok(out)
+}
+
+/// Resolves, authorises and computes every change before writing any of them.
+fn apply_ops(ops: Vec<FileOp>, ctx: &ToolContext) -> Result<String> {
+    // `None` marks a deletion. Later operations on the same path see earlier results.
+    let mut staged: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+    let mut summary = Vec::new();
+
+    for op in ops {
+        let raw = match &op {
+            FileOp::Add { path, .. } | FileOp::Delete { path } | FileOp::Update { path, .. } => {
+                path.clone()
+            }
+        };
+        let path = ctx.policy.resolve_workspace_path(&raw)?;
+        if !staged.contains_key(&path) {
+            ctx.policy
+                .check_action(&ActionKind::WriteFile(path.clone()))?;
+        }
+        let exists = match staged.get(&path) {
+            Some(state) => state.is_some(),
+            None => path.is_file(),
+        };
+        match op {
+            FileOp::Add { content, .. } => {
+                staged.insert(path, Some(content));
+                summary.push(format!("Added {raw}"));
+            }
+            FileOp::Delete { .. } => {
+                if !exists {
+                    bail!("cannot delete {raw}: file does not exist");
+                }
+                staged.insert(path, None);
+                summary.push(format!("Deleted {raw}"));
+            }
+            FileOp::Update { hunks, .. } => {
+                if hunks.is_empty() {
+                    bail!("no hunks found for {raw}");
+                }
+                if !exists {
+                    bail!("cannot update {raw}: file does not exist");
+                }
+                let current = match staged.get(&path) {
+                    Some(Some(text)) => text.clone(),
+                    _ => std::fs::read_to_string(&path)
+                        .with_context(|| format!("failed reading {raw}"))?,
+                };
+                let updated = apply_hunks(&current, &hunks).with_context(|| format!("in {raw}"))?;
+                staged.insert(path, Some(updated));
+                summary.push(format!("Updated {raw}"));
+            }
+        }
+    }
+
+    for path in staged.keys() {
+        ctx.checkpoints.record_before_write(path)?;
+    }
+    for (path, content) in &staged {
+        match content {
+            Some(text) => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, text)
+                    .with_context(|| format!("failed writing {}", path.display()))?;
+            }
+            None => {
+                if path.exists() {
+                    std::fs::remove_file(path)
+                        .with_context(|| format!("failed deleting {}", path.display()))?;
+                }
+            }
+        }
+    }
+    Ok(summary.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(original: &str, diff: &str) -> Result<String> {
+        match parse_unified(diff)?.remove(0) {
+            FileOp::Update { hunks, .. } => apply_hunks(original, &hunks),
+            other => bail!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn removes_lines_that_look_like_diff_headers() {
+        let out = update(
+            "SELECT 1;\n-- old note\nSELECT 2;\n",
+            "--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,2 @@\n SELECT 1;\n--- old note\n-SELECT 2;\n+SELECT 22;\n",
+        );
+        assert_eq!(out.unwrap(), "SELECT 1;\nSELECT 22;\n");
+    }
+
+    #[test]
+    fn uses_line_hint_and_shift_for_repeated_blocks() {
+        let out = update(
+            "x\na\nx\nb\nx\n",
+            "--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n x\n+first\n@@ -5 +6 @@\n-x\n+last\n",
+        );
+        assert_eq!(out.unwrap(), "x\nfirst\na\nx\nb\nlast\n");
+    }
+
+    #[test]
+    fn preserves_crlf_and_missing_final_newline() {
+        let diff = "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n";
+        assert_eq!(update("a\r\nb\r\n", diff).unwrap(), "a\r\nB\r\n");
+        assert_eq!(update("a\nb", diff).unwrap(), "a\nB");
+    }
+
+    #[test]
+    fn never_matches_partial_lines_and_reports_garbage() {
+        let diff = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-foo\n+bar\n";
+        assert!(update("xfoo\n", diff).is_err());
+        assert!(parse_unified("--- a/f\n+++ b/f\n@@ -1 +1 @@\nfoo\n").is_err());
+    }
+
+    #[test]
+    fn parses_git_create_and_delete() {
+        let ops = parse_unified(
+            "diff --git a/n b/n\nnew file mode 100644\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+hi\ndiff --git a/o b/o\n--- a/o\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(&ops[0], FileOp::Add { path, content } if path == "n" && content == "hi\n")
+        );
+        assert!(matches!(&ops[1], FileOp::Delete { path } if path == "o"));
+    }
+}

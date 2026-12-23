@@ -1,15 +1,35 @@
-use crate::llm::capabilities::ModelCapabilities;
+use crate::llm::capabilities::{claude_version, ModelCapabilities};
 use crate::llm::normalize::PreparedRequest;
-use crate::llm::transport::{HttpTransport, LlmError, SseReader};
+use crate::llm::transport::{provider_error, HttpTransport, LlmError, SseReader};
 use crate::llm::types::{
-    CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
-    ToolChoice,
+    parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
+    TokenUsage, ToolCall, ToolChoice,
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// Marks a `ContentPart::Thinking` signature that holds the data of a `redacted_thinking` block.
+const REDACTED_PREFIX: &str = "redacted_thinking:";
+
+/// Claude 4.6 and later choose their own thinking depth; from 4.7 on, a token budget is an error.
+fn uses_adaptive_thinking(model: &str) -> bool {
+    claude_version(model).is_some_and(|(_, major, minor)| (major, minor) >= (4, 6))
+}
+
+/// The thinking block to keep for later requests, which must return it unchanged. Its text may be
+/// empty: the signature carries the reasoning.
+fn thinking_part(text: String, signature: String) -> Option<ContentPart> {
+    if text.is_empty() && signature.is_empty() {
+        return None;
+    }
+    Some(ContentPart::Thinking {
+        text,
+        signature: (!signature.is_empty()).then_some(signature),
+    })
+}
 
 /// Anthropic Messages API adapter (`/v1/messages`).
 /// Supports extended thinking (`thinking` + `signature`), vision, and tool_use/tool_result.
@@ -18,6 +38,8 @@ pub struct AnthropicProvider {
     pub api_key: Option<String>,
     pub transport: Arc<dyn HttpTransport>,
     pub strip_thinking: AtomicBool,
+    /// Thinking blocks in this many leading messages are left out, because the API refused them.
+    pub drop_reasoning_before: AtomicUsize,
 }
 
 impl AnthropicProvider {
@@ -31,6 +53,7 @@ impl AnthropicProvider {
             api_key,
             transport,
             strip_thinking: AtomicBool::new(false),
+            drop_reasoning_before: AtomicUsize::new(0),
         }
     }
 
@@ -43,7 +66,8 @@ impl AnthropicProvider {
         let req = &prep.request;
         let mut messages_json: Vec<Value> = Vec::new();
 
-        for msg in &req.messages {
+        let drop_before = self.drop_reasoning_before.load(Ordering::Relaxed);
+        for (msg_idx, msg) in req.messages.iter().enumerate() {
             match msg.role {
                 Role::System => {}
                 Role::User => {
@@ -79,11 +103,19 @@ impl AnthropicProvider {
                                 text,
                                 signature: Some(sig),
                             } => {
-                                blocks.push(json!({
-                                    "type": "thinking",
-                                    "thinking": text,
-                                    "signature": sig,
-                                }));
+                                if msg_idx < drop_before {
+                                    continue;
+                                }
+                                blocks.push(match sig.strip_prefix(REDACTED_PREFIX) {
+                                    Some(data) => {
+                                        json!({"type": "redacted_thinking", "data": data})
+                                    }
+                                    None => json!({
+                                        "type": "thinking",
+                                        "thinking": text,
+                                        "signature": sig,
+                                    }),
+                                });
                             }
                             ContentPart::Text { text } => {
                                 if !text.is_empty() {
@@ -148,7 +180,11 @@ impl AnthropicProvider {
                 }
                 body.insert(
                     "thinking".into(),
-                    json!({"type": "enabled", "budget_tokens": budget}),
+                    if uses_adaptive_thinking(&req.model) {
+                        json!({"type": "adaptive", "display": "summarized"})
+                    } else {
+                        json!({"type": "enabled", "budget_tokens": budget})
+                    },
                 );
             } else if let Some(temp) = req.temperature {
                 body.insert("temperature".into(), json!(temp));
@@ -189,7 +225,9 @@ impl AnthropicProvider {
                 ToolChoice::Specific(name) => {
                     body.insert("tool_choice".into(), json!({"type": "tool", "name": name}));
                 }
-                ToolChoice::None => {}
+                ToolChoice::None => {
+                    body.insert("tool_choice".into(), json!({"type": "none"}));
+                }
             }
         }
 
@@ -204,6 +242,10 @@ impl AnthropicProvider {
         let v: Value = serde_json::from_slice(body)
             .map_err(|e| LlmError::Parse(format!("invalid Anthropic JSON: {e}")))?;
 
+        if let Some(err) = provider_error(&v) {
+            return Err(err);
+        }
+
         let mut parts = Vec::new();
         if let Some(content) = v.get("content").and_then(|c| c.as_array()) {
             for block in content {
@@ -217,13 +259,16 @@ impl AnthropicProvider {
                         let signature = block
                             .get("signature")
                             .and_then(|s| s.as_str())
-                            .map(ToString::to_string);
-                        if !thinking.is_empty() {
-                            parts.push(ContentPart::Thinking {
-                                text: thinking,
-                                signature,
-                            });
-                        }
+                            .unwrap_or("")
+                            .to_string();
+                        parts.extend(thinking_part(thinking, signature));
+                    }
+                    Some("redacted_thinking") => {
+                        let data = block.get("data").and_then(|d| d.as_str()).unwrap_or("");
+                        parts.extend(thinking_part(
+                            String::new(),
+                            format!("{REDACTED_PREFIX}{data}"),
+                        ));
                     }
                     Some("text") => {
                         if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
@@ -318,7 +363,10 @@ fn parse_anthropic_usage(u_opt: Option<&Value>) -> TokenUsage {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     TokenUsage {
-        input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) + cache_create,
+        // `input_tokens` excludes cache traffic here, unlike every other provider.
+        input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+            + cache_create
+            + cache_read,
         output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
         reasoning_tokens: 0,
         cached_tokens: cache_read,
@@ -345,19 +393,47 @@ impl LlmProvider for AnthropicProvider {
         caps: &ModelCapabilities,
         mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
-        let stripped = self.strip_thinking.load(Ordering::Relaxed);
-        match self.execute_once(prep, caps, stripped, &mut on_event) {
-            Ok(resp) => Ok(resp),
-            Err(LlmError::HttpStatus { status: 400, body })
-                if !stripped
-                    && prep.request.thinking_budget_tokens.is_some()
-                    && body.to_ascii_lowercase().contains("thinking") =>
+        // At most one retry for each of the two adjustments below.
+        for _ in 0..2 {
+            let stripped = self.strip_thinking.load(Ordering::Relaxed);
+            let body = match self.execute_once(prep, caps, stripped, &mut on_event) {
+                Err(LlmError::HttpStatus { status: 400, body }) => body,
+                other => return other,
+            };
+            let lower = body.to_ascii_lowercase();
+            let messages = &prep.request.messages;
+            let dropped = self.drop_reasoning_before.load(Ordering::Relaxed);
+            let sent_reasoning = messages.iter().skip(dropped).any(|m| {
+                m.parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        ContentPart::Thinking {
+                            signature: Some(_),
+                            ..
+                        }
+                    )
+                })
+            });
+            if sent_reasoning
+                && (lower.contains("signature")
+                    || lower.contains("different conversation")
+                    || lower.contains("thinking block")
+                    || lower.contains("thinking` block"))
+            {
+                // Signed reasoning is tied to the exact history before it. Continue without it.
+                self.drop_reasoning_before
+                    .store(messages.len(), Ordering::Relaxed);
+            } else if !stripped
+                && prep.request.thinking_budget_tokens.is_some()
+                && lower.contains("thinking")
             {
                 self.strip_thinking.store(true, Ordering::Relaxed);
-                self.execute_once(prep, caps, true, &mut on_event)
+            } else {
+                return Err(LlmError::HttpStatus { status: 400, body });
             }
-            Err(e) => Err(e),
         }
+        let stripped = self.strip_thinking.load(Ordering::Relaxed);
+        self.execute_once(prep, caps, stripped, &mut on_event)
     }
 }
 
@@ -407,14 +483,17 @@ impl AnthropicProvider {
         let mut resp_model = prep.request.model.clone();
         let mut cb = on_event.as_deref_mut();
 
-        let mut handle_event = |ev: Option<String>, data: &str| {
+        let mut handle_event = |ev: Option<String>, data: &str| -> Result<(), LlmError> {
             let trimmed = data.trim();
             if trimmed.is_empty() {
-                return;
+                return Ok(());
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                return;
+                return Ok(());
             };
+            if let Some(err) = provider_error(&v) {
+                return Err(err);
+            }
             let kind = ev
                 .as_deref()
                 .or_else(|| v.get("type").and_then(|t| t.as_str()))
@@ -459,6 +538,17 @@ impl AnthropicProvider {
                                     AnthropicBlockAcc::Thinking {
                                         text: initial,
                                         signature: sig,
+                                    },
+                                );
+                            }
+                            Some("redacted_thinking") => {
+                                let data =
+                                    cb_obj.get("data").and_then(|s| s.as_str()).unwrap_or("");
+                                blocks.insert(
+                                    idx,
+                                    AnthropicBlockAcc::Thinking {
+                                        text: String::new(),
+                                        signature: format!("{REDACTED_PREFIX}{data}"),
                                     },
                                 );
                             }
@@ -515,6 +605,9 @@ impl AnthropicProvider {
                                     {
                                         text.push_str(t);
                                     }
+                                    if t.is_empty() {
+                                        return Ok(());
+                                    }
                                     if let Some(ref mut f) = cb {
                                         f(StreamEvent::ThinkingDelta(t.to_string()));
                                     }
@@ -566,6 +659,7 @@ impl AnthropicProvider {
                 }
                 _ => {}
             }
+            Ok(())
         };
 
         self.transport.send_stream(
@@ -576,29 +670,26 @@ impl AnthropicProvider {
             300,
             &mut |chunk| {
                 for (ev, data) in sse.feed(chunk) {
-                    handle_event(ev, &data);
+                    handle_event(ev, &data)?;
                 }
                 Ok(())
             },
         )?;
         for (ev, data) in sse.finish() {
-            handle_event(ev, &data);
+            handle_event(ev, &data)?;
+        }
+
+        if stop_reason_str.is_none() {
+            return Err(LlmError::Transport(
+                "Anthropic stream ended before the message was complete".into(),
+            ));
         }
 
         let mut parts = Vec::new();
         for (_, block) in blocks {
             match block {
                 AnthropicBlockAcc::Thinking { text, signature } => {
-                    if !text.is_empty() {
-                        parts.push(ContentPart::Thinking {
-                            text,
-                            signature: if signature.is_empty() {
-                                None
-                            } else {
-                                Some(signature)
-                            },
-                        });
-                    }
+                    parts.extend(thinking_part(text, signature));
                 }
                 AnthropicBlockAcc::Text(t) => {
                     if !t.is_empty() {
@@ -607,15 +698,10 @@ impl AnthropicProvider {
                 }
                 AnthropicBlockAcc::ToolUse { id, name, json_buf } => {
                     if !name.is_empty() {
-                        let arguments = if json_buf.trim().is_empty() {
-                            json!({})
-                        } else {
-                            serde_json::from_str(&json_buf).unwrap_or_else(|_| json!({}))
-                        };
                         parts.push(ContentPart::ToolCall(ToolCall {
                             id,
                             name,
-                            arguments,
+                            arguments: parse_tool_arguments(&json_buf),
                             thought_signature: None,
                         }));
                     }

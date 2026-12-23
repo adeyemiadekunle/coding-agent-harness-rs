@@ -1,6 +1,7 @@
 use crate::intel::diagnostics::run_workspace_diagnostics;
 use crate::intel::repo_map::build_repo_map;
 use crate::llm::types::ToolDefinition;
+use crate::sandbox::is_secret_env_var;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -144,7 +145,7 @@ fn percent_decode_path(encoded: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%' && i + 3 <= bytes.len() {
             if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                 out.push((hi << 4) | lo);
                 i += 3;
@@ -229,26 +230,52 @@ fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>> {
     if len == 0 {
         return Ok(None);
     }
+    if len > MAX_MESSAGE_BYTES {
+        bail!("LSP message of {len} bytes exceeds the {MAX_MESSAGE_BYTES} byte limit");
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let parsed: Value = serde_json::from_slice(&buf)?;
     Ok(Some(parsed))
 }
 
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
 struct LspSession {
     child: Mutex<Child>,
     stdin: Arc<Mutex<ChildStdin>>,
     next_id: AtomicU64,
-    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
+    pending: PendingRequests,
     diagnostics_by_uri: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     opened_versions: Mutex<HashMap<String, (i64, String)>>,
     language_id: String,
     timeout: Duration,
+    alive: Arc<AtomicBool>,
+}
+
+type PendingRequests = Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>;
+
+struct ClearOnDrop(PendingRequests, Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.1.store(false, Ordering::SeqCst);
+        if let Ok(mut pending) = self.0.lock() {
+            pending.clear();
+        }
+    }
 }
 
 impl LspSession {
     fn start(cfg: &LspServerConfig, workspace_root: &Path, timeout: Duration) -> Result<Self> {
         let mut cmd = Command::new(&cfg.command);
+        // Language servers run project code (build scripts, plugins), which has no business with
+        // the API keys in our environment.
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(is_secret_env_var) {
+                cmd.env_remove(&key);
+            }
+        }
         cmd.args(&cfg.args)
             .current_dir(workspace_root)
             .stdin(Stdio::piped())
@@ -268,8 +295,7 @@ impl LspSession {
             .ok_or_else(|| anyhow::anyhow!("LSP server stdout unavailable"))?;
 
         let stdin_arc = Arc::new(Mutex::new(stdin));
-        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let diagnostics_by_uri: Arc<Mutex<HashMap<String, Vec<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -277,8 +303,13 @@ impl LspSession {
         let reader_diags = diagnostics_by_uri.clone();
         let reader_stdin = stdin_arc.clone();
 
+        let alive = Arc::new(AtomicBool::new(true));
+        let reader_alive = alive.clone();
+
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
+            // Dropping the senders wakes every waiting request once the server is gone.
+            let _wake_waiters = ClearOnDrop(reader_pending.clone(), reader_alive);
             while let Ok(Some(msg)) = read_lsp_message(&mut reader) {
                 let has_id = msg.get("id").is_some();
                 let has_method = msg.get("method").and_then(|v| v.as_str()).is_some();
@@ -293,10 +324,17 @@ impl LspSession {
                 } else if has_id && has_method {
                     // Server-to-client request (e.g., workspace/configuration, client/registerCapability):
                     // reply cleanly with null so servers like rust-analyzer never stall.
+                    // `workspace/configuration` expects one (null) entry per requested item.
+                    let result = match msg.pointer("/params/items").and_then(|i| i.as_array()) {
+                        Some(items) if msg["method"] == "workspace/configuration" => {
+                            Value::Array(vec![Value::Null; items.len()])
+                        }
+                        _ => Value::Null,
+                    };
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": msg["id"],
-                        "result": Value::Null
+                        "result": result
                     });
                     if let Ok(mut s) = reader_stdin.lock() {
                         let _ = write_lsp_message(&mut s, &resp);
@@ -328,6 +366,7 @@ impl LspSession {
             opened_versions: Mutex::new(HashMap::new()),
             language_id: cfg.language.clone(),
             timeout,
+            alive,
         };
 
         let root_uri = path_to_file_uri(workspace_root);
@@ -353,6 +392,10 @@ impl LspSession {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        if !self.alive.load(Ordering::SeqCst) {
+            self.pending.lock().unwrap().remove(&id);
+            bail!("LSP server exited");
+        }
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -370,7 +413,10 @@ impl LspSession {
 
         let resp = match rx.recv_timeout(self.timeout) {
             Ok(v) => v,
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("LSP server exited while handling '{method}'");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.pending.lock().unwrap().remove(&id);
                 bail!("LSP request '{method}' timed out after {:?}", self.timeout);
             }
@@ -500,8 +546,13 @@ impl LspManager {
         })?;
 
         let lang_key = cfg.language.to_ascii_lowercase();
-        if let Some(existing) = self.sessions.lock().unwrap().get(&lang_key) {
-            return Ok(existing.clone());
+        // Held while starting, so parallel queries share one server instead of racing to spawn two.
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(existing) = sessions.get(&lang_key) {
+            if existing.alive.load(Ordering::SeqCst) {
+                return Ok(existing.clone());
+            }
+            sessions.remove(&lang_key);
         }
 
         if !binary_exists(&cfg.command) {
@@ -513,10 +564,7 @@ impl LspManager {
         }
 
         let started = Arc::new(LspSession::start(cfg, &self.workspace_root, self.timeout)?);
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(lang_key, started.clone());
+        sessions.insert(lang_key, started.clone());
         Ok(started)
     }
 

@@ -1,6 +1,8 @@
 "use strict";
 
 const { spawn } = require("node:child_process");
+const http = require("node:http");
+const https = require("node:https");
 const readline = require("node:readline");
 
 class KestrelRpcError extends Error {
@@ -94,7 +96,12 @@ class KestrelClient {
   static async connect(options = {}) {
     const client = new KestrelClient(options);
     client._start();
-    await client.info();
+    try {
+      await client.info();
+    } catch (err) {
+      await client.close();
+      throw err;
+    }
     return client;
   }
 
@@ -121,10 +128,12 @@ class KestrelClient {
     });
 
     this._proc.stderr.on("data", (chunk) => {
-      if (this._stderrChunks.length < 64) {
-        this._stderrChunks.push(chunk.toString("utf8"));
-      }
+      this._stderrChunks.push(chunk.toString("utf8"));
+      if (this._stderrChunks.length > 64) this._stderrChunks.shift();
     });
+    // Without a handler, writing to a harness that just exited would crash the host process.
+    // The "close" handler below reports the exit.
+    this._proc.stdin.on("error", () => {});
 
     this._rl = readline.createInterface({ input: this._proc.stdout });
     this._rl.on("line", (line) => {
@@ -177,7 +186,8 @@ class KestrelClient {
 
     // 2. Bidirectional host tool invocation from Kestrel -> Node/TS callback
     if (msg.method === "tool.invoke" && msg.id !== undefined) {
-      this._dispatchHostTool(msg.id, msg.params || {});
+      // The reply can only fail if the client was closed while the tool ran.
+      this._dispatchHostTool(msg.id, msg.params || {}).catch(() => {});
       return;
     }
 
@@ -340,6 +350,7 @@ class KestrelClient {
 
   /**
    * Registers a custom JS/TS callback tool callable by the LLM and inside Code Mode (`tools.<name>(args)`).
+   * Set `readOnly: true` only if the tool changes nothing: such tools run without approval.
    */
   async registerTool(definition, handler) {
     if (!definition || !definition.name) {
@@ -350,7 +361,7 @@ class KestrelClient {
       name: definition.name,
       description: definition.description || "",
       parameters: definition.parameters || { type: "object", properties: {} },
-      read_only: definition.readOnly ?? true,
+      read_only: definition.readOnly ?? false,
     });
   }
 
@@ -392,7 +403,7 @@ class KestrelClient {
     } catch {
       // Ignore close races
     }
-    if (this._proc && !this._proc.killed) {
+    if (this._proc && this._proc.exitCode === null && this._proc.signalCode === null) {
       const proc = this._proc;
       await new Promise((resolve) => {
         const timer = setTimeout(() => {
@@ -416,25 +427,46 @@ class KestrelClient {
  * Lightweight HTTP/SSE client connecting to a running `kestrel serve --http <addr>` daemon.
  */
 class KestrelHttpClient {
-  constructor(baseUrl) {
+  /**
+   * `options.token` is the daemon's bearer token (default: `KESTREL_HTTP_TOKEN`).
+   */
+  constructor(baseUrl, options = {}) {
     this.baseUrl = String(baseUrl).replace(/\/+$/, "");
+    this._token = options.token || process.env.KESTREL_HTTP_TOKEN;
   }
 
   async _json(method, path, body) {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      method,
-      headers: body !== undefined ? { "Content-Type": "application/json" } : {},
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+    const data = body !== undefined ? JSON.stringify(body) : undefined;
+    const headers = {};
+    if (data !== undefined) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = Buffer.byteLength(data);
+    }
+    if (this._token) headers.Authorization = `Bearer ${this._token}`;
+
+    // Not `fetch`: it gives up after five minutes without a response, and prompts can take longer.
+    const url = new URL(`${this.baseUrl}${path}`);
+    const { status, text } = await new Promise((resolve, reject) => {
+      const lib = url.protocol === "https:" ? https : http;
+      const req = lib.request(url, { method, headers }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("error", reject);
+        res.on("end", () =>
+          resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") })
+        );
+      });
+      req.on("error", reject);
+      req.end(data);
     });
-    const text = await res.text();
     let parsed;
     try {
       parsed = JSON.parse(text);
     } catch {
       parsed = { raw: text };
     }
-    if (!res.ok) {
-      throw new KestrelRpcError(parsed.error || `HTTP ${res.status}`, res.status, parsed);
+    if (status < 200 || status > 299) {
+      throw new KestrelRpcError(parsed.error || `HTTP ${status}`, status, parsed);
     }
     return parsed;
   }

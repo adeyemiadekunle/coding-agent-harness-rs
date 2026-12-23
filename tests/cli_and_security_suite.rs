@@ -37,6 +37,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        gate: Default::default(),
     }
 }
 
@@ -520,6 +521,7 @@ fn kestrel_primary_and_legacy_harness_fallback_compatibility() {
         read_only: true,
         expose_directly: false,
         plugin_root: None,
+        timeout_secs: None,
     }
     .build_tool()
     .unwrap();
