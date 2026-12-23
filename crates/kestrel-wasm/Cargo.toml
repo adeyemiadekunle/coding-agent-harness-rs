@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow = "1"
-kestrel-core = { version = "0.7.0", path = "../kestrel-core" }
+kestrel-core = { package = "kestrel-code-core", version = "0.7.0", path = "../kestrel-core" }
 js-sys = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

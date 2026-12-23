@@ -1,4 +1,4 @@
-# `kestrel-sdk` — Official Python SDK for Kestrel
+# `kestrel-code-sdk` — Official Python SDK for Kestrel
 
 Zero-dependency Python 3.9+ SDK (sync & async) for [Kestrel](https://github.com/adeyemiadekunle/kestrel).
 

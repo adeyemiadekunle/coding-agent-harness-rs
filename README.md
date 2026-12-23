@@ -21,7 +21,7 @@ brew install adeyemiadekunle/kestrel/kestrel
 brew install --HEAD adeyemiadekunle/kestrel/kestrel
 
 # 3. Cargo (all platforms, from source; the `kestrel` crate on crates.io is a different project)
-cargo install --git https://github.com/adeyemiadekunle/kestrel kestrel
+cargo install --git https://github.com/adeyemiadekunle/kestrel kestrel-code
 
 # 4. WebAssembly (browsers & Edge runtimes), from a checkout
 ./scripts/build-wasm-npm.sh
@@ -449,7 +449,7 @@ for await (const ev of client.streamPrompt("/review src/lib.rs")) {
 await client.close();
 ```
 
-#### Official Python SDK (`sdks/python`, `kestrel-sdk`)
+#### Official Python SDK (`sdks/python`, `kestrel-code-sdk`)
 Zero mandatory runtime dependencies (Python `3.9+` stdlib, sync `KestrelClient` + async `AsyncKestrelClient` + `KestrelHttpClient`, `py.typed`) with `@client.tool` bidirectional callbacks:
 
 ```python

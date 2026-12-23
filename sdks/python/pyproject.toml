@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kestrel-sdk"
+name = "kestrel-code-sdk"
 version = "0.7.0"
 description = "Official Python SDK for Kestrel — universal Rust coding agent harness with Code Mode, Skills, Plugins, and bidirectional custom host tools"
 readme = "README.md"

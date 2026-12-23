@@ -75,7 +75,7 @@ jobs:
         with:
           key: wasm32
       - name: Check Portable Core & WASM Bindings
-        run: cargo check --target wasm32-unknown-unknown -p kestrel-core -p kestrel-wasm
+        run: cargo check --target wasm32-unknown-unknown -p kestrel-code-core -p kestrel-wasm
       - name: Build Release WASM Bundle & Assert Size Budget (< 3.5 MiB)
         run: |
           cargo build --target wasm32-unknown-unknown --release -p kestrel-wasm
@@ -125,7 +125,7 @@ jobs:
         env:
           KESTREL_BIN: ${{ github.workspace }}/target/debug/kestrel
         run: node --test sdks/node/test/sdk.test.mjs
-      - name: Run Python SDK E2E Tests (kestrel-sdk)
+      - name: Run Python SDK E2E Tests (kestrel-code-sdk)
         env:
           KESTREL_BIN: ${{ github.workspace }}/target/debug/kestrel
           PYTHONPATH: ${{ github.workspace }}/sdks/python/src

@@ -443,7 +443,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kestrel"
+name = "kestrel-code"
 version = "0.7.0"
 dependencies = [
  "anyhow",
@@ -452,7 +452,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "glob",
- "kestrel-core",
+ "kestrel-code-core",
  "keyring-core",
  "libc",
  "ratatui",
@@ -468,7 +468,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kestrel-core"
+name = "kestrel-code-core"
 version = "0.7.0"
 dependencies = [
  "anyhow",
@@ -482,8 +482,8 @@ name = "kestrel-sdk"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "kestrel",
- "kestrel-core",
+ "kestrel-code",
+ "kestrel-code-core",
  "serde",
  "serde_json",
  "tempfile",
@@ -495,7 +495,7 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "js-sys",
- "kestrel-core",
+ "kestrel-code-core",
  "serde",
  "serde_json",
  "wasm-bindgen",
