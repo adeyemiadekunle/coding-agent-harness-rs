@@ -47,6 +47,10 @@ pub struct EvalTaskOutcome {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub est_cost_usd: f64,
+    /// How often Kestrel's own check of the edits found a problem.
+    pub checks_failed: usize,
+    /// Why the last attempt broke off, such as a provider error. The task then counts as failed.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -518,6 +522,8 @@ pub fn run_eval_suite_k(
                 let mut task_in_total = 0u64;
                 let mut task_out_total = 0u64;
                 let mut task_cost_total = 0.0f64;
+                let mut checks_failed = 0usize;
+                let mut error = None;
 
                 for attempt in 1..=attempts_k {
                     attempts_used = attempt;
@@ -552,13 +558,18 @@ pub fn run_eval_suite_k(
                     let cfg = AgentConfig {
                         stream: false,
                         execution_mode: exec_mode,
+                        max_steps: config.max_steps,
+                        verify: config.verify,
+                        verify_command: config.verify_command.clone(),
                         ..Default::default()
                     };
                     let mut harness = AgentHarness::new(client.clone(), policy.clone(), cfg);
                     let sink = CollectingEventSink::default();
 
                     let t0 = Instant::now();
-                    let run_ok = harness.run_prompt(&task.prompt, Vec::new(), &sink).is_ok();
+                    let run = harness.run_prompt(&task.prompt, Vec::new(), &sink);
+                    let run_ok = run.is_ok();
+                    error = run.err().map(|e| format!("{e:#}"));
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     task_wall_ms += elapsed_ms;
 
@@ -599,6 +610,13 @@ pub fn run_eval_suite_k(
                         .count()
                         .max(1);
                     task_steps += step_count;
+                    checks_failed += sink
+                        .events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| matches!(e, HarnessEvent::EditsChecked { passed: false, .. }))
+                        .count();
                     ttfts.push(elapsed_ms / step_count as f64);
 
                     // Apply hidden post-run grading files ONLY AFTER the agent finishes!
@@ -655,6 +673,8 @@ pub fn run_eval_suite_k(
                     input_tokens: task_in_total,
                     output_tokens: task_out_total,
                     est_cost_usd: task_cost_total,
+                    checks_failed,
+                    error,
                 });
             }
 
@@ -733,6 +753,13 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
             r.steps,
             r.peak_rss_mb
         ));
+    }
+    for r in &report.rows {
+        for t in &r.task_outcomes {
+            if let Some(error) = &t.error {
+                out.push_str(&format!("{} on {} broke off: {error}\n", r.model, t.id));
+            }
+        }
     }
     if let Some(row) = report.rows.first().filter(|r| !r.skipped.is_empty()) {
         out.push_str(&format!(
