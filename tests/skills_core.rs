@@ -273,6 +273,16 @@ fn progressive_disclosure_and_hybrid_auto_activation_deduplicate_per_session() {
         &HashSet::from(["sql-migrations".to_string()]),
     );
     assert!(activated_check.is_empty());
+
+    // Sentence-ending punctuation around file paths (e.g. `migrations/02.sql.` or `(`migrations/02.sql`)?`)
+    // must still activate glob-matched skills.
+    let punct_hit = harness.skills.select_auto_activated(
+        "Can you inspect (`migrations/2026/02_orders.sql`).",
+        &[],
+        &HashSet::new(),
+    );
+    assert_eq!(punct_hit.len(), 1);
+    assert_eq!(punct_hit[0].meta.name, "sql-migrations");
 }
 
 #[test]

@@ -269,12 +269,11 @@ impl SkillManager {
     ) -> Vec<&SkillRecord> {
         let mut candidate_paths: Vec<String> = extra_paths.to_vec();
         for tok in prompt.split_whitespace() {
-            let cleaned = tok.trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '`' | '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}'
-                )
-            });
+            let cleaned = tok
+                .trim_start_matches(['`', '"', '\'', '(', '[', '{', '<'])
+                .trim_end_matches([
+                    '.', '?', '!', ',', ';', ':', '`', '"', '\'', ')', ']', '}', '>',
+                ]);
             if (cleaned.contains('/') || cleaned.contains('.')) && cleaned.len() <= 200 {
                 candidate_paths.push(cleaned.to_string());
             }
