@@ -50,7 +50,7 @@ fn load_eval_suite_supports_named_suites_and_swebench_jsonl() {
     let real_repo = load_eval_suite(Some(Path::new("real-repo"))).unwrap();
     assert_eq!(real_repo.len(), 4);
     let all = load_eval_suite(Some(Path::new("all"))).unwrap();
-    assert_eq!(all.len(), 10);
+    assert_eq!(all.len(), 13);
 
     let tmp = TempDir::new().unwrap();
     let jsonl_path = tmp.path().join("swebench_sample.jsonl");

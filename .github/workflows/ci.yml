@@ -60,7 +60,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: integration-tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
       - name: Integration, Protocol, Security & CLI Suites
+        env:
+          REQUIRE_ALL_EVAL_TOOLS: '1'
         run: cargo test --workspace --tests
 
   wasm-target:

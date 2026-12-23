@@ -61,6 +61,7 @@ impl Tool for ReadFileTool {
             };
         }
 
+        ctx.checkpoints.mark_seen(&path, &bytes);
         if bytes.iter().take(4096).any(|&b| b == 0) {
             return ToolOutput::err(format!(
                 "file {} appears to be binary ({} bytes)",
@@ -151,6 +152,12 @@ impl Tool for WriteFileTool {
         {
             return ToolOutput::err(e.to_string());
         }
+        if ctx.checkpoints.changed_since_seen(&path) {
+            return ToolOutput::err(format!(
+                "{raw_path} changed after you last read it, so writing it now could undo someone \
+                 else's work. Read it again, then keep those changes."
+            ));
+        }
         if let Err(e) = check_overwrite(&path, content) {
             return ToolOutput::err(e);
         }
@@ -165,6 +172,7 @@ impl Tool for WriteFileTool {
         if let Err(e) = std::fs::write(&path, content.as_bytes()) {
             return ToolOutput::err(format!("failed writing {}: {e}", path.display()));
         }
+        ctx.checkpoints.mark_edited(&path, Some(content.as_bytes()));
         let line_count = content.lines().count();
         ToolOutput::ok(format!(
             "Wrote {} ({} bytes, {} lines).",
@@ -263,6 +271,7 @@ impl Tool for EditFileTool {
             ));
         }
 
+        let was_current = !ctx.checkpoints.changed_since_seen(&path);
         if let Err(e) = check_overwrite(&path, new_str) {
             return ToolOutput::err(e);
         }
@@ -279,6 +288,8 @@ impl Tool for EditFileTool {
         if let Err(e) = std::fs::write(&path, updated.as_bytes()) {
             return ToolOutput::err(format!("failed writing {}: {e}", path.display()));
         }
+        ctx.checkpoints
+            .mark_edited(&path, was_current.then_some(updated.as_bytes()));
         ToolOutput::ok(format!(
             "Updated {raw_path} ({} replacement(s)).",
             if replace_all { count } else { 1 }

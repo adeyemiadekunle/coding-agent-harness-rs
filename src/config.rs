@@ -89,6 +89,15 @@ pub struct HarnessConfig {
     /// fifths of the model's window if that is less.
     #[serde(default)]
     pub compact_at_tokens: Option<usize>,
+    /// Check that edited code compiles before finishing, and let the model fix what is broken.
+    #[serde(default = "default_verify")]
+    pub verify: bool,
+    /// Command to run instead of the built-in compile checks, such as `cargo test`.
+    #[serde(default)]
+    pub verify_command: Option<String>,
+    /// Offer `web_fetch`, and `web_search` when `BRAVE_SEARCH_API_KEY` is set.
+    #[serde(default)]
+    pub web: bool,
     #[serde(default = "default_stream")]
     pub stream: bool,
     #[serde(default)]
@@ -121,7 +130,11 @@ fn default_model_spec() -> String {
 }
 
 fn default_max_steps() -> usize {
-    24
+    50
+}
+
+fn default_verify() -> bool {
+    true
 }
 
 fn default_stream() -> bool {
@@ -137,6 +150,9 @@ impl Default for HarnessConfig {
             sandbox_mode: SandboxMode::Auto,
             sandbox_passthrough_env: Vec::new(),
             max_steps: default_max_steps(),
+            verify: true,
+            verify_command: None,
+            web: false,
             compact_at_tokens: None,
             stream: default_stream(),
             thinking_budget_tokens: None,
@@ -164,6 +180,9 @@ struct PartialHarnessConfig {
     sandbox_passthrough_env: Vec<String>,
     max_steps: Option<usize>,
     compact_at_tokens: Option<usize>,
+    verify: Option<bool>,
+    verify_command: Option<String>,
+    web: Option<bool>,
     stream: Option<bool>,
     thinking_budget_tokens: Option<u32>,
     #[serde(default)]
@@ -234,6 +253,12 @@ impl PartialHarnessConfig {
             .take_if(|m| sandbox_strength(*m) < sandbox_strength(current.sandbox_mode))
         {
             ignored.push(format!("sandbox_mode = {}", m.as_str()));
+        }
+        if let Some(cmd) = self.verify_command.take() {
+            ignored.push(format!("verify_command = {cmd}"));
+        }
+        if self.web.take_if(|web| *web && !current.web).is_some() {
+            ignored.push("web = true".into());
         }
         for var in std::mem::take(&mut self.sandbox_passthrough_env) {
             ignored.push(format!("sandbox_passthrough_env: {var}"));
@@ -434,6 +459,15 @@ impl HarnessConfig {
         if parsed.compact_at_tokens.is_some() {
             self.compact_at_tokens = parsed.compact_at_tokens;
         }
+        if let Some(verify) = parsed.verify {
+            self.verify = verify;
+        }
+        if parsed.verify_command.is_some() {
+            self.verify_command = parsed.verify_command;
+        }
+        if let Some(web) = parsed.web {
+            self.web = web;
+        }
         if let Some(st) = parsed.stream {
             self.stream = st;
         }
@@ -480,10 +514,24 @@ impl HarnessConfig {
 
     /// Instantiates all declarative `[[custom_tools]]` from config.
     pub fn build_custom_tools(&self) -> Vec<std::sync::Arc<dyn Tool>> {
-        self.custom_tools
+        use crate::tools::web_tools::{WebFetchTool, WebSearchTool, SEARCH_KEY_ENV};
+        let mut tools: Vec<std::sync::Arc<dyn Tool>> = self
+            .custom_tools
             .iter()
             .filter_map(CustomToolConfig::build_tool)
-            .collect()
+            .collect();
+        if self.web {
+            let transport = std::sync::Arc::new(crate::llm::transport::DefaultHttpTransport);
+            tools.push(std::sync::Arc::new(WebFetchTool {
+                transport: transport.clone(),
+                allow_private: false,
+            }));
+            if let Some(api_key) = crate::llm::get_env_var(SEARCH_KEY_ENV) {
+                crate::secrets::register(&api_key);
+                tools.push(std::sync::Arc::new(WebSearchTool { transport, api_key }));
+            }
+        }
+        tools
     }
 
     /// Persists a user-defined declarative tool into `[[custom_tools]]` in `harness.toml`.

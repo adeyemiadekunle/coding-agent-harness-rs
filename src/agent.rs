@@ -3,6 +3,7 @@ use crate::codemode::tool_search::ToolCatalog;
 use crate::codemode::{render_codemode_system_section, ExecutionMode};
 use crate::context::{
     build_system_prompt, compact_conversation, estimate_request_tokens, prune_old_tool_outputs,
+    workspace_state,
 };
 use crate::llm::capabilities::{compaction_threshold, ModelCapabilities, ProviderKind};
 use crate::llm::transport::LlmError;
@@ -19,7 +20,7 @@ use crate::tools::subagent_tool::{SubagentPreset, SubagentRunner, SubagentSpec};
 use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,6 +66,11 @@ pub enum HarnessEvent {
     ArchitectPlanGenerated {
         model: String,
         plan_preview: String,
+    },
+    /// Edited code was checked before finishing.
+    EditsChecked {
+        passed: bool,
+        report: String,
     },
     TurnFinished {
         steps: usize,
@@ -123,6 +129,10 @@ impl Serialize for HarnessEvent {
             ArchitectPlanGenerated {
                 model: &'a str,
                 plan_preview: &'a str,
+            },
+            EditsChecked {
+                passed: bool,
+                report: &'a str,
             },
             TurnFinished {
                 steps: usize,
@@ -188,6 +198,10 @@ impl Serialize for HarnessEvent {
             } => Wire::ArchitectPlanGenerated {
                 model,
                 plan_preview,
+            },
+            Self::EditsChecked { passed, report } => Wire::EditsChecked {
+                passed: *passed,
+                report,
             },
             Self::TurnFinished { steps, usage } => Wire::TurnFinished {
                 steps: *steps,
@@ -317,6 +331,17 @@ impl EventSink for TerminalEventSink {
                     "\x1b[35m[compact]\x1b[0m {before_est_tokens} -> {after_est_tokens} est. tokens"
                 );
             }
+            HarnessEvent::EditsChecked { passed, report } => {
+                if *passed {
+                    eprintln!("\x1b[32m[check]\x1b[0m edited code passes its checks");
+                } else {
+                    let command = report.lines().next().unwrap_or("");
+                    eprintln!(
+                        "\x1b[33m[check]\x1b[0m {} found problems in the edited code",
+                        terminal_safe(command)
+                    );
+                }
+            }
             HarnessEvent::RetryScheduled {
                 attempt,
                 wait_ms,
@@ -384,12 +409,23 @@ pub struct AgentConfig {
     pub execution_mode: ExecutionMode,
     /// Context size at which to compact; see [`compaction_threshold`].
     pub compact_at_tokens: Option<usize>,
+    /// Check that edited code compiles before finishing.
+    pub verify: bool,
+    /// Runs instead of the built-in checks.
+    pub verify_command: Option<String>,
 }
+
+/// How often one turn sends failed checks back to the model.
+const MAX_CHECK_ROUNDS: usize = 3;
+/// Steps left when the model is told to wrap up.
+const WRAP_UP_STEPS: usize = 5;
+/// Recent failures to look through for a repeated call.
+const FAILURE_MEMORY: usize = 12;
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            max_steps: 24,
+            max_steps: 50,
             max_retries: 3,
             stream: true,
             thinking_budget_tokens: None,
@@ -397,6 +433,8 @@ impl Default for AgentConfig {
             extra_instructions: None,
             execution_mode: ExecutionMode::Code,
             compact_at_tokens: None,
+            verify: true,
+            verify_command: None,
         }
     }
 }
@@ -738,15 +776,19 @@ impl AgentHarness {
             &self.catalog,
             self.config.execution_mode,
         ));
-        if let Some(mem_block) = self.memory.render_recall_prompt(user_prompt, 6) {
-            sys.push_str(&mem_block);
-        }
         // Keep untrusted workspace/user skill metadata out of the trusted system prompt;
         // attach the sanitized `<available_skills>` index once per session on the user turn.
-        let mut auto_skill_blocks = String::new();
+        let mut context_blocks = String::new();
+        if let Some(state) = workspace_state(
+            &self.policy.workspace_root,
+            self.memory.render_recall_prompt(user_prompt, 6),
+            &self.session.messages,
+        ) {
+            context_blocks.push_str(&format!("\n{state}\n"));
+        }
         if !self.skill_index_sent {
             if let Some(skill_index) = self.skills.render_prompt_index() {
-                auto_skill_blocks.push_str(&skill_index);
+                context_blocks.push_str(&skill_index);
                 self.skill_index_sent = true;
             }
         }
@@ -756,7 +798,7 @@ impl AgentHarness {
         for sk in auto_skills {
             self.activated_skills
                 .insert(sk.meta.name.to_ascii_lowercase());
-            auto_skill_blocks.push_str(&format!(
+            context_blocks.push_str(&format!(
                 "\n<auto_activated_skill name=\"{}\" source=\"{}\">\n{}\n</auto_activated_skill>\n",
                 sk.meta.name,
                 sk.source.label(),
@@ -818,10 +860,10 @@ impl AgentHarness {
             } else {
                 user_prompt.to_string()
             };
-            if auto_skill_blocks.is_empty() {
+            if context_blocks.is_empty() {
                 base
             } else {
-                format!("{base}\n{auto_skill_blocks}")
+                format!("{base}\n{context_blocks}")
             }
         };
 
@@ -832,7 +874,8 @@ impl AgentHarness {
             parts: user_parts,
         });
 
-        let mut consecutive_fail_sig: Option<(String, usize)> = None;
+        let mut failures: VecDeque<(usize, String)> = VecDeque::new();
+        let mut check_rounds = 0usize;
         let mut final_text = String::new();
         let mut steps_taken = 0usize;
 
@@ -907,6 +950,17 @@ impl AgentHarness {
                     let note = "\n[response cut off: the model reached its token limit]";
                     sink.on_event(&HarnessEvent::TextDelta(note.into()));
                     final_text.push_str(note);
+                } else if step < self.config.max_steps && check_rounds < MAX_CHECK_ROUNDS {
+                    if let Some(problems) = self.check_edits(sink) {
+                        check_rounds += 1;
+                        self.session.messages.push(Message::user(format!(
+                            "[harness] Your edits were checked before finishing, and the check failed:\n\n\
+                             {problems}\n\nFix what your edits broke. If a problem was there before or \
+                             has nothing to do with them, leave it and say so. Then give your final \
+                             answer again."
+                        )));
+                        continue;
+                    }
                 }
                 break;
             }
@@ -916,19 +970,23 @@ impl AgentHarness {
 
             for (tc, mut out) in tool_calls.into_iter().zip(outputs) {
                 if out.is_error {
-                    let sig = format!("{}:{}", tc.name, tc.arguments);
-                    let count = match &consecutive_fail_sig {
-                        Some((prev, c)) if prev == &sig => c + 1,
-                        _ => 1,
-                    };
-                    consecutive_fail_sig = Some((sig, count));
-                    if count >= 3 {
-                        out.content.push_str(
-                            "\n[harness hint: this identical tool call has failed 3 times consecutively; try a different approach or inspect the error carefully.]",
-                        );
+                    // Trying again after an edit is progress, so only count failures since then.
+                    let failure = (
+                        self.checkpoints.edit_count(),
+                        format!("{}:{}", tc.name, tc.arguments),
+                    );
+                    let earlier = failures.iter().filter(|f| **f == failure).count();
+                    if earlier >= 2 {
+                        out.content.push_str(&format!(
+                            "\n[harness hint: this identical tool call has now failed {} times with no \
+                             edit in between; try a different approach or inspect the error carefully.]",
+                            earlier + 1
+                        ));
                     }
-                } else {
-                    consecutive_fail_sig = None;
+                    failures.push_back(failure);
+                    if failures.len() > FAILURE_MEMORY {
+                        failures.pop_front();
+                    }
                 }
 
                 extra_image_parts.extend(out.extra_parts);
@@ -938,6 +996,21 @@ impl AgentHarness {
                     out.content,
                     out.is_error,
                 ));
+            }
+
+            let left = self.config.max_steps - step;
+            if left == WRAP_UP_STEPS && self.config.max_steps >= 2 * WRAP_UP_STEPS {
+                if let Some(ContentPart::ToolResult(res)) = self
+                    .session
+                    .messages
+                    .last_mut()
+                    .and_then(|m| m.parts.last_mut())
+                {
+                    res.content.push_str(&format!(
+                        "\n\n[harness: {left} steps left in this turn. Leave the code in a working \
+                         state, then report what is done and what is left.]"
+                    ));
+                }
             }
 
             if !extra_image_parts.is_empty() {
@@ -950,11 +1023,13 @@ impl AgentHarness {
             }
         }
 
-        if final_text.is_empty() && steps_taken >= self.config.max_steps {
-            final_text = format!(
-                "[Reached max_steps ({}) without a final text response. Inspect tool outputs or increase --max-steps.]",
-                self.config.max_steps
-            );
+        if self
+            .session
+            .messages
+            .last()
+            .is_some_and(|m| m.role != Role::Assistant)
+        {
+            final_text = self.summarize_unfinished(sink);
         }
 
         self.session.turns_completed += 1;
@@ -975,6 +1050,61 @@ impl AgentHarness {
             Some(user_prompt),
         );
         Ok(final_text)
+    }
+
+    /// Checks files edited since the last check, and returns what is wrong with them.
+    fn check_edits(&self, sink: &dyn EventSink) -> Option<String> {
+        let files = self.checkpoints.unchecked_files();
+        if !self.config.verify || files.is_empty() || self.policy.mode == PermissionMode::ReadOnly {
+            return None;
+        }
+        let problems = match &self.config.verify_command {
+            Some(command) => crate::verify::configured_failure(&self.policy, command)?,
+            None => {
+                let checks = crate::verify::checks_for(&self.policy.canonical_root, &files);
+                match crate::verify::first_failure(&self.policy, &checks) {
+                    (0, _) => return None,
+                    (_, problems) => problems,
+                }
+            }
+        };
+        // The model has now heard about these edits; only new ones need another look.
+        self.checkpoints.mark_checked();
+        let root = &self.policy.canonical_root;
+        let problems = problems.map(|p| crate::secrets::redact(&p, root).unwrap_or(p));
+        sink.on_event(&HarnessEvent::EditsChecked {
+            passed: problems.is_none(),
+            report: problems.clone().unwrap_or_default(),
+        });
+        problems
+    }
+
+    /// Out of steps: asks for a report, so the user and the next turn know where things stand.
+    fn summarize_unfinished(&mut self, sink: &dyn EventSink) -> String {
+        let limit = self.config.max_steps;
+        let notice = format!("[Stopped at the limit of {limit} steps. Send another message to continue, or raise --max-steps.]");
+        let _ = self.maybe_compact_context(sink);
+        let mut messages = self.session.messages.clone();
+        messages.push(Message::user(
+            "[harness] The step limit is reached, so no more tools will run. Without calling tools, \
+             report briefly: what is done, what is left, and anything that is broken right now.",
+        ));
+        let mut req = CompletionRequest::new(self.client.spec.model.clone(), messages);
+        // Providers reject a conversation with tool calls when the tools are missing.
+        req.tools = self.tools.definitions();
+        req.stream = self.config.stream && self.client.capabilities.supports_streaming;
+        let report = match self.call_with_retries(&req, sink) {
+            Ok((resp, _, cost, _)) => {
+                self.session.total_usage.accumulate(&resp.usage);
+                self.session.total_cost_usd += cost;
+                resp.message.text_content()
+            }
+            Err(_) => String::new(),
+        };
+        sink.on_event(&HarnessEvent::TextDelta(format!("\n{notice}")));
+        let text = format!("{}\n\n{notice}", report.trim()).trim().to_string();
+        self.session.messages.push(Message::assistant_text(&text));
+        text
     }
 
     /// Size of the next request in tokens: our estimate, scaled by how the provider counted the

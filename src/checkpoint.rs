@@ -1,6 +1,9 @@
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone)]
@@ -22,11 +25,59 @@ pub struct TurnCheckpoint {
 pub struct CheckpointManager {
     turns: Mutex<Vec<TurnCheckpoint>>,
     savepoints: Mutex<Vec<BTreeMap<PathBuf, FileSnapshot>>>,
+    /// Files edited since the project was last checked.
+    unchecked: Mutex<BTreeSet<PathBuf>>,
+    edits: AtomicUsize,
+    /// Hash of each file as the model last read or wrote it.
+    seen: Mutex<HashMap<PathBuf, u64>>,
+}
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl CheckpointManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Notes the content of a file that the model now knows.
+    pub fn mark_seen(&self, path: &Path, bytes: &[u8]) {
+        let hash = content_hash(bytes);
+        self.seen.lock().unwrap().insert(path.to_path_buf(), hash);
+    }
+
+    /// Whether something else changed the file since the model last read or wrote it.
+    pub fn changed_since_seen(&self, path: &Path) -> bool {
+        let Some(seen) = self.seen.lock().unwrap().get(path).copied() else {
+            return false;
+        };
+        std::fs::read(path).is_ok_and(|now| content_hash(&now) != seen)
+    }
+
+    /// Notes a finished edit, which now needs checking. `known` is the new content, unless the
+    /// file held changes that the model has not seen.
+    pub fn mark_edited(&self, path: &Path, known: Option<&[u8]>) {
+        if let Some(bytes) = known {
+            self.mark_seen(path, bytes);
+        }
+        self.unchecked.lock().unwrap().insert(path.to_path_buf());
+        self.edits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn mark_checked(&self) {
+        self.unchecked.lock().unwrap().clear();
+    }
+
+    pub fn unchecked_files(&self) -> Vec<PathBuf> {
+        self.unchecked.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Number of edits made in this session.
+    pub fn edit_count(&self) -> usize {
+        self.edits.load(Ordering::Relaxed)
     }
 
     pub fn begin_turn(&self) -> usize {
@@ -87,7 +138,21 @@ impl CheckpointManager {
         let Some(entries) = popped else {
             return Ok(Vec::new());
         };
-        restore_snapshots(entries)
+        let restored = restore_snapshots(entries)?;
+        // The model saw these before the script it just rolled back.
+        for path in &restored {
+            let known = self.seen.lock().unwrap().contains_key(path);
+            match std::fs::read(path) {
+                Ok(bytes) if known => self.mark_seen(path, &bytes),
+                _ => {
+                    self.seen.lock().unwrap().remove(path);
+                }
+            }
+            if !self.is_recorded(path) {
+                self.unchecked.lock().unwrap().remove(path);
+            }
+        }
+        Ok(restored)
     }
 
     /// Returns `+`/`-`/`M` diff lines for the active savepoint before commit or rollback.
@@ -128,6 +193,22 @@ impl CheckpointManager {
         Ok(())
     }
 
+    fn is_recorded(&self, path: &Path) -> bool {
+        let in_savepoint = self
+            .savepoints
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains_key(path));
+        in_savepoint
+            || self
+                .turns
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.snapshots.contains_key(path))
+    }
+
     pub fn last_turn_summary(&self) -> Option<(usize, Vec<PathBuf>)> {
         let guard = self.turns.lock().unwrap();
         guard
@@ -153,6 +234,9 @@ impl CheckpointManager {
             return Ok(Vec::new());
         };
         let turn = guard.remove(idx);
+        let mut unchecked = self.unchecked.lock().unwrap();
+        unchecked.retain(|path| !turn.snapshots.contains_key(path));
+        drop(unchecked);
         restore_snapshots(turn.snapshots)
     }
 }

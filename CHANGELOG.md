@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Checked edits**: before finishing, Kestrel checks edited Rust, TypeScript, Go and Python code and sends errors back to the model. Set `verify_command` to use your own command, or `verify = false` to turn it off.
+- **Web access**: `web = true` lets the model read public web pages, and search with a Brave Search key. It is off by default.
+- `kestrel eval --suite polyglot` has harder Python, TypeScript and Go tasks. Eval reports show steps, and the cost of each task.
 - `kestrel auth login|list|logout` saves API keys in the macOS Keychain, Windows Credential Manager or Linux Secret Service, with an owner-only file as fallback. Keys are typed at a hidden prompt and checked with the provider first.
 - Kestrel asks for a provider and key on first run, and for a missing key at startup, with `/login`, and in the TUI when you switch to a model without one. `kestrel doctor` shows where each key comes from.
 - `compact_at_tokens` in `kestrel.toml`, `--compact-at` and the Rust SDK's `compact_at_tokens()` set the context size at which a conversation is compacted.
@@ -23,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Session ids can no longer point outside the sessions directory, language servers no longer receive API keys, and control characters in model output are not sent to the terminal by the REPL.
 
 ### Changed
+- **Long tasks**: a turn can take 50 steps (was 24). The model is told when 5 are left, and reports what is done and what is left at the limit.
+- The system prompt no longer changes with the Git status and memories, which now come with your message. Providers can reuse more of their cached prompt, and signed reasoning stays valid between turns.
+- File searches, listings and the repo map leave out what `.gitignore` covers, unless the model asks for it, and say when they stop early.
+- The `diagnostics` tool also checks Go, no longer reports broken Python as clean, and never downloads a TypeScript compiler.
 - **Package names**: the crates are now `kestrel-code` and `kestrel-code-core`, and the Python package is `kestrel-code-sdk`, because the old names belong to other projects. The `kestrel` command and all imports are unchanged. To install from source, use `cargo install --git https://github.com/adeyemiadekunle/kestrel kestrel-code`.
 - **Suggested models** are now each provider's current coding models, and models that are shut down or superseded are gone from the list: GPT-5, `o3`, `o4-mini`, `gpt-5-codex`, `deepseek-chat`, `deepseek-reasoner`, Grok 3 and 4, Llama 3.3 and 4, and Gemini 3. Other models still work by name.
 - **Meta** now uses the Meta Model API (`api.meta.ai`) and its Muse models, with `META_API_KEY` or `MODEL_API_KEY`. For the old Llama API set `META_BASE_URL`; `LLAMA_API_KEY` is no longer read.
@@ -32,12 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SDKs**: `KestrelHttpClient` takes a `token`. Prompts and Code Mode runs have no default time limit in Python.
 - **TUI**: approving a request takes `y`; Enter no longer approves.
 - Claude 4.6 and later use adaptive thinking, and the model catalog lists current Claude models. Anthropic input token counts now include cache reads.
-
 - **Context windows** follow the providers' documentation: Claude 4.6 and later 1M (was 200K), GPT-5.4 and later 922K of input, DeepSeek and several NVIDIA-hosted models 1M.
 - **Compaction** starts at 200,000 tokens, or at 80% of the window if that is less, instead of always at 80%. Above that size several providers charge more per token. It uses the token counts the provider reports, and counts tool definitions.
 - **Ollama** is asked for the whole `context_window` you configure. It was silently limited to 131,072 tokens.
 
 ### Fixed
+- `write_file` no longer overwrites a file that something else changed after the model read it.
+- The hint about a repeated failing call also covers calls that alternate, and leaves out retries after an edit.
 - `edit_file` could not replace several lines at once in files with Windows line endings, and left mixed endings when it added lines. It now keeps the file's own endings.
 - **Windows**: scripts bundled with plugins, Git worktrees and language servers get plain paths (`C:\...`) instead of the `\\?\` form they cannot open.
 - A request the provider refuses as too long is compacted and sent again instead of ending the turn. Compaction no longer runs on every step when it cannot shrink the conversation, and what it summarizes always fits the summarizing model.

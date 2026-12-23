@@ -355,6 +355,13 @@ impl TuiApp {
                     "Context compacted: ~{before_est_tokens} -> ~{after_est_tokens} tokens."
                 )));
             }
+            HarnessEvent::EditsChecked { passed, report } => {
+                self.chat.push(ChatEntry::System(if passed {
+                    "Edited code passes its checks.".into()
+                } else {
+                    format!("Checks found problems in the edited code:\n{report}")
+                }));
+            }
             HarnessEvent::TurnFinished { steps, usage } => {
                 if !self.streaming_thinking.is_empty() {
                     let th = std::mem::take(&mut self.streaming_thinking);

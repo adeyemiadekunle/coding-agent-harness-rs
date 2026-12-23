@@ -52,6 +52,7 @@ pub fn is_secret_env_var(key: &str) -> bool {
             | "KESTREL_API_KEY"
             | "HARNESS_API_KEY"
             | "NVIDIA_API_KEY"
+            | "BRAVE_SEARCH_API_KEY"
             | "NGC_API_KEY"
             | "HF_TOKEN"
             | "HUGGINGFACE_TOKEN"

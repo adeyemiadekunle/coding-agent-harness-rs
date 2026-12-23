@@ -9,6 +9,7 @@ pub mod search_tools;
 pub mod skill_tools;
 pub mod subagent_tool;
 pub mod task_tools;
+pub mod web_tools;
 pub mod worktree_tools;
 
 use crate::checkpoint::CheckpointManager;

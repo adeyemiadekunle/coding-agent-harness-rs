@@ -188,6 +188,11 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<(u16, Vec<(String, String)>), LlmError>;
 }
 
+/// Redirects are not followed, so that callers can look at the target first.
+fn is_redirect(method: &str, status: u16) -> bool {
+    method == "GET" && matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
 /// Default hybrid transport:
 /// - `http://` uses pure-Rust `TcpStream` HTTP/1.1 with chunked transfer decoding.
 /// - `https://` uses system `curl` with stdin `--config -` (secrets never appear in argv).
@@ -324,6 +329,9 @@ fn send_http_plain(
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.trim().parse::<usize>().ok());
 
+    if is_redirect(method, status) {
+        return Ok((status, resp_headers));
+    }
     if !(200..300).contains(&status) {
         let mut err_body = Vec::new();
         // The status matters more than a truncated error page.
@@ -613,6 +621,9 @@ fn send_https_curl(
         }
     };
 
+    if is_redirect(method, status) {
+        return Ok((status, resp_headers));
+    }
     if !(200..300).contains(&status) {
         let mut err_body = Vec::new();
         let _ = reader.read_to_end(&mut err_body);

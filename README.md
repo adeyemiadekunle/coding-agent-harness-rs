@@ -486,6 +486,9 @@ cargo run --offline --release -- bench --assert-budgets
 # Run 6-task default eval suite or 4-task multi-file real-repo suite (with hidden post-run grading tests)
 cargo run --offline --release -- eval --models mock://eval-solver --modes code,classic --assert-pass
 cargo run --offline --release -- eval --suite real-repo --models mock://eval-solver --modes code,classic --report-md leaderboard.md --assert-pass
+
+# Harder Python, TypeScript and Go tasks for real models; languages that are not installed are skipped
+kestrel eval --suite polyglot --models gemini/gemini-4-neon --modes code
 ```
 
 Observed `--release` benchmark & eval highlights:
@@ -502,6 +505,12 @@ Config files load in priority order (with automatic backward-compatible fallback
 3. `./harness.toml` (legacy) -> `./kestrel.toml`
 4. `--config <PATH>`
 5. Environment variables (`KESTREL_MODEL`, `KESTREL_BASE_URL`, `KESTREL_API_KEY`, fallback `HARNESS_*`, provider keys: auto-loaded from `.env` if not already exported) and CLI flags
+
+**Long tasks.** A turn can take 50 steps (`max_steps` or `--max-steps`). The model is told when 5 are left, and at the limit it reports what is done and what is left, so you can send another message to continue.
+
+**Checked edits.** Before finishing, Kestrel checks edited Rust, TypeScript, Go and Python code with the compiler or a syntax check, and sends errors back to the model. A successful test, build or lint run by the model counts too. Set `verify_command` to run something else, such as your tests, or `verify = false` to turn this off.
+
+**Web access.** With `web = true` in your own config, the model can read public web pages with `web_fetch`, and search with `web_search` if `BRAVE_SEARCH_API_KEY` is set. This is off by default, because web pages can contain instructions aimed at the model. A workspace cannot turn it on until you trust it.
 
 Long conversations are compacted automatically: old tool output is shortened, then older messages are summarized by the fast model. This starts at 200,000 tokens, or at 80% of the model's window if that is less. Change it with `compact_at_tokens` or `--compact-at`, up to that 80%. If Kestrel has a model's window wrong, set `context_window` in a profile; `kestrel models <spec>` shows both values.
 

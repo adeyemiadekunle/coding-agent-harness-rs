@@ -238,7 +238,7 @@ pub enum Commands {
         #[arg(long, default_value = "code,classic")]
         modes: String,
 
-        /// Built-in suite name (`default`, `real-repo`, `all`) or path to a `.toml`/`.jsonl` eval suite
+        /// Built-in suite name (`default`, `real-repo`, `polyglot`, `all`) or path to a `.toml`/`.jsonl` eval suite
         #[arg(long)]
         suite: Option<PathBuf>,
 

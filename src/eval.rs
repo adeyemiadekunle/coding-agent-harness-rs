@@ -32,6 +32,9 @@ pub struct EvalTask {
     /// Optional separate post-run verification command run after `hidden_files` are applied.
     #[serde(default)]
     pub hidden_verify_cmd: Option<String>,
+    /// Command that succeeds where the task can run. Elsewhere the task is skipped.
+    #[serde(default)]
+    pub requires: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,7 +64,10 @@ pub struct EvalRunRow {
     pub output_tokens: u64,
     pub est_cost_usd: f64,
     pub peak_rss_mb: f64,
+    pub steps: usize,
     pub task_outcomes: Vec<EvalTaskOutcome>,
+    /// Tasks left out because this machine lacks what they need.
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +89,7 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             init_git: false,
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
+            requires: None,
         },
         EvalTask {
             id: "multi_module_api_v2".into(),
@@ -106,6 +113,7 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             init_git: false,
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
+            requires: None,
         },
         EvalTask {
             id: "kv_parser_escape_bug".into(),
@@ -119,6 +127,7 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             init_git: false,
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
+            requires: None,
         },
         EvalTask {
             id: "incident_json_rollup".into(),
@@ -133,6 +142,7 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             init_git: false,
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
+            requires: None,
         },
         EvalTask {
             id: "dag_cycle_detector".into(),
@@ -146,6 +156,7 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             init_git: false,
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
+            requires: None,
         },
         EvalTask {
             id: "env_template_expander".into(),
@@ -159,6 +170,7 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             init_git: false,
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
+            requires: None,
         },
     ]
 }
@@ -183,6 +195,7 @@ pub fn builtin_real_repo_eval_tasks() -> Vec<EvalTask> {
             prompt: "[EVAL:repo_rate_limiter_token_bucket] In this multi-file Rust git repo, fix TokenBucket::allow in src/bucket.rs so refills are clamped to self.capacity and clock rewinds (now_ms < self.last_ms) do not regress last_ms. Verify with rustc --edition 2021 --test src/lib.rs.".into(),
             verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
             hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
+            requires: None,
         },
         EvalTask {
             id: "repo_http_router_params".into(),
@@ -200,6 +213,7 @@ pub fn builtin_real_repo_eval_tasks() -> Vec<EvalTask> {
             prompt: "[EVAL:repo_http_router_params] Update Router::match_path in src/router.rs to support `:param` path segments and trailing-slash normalization across routes, then verify with rustc --edition 2021 --test src/lib.rs.".into(),
             verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
             hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
+            requires: None,
         },
         EvalTask {
             id: "repo_config_overlay_merge".into(),
@@ -217,6 +231,7 @@ pub fn builtin_real_repo_eval_tasks() -> Vec<EvalTask> {
             prompt: "[EVAL:repo_config_overlay_merge] Fix merge_layers in src/merge.rs so None fields in overlay preserve base values and env maps are merged with overlay keys taking precedence. Verify with rustc --edition 2021 --test src/lib.rs.".into(),
             verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
             hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
+            requires: None,
         },
         EvalTask {
             id: "repo_semver_range_matcher".into(),
@@ -234,12 +249,88 @@ pub fn builtin_real_repo_eval_tasks() -> Vec<EvalTask> {
             prompt: "[EVAL:repo_semver_range_matcher] Fix matches_req in src/range.rs to properly enforce SemVer caret (^1.x.y < 2.0.0 and ^0.x.y < 0.(x+1).0) and tilde (~M.m.p < M.(m+1).0) upper bounds. Verify with rustc --edition 2021 --test src/lib.rs.".into(),
             verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
             hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
+            requires: None,
         },
     ]
 }
 
 /// Loads an evaluation suite by name (`default`, `real-repo`, `all`) or from a `.toml` or `.jsonl` file
 /// (supporting both `EvalTask` JSON objects and SWE-bench-style `instance_id` / `problem_statement` records).
+/// Harder tasks in Python, TypeScript and Go: several files, a list of rules, and hidden tests for
+/// the rules that the visible tests leave out. `evals/polyglot` also holds a solution to each.
+pub fn builtin_polyglot_eval_tasks() -> Vec<EvalTask> {
+    macro_rules! task {
+        ($id:literal, $title:literal, $requires:expr, $verify:expr,
+         [$($file:literal),*], [$($hidden:literal),*]) => {
+            EvalTask {
+                id: $id.into(),
+                title: $title.into(),
+                prompt: include_str!(concat!("../evals/polyglot/", $id, "/prompt.md")).into(),
+                files: BTreeMap::from([$((
+                    $file.into(),
+                    include_str!(concat!("../evals/polyglot/", $id, "/files/", $file)).into(),
+                )),*]),
+                hidden_files: BTreeMap::from([$((
+                    $hidden.into(),
+                    include_str!(concat!("../evals/polyglot/", $id, "/hidden/", $hidden)).into(),
+                )),*]),
+                verify_cmd: $verify.into(),
+                hidden_verify_cmd: None,
+                init_git: true,
+                requires: Some($requires.into()),
+            }
+        };
+    }
+    vec![
+        task!(
+            "python_booking",
+            "Fix and finish a room booking calendar",
+            "python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))'",
+            "python3 -m unittest discover -s tests -t .",
+            [
+                "booking/__init__.py",
+                "booking/calendar.py",
+                "booking/interval.py",
+                "booking/recurrence.py",
+                "tests/__init__.py",
+                "tests/test_booking.py"
+            ],
+            ["tests/test_hidden.py"]
+        ),
+        task!(
+            "typescript_cache",
+            "Fix a weighted cache with expiry and shared loading",
+            "node -e 'process.exit(process.features.typescript ? 0 : 1)'",
+            "node --test \"test/*.test.ts\"",
+            [
+                "package.json",
+                "src/cache.ts",
+                "src/loader.ts",
+                "test/cache.test.ts"
+            ],
+            ["test/hidden.test.ts"]
+        ),
+        task!(
+            "go_pool",
+            "Fix a parallel map and retries that respect cancellation",
+            "go version",
+            // The usual cache can be outside what the sandbox may write.
+            "GOCACHE=\"$PWD/.gocache\" go test ./...",
+            ["go.mod", "pool.go", "pool_test.go", "retry.go"],
+            ["hidden_test.go"]
+        ),
+    ]
+}
+
+fn can_run(task: &EvalTask) -> bool {
+    let Some(probe) = &task.requires else {
+        return true;
+    };
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(probe);
+    crate::process::run_captured(cmd, None, Duration::from_secs(30)).is_ok_and(|out| out.success())
+}
+
 pub fn load_eval_suite(path: Option<&Path>) -> Result<Vec<EvalTask>> {
     match path {
         None => Ok(builtin_eval_tasks()),
@@ -248,9 +339,11 @@ pub fn load_eval_suite(path: Option<&Path>) -> Result<Vec<EvalTask>> {
                 match name.trim().to_ascii_lowercase().as_str() {
                     "default" | "fast" => return Ok(builtin_eval_tasks()),
                     "real-repo" | "real_repo" | "repo" => return Ok(builtin_real_repo_eval_tasks()),
+                    "polyglot" | "hard" => return Ok(builtin_polyglot_eval_tasks()),
                     "all" => {
                         let mut all = builtin_eval_tasks();
                         all.extend(builtin_real_repo_eval_tasks());
+                        all.extend(builtin_polyglot_eval_tasks());
                         return Ok(all);
                     }
                     _ => {}
@@ -345,6 +438,10 @@ pub fn load_eval_suite(path: Option<&Path>) -> Result<Vec<EvalTask>> {
                             init_git,
                             hidden_files,
                             hidden_verify_cmd,
+                            requires: val
+                                .get("requires")
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string),
                         });
                     }
                 }
@@ -398,6 +495,9 @@ pub fn run_eval_suite_k(
     attempts_k: usize,
 ) -> EvalSuiteReport {
     let attempts_k = attempts_k.clamp(1, 5);
+    let (tasks, skipped): (Vec<&EvalTask>, Vec<&EvalTask>) =
+        tasks.iter().partition(|task| can_run(task));
+    let skipped: Vec<String> = skipped.into_iter().map(|task| task.id.clone()).collect();
     let mut rows = Vec::new();
 
     for model_req in models {
@@ -410,7 +510,7 @@ pub fn run_eval_suite_k(
             let mut ttfts = Vec::new();
             let mut outcomes = Vec::with_capacity(tasks.len());
 
-            for task in tasks {
+            for task in &tasks {
                 let mut task_passed = false;
                 let mut attempts_used = 0usize;
                 let mut task_wall_ms = 0.0f64;
@@ -584,7 +684,9 @@ pub fn run_eval_suite_k(
                 output_tokens: total_out,
                 est_cost_usd: total_cost,
                 peak_rss_mb: current_peak_rss_mb(),
+                steps: outcomes.iter().map(|o| o.steps).sum(),
                 task_outcomes: outcomes,
+                skipped: skipped.clone(),
             });
         }
     }
@@ -594,14 +696,14 @@ pub fn run_eval_suite_k(
 
 pub fn format_eval_report(report: &EvalSuiteReport) -> String {
     let mut out = String::from("Multi-Model Executable Coding Eval Leaderboard\n");
-    out.push_str(&format!("{}\n", "=".repeat(112)));
+    out.push_str(&format!("{}\n", "=".repeat(119)));
     let k_label = report
         .rows
         .first()
         .map(|r| format!("PASS@{}", r.attempts_k))
         .unwrap_or_else(|| "PASS@1".into());
     out.push_str(&format!(
-        "{:<22} {:<8} {:>7} {:>8} {:>9} {:>9} {:>10} {:>8} {:>9} {:>8}\n",
+        "{:<22} {:<8} {:>7} {:>8} {:>9} {:>9} {:>10} {:>8} {:>9} {:>6} {:>8}\n",
         "MODEL",
         "MODE",
         k_label,
@@ -611,12 +713,13 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
         "IN_TOK",
         "OUT_TOK",
         "COST_USD",
+        "STEPS",
         "RSS_MB"
     ));
-    out.push_str(&format!("{}\n", "-".repeat(112)));
+    out.push_str(&format!("{}\n", "-".repeat(119)));
     for r in &report.rows {
         out.push_str(&format!(
-            "{:<22} {:<8} {:>4}/{:<2} {:>7.1}% {:>9.1} {:>9.1} {:>10} {:>8} {:>9.4} {:>8.2}\n",
+            "{:<22} {:<8} {:>4}/{:<2} {:>7.1}% {:>9.1} {:>9.1} {:>10} {:>8} {:>9.4} {:>6} {:>8.2}\n",
             r.model,
             r.mode,
             r.tasks_passed,
@@ -627,7 +730,14 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
             r.input_tokens,
             r.output_tokens,
             r.est_cost_usd,
+            r.steps,
             r.peak_rss_mb
+        ));
+    }
+    if let Some(row) = report.rows.first().filter(|r| !r.skipped.is_empty()) {
+        out.push_str(&format!(
+            "Skipped, because this machine cannot run them: {}\n",
+            row.skipped.join(", ")
         ));
     }
     out
@@ -658,13 +768,23 @@ pub fn format_eval_markdown(report: &EvalSuiteReport) -> String {
     out.push_str("\n## Per-Task Outcomes\n\n");
     for r in &report.rows {
         out.push_str(&format!("### `{}` (`{}`)\n\n", r.model, r.mode));
-        out.push_str("| Task | Status | Attempts | Steps | Wall (ms) | Input Tok | Output Tok |\n");
-        out.push_str("| :--- | :---: | ---: | ---: | ---: | ---: | ---: |\n");
+        out.push_str("| Task | Status | Attempts | Steps | Wall (ms) | Input Tok | Output Tok | Cost (USD) |\n");
+        out.push_str("| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for id in &r.skipped {
+            out.push_str(&format!("| `{id}` | SKIPPED | | | | | | |\n"));
+        }
         for t in &r.task_outcomes {
             let status = if t.passed { "PASS" } else { "FAIL" };
             out.push_str(&format!(
-                "| `{}` | {} | {} | {} | {:.1} | {} | {} |\n",
-                t.id, status, t.attempts_used, t.steps, t.wall_ms, t.input_tokens, t.output_tokens
+                "| `{}` | {} | {} | {} | {:.1} | {} | {} | ${:.4} |\n",
+                t.id,
+                status,
+                t.attempts_used,
+                t.steps,
+                t.wall_ms,
+                t.input_tokens,
+                t.output_tokens,
+                t.est_cost_usd
             ));
         }
         out.push('\n');
@@ -674,6 +794,9 @@ pub fn format_eval_markdown(report: &EvalSuiteReport) -> String {
 
 pub fn assert_eval_passed(report: &EvalSuiteReport) -> Result<()> {
     for r in &report.rows {
+        if r.task_outcomes.is_empty() {
+            bail!("eval ran no tasks for {} ({})", r.model, r.mode);
+        }
         if r.tasks_passed < r.tasks_total {
             bail!(
                 "eval failed for {} ({}): {}/{} passed",

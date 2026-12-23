@@ -90,6 +90,19 @@ impl ToolGate {
             .unwrap_or_else(|_| ToolOutput::err(format!("internal error: tool '{name}' panicked"))),
             None => ToolOutput::err(format!("unknown tool: {name}")),
         };
+        if !output.is_error {
+            let ran_check = match name {
+                "diagnostics" => true,
+                "bash" => args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::verify::is_check_command),
+                _ => false,
+            };
+            if ran_check {
+                ctx.checkpoints.mark_checked();
+            }
+        }
         if let Some(safe) = crate::secrets::redact(&output.content, root) {
             output.content = safe;
         }

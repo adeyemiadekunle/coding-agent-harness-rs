@@ -94,7 +94,7 @@ fn interpolate_template(template: &str, args: &Value, shell_escape: bool) -> Str
     out
 }
 
-fn shell_single_quote(s: &str) -> String {
+pub(crate) fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 

@@ -318,6 +318,7 @@ fn apply_ops(ops: Vec<FileOp>, ctx: &ToolContext) -> Result<String> {
         ctx.checkpoints.record_before_write(path)?;
     }
     for (path, content) in &staged {
+        let was_current = !ctx.checkpoints.changed_since_seen(path);
         match content {
             Some(text) => {
                 if let Some(parent) = path.parent() {
@@ -333,6 +334,9 @@ fn apply_ops(ops: Vec<FileOp>, ctx: &ToolContext) -> Result<String> {
                 }
             }
         }
+        let known = content.as_ref().filter(|_| was_current);
+        ctx.checkpoints
+            .mark_edited(path, known.map(|text| text.as_bytes()));
     }
     Ok(summary.join("\n"))
 }
