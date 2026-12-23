@@ -47,6 +47,7 @@ pub fn is_secret_env_var(key: &str) -> bool {
             | "XAI_API_KEY"
             | "GROK_API_KEY"
             | "META_API_KEY"
+            | "MODEL_API_KEY"
             | "LLAMA_API_KEY"
             | "KESTREL_API_KEY"
             | "HARNESS_API_KEY"

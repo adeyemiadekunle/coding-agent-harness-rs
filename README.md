@@ -157,15 +157,15 @@ Pass any model via `--model <spec>` or `KESTREL_MODEL` (with automatic fallback 
 
 | Model Spec Example | Wire Protocol | Auth Env Var(s) | Automatic Behavioral Adaptations |
 | :--- | :--- | :--- | :--- |
-| `gemini/gemini-3.5-flash` | Google Gemini | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | 1M context, `thoughtSignature`, JSON schema sanitizer, auto `thinkingBudget`/`thinkingLevel`, SSE |
-| `openai/gpt-5` / `openai/o3` | OpenAI Chat | `OPENAI_API_KEY` | `developer` system role, `max_completion_tokens`, `reasoning_effort`, self-healing params |
-| `openai-responses/gpt-5-codex` | OpenAI Responses | `OPENAI_API_KEY` | `/v1/responses`, `reasoning.effort` + summaries, `function_call_output` |
+| `gemini/gemini-4-neon` | Google Gemini | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | 1M context, `thoughtSignature`, JSON schema sanitizer, auto `thinkingBudget`/`thinkingLevel`, SSE |
+| `openai/gpt-6.2-sol` | OpenAI (Responses API for GPT-6, Chat for others) | `OPENAI_API_KEY` | `developer` system role, `max_completion_tokens`, `reasoning_effort`, self-healing params |
+| `openai-responses/gpt-6.3-astra` | OpenAI Responses | `OPENAI_API_KEY` | `/v1/responses`, `reasoning.effort` + summaries, `function_call_output` |
 | `anthropic/claude-sonnet-5-6` | Anthropic Messages | `ANTHROPIC_API_KEY` | Ephemeral `cache_control` (system + last tool), `thinking` (adaptive on Claude 4.6+), strict alternation |
-| `grok/grok-4` | Grok (xAI) | `XAI_API_KEY` / `GROK_API_KEY` | `api.x.ai/v1`, OpenAI Chat streaming & tools |
-| `nvidia/qwen/qwen4-35b-a3b` | NVIDIA NIM | `NVIDIA_API_KEY` / `NGC_API_KEY` | `integrate.api.nvidia.com/v1`, preserves `<org>/<model>` IDs |
-| `meta/Llama-4-Maverick-17B-128E-Instruct-FP8` | Meta Llama API | `META_API_KEY` / `LLAMA_API_KEY` | `api.llama.com/compat/v1`, 128K context multimodal & coding |
-| `deepseek/deepseek-reasoner` | DeepSeek | `DEEPSEEK_API_KEY` | `reasoning_content` round-tripping, auto XML fallback if needed |
-| `ollama/qwen2.5-coder:32b` | Ollama Local | *(none; `OLLAMA_HOST`)* | NDJSON streaming, object `arguments`, auto XML fallback |
+| `grok/grok-4.7` | Grok (xAI) | `XAI_API_KEY` / `GROK_API_KEY` | `api.x.ai/v1`, OpenAI Chat streaming & tools |
+| `nvidia/nemotron-3.5-super-vl-120b-a12b` | NVIDIA NIM | `NVIDIA_API_KEY` / `NGC_API_KEY` | `integrate.api.nvidia.com/v1`, preserves `<org>/<model>` IDs |
+| `meta/muse-spark-1.3` | Meta Model API | `META_API_KEY` / `MODEL_API_KEY` | `api.meta.ai/v1`, 1M context, OpenAI Chat streaming & tools |
+| `deepseek/deepseek-flash` | DeepSeek | `DEEPSEEK_API_KEY` | `reasoning_content` round-tripping, auto XML fallback if needed |
+| `ollama/qwen4:35b-a3b` | Ollama Local | *(none; `OLLAMA_HOST`)* | NDJSON streaming, object `arguments`, auto XML fallback |
 | `compatible/<model>` *(or custom alias)* | OpenAI-Compatible | `LLM_API_KEY` / `API_KEY` | Any user-added endpoint via `kestrel models add` or `[profiles.*]` |
 | `cmd://<command>` | Local Subprocess | *(none)* | Stdin/stdout execution using XML/CodeMode tool extraction |
 | `mock://demo` / `mock://eval-solver` | Offline Mock | *(none)* | Built-in offline coding demo & 6-task eval solver |
@@ -206,7 +206,7 @@ cargo run --offline -- doctor
 # List curated & custom models, filter by provider, or add your own custom model
 cargo run --offline -- models
 cargo run --offline -- models --provider gemini
-cargo run --offline -- models add my-qwen --spec compatible/qwen3-coder-32b --base-url http://127.0.0.1:8080/v1
+cargo run --offline -- models add my-qwen --spec compatible/qwen4-35b-a3b --base-url http://127.0.0.1:8080/v1
 cargo run --offline -- models remove my-qwen
 
 # Query live coding-suitable /models directly from configured providers (pass --all to include TTS/image/embed/etc.)
@@ -222,10 +222,10 @@ cargo run --offline -- demo
 
 ```bash
 # Start full-screen ratatui TUI (default on interactive TTY; press F2 / Ctrl+P for Model Picker)
-cargo run -- --model gemini/gemini-3.5-flash
+cargo run -- --model gemini/gemini-4-neon
 
 # Or launch the classic line-based REPL explicitly
-cargo run -- repl --model ollama/qwen2.5-coder:32b --execution-mode classic
+cargo run -- repl --model ollama/qwen4:35b-a3b --execution-mode classic
 ```
 
 **REPL Slash Commands**:
@@ -251,7 +251,7 @@ cargo run -- repl --model ollama/qwen2.5-coder:32b --execution-mode classic
 
 ```bash
 # Execute a task headlessly and save the session
-cargo run -- --model openai/gpt-4o --mode workspace-write \
+cargo run -- --model openai/gpt-6.2-sol --mode workspace-write \
   run "Refactor src/lib.rs to return Result and verify with cargo test"
 
 # Emit structured JSONL events for CI/CD pipelines and attach an image
@@ -290,11 +290,11 @@ Route high-level planning to a reasoning model, execution to a coding model, com
 
 ```bash
 cargo run -- \
-  --planner-model openai/o3 \
+  --planner-model openai/gpt-6.3-astra \
   --model anthropic/claude-sonnet-5-6 \
-  --fast-model gemini/gemini-2.5-flash \
-  --fallback-model openai/gpt-4o \
-  --fallback-model ollama/qwen2.5-coder:32b \
+  --fast-model gemini/gemini-3.5-flash-lite \
+  --fallback-model openai/gpt-6.2-sol \
+  --fallback-model ollama/qwen4:35b-a3b \
   run "Migrate the database pool to async and verify all tests"
 ```
 
@@ -407,7 +407,7 @@ use kestrel_sdk::{ExecutionMode, KestrelClient, PermissionMode, ToolOutput};
 use serde_json::json;
 
 let mut sdk = KestrelClient::builder(".")
-    .model("gemini/gemini-3.5-flash")
+    .model("gemini/gemini-4-neon")
     .execution_mode(ExecutionMode::Code)
     .permission_mode(PermissionMode::WorkspaceWrite)
     .register_fn_tool(
@@ -438,7 +438,7 @@ Zero runtime dependencies (`Node.js >= 18`, ESM + CommonJS + strict TypeScript d
 ```ts
 import { KestrelClient } from "@kestrel-code/sdk";
 
-const client = await KestrelClient.connect({ workspace: ".", model: "gemini/gemini-3.5-flash" });
+const client = await KestrelClient.connect({ workspace: ".", model: "gemini/gemini-4-neon" });
 await client.registerTool(
   { name: "ticket_lookup", description: "Lookup ticket status", parameters: { type: "object", properties: { id: { type: "string" } } } },
   async ({ id }) => ({ content: `TICKET-${id}: open` })
@@ -455,7 +455,7 @@ Zero mandatory runtime dependencies (Python `3.9+` stdlib, sync `KestrelClient` 
 ```python
 from kestrel_sdk import KestrelClient
 
-with KestrelClient(workspace=".", model="gemini/gemini-3.5-flash") as client:
+with KestrelClient(workspace=".", model="gemini/gemini-4-neon") as client:
     @client.tool(description="Lookup ticket status")
     def ticket_lookup(args: dict) -> str:
         return f"TICKET-{args['id']}: open"

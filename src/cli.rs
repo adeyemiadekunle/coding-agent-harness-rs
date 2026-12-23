@@ -31,7 +31,7 @@ impl From<CliToolMode> for ToolCallMode {
     about = "Kestrel — Universal Rust coding agent harness with Code Mode, TUI, WASM, and Headless SDK"
 )]
 pub struct Cli {
-    /// Model spec (e.g. openai/gpt-4o, openai/o3, anthropic/claude-sonnet-5-6, gemini/gemini-2.5-pro, ollama/qwen2.5-coder:32b, cmd://..., mock://demo) or profile name
+    /// Model spec (e.g. openai/gpt-6.2-sol, anthropic/claude-sonnet-5-6, gemini/gemini-4-neon, ollama/qwen4:35b-a3b, cmd://..., mock://demo) or profile name
     #[arg(long, short = 'm', global = true)]
     pub model: Option<String>,
 
@@ -317,7 +317,7 @@ pub enum ModelAction {
         /// Short alias name used with `-m <alias>` (e.g. my-qwen, local-coder)
         alias: String,
 
-        /// Provider/model spec (e.g. compatible/qwen3-32b, gemini/gemini-4-neon, nvidia/meta/llama-3.3-70b-instruct)
+        /// Provider/model spec (e.g. compatible/qwen4-35b-a3b, gemini/gemini-4-neon, nvidia/z-ai/glm-5.3-flash)
         #[arg(long)]
         spec: String,
 

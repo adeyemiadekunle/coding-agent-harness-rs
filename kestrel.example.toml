@@ -1,5 +1,5 @@
 # Example configuration for Kestrel (`kestrel.toml` or `~/.config/kestrel/kestrel.toml`)
-default_model = "openai/gpt-4o"
+default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "workspace-write"
 default_execution_mode = "code"
 sandbox_mode = "auto"
@@ -10,9 +10,9 @@ stream = true
 
 # Optional Role-Based Multi-Model Router + Failover
 [router]
-planner_model = "openai/o3"
-fast_model = "anthropic/claude-haiku-4"
-fallback_models = ["anthropic/claude-sonnet-4-20250514", "ollama/qwen2.5-coder:32b"]
+planner_model = "openai/gpt-6.3-astra"
+fast_model = "anthropic/claude-haiku-5-5"
+fallback_models = ["openai/gpt-6.2-sol", "ollama/qwen4:35b-a3b"]
 
 # Optional MCP servers bridged into Code Mode (deferred in ToolCatalog)
 # [[mcp_servers]]
@@ -23,7 +23,7 @@ fallback_models = ["anthropic/claude-sonnet-4-20250514", "ollama/qwen2.5-coder:3
 # Custom profile for a local vLLM / llama.cpp / LM Studio server
 [profiles.local-qwen]
 provider = "compatible"
-model = "qwen2.5-coder-32b-instruct"
+model = "qwen4-35b-a3b"
 base_url = "http://127.0.0.1:8080/v1"
 tool_mode = "auto"
 context_window = 32768
@@ -31,14 +31,14 @@ context_window = 32768
 # Custom profile for Anthropic Claude with extended thinking
 [profiles.claude-think]
 provider = "anthropic"
-model = "claude-sonnet-4-20250514"
+model = "claude-opus-5-6"
 api_key_env = "ANTHROPIC_API_KEY"
 thinking_budget_tokens = 4096
 
 # Custom profile for NVIDIA NIM
 [profiles.nvidia-nemotron]
 provider = "nvidia"
-model = "nvidia/llama-3.1-nemotron-ultra-253b-v1"
+model = "nvidia/nemotron-3-ultra-550b-a55b"
 api_key_env = "NVIDIA_API_KEY"
 
 # Optional declarative user custom tools merged alongside built-in tools

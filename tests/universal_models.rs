@@ -170,13 +170,13 @@ fn openai_chat_sse_and_reasoning_o3_and_deepseek() {
         status: 200,
         content_type: "application/json",
         body: json!({
-            "model": "deepseek-reasoner",
+            "model": "deepseek-flash",
             "choices": [{"message": {"role": "assistant", "content": "Ok"}, "finish_reason": "stop"}]
         })
         .to_string(),
     }]);
     let ds_client = LlmClient::from_spec(
-        "deepseek/deepseek-reasoner",
+        "deepseek/deepseek-flash",
         ClientOptions {
             base_url: Some("http://mock.local".into()),
             api_key: Some("ds-test".into()),
@@ -185,7 +185,7 @@ fn openai_chat_sse_and_reasoning_o3_and_deepseek() {
         },
     );
     let mut ds_req = CompletionRequest::new(
-        "deepseek-reasoner",
+        "deepseek-flash",
         vec![
             Message::user("Q1"),
             Message {
@@ -217,7 +217,7 @@ fn openai_responses_api_round_trip() {
             status: 200,
             content_type: "application/json",
             body: json!({
-                "model": "gpt-5-codex",
+                "model": "gpt-6.3-astra",
                 "output": [
                     {"type": "reasoning", "summary": [{"text": "checking file"}]},
                     {"type": "function_call", "call_id": "fc_1", "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"}
@@ -230,7 +230,7 @@ fn openai_responses_api_round_trip() {
             status: 200,
             content_type: "application/json",
             body: json!({
-                "model": "gpt-5-codex",
+                "model": "gpt-6.3-astra",
                 "output": [
                     {"type": "message", "content": [{"type": "output_text", "text": "Looked at src/lib.rs."}]}
                 ],
@@ -241,7 +241,7 @@ fn openai_responses_api_round_trip() {
     ]);
 
     let client = LlmClient::from_spec(
-        "openai-responses/gpt-5-codex",
+        "openai-responses/gpt-6.3-astra",
         ClientOptions {
             base_url: Some("http://mock.local".into()),
             api_key: Some("sk-test".into()),
@@ -250,7 +250,7 @@ fn openai_responses_api_round_trip() {
         },
     );
     let mut req = CompletionRequest::new(
-        "gpt-5-codex",
+        "gpt-6.3-astra",
         vec![Message::system("Sys"), Message::user("Hi")],
     );
     req.stream = false;
@@ -845,7 +845,7 @@ fn meta_llama_api_and_openai_reasoning_effort_headers() {
         bodies: Mutex::new(Vec::new()),
     });
     let client = LlmClient::from_spec(
-        "meta/Llama-4-Maverick-17B-128E-Instruct-FP8",
+        "meta/muse-spark-1.3",
         ClientOptions {
             api_key: Some("meta-secret-123".into()),
             extra_headers: std::collections::BTreeMap::from([(
@@ -856,10 +856,7 @@ fn meta_llama_api_and_openai_reasoning_effort_headers() {
             ..Default::default()
         },
     );
-    let mut req = CompletionRequest::new(
-        "Llama-4-Maverick-17B-128E-Instruct-FP8",
-        vec![Message::user("hi")],
-    );
+    let mut req = CompletionRequest::new("muse-spark-1.3", vec![Message::user("hi")]);
     req.stream = false;
     req.max_tokens = Some(128);
     req.thinking_budget_tokens = Some(4096);
@@ -867,7 +864,7 @@ fn meta_llama_api_and_openai_reasoning_effort_headers() {
 
     assert_eq!(resp.message.text_content(), "Meta OK");
     let url = &tr.urls.lock().unwrap()[0];
-    assert_eq!(url, "https://api.llama.com/compat/v1/chat/completions");
+    assert_eq!(url, "https://api.meta.ai/v1/chat/completions");
     let hdrs = &tr.headers.lock().unwrap()[0];
     assert!(hdrs
         .iter()
@@ -1004,22 +1001,19 @@ fn streamlined_seven_core_providers_and_custom_models_work_cleanly() {
     };
 
     let cases = [
-        ("gemini/gemini-3.5-flash", ProviderKind::Gemini),
-        ("openai/gpt-5", ProviderKind::OpenAi),
+        ("gemini/gemini-4-neon", ProviderKind::Gemini),
+        ("openai/gpt-6.2-sol", ProviderKind::OpenAi),
         (
-            "openai-responses/gpt-5-codex",
+            "openai-responses/gpt-6.3-astra",
             ProviderKind::OpenAiResponses,
         ),
-        ("anthropic/claude-sonnet-4-6", ProviderKind::Anthropic),
-        ("grok/grok-4", ProviderKind::Xai),
-        ("xai/grok-3", ProviderKind::Xai),
+        ("anthropic/claude-sonnet-5-6", ProviderKind::Anthropic),
+        ("grok/grok-4.7", ProviderKind::Xai),
+        ("xai/grok-4.3", ProviderKind::Xai),
         ("nvidia/qwen/qwen4-35b-a3b", ProviderKind::Nvidia),
-        (
-            "meta/Llama-4-Maverick-17B-128E-Instruct-FP8",
-            ProviderKind::Meta,
-        ),
-        ("deepseek/deepseek-reasoner", ProviderKind::DeepSeek),
-        ("openseek/deepseek-chat", ProviderKind::DeepSeek),
+        ("meta/muse-spark-1.3", ProviderKind::Meta),
+        ("deepseek/deepseek-flash", ProviderKind::DeepSeek),
+        ("openseek/deepseek-v4-pro", ProviderKind::DeepSeek),
     ];
     for (spec, expected_provider) in cases {
         let parsed = ModelSpec::parse(spec);
@@ -1410,4 +1404,44 @@ fn text_only_compatible_model_omits_image_parts_safely() {
         .parts
         .iter()
         .any(|p| matches!(p, ContentPart::Image { .. })));
+}
+
+#[test]
+fn gpt_6_uses_the_responses_api_on_openai_itself() {
+    struct Urls(Mutex<Vec<String>>);
+    impl HttpTransport for Urls {
+        fn send_stream(
+            &self,
+            _method: &str,
+            url: &str,
+            _headers: &[(&str, &str)],
+            _body: Option<&[u8]>,
+            _timeout_secs: u64,
+            _on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
+        ) -> Result<(u16, Vec<(String, String)>), LlmError> {
+            self.0.lock().unwrap().push(url.to_string());
+            Err(LlmError::Transport("offline".into()))
+        }
+    }
+    for (model, base_url, expected) in [
+        ("gpt-6-luna", "https://api.openai.com/v1", "/responses"),
+        ("gpt-5.4", "https://api.openai.com/v1", "/chat/completions"),
+        ("gpt-6-luna", "http://proxy.local/v1", "/chat/completions"),
+    ] {
+        let urls = Arc::new(Urls(Mutex::default()));
+        let client = LlmClient::from_spec(
+            &format!("openai/{model}"),
+            ClientOptions {
+                base_url: Some(base_url.into()),
+                api_key: Some("test".into()),
+                transport: Some(urls.clone()),
+                ..Default::default()
+            },
+        );
+        let mut req = CompletionRequest::new(model, vec![Message::user("hi")]);
+        req.stream = false;
+        assert!(client.complete(&req, None).is_err());
+        let sent = urls.0.lock().unwrap();
+        assert_eq!(sent[0], format!("{base_url}{expected}"));
+    }
 }

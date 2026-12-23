@@ -23,12 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Session ids can no longer point outside the sessions directory, language servers no longer receive API keys, and control characters in model output are not sent to the terminal by the REPL.
 
 ### Changed
+- **Suggested models** are now each provider's current coding models, and models that are shut down or superseded are gone from the list: GPT-5, `o3`, `o4-mini`, `gpt-5-codex`, `deepseek-chat`, `deepseek-reasoner`, Grok 3 and 4, Llama 3.3 and 4, and Gemini 3. Other models still work by name.
+- **Meta** now uses the Meta Model API (`api.meta.ai`) and its Muse models, with `META_API_KEY` or `MODEL_API_KEY`. For the old Llama API set `META_BASE_URL`; `LLAMA_API_KEY` is no longer read.
+- **GPT-6** models use OpenAI's Responses API, which several of them need for tool calls.
+- Models that think before answering may use 32,000 tokens per reply (was 8,192 for most), and cost estimates use each provider's current prices.
 - **SDKs and JSON-RPC**: host tools are no longer read-only by default. Pass `read_only=True` / `readOnly: true` for tools that change nothing; others need approval.
 - **SDKs**: `KestrelHttpClient` takes a `token`. Prompts and Code Mode runs have no default time limit in Python.
 - **TUI**: approving a request takes `y`; Enter no longer approves.
 - Claude 4.6 and later use adaptive thinking, and the model catalog lists current Claude models. Anthropic input token counts now include cache reads.
 
-- **Context windows** follow the providers' documentation: Claude 4.6 and later 1M (was 200K), GPT-5 272K of input, DeepSeek and several NVIDIA-hosted models 1M. Models on Meta's hosted API are now 128K (was 1M).
+- **Context windows** follow the providers' documentation: Claude 4.6 and later 1M (was 200K), GPT-5.4 and later 922K of input, DeepSeek and several NVIDIA-hosted models 1M.
 - **Compaction** starts at 200,000 tokens, or at 80% of the window if that is less, instead of always at 80%. Above that size several providers charge more per token. It uses the token counts the provider reports, and counts tool definitions.
 - **Ollama** is asked for the whole `context_window` you configure. It was silently limited to 131,072 tokens.
 

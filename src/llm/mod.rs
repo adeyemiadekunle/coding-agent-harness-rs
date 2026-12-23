@@ -98,6 +98,14 @@ pub fn is_coding_suitable_model(id: &str, display_name: Option<&str>) -> bool {
         "sora",
         "veo",
         "realtime",
+        "gemini-omni",
+        "deep-research",
+        "antigravity",
+        "imagine",
+        "muse-video",
+        "-voice",
+        "decision",
+        "decider",
     ];
     for tok in excluded_tokens {
         if lower_id.contains(tok) || lower_name.contains(tok) {
@@ -178,6 +186,14 @@ impl LlmClient {
             }
             ProviderKind::Gemini => Arc::new(GeminiProvider::new(base_url, api_key, transport)),
             ProviderKind::Ollama => Arc::new(OllamaProvider::new(base_url, transport)),
+            // OpenAI offers tool calls for several GPT-6 models only through its Responses API.
+            // Other servers speaking OpenAI's protocol may not have that API.
+            ProviderKind::OpenAi
+                if base_url.starts_with("https://api.openai.com/")
+                    && spec.model.to_ascii_lowercase().starts_with("gpt-6") =>
+            {
+                Arc::new(OpenAiResponsesProvider::new(base_url, api_key, transport))
+            }
             ProviderKind::OpenAiResponses => {
                 Arc::new(OpenAiResponsesProvider::new(base_url, api_key, transport))
             }

@@ -66,7 +66,7 @@ impl ProviderKind {
             Self::Anthropic => Some("https://api.anthropic.com/v1"),
             Self::Xai => Some("https://api.x.ai/v1"),
             Self::Nvidia => Some("https://integrate.api.nvidia.com/v1"),
-            Self::Meta => Some("https://api.llama.com/compat/v1"),
+            Self::Meta => Some("https://api.meta.ai/v1"),
             Self::DeepSeek => Some("https://api.deepseek.com/v1"),
             Self::Ollama => Some("http://127.0.0.1:11434"),
             Self::OpenAiCompatible => Some("http://127.0.0.1:8080/v1"),
@@ -81,7 +81,7 @@ impl ProviderKind {
             Self::Anthropic => &["ANTHROPIC_API_KEY"],
             Self::Xai => &["XAI_API_KEY", "GROK_API_KEY"],
             Self::Nvidia => &["NVIDIA_API_KEY", "NGC_API_KEY"],
-            Self::Meta => &["META_API_KEY", "LLAMA_API_KEY"],
+            Self::Meta => &["META_API_KEY", "MODEL_API_KEY"],
             Self::DeepSeek => &["DEEPSEEK_API_KEY"],
             Self::Ollama => &[],
             // Not `OPENAI_API_KEY`: these endpoints can be anyone's server.
@@ -252,7 +252,7 @@ impl ModelCapabilities {
         let is_openai_reasoning = m.starts_with("o1")
             || m.starts_with("o3")
             || m.starts_with("o4")
-            || m.starts_with("gpt-5")
+            || (m.starts_with("gpt-") && version_after(&m, "gpt-").is_some_and(|v| v >= (5, 0)))
             || m.contains("codex");
         let is_r1_or_qwq = m.contains("deepseek-reasoner")
             || m.contains("deepseek-r1")
@@ -274,7 +274,7 @@ impl ModelCapabilities {
                         strict_turn_alternation: false,
                         is_reasoning_model: true,
                         context_window: context_window(spec.provider, &m),
-                        default_max_tokens: 16_384,
+                        default_max_tokens: THINKING_MAX_TOKENS,
                     }
                 } else {
                     Self {
@@ -289,7 +289,13 @@ impl ModelCapabilities {
                         strict_turn_alternation: false,
                         is_reasoning_model: false,
                         context_window: context_window(spec.provider, &m),
-                        default_max_tokens: 8_192,
+                        default_max_tokens: match spec.provider {
+                            // Their current models all think before they answer.
+                            ProviderKind::Xai | ProviderKind::Nvidia | ProviderKind::Meta => {
+                                THINKING_MAX_TOKENS
+                            }
+                            _ => 8_192,
+                        },
                     }
                 }
             }
@@ -314,7 +320,7 @@ impl ModelCapabilities {
                 context_window: context_window(spec.provider, &m),
                 // Thinking counts against this limit, and Claude 5 models think by default.
                 default_max_tokens: if claude_version(&m).is_some_and(|(_, major, _)| major >= 5) {
-                    32_000
+                    THINKING_MAX_TOKENS
                 } else {
                     8_192
                 },
@@ -334,9 +340,9 @@ impl ModelCapabilities {
                 supports_parallel_tools: true,
                 strict_turn_alternation: true,
                 is_reasoning_model: !is_gemma
-                    && (m.contains("2.5") || m.contains("gemini-3") || m.contains("thinking")),
+                    && !["gemini-1", "gemini-2.0"].iter().any(|old| m.contains(old)),
                 context_window: context_window(spec.provider, &m),
-                default_max_tokens: 8_192,
+                default_max_tokens: if is_gemma { 8_192 } else { THINKING_MAX_TOKENS },
             },
             ProviderKind::DeepSeek => Self {
                 provider: spec.provider,
@@ -344,13 +350,13 @@ impl ModelCapabilities {
                 system_role_mode: SystemRoleMode::System,
                 supports_streaming: true,
                 supports_temperature: !is_r1_or_qwq,
-                supports_thinking: is_r1_or_qwq,
-                supports_vision: false,
+                supports_thinking: true,
+                supports_vision: m.contains("flash"),
                 supports_parallel_tools: true,
                 strict_turn_alternation: false,
                 is_reasoning_model: is_r1_or_qwq,
                 context_window: context_window(spec.provider, &m),
-                default_max_tokens: 8_192,
+                default_max_tokens: THINKING_MAX_TOKENS,
             },
             ProviderKind::Ollama
             | ProviderKind::Xai
@@ -377,13 +383,20 @@ impl ModelCapabilities {
                     || m.contains("pixtral")
                     || m.contains("llava")
                     || m.contains("llama-4")
+                    || m.contains("muse-")
                     || m.contains("grok-3")
                     || m.contains("grok-4"),
                 supports_parallel_tools: true,
                 strict_turn_alternation: is_gemma || m.contains("claude") || m.contains("gemini"),
                 is_reasoning_model: is_r1_or_qwq || is_openai_reasoning,
                 context_window: context_window(spec.provider, &m),
-                default_max_tokens: 8_192,
+                default_max_tokens: match spec.provider {
+                    // Their current models all think before they answer.
+                    ProviderKind::Xai | ProviderKind::Nvidia | ProviderKind::Meta => {
+                        THINKING_MAX_TOKENS
+                    }
+                    _ => 8_192,
+                },
             },
             ProviderKind::Command => Self {
                 provider: spec.provider,
@@ -417,6 +430,9 @@ impl ModelCapabilities {
     }
 }
 
+/// Reply limit for models that think before answering, since thinking counts against it.
+const THINKING_MAX_TOKENS: u32 = 32_000;
+
 /// How many input tokens a model accepts, from the providers' documentation (checked 2026-12-23).
 /// Unknown models get a cautious guess: one that is too low only compacts early, one that is too
 /// high makes requests fail.
@@ -426,10 +442,7 @@ fn context_window(provider: ProviderKind, model: &str) -> usize {
 
     // Who hosts an open model decides its window.
     match provider {
-        // The hosted Llama API allows 128K, though Llama 4 itself supports more.
-        ProviderKind::Meta => return 128_000,
-        // `deepseek-chat` and `deepseek-reasoner` are now names for DeepSeek V4 Flash.
-        ProviderKind::DeepSeek => return MILLION,
+        ProviderKind::Meta | ProviderKind::DeepSeek => return MILLION,
         ProviderKind::Nvidia
             if [
                 "qwen4",
@@ -473,12 +486,14 @@ fn context_window(provider: ProviderKind, model: &str) -> usize {
     if let Some(version) = version_after(name, "grok-") {
         return match version {
             (4, _) if name.contains("fast") => 2_000_000,
-            v if v >= (4, 7) => 500_000,
+            (4, 3 | 20) => 1_000_000,
+            v if v >= (4, 5) => 500_000,
             v if v >= (4, 0) => 256_000,
             _ => 131_072,
         };
     }
-    if ["7b", "8b", "3b"].iter().any(|m| name.contains(m)) && provider != ProviderKind::Gemini {
+    let small = |part: &str| matches!(part, "3b" | "7b" | "8b");
+    if name.split(['-', ':', '_']).any(small) && provider != ProviderKind::Gemini {
         return 32_768;
     }
     128_000
@@ -520,243 +535,195 @@ pub struct CatalogEntry {
     pub notes: &'static str,
 }
 
-/// Curated coding-ready model catalog across the 7 core providers
-/// (Gemini, OpenAI, Anthropic, Grok/xAI, NVIDIA NIM, Meta Llama API, DeepSeek)
-/// plus local/offline presets. Users can register additional models with `harness models add`.
+/// The models Kestrel suggests for coding, best starting point first for each provider. Any other
+/// model still works by name, and users can add their own with `kestrel models add`.
+///
+/// Checked against each provider's documentation on 2026-12-23. Remove models here once their
+/// provider retires or replaces them.
 pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
+    let entry = |spec, provider, family, context_window, notes| CatalogEntry {
+        spec,
+        provider,
+        family,
+        context_window,
+        notes,
+    };
     vec![
-        // Google Gemini
-        CatalogEntry {
-            spec: "gemini/gemini-3.5-flash",
-            provider: ProviderKind::Gemini,
-            family: "Google Gemini",
-            context_window: 1_048_576,
-            notes: "Fast 1M-context coding & Code Mode flagship",
-        },
-        CatalogEntry {
-            spec: "gemini/gemini-3.5-flash-lite",
-            provider: ProviderKind::Gemini,
-            family: "Google Gemini",
-            context_window: 1_048_576,
-            notes: "Ultra-fast low-cost 1M-context coding model (6/6 eval verified)",
-        },
-        CatalogEntry {
-            spec: "gemini/gemini-3.1-pro-preview",
-            provider: ProviderKind::Gemini,
-            family: "Google Gemini",
-            context_window: 1_048_576,
-            notes: "Deep reasoning & complex multi-file engineering",
-        },
-        CatalogEntry {
-            spec: "gemini/gemini-4-neon",
-            provider: ProviderKind::Gemini,
-            family: "Google Gemini",
-            context_window: 1_048_576,
-            notes: "Next-gen Gemini 4 coding & reasoning",
-        },
-        CatalogEntry {
-            spec: "gemini/gemini-flash-latest",
-            provider: ProviderKind::Gemini,
-            family: "Google Gemini",
-            context_window: 1_048_576,
-            notes: "Rolling alias for latest Gemini Flash",
-        },
-        CatalogEntry {
-            spec: "gemini/gemini-pro-latest",
-            provider: ProviderKind::Gemini,
-            family: "Google Gemini",
-            context_window: 1_048_576,
-            notes: "Rolling alias for latest Gemini Pro",
-        },
-        // OpenAI
-        CatalogEntry {
-            spec: "openai/gpt-5",
-            provider: ProviderKind::OpenAi,
-            family: "OpenAI",
-            context_window: 272_000,
-            notes: "Flagship reasoning & coding (developer role + reasoning_effort)",
-        },
-        CatalogEntry {
-            spec: "openai/gpt-5-mini",
-            provider: ProviderKind::OpenAi,
-            family: "OpenAI",
-            context_window: 272_000,
-            notes: "Fast low-cost reasoning & tool execution",
-        },
-        CatalogEntry {
-            spec: "openai-responses/gpt-5-codex",
-            provider: ProviderKind::OpenAiResponses,
-            family: "OpenAI Responses",
-            context_window: 272_000,
-            notes: "Dedicated Codex model via /v1/responses API",
-        },
-        CatalogEntry {
-            spec: "openai/o3",
-            provider: ProviderKind::OpenAi,
-            family: "OpenAI",
-            context_window: 200_000,
-            notes: "High-depth planning & debugging reasoning model",
-        },
-        CatalogEntry {
-            spec: "openai/o4-mini",
-            provider: ProviderKind::OpenAi,
-            family: "OpenAI",
-            context_window: 200_000,
-            notes: "Fast reasoning model for CI and iteration",
-        },
-        CatalogEntry {
-            spec: "openai/gpt-4.1",
-            provider: ProviderKind::OpenAi,
-            family: "OpenAI",
-            context_window: 1_047_576,
-            notes: "1M-context coding & instruction following",
-        },
-        // Anthropic
-        CatalogEntry {
-            spec: "anthropic/claude-opus-5-6",
-            provider: ProviderKind::Anthropic,
-            family: "Anthropic Claude",
-            context_window: 1_000_000,
-            notes: "Most capable Opus, adaptive thinking & ephemeral prompt caching",
-        },
-        CatalogEntry {
-            spec: "anthropic/claude-sonnet-5-6",
-            provider: ProviderKind::Anthropic,
-            family: "Anthropic Claude",
-            context_window: 1_000_000,
-            notes: "Primary coding agent workhorse with prompt caching",
-        },
-        CatalogEntry {
-            spec: "anthropic/claude-haiku-5-5",
-            provider: ProviderKind::Anthropic,
-            family: "Anthropic Claude",
-            context_window: 1_000_000,
-            notes: "Fast subagent & context-compaction tier",
-        },
-        CatalogEntry {
-            spec: "anthropic/claude-sonnet-4-6",
-            provider: ProviderKind::Anthropic,
-            family: "Anthropic Claude",
-            context_window: 1_000_000,
-            notes: "Previous-generation Sonnet with extended thinking",
-        },
-        // Grok (xAI)
-        CatalogEntry {
-            spec: "grok/grok-4",
-            provider: ProviderKind::Xai,
-            family: "Grok (xAI)",
-            context_window: 256_000,
-            notes: "Flagship xAI reasoning & coding model",
-        },
-        CatalogEntry {
-            spec: "grok/grok-code-fast-1",
-            provider: ProviderKind::Xai,
-            family: "Grok (xAI)",
-            context_window: 256_000,
-            notes: "Low-latency agentic coding model",
-        },
-        CatalogEntry {
-            spec: "grok/grok-3",
-            provider: ProviderKind::Xai,
-            family: "Grok (xAI)",
-            context_window: 131_072,
-            notes: "General engineering & tool calling",
-        },
-        CatalogEntry {
-            spec: "grok/grok-3-mini",
-            provider: ProviderKind::Xai,
-            family: "Grok (xAI)",
-            context_window: 131_072,
-            notes: "Fast reasoning model",
-        },
-        // NVIDIA NIM
-        CatalogEntry {
-            spec: "nvidia/qwen/qwen4-35b-a3b",
-            provider: ProviderKind::Nvidia,
-            family: "NVIDIA NIM",
-            context_window: 1_048_576,
-            notes: "1M-context Qwen4 MoE on NVIDIA NIM (live verified)",
-        },
-        CatalogEntry {
-            spec: "nvidia/moonshotai/kimi-k3.1-pro",
-            provider: ProviderKind::Nvidia,
-            family: "NVIDIA NIM",
-            context_window: 1_048_576,
-            notes: "1M-context Kimi K3.1 Pro on NVIDIA NIM",
-        },
-        CatalogEntry {
-            spec: "nvidia/nemotron-3.5-lightning-30b-a3b",
-            provider: ProviderKind::Nvidia,
-            family: "NVIDIA NIM",
-            context_window: 1_048_576,
-            notes: "Fast NVIDIA Nemotron 3.5 MoE",
-        },
-        CatalogEntry {
-            spec: "nvidia/nemotron-3-ultra-550b-a55b",
-            provider: ProviderKind::Nvidia,
-            family: "NVIDIA NIM",
-            context_window: 1_048_576,
-            notes: "Flagship NVIDIA Nemotron Ultra reasoning model",
-        },
-        CatalogEntry {
-            spec: "nvidia/z-ai/glm-5.3-flash",
-            provider: ProviderKind::Nvidia,
-            family: "NVIDIA NIM",
-            context_window: 1_048_576,
-            notes: "Fast GLM-5.3 Flash hosted on NVIDIA NIM",
-        },
-        // Meta (Llama API)
-        CatalogEntry {
-            spec: "meta/Llama-4-Maverick-17B-128E-Instruct-FP8",
-            provider: ProviderKind::Meta,
-            family: "Meta Llama API",
-            context_window: 128_000,
-            notes: "Llama 4 Maverick MoE multimodal & coding via api.llama.com",
-        },
-        CatalogEntry {
-            spec: "meta/Llama-4-Scout-17B-16E-Instruct-FP8",
-            provider: ProviderKind::Meta,
-            family: "Meta Llama API",
-            context_window: 128_000,
-            notes: "Fast Llama 4 Scout via api.llama.com",
-        },
-        CatalogEntry {
-            spec: "meta/Llama-3.3-70B-Instruct",
-            provider: ProviderKind::Meta,
-            family: "Meta Llama API",
-            context_window: 128_000,
-            notes: "Reliable 70B Llama 3.3 coding model",
-        },
-        // DeepSeek
-        CatalogEntry {
-            spec: "deepseek/deepseek-chat",
-            provider: ProviderKind::DeepSeek,
-            family: "DeepSeek",
-            context_window: 1_048_576,
-            notes: "DeepSeek V3 fast coding & tool calling",
-        },
-        CatalogEntry {
-            spec: "deepseek/deepseek-reasoner",
-            provider: ProviderKind::DeepSeek,
-            family: "DeepSeek",
-            context_window: 1_048_576,
-            notes: "DeepSeek R1 with reasoning_content round-tripping",
-        },
-        // Local & Offline
-        CatalogEntry {
-            spec: "ollama/qwen2.5-coder:32b",
-            provider: ProviderKind::Ollama,
-            family: "Ollama Local",
-            context_window: 128_000,
-            notes: "Local NDJSON streaming, object tool arguments, auto XML fallback",
-        },
-        CatalogEntry {
-            spec: "mock://demo",
-            provider: ProviderKind::Mock,
-            family: "Offline Mock",
-            context_window: 128_000,
-            notes: "Built-in offline coding agent demo & test model",
-        },
+        entry(
+            "gemini/gemini-4-neon",
+            ProviderKind::Gemini,
+            "Google Gemini",
+            1_048_576,
+            "Frontier coding with fast task completion",
+        ),
+        entry(
+            "gemini/gemini-4-carbon",
+            ProviderKind::Gemini,
+            "Google Gemini",
+            1_048_576,
+            "Google's strongest model for agentic coding",
+        ),
+        entry(
+            "gemini/gemini-helium",
+            ProviderKind::Gemini,
+            "Google Gemini",
+            1_048_576,
+            "Fast and cheaper everyday coding",
+        ),
+        entry(
+            "gemini/gemini-3.5-flash-lite",
+            ProviderKind::Gemini,
+            "Google Gemini",
+            1_048_576,
+            "Cheapest and fastest; good for subagents and summaries",
+        ),
+        entry(
+            "openai/gpt-6.2-sol",
+            ProviderKind::OpenAi,
+            "OpenAI",
+            922_000,
+            "OpenAI's pick for everyday coding",
+        ),
+        entry(
+            "openai/gpt-6.3-astra",
+            ProviderKind::OpenAi,
+            "OpenAI",
+            922_000,
+            "Flagship for complex changes across services",
+        ),
+        entry(
+            "openai/gpt-6.1-terra",
+            ProviderKind::OpenAi,
+            "OpenAI",
+            922_000,
+            "Fast, lower-cost coding",
+        ),
+        entry(
+            "openai/gpt-6-luna",
+            ProviderKind::OpenAi,
+            "OpenAI",
+            922_000,
+            "Cheapest; good for subagents and summaries",
+        ),
+        entry(
+            "anthropic/claude-opus-5-6",
+            ProviderKind::Anthropic,
+            "Anthropic Claude",
+            1_000_000,
+            "Long-running agentic coding",
+        ),
+        entry(
+            "anthropic/claude-sonnet-5-6",
+            ProviderKind::Anthropic,
+            "Anthropic Claude",
+            1_000_000,
+            "Best mix of speed and intelligence",
+        ),
+        entry(
+            "anthropic/claude-fable-5-2",
+            ProviderKind::Anthropic,
+            "Anthropic Claude",
+            1_000_000,
+            "Hardest reasoning and long-horizon work",
+        ),
+        entry(
+            "anthropic/claude-haiku-5-5",
+            ProviderKind::Anthropic,
+            "Anthropic Claude",
+            1_000_000,
+            "Fastest and cheapest; good for subagents and summaries",
+        ),
+        entry(
+            "grok/grok-4.7",
+            ProviderKind::Xai,
+            "Grok (xAI)",
+            500_000,
+            "xAI's recommended model for code",
+        ),
+        entry(
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            ProviderKind::Nvidia,
+            "NVIDIA NIM",
+            1_048_576,
+            "NVIDIA's coding and agent model; quick on the free tier",
+        ),
+        entry(
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            ProviderKind::Nvidia,
+            "NVIDIA NIM",
+            1_048_576,
+            "NVIDIA's largest model; can be slow on the free tier",
+        ),
+        entry(
+            "nvidia/z-ai/glm-5.3-flash",
+            ProviderKind::Nvidia,
+            "NVIDIA NIM",
+            1_048_576,
+            "Strong open coding model; often queued on the free tier",
+        ),
+        entry(
+            "nvidia/moonshotai/kimi-k3.1-pro",
+            ProviderKind::Nvidia,
+            "NVIDIA NIM",
+            1_048_576,
+            "Strong open coding model; often queued on the free tier",
+        ),
+        entry(
+            "meta/muse-spark-1.3",
+            ProviderKind::Meta,
+            "Meta Model API",
+            1_048_576,
+            "Meta's recommended model for coding agents",
+        ),
+        entry(
+            "meta/muse-wonder-1.0",
+            ProviderKind::Meta,
+            "Meta Model API",
+            1_048_576,
+            "Most capable Muse for complex engineering (preview)",
+        ),
+        entry(
+            "meta/muse-ember-1.1",
+            ProviderKind::Meta,
+            "Meta Model API",
+            1_048_576,
+            "Cheapest; good for subagents and summaries",
+        ),
+        entry(
+            "deepseek/deepseek-flash",
+            ProviderKind::DeepSeek,
+            "DeepSeek",
+            1_048_576,
+            "DeepSeek V4.1 Flash, the newest DeepSeek model",
+        ),
+        entry(
+            "deepseek/deepseek-v4-pro",
+            ProviderKind::DeepSeek,
+            "DeepSeek",
+            1_048_576,
+            "Larger V4 model for harder tasks",
+        ),
+        entry(
+            "ollama/qwen4:35b-a3b",
+            ProviderKind::Ollama,
+            "Ollama Local",
+            128_000,
+            "Local Qwen 4 coding model (37 GB)",
+        ),
+        entry(
+            "ollama/muse-glimmer-1.5",
+            ProviderKind::Ollama,
+            "Ollama Local",
+            128_000,
+            "Local coding model for a 24 GB GPU or 32 GB Mac",
+        ),
+        entry(
+            "mock://demo",
+            ProviderKind::Mock,
+            "Offline Mock",
+            128_000,
+            "Built-in offline demo and test model",
+        ),
     ]
 }
 
@@ -820,31 +787,31 @@ pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
             let billed_input = (usage.input_tokens - cached) as f64 + cached as f64 * cache_mult;
             return (billed_input * input + usage.output_tokens as f64 * output) / 1_000_000.0;
         }
-        ProviderKind::Gemini => {
-            if m.contains("flash") {
-                (0.15, 0.60)
-            } else {
-                (1.25, 10.0)
-            }
-        }
-        ProviderKind::DeepSeek => (0.55, 2.19),
-        ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
-            if m.starts_with("o3") || m.starts_with("o1") {
-                (10.0, 40.0)
-            } else if m.contains("mini") || m.contains("nano") {
-                (0.15, 0.60)
-            } else {
-                (2.50, 10.0)
-            }
-        }
-        ProviderKind::Xai => {
-            if m.contains("mini") || m.contains("fast") {
-                (0.30, 0.50)
-            } else {
-                (3.0, 15.0)
-            }
-        }
-        ProviderKind::Meta | ProviderKind::Nvidia => (0.40, 1.20),
+        // Providers' own price pages, checked 2026-12-23. The last rate of each is for the models
+        // not named, and only a rough guide for older ones.
+        ProviderKind::Gemini => match m.as_str() {
+            _ if m.contains("lite") => (0.30, 2.50),
+            _ if m.contains("carbon") || m.contains("argon") => (4.0, 20.0),
+            _ if m.contains("neon") => (3.0, 15.0),
+            _ => (1.50, 7.50),
+        },
+        // Peak rates; off-peak costs half.
+        ProviderKind::DeepSeek if m.contains("pro") => (1.32, 3.96),
+        ProviderKind::DeepSeek => (0.30, 1.20),
+        ProviderKind::OpenAi | ProviderKind::OpenAiResponses => match m.as_str() {
+            _ if m.contains("astra") && usage.input_tokens > 272_000 => (16.0, 60.0),
+            _ if m.contains("astra") => (8.0, 40.0),
+            _ if m.contains("terra") => (1.0, 5.0),
+            _ if m.contains("luna") => (0.10, 0.50),
+            _ if m.contains("mini") => (0.75, 4.50),
+            _ => (2.0, 10.0),
+        },
+        ProviderKind::Xai if usage.input_tokens >= 200_000 => (4.0, 12.0),
+        ProviderKind::Xai => (2.0, 6.0),
+        ProviderKind::Meta if m.contains("wonder") => (4.0, 20.0),
+        ProviderKind::Meta if m.contains("ember") => (0.07, 0.35),
+        ProviderKind::Meta => (1.25, 4.25),
+        ProviderKind::Nvidia => (0.40, 1.20),
         _ => (1.0, 3.0),
     };
     (usage.input_tokens as f64 / 1_000_000.0) * in_per_m

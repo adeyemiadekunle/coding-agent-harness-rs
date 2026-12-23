@@ -338,8 +338,11 @@ mod tests {
             coding_suitable: true,
         };
         let pick = |m: &[RemoteModelInfo]| starting_model(ProviderKind::OpenAi, m).unwrap();
-        assert_eq!(pick(&[]), "openai/gpt-5");
-        assert_eq!(pick(&[live("zzz"), live("o3")]), "openai/o3");
+        assert_eq!(pick(&[]), "openai/gpt-6.2-sol");
+        assert_eq!(
+            pick(&[live("zzz"), live("gpt-6-luna")]),
+            "openai/gpt-6-luna"
+        );
         assert_eq!(pick(&[live("zzz")]), "openai/zzz");
     }
 }
