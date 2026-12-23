@@ -783,6 +783,7 @@ impl PluginManager {
         }
         let args = parts.next().unwrap_or("").trim();
 
+        let mut stem_matches: Vec<(String, PathBuf, String)> = Vec::new();
         for (dir, plugin_name) in self.enabled_command_dirs() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -808,7 +809,7 @@ impl PluginManager {
                     continue;
                 }
                 let namespaced = format!("{}:{}", plugin_name.to_ascii_lowercase(), stem);
-                if raw_name == namespaced || raw_name == stem {
+                if raw_name == namespaced {
                     let Ok(raw) = std::fs::read_to_string(&path) else {
                         continue;
                     };
@@ -816,6 +817,19 @@ impl PluginManager {
                     let expanded = expand_command_placeholders(&parsed.body, args);
                     return Some((namespaced, expanded));
                 }
+                if raw_name == stem {
+                    stem_matches.push((namespaced, path, stem));
+                }
+            }
+        }
+        // Only resolve unqualified `/<cmd>` when unique across enabled plugins; ambiguous
+        // commands require explicit `/<plugin>:<cmd>`.
+        if stem_matches.len() == 1 {
+            let (namespaced, path, stem) = &stem_matches[0];
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let parsed = kestrel_core::skills::parse_skill_markdown(&raw, stem);
+                let expanded = expand_command_placeholders(&parsed.body, args);
+                return Some((namespaced.clone(), expanded));
             }
         }
         None
@@ -1332,6 +1346,7 @@ Execute the `{name}` checklist for: $ARGUMENTS\n"
             if trimmed.is_empty() {
                 continue;
             }
+            const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
             let raw = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
                 let transport = crate::llm::transport::DefaultHttpTransport;
                 let mut buf = Vec::new();
@@ -1343,6 +1358,11 @@ Execute the `{name}` checklist for: $ARGUMENTS\n"
                     None,
                     15,
                     &mut |chunk| {
+                        if buf.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
+                            return Err(crate::llm::transport::LlmError::Transport(format!(
+                                "plugin catalog exceeds maximum allowed size ({MAX_CATALOG_BYTES} bytes)"
+                            )));
+                        }
                         buf.extend_from_slice(chunk);
                         Ok(())
                     },
@@ -1353,8 +1373,19 @@ Execute the `{name}` checklist for: $ARGUMENTS\n"
                 }
                 String::from_utf8_lossy(&buf).to_string()
             } else {
-                std::fs::read_to_string(trimmed)
-                    .with_context(|| format!("failed reading plugin catalog {trimmed}"))?
+                let file = std::fs::File::open(trimmed)
+                    .with_context(|| format!("failed opening plugin catalog {trimmed}"))?;
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(
+                    &mut std::io::Read::take(file, (MAX_CATALOG_BYTES + 1) as u64),
+                    &mut buf,
+                )
+                .with_context(|| format!("failed reading plugin catalog {trimmed}"))?;
+                if buf.len() > MAX_CATALOG_BYTES {
+                    bail!("plugin catalog {trimmed} exceeds maximum allowed size ({MAX_CATALOG_BYTES} bytes)");
+                }
+                String::from_utf8(buf)
+                    .with_context(|| format!("plugin catalog {trimmed} is not valid UTF-8"))?
             };
 
             let parsed: PluginCatalogFile = if raw.trim_start().starts_with('{') {
@@ -1403,20 +1434,40 @@ pub fn is_valid_plugin_name(name: &str) -> bool {
 
 fn resolve_plugin_arg_path(token: &str, plugin_root: &Path) -> String {
     let trimmed = token.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.starts_with('$')
-        || Path::new(trimmed).is_absolute()
-        || !(trimmed.starts_with("./") || trimmed.contains('/') || trimmed.contains('\\'))
-    {
+    if trimmed.is_empty() || trimmed.starts_with('$') {
         return token.to_string();
     }
-    if let Ok(canon) = plugin_root.join(trimmed).canonicalize() {
+    if trimmed.starts_with('-') {
+        if let Some((flag, val)) = trimmed.split_once('=') {
+            let resolved_val = resolve_confined_relative_file(val, plugin_root);
+            if resolved_val != val {
+                return format!("{flag}={resolved_val}");
+            }
+        }
+        return token.to_string();
+    }
+    let resolved = resolve_confined_relative_file(trimmed, plugin_root);
+    if resolved != trimmed {
+        resolved
+    } else {
+        token.to_string()
+    }
+}
+
+fn resolve_confined_relative_file(val: &str, plugin_root: &Path) -> String {
+    if val.is_empty()
+        || val.starts_with('$')
+        || Path::new(val).is_absolute()
+        || !(val.starts_with("./") || val.contains('/') || val.contains('\\'))
+    {
+        return val.to_string();
+    }
+    if let Ok(canon) = plugin_root.join(val).canonicalize() {
         if canon.starts_with(plugin_root) && canon.is_file() {
             return canon.display().to_string();
         }
     }
-    token.to_string()
+    val.to_string()
 }
 
 fn namespace_identifier(plugin: &str, name: &str) -> String {

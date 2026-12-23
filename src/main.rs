@@ -1087,13 +1087,13 @@ fn cmd_plugin(
                 let caps_str: String = caps.join(",").chars().take(19).collect();
                 println!(
                     "{:<22} {:<8} {:<10} {:<9} {:<12} {:<20} {}",
-                    pl.manifest.name,
-                    pl.manifest.version,
+                    sanitize_terminal_inline(&pl.manifest.name),
+                    sanitize_terminal_inline(&pl.manifest.version),
                     pl.scope.label(),
                     state,
                     pl.trust.label(),
                     caps_str,
-                    pl.manifest.description
+                    sanitize_terminal_inline(&pl.manifest.description)
                 );
             }
         }
@@ -1115,10 +1115,10 @@ fn cmd_plugin(
                 for h in hits {
                     println!(
                         "{:<22} {:<8} {:<40} {}",
-                        h.name,
-                        h.version.as_deref().unwrap_or("-"),
-                        h.source,
-                        h.description
+                        sanitize_terminal_inline(&h.name),
+                        sanitize_terminal_inline(h.version.as_deref().unwrap_or("-")),
+                        sanitize_terminal_inline(&h.source),
+                        sanitize_terminal_inline(&h.description)
                     );
                 }
             }

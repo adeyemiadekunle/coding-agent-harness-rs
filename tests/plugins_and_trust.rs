@@ -690,7 +690,7 @@ args = ["--stdio"]
 [[lsp_servers]]
 language = "rust"
 command = "sh"
-args = ["./bin/lsp.sh"]
+args = ["./bin/lsp.sh", "--config=./bin/mcp.sh"]
 "#,
     )
     .unwrap();
@@ -723,6 +723,10 @@ args = ["./bin/lsp.sh"]
     assert_eq!(
         srv_cfg.lsp_servers[0].args[0],
         lsp_bin.canonicalize().unwrap().display().to_string()
+    );
+    assert_eq!(
+        srv_cfg.lsp_servers[0].args[1],
+        format!("--config={}", mcp_bin.canonicalize().unwrap().display())
     );
 
     // 5. Editing a bundled script after trust invalidates the bundle payload digest -> Tampered.
