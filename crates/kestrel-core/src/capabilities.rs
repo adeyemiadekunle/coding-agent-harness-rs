@@ -273,7 +273,7 @@ impl ModelCapabilities {
                         supports_parallel_tools: true,
                         strict_turn_alternation: false,
                         is_reasoning_model: true,
-                        context_window: 200_000,
+                        context_window: context_window(spec.provider, &m),
                         default_max_tokens: 16_384,
                     }
                 } else {
@@ -288,7 +288,7 @@ impl ModelCapabilities {
                         supports_parallel_tools: true,
                         strict_turn_alternation: false,
                         is_reasoning_model: false,
-                        context_window: 128_000,
+                        context_window: context_window(spec.provider, &m),
                         default_max_tokens: 8_192,
                     }
                 }
@@ -311,7 +311,7 @@ impl ModelCapabilities {
                     || claude_version(&m).is_some_and(|(_, major, _)| major >= 5)
                     || m.contains("3-7")
                     || m.contains("3.7"),
-                context_window: 200_000,
+                context_window: context_window(spec.provider, &m),
                 // Thinking counts against this limit, and Claude 5 models think by default.
                 default_max_tokens: if claude_version(&m).is_some_and(|(_, major, _)| major >= 5) {
                     32_000
@@ -335,7 +335,7 @@ impl ModelCapabilities {
                 strict_turn_alternation: true,
                 is_reasoning_model: !is_gemma
                     && (m.contains("2.5") || m.contains("gemini-3") || m.contains("thinking")),
-                context_window: if is_gemma { 128_000 } else { 1_000_000 },
+                context_window: context_window(spec.provider, &m),
                 default_max_tokens: 8_192,
             },
             ProviderKind::DeepSeek => Self {
@@ -349,7 +349,7 @@ impl ModelCapabilities {
                 supports_parallel_tools: true,
                 strict_turn_alternation: false,
                 is_reasoning_model: is_r1_or_qwq,
-                context_window: 128_000,
+                context_window: context_window(spec.provider, &m),
                 default_max_tokens: 8_192,
             },
             ProviderKind::Ollama
@@ -382,15 +382,7 @@ impl ModelCapabilities {
                 supports_parallel_tools: true,
                 strict_turn_alternation: is_gemma || m.contains("claude") || m.contains("gemini"),
                 is_reasoning_model: is_r1_or_qwq || is_openai_reasoning,
-                context_window: if m.contains("gemini") {
-                    1_000_000
-                } else if m.contains("claude") || m.contains("o3") || m.contains("gpt-5") {
-                    200_000
-                } else if m.contains("7b") || m.contains("8b") || m.contains("3b") {
-                    32_768
-                } else {
-                    128_000
-                },
+                context_window: context_window(spec.provider, &m),
                 default_max_tokens: 8_192,
             },
             ProviderKind::Command => Self {
@@ -423,6 +415,99 @@ impl ModelCapabilities {
             },
         }
     }
+}
+
+/// How many input tokens a model accepts, from the providers' documentation (checked 2026-12-23).
+/// Unknown models get a cautious guess: one that is too low only compacts early, one that is too
+/// high makes requests fail.
+fn context_window(provider: ProviderKind, model: &str) -> usize {
+    const MILLION: usize = 1_048_576;
+    let name = model.rsplit('/').next().unwrap_or(model);
+
+    // Who hosts an open model decides its window.
+    match provider {
+        // The hosted Llama API allows 128K, though Llama 4 itself supports more.
+        ProviderKind::Meta => return 128_000,
+        // `deepseek-chat` and `deepseek-reasoner` are now names for DeepSeek V4 Flash.
+        ProviderKind::DeepSeek => return MILLION,
+        ProviderKind::Nvidia
+            if [
+                "qwen4",
+                "kimi-k3",
+                "nemotron-3-ultra",
+                "nemotron-3.5",
+                "glm-5.3",
+            ]
+            .iter()
+            .any(|m| name.contains(m)) =>
+        {
+            return MILLION
+        }
+        _ => {}
+    }
+
+    if name.contains("claude") || provider == ProviderKind::Anthropic {
+        return match claude_version(name) {
+            Some((_, major, minor)) if (major, minor) >= (4, 6) => 1_000_000,
+            _ => 200_000,
+        };
+    }
+    if name.contains("gemini") || (provider == ProviderKind::Gemini && !name.contains("gemma")) {
+        return MILLION;
+    }
+    if let Some(version) = version_after(name, "gpt-") {
+        return match version {
+            _ if name.contains("chat") => 128_000,
+            v if v >= (5, 4) => 922_000, // 1.05M shared with up to 128K of output
+            v if v >= (5, 0) => 272_000, // 400K shared with 128K of output
+            (4, 1) => 1_047_576,
+            _ => 128_000,
+        };
+    }
+    if ["o1", "o3", "o4"].iter().any(|m| name.starts_with(m)) || name.contains("codex") {
+        return 200_000;
+    }
+    if name.contains("grok-code") {
+        return 256_000;
+    }
+    if let Some(version) = version_after(name, "grok-") {
+        return match version {
+            (4, _) if name.contains("fast") => 2_000_000,
+            v if v >= (4, 7) => 500_000,
+            v if v >= (4, 0) => 256_000,
+            _ => 131_072,
+        };
+    }
+    if ["7b", "8b", "3b"].iter().any(|m| name.contains(m)) && provider != ProviderKind::Gemini {
+        return 32_768;
+    }
+    128_000
+}
+
+/// Reads the `5.4` in `gpt-5.4-mini`, or the `4` in `gpt-4o`, as `(major, minor)`.
+fn version_after(name: &str, prefix: &str) -> Option<(u32, u32)> {
+    let rest = &name[name.find(prefix)? + prefix.len()..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
+    let mut parts = rest[..end].split('.');
+    let major = parts.next()?.parse().ok()?;
+    Some((
+        major,
+        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
+    ))
+}
+
+/// Where compaction starts unless configured: past this, several providers charge more per token,
+/// every step gets slower, and models recall less of what they were given.
+pub const DEFAULT_COMPACT_AT_TOKENS: usize = 200_000;
+
+/// The context size at which to compact a conversation, given the user's `compact_at_tokens`
+/// setting. Always leaves a fifth of the window for the reply.
+pub fn compaction_threshold(context_window: usize, configured: Option<usize>) -> usize {
+    configured
+        .map_or(DEFAULT_COMPACT_AT_TOKENS, |n| n.max(8_000))
+        .min(context_window / 5 * 4)
 }
 
 /// Entry in the built-in curated model catalog displayed by `harness models`.
@@ -488,21 +573,21 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             spec: "openai/gpt-5",
             provider: ProviderKind::OpenAi,
             family: "OpenAI",
-            context_window: 200_000,
+            context_window: 272_000,
             notes: "Flagship reasoning & coding (developer role + reasoning_effort)",
         },
         CatalogEntry {
             spec: "openai/gpt-5-mini",
             provider: ProviderKind::OpenAi,
             family: "OpenAI",
-            context_window: 200_000,
+            context_window: 272_000,
             notes: "Fast low-cost reasoning & tool execution",
         },
         CatalogEntry {
             spec: "openai-responses/gpt-5-codex",
             provider: ProviderKind::OpenAiResponses,
             family: "OpenAI Responses",
-            context_window: 200_000,
+            context_window: 272_000,
             notes: "Dedicated Codex model via /v1/responses API",
         },
         CatalogEntry {
@@ -523,7 +608,7 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             spec: "openai/gpt-4.1",
             provider: ProviderKind::OpenAi,
             family: "OpenAI",
-            context_window: 1_000_000,
+            context_window: 1_047_576,
             notes: "1M-context coding & instruction following",
         },
         // Anthropic
@@ -531,28 +616,28 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             spec: "anthropic/claude-opus-5-6",
             provider: ProviderKind::Anthropic,
             family: "Anthropic Claude",
-            context_window: 200_000,
+            context_window: 1_000_000,
             notes: "Most capable Opus, adaptive thinking & ephemeral prompt caching",
         },
         CatalogEntry {
             spec: "anthropic/claude-sonnet-5-6",
             provider: ProviderKind::Anthropic,
             family: "Anthropic Claude",
-            context_window: 200_000,
+            context_window: 1_000_000,
             notes: "Primary coding agent workhorse with prompt caching",
         },
         CatalogEntry {
             spec: "anthropic/claude-haiku-5-5",
             provider: ProviderKind::Anthropic,
             family: "Anthropic Claude",
-            context_window: 200_000,
+            context_window: 1_000_000,
             notes: "Fast subagent & context-compaction tier",
         },
         CatalogEntry {
             spec: "anthropic/claude-sonnet-4-6",
             provider: ProviderKind::Anthropic,
             family: "Anthropic Claude",
-            context_window: 200_000,
+            context_window: 1_000_000,
             notes: "Previous-generation Sonnet with extended thinking",
         },
         // Grok (xAI)
@@ -603,21 +688,21 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             spec: "nvidia/nemotron-3.5-lightning-30b-a3b",
             provider: ProviderKind::Nvidia,
             family: "NVIDIA NIM",
-            context_window: 131_072,
+            context_window: 1_048_576,
             notes: "Fast NVIDIA Nemotron 3.5 MoE",
         },
         CatalogEntry {
             spec: "nvidia/nemotron-3-ultra-550b-a55b",
             provider: ProviderKind::Nvidia,
             family: "NVIDIA NIM",
-            context_window: 131_072,
+            context_window: 1_048_576,
             notes: "Flagship NVIDIA Nemotron Ultra reasoning model",
         },
         CatalogEntry {
             spec: "nvidia/z-ai/glm-5.3-flash",
             provider: ProviderKind::Nvidia,
             family: "NVIDIA NIM",
-            context_window: 131_072,
+            context_window: 1_048_576,
             notes: "Fast GLM-5.3 Flash hosted on NVIDIA NIM",
         },
         // Meta (Llama API)
@@ -625,21 +710,21 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             spec: "meta/Llama-4-Maverick-17B-128E-Instruct-FP8",
             provider: ProviderKind::Meta,
             family: "Meta Llama API",
-            context_window: 1_000_000,
+            context_window: 128_000,
             notes: "Llama 4 Maverick MoE multimodal & coding via api.llama.com",
         },
         CatalogEntry {
             spec: "meta/Llama-4-Scout-17B-16E-Instruct-FP8",
             provider: ProviderKind::Meta,
             family: "Meta Llama API",
-            context_window: 1_000_000,
-            notes: "Fast long-context Llama 4 Scout via api.llama.com",
+            context_window: 128_000,
+            notes: "Fast Llama 4 Scout via api.llama.com",
         },
         CatalogEntry {
             spec: "meta/Llama-3.3-70B-Instruct",
             provider: ProviderKind::Meta,
             family: "Meta Llama API",
-            context_window: 131_072,
+            context_window: 128_000,
             notes: "Reliable 70B Llama 3.3 coding model",
         },
         // DeepSeek
@@ -647,14 +732,14 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             spec: "deepseek/deepseek-chat",
             provider: ProviderKind::DeepSeek,
             family: "DeepSeek",
-            context_window: 128_000,
+            context_window: 1_048_576,
             notes: "DeepSeek V3 fast coding & tool calling",
         },
         CatalogEntry {
             spec: "deepseek/deepseek-reasoner",
             provider: ProviderKind::DeepSeek,
             family: "DeepSeek",
-            context_window: 128_000,
+            context_window: 1_048_576,
             notes: "DeepSeek R1 with reasoning_content round-tripping",
         },
         // Local & Offline

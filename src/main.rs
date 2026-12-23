@@ -7,7 +7,7 @@ use kestrel::cli::{
     WorktreeAction,
 };
 use kestrel::config::{HarnessConfig, ModelProfile};
-use kestrel::llm::capabilities::{ModelSpec, ProviderKind};
+use kestrel::llm::capabilities::{compaction_threshold, ModelSpec, ProviderKind};
 use kestrel::llm::types::ContentPart;
 use kestrel::llm::{
     has_provider_credentials, is_key_missing, list_provider_models, ClientOptions, LlmClient,
@@ -336,6 +336,7 @@ fn main() -> Result<()> {
 
     let agent_cfg = AgentConfig {
         max_steps: cli.max_steps.unwrap_or(config.max_steps),
+        compact_at_tokens: cli.compact_at.or(config.compact_at_tokens),
         stream: !cli.no_stream && config.stream,
         thinking_budget_tokens: cli.thinking_budget.or(config.thinking_budget_tokens),
         execution_mode: cli.execution_mode.unwrap_or(config.default_execution_mode),
@@ -596,6 +597,13 @@ fn cmd_models(
         println!("Strict Alternation:{}", caps.strict_turn_alternation);
         println!("Reasoning Model:   {}", caps.is_reasoning_model);
         println!("Context Window:    {}", caps.context_window);
+        println!(
+            "Compacts At:       {}",
+            compaction_threshold(
+                caps.context_window,
+                cli.compact_at.or(config.compact_at_tokens)
+            )
+        );
         println!("Default Max Tokens:{}", caps.default_max_tokens);
         return;
     }

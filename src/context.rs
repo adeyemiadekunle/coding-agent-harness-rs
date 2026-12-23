@@ -1,4 +1,6 @@
-use crate::llm::types::{strip_signed_reasoning, CompletionRequest, ContentPart, Message, Role};
+use crate::llm::types::{
+    strip_signed_reasoning, CompletionRequest, ContentPart, Message, Role, ToolDefinition,
+};
 use crate::llm::LlmClient;
 use crate::policy::PermissionMode;
 use anyhow::Result;
@@ -110,6 +112,15 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
         }
     }
     (chars / 4) + image_tokens
+}
+
+/// Estimates a whole request. Tool definitions count too, and can outweigh a short conversation.
+pub fn estimate_request_tokens(messages: &[Message], tools: &[ToolDefinition]) -> usize {
+    let schemas: usize = tools
+        .iter()
+        .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len() + 40)
+        .sum();
+    estimate_messages_tokens(messages) + schemas / 4
 }
 
 /// Trims bulky tool outputs in older messages while preserving recent messages verbatim.
@@ -224,6 +235,20 @@ fn summarize_with_llm(client: &LlmClient, old_messages: &[Message]) -> Result<St
                 transcript.push_str(&format!("[TOOL_RESULT {}]: {snippet}\n", res.name));
             }
         }
+    }
+
+    // The summarizer is often a smaller model. Two characters per token is a cautious reading, and
+    // half its window is left free. The start holds the goal, the end the current state.
+    let max_chars = client.capabilities.context_window;
+    if transcript.len() > max_chars {
+        let head = crate::tools::floor_char_boundary(&transcript, max_chars / 4);
+        let tail =
+            crate::tools::ceil_char_boundary(&transcript, transcript.len() - max_chars / 4 * 3);
+        transcript = format!(
+            "{}\n[... middle of the session left out ...]\n{}",
+            &transcript[..head],
+            &transcript[tail..]
+        );
     }
 
     let mut req = CompletionRequest::new(

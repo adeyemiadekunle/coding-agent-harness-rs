@@ -305,7 +305,7 @@ impl AnthropicProvider {
 
         let stop_reason = match v.get("stop_reason").and_then(|s| s.as_str()) {
             Some("tool_use") => StopReason::ToolUse,
-            Some("max_tokens") => StopReason::MaxTokens,
+            Some("max_tokens" | "model_context_window_exceeded") => StopReason::MaxTokens,
             Some("stop_sequence") => StopReason::StopSequence,
             _ => {
                 if parts.iter().any(|p| matches!(p, ContentPart::ToolCall(_))) {
@@ -711,7 +711,7 @@ impl AnthropicProvider {
 
         let stop_reason = match stop_reason_str.as_deref() {
             Some("tool_use") => StopReason::ToolUse,
-            Some("max_tokens") => StopReason::MaxTokens,
+            Some("max_tokens" | "model_context_window_exceeded") => StopReason::MaxTokens,
             Some("stop_sequence") => StopReason::StopSequence,
             _ => {
                 if parts.iter().any(|p| matches!(p, ContentPart::ToolCall(_))) {

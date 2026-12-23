@@ -31,6 +31,33 @@ pub enum LlmError {
     Parse(String),
 }
 
+impl LlmError {
+    /// True when the provider refused the request for being larger than the model's window.
+    pub fn is_context_overflow(&self) -> bool {
+        let text = match self {
+            Self::HttpStatus {
+                status: 400 | 413 | 422,
+                body,
+            } => body,
+            Self::Transport(body) => body,
+            _ => return false,
+        }
+        .to_ascii_lowercase();
+        [
+            "prompt is too long",
+            "context_length_exceeded",
+            "maximum context length",
+            "maximum prompt length",
+            "context window",
+            "input token count",
+            "input tokens exceed",
+            "exceeds the available context size",
+        ]
+        .iter()
+        .any(|t| text.contains(t))
+    }
+}
+
 pub fn classify_http_error(status: u16, headers: &[(String, String)], body: &str) -> LlmError {
     if status == 429 {
         let retry_after_ms = headers

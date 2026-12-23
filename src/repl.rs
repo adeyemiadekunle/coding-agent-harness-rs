@@ -1,7 +1,6 @@
 use crate::agent::{AgentHarness, TerminalEventSink};
 use crate::codemode::ExecutionMode;
 use crate::config::{HarnessConfig, ModelProfile};
-use crate::context::{compact_conversation, estimate_messages_tokens};
 use crate::llm::capabilities::{ModelSpec, ProviderKind, ToolCallMode};
 use crate::llm::{has_provider_credentials, is_key_missing, list_provider_models, ClientOptions};
 use crate::policy::PermissionMode;
@@ -351,24 +350,20 @@ fn handle_slash_command(
             }
         }
         "/compact" => {
-            let before = estimate_messages_tokens(&harness.session.messages);
-            let compacted =
-                compact_conversation(Some(&harness.client), &harness.session.messages, 6)?;
-            let after = estimate_messages_tokens(&compacted);
-            harness.session.messages = compacted;
+            let (before, after) = harness.compact_now(0)?;
             println!("Compacted context: {before} -> {after} est. tokens");
         }
         "/tokens" => {
-            let est = estimate_messages_tokens(&harness.session.messages);
             let u = &harness.session.total_usage;
             println!(
-                "Session usage: in={}, out={}, reasoning={}, cached={}, est_context={}/{}",
+                "Session usage: in={}, out={}, reasoning={}, cached={}, context={}/{} (compacts at {})",
                 u.input_tokens,
                 u.output_tokens,
                 u.reasoning_tokens,
                 u.cached_tokens,
-                est,
-                harness.client.capabilities.context_window
+                harness.context_tokens(),
+                harness.client.capabilities.context_window,
+                harness.compact_at()
             );
         }
         "/save" => {

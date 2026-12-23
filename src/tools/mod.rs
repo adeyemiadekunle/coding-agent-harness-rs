@@ -284,7 +284,7 @@ pub(crate) fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+pub(crate) fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
     while idx < s.len() && !s.is_char_boundary(idx) {
         idx += 1;
     }

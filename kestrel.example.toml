@@ -5,6 +5,8 @@ default_execution_mode = "code"
 sandbox_mode = "auto"
 max_steps = 24
 stream = true
+# Compact the conversation at this many tokens (default 200000, at most 80% of the model's window)
+# compact_at_tokens = 600000
 
 # Optional Role-Based Multi-Model Router + Failover
 [router]

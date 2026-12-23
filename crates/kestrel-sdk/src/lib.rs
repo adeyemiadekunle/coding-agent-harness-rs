@@ -122,6 +122,7 @@ pub struct HeadlessHarnessBuilder {
     execution_mode: Option<ExecutionMode>,
     sandbox_mode: Option<SandboxMode>,
     max_steps: Option<usize>,
+    compact_at_tokens: Option<usize>,
     stream: Option<bool>,
     thinking_budget_tokens: Option<u32>,
     planner_model: Option<String>,
@@ -148,6 +149,7 @@ impl HeadlessHarnessBuilder {
             execution_mode: None,
             sandbox_mode: None,
             max_steps: None,
+            compact_at_tokens: None,
             stream: None,
             thinking_budget_tokens: None,
             planner_model: None,
@@ -204,6 +206,13 @@ impl HeadlessHarnessBuilder {
 
     pub fn max_steps(mut self, steps: usize) -> Self {
         self.max_steps = Some(steps);
+        self
+    }
+
+    /// Context size at which to compact the conversation (default 200,000 tokens, at most 80% of
+    /// the model's window).
+    pub fn compact_at_tokens(mut self, tokens: usize) -> Self {
+        self.compact_at_tokens = Some(tokens);
         self
     }
 
@@ -362,6 +371,7 @@ impl HeadlessHarnessBuilder {
 
         let agent_cfg = AgentConfig {
             max_steps: self.max_steps.unwrap_or(config.max_steps),
+            compact_at_tokens: self.compact_at_tokens.or(config.compact_at_tokens),
             stream: self.stream.unwrap_or(config.stream),
             thinking_budget_tokens: self
                 .thinking_budget_tokens

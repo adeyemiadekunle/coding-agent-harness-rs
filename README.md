@@ -163,7 +163,7 @@ Pass any model via `--model <spec>` or `KESTREL_MODEL` (with automatic fallback 
 | `anthropic/claude-sonnet-5-6` | Anthropic Messages | `ANTHROPIC_API_KEY` | Ephemeral `cache_control` (system + last tool), `thinking` (adaptive on Claude 4.6+), strict alternation |
 | `grok/grok-4` | Grok (xAI) | `XAI_API_KEY` / `GROK_API_KEY` | `api.x.ai/v1`, OpenAI Chat streaming & tools |
 | `nvidia/qwen/qwen4-35b-a3b` | NVIDIA NIM | `NVIDIA_API_KEY` / `NGC_API_KEY` | `integrate.api.nvidia.com/v1`, preserves `<org>/<model>` IDs |
-| `meta/Llama-4-Maverick-17B-128E-Instruct-FP8` | Meta Llama API | `META_API_KEY` / `LLAMA_API_KEY` | `api.llama.com/compat/v1`, 1M context multimodal & coding |
+| `meta/Llama-4-Maverick-17B-128E-Instruct-FP8` | Meta Llama API | `META_API_KEY` / `LLAMA_API_KEY` | `api.llama.com/compat/v1`, 128K context multimodal & coding |
 | `deepseek/deepseek-reasoner` | DeepSeek | `DEEPSEEK_API_KEY` | `reasoning_content` round-tripping, auto XML fallback if needed |
 | `ollama/qwen2.5-coder:32b` | Ollama Local | *(none; `OLLAMA_HOST`)* | NDJSON streaming, object `arguments`, auto XML fallback |
 | `compatible/<model>` *(or custom alias)* | OpenAI-Compatible | `LLM_API_KEY` / `API_KEY` | Any user-added endpoint via `kestrel models add` or `[profiles.*]` |
@@ -243,7 +243,7 @@ cargo run -- repl --model ollama/qwen2.5-coder:32b --execution-mode classic
 | `/diff` | Show file changes recorded in the last turn |
 | `/undo` | Revert all file edits/creations from the last turn |
 | `/compact` | Compact older conversation turns into a structured summary |
-| `/tokens` | Show token usage and context window estimate |
+| `/tokens` | Show token usage, context size, window and compaction point |
 | `/save` / `/sessions` | Save current session or list saved sessions in `.kestrel/sessions/` |
 | `/clear` / `/quit` | Clear history or exit REPL |
 
@@ -502,5 +502,7 @@ Config files load in priority order (with automatic backward-compatible fallback
 3. `./harness.toml` (legacy) -> `./kestrel.toml`
 4. `--config <PATH>`
 5. Environment variables (`KESTREL_MODEL`, `KESTREL_BASE_URL`, `KESTREL_API_KEY`, fallback `HARNESS_*`, provider keys: auto-loaded from `.env` if not already exported) and CLI flags
+
+Long conversations are compacted automatically: old tool output is shortened, then older messages are summarized by the fast model. This starts at 200,000 tokens, or at 80% of the model's window if that is less. Change it with `compact_at_tokens` or `--compact-at`, up to that 80%. If Kestrel has a model's window wrong, set `context_window` in a profile; `kestrel models <spec>` shows both values.
 
 Workspace rule files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`) are automatically discovered and injected into the system prompt. See [kestrel.example.toml](kestrel.example.toml) and [CHANGELOG.md](CHANGELOG.md).

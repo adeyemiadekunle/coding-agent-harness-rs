@@ -84,6 +84,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub max_steps: Option<usize>,
 
+    /// Context size in tokens at which to compact the conversation (default 200000, at most 80% of the model's window)
+    #[arg(long, global = true, value_name = "TOKENS")]
+    pub compact_at: Option<usize>,
+
     /// Disable streaming output
     #[arg(long, global = true)]
     pub no_stream: bool,

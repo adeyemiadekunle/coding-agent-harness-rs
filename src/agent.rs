@@ -2,9 +2,9 @@ use crate::checkpoint::CheckpointManager;
 use crate::codemode::tool_search::ToolCatalog;
 use crate::codemode::{render_codemode_system_section, ExecutionMode};
 use crate::context::{
-    build_system_prompt, compact_conversation, estimate_messages_tokens, prune_old_tool_outputs,
+    build_system_prompt, compact_conversation, estimate_request_tokens, prune_old_tool_outputs,
 };
-use crate::llm::capabilities::{ModelCapabilities, ProviderKind};
+use crate::llm::capabilities::{compaction_threshold, ModelCapabilities, ProviderKind};
 use crate::llm::transport::LlmError;
 use crate::llm::types::{
     strip_signed_reasoning, CompletionRequest, ContentPart, Message, Role, StopReason, StreamEvent,
@@ -382,6 +382,8 @@ pub struct AgentConfig {
     pub max_subagent_depth: usize,
     pub extra_instructions: Option<String>,
     pub execution_mode: ExecutionMode,
+    /// Context size at which to compact; see [`compaction_threshold`].
+    pub compact_at_tokens: Option<usize>,
 }
 
 impl Default for AgentConfig {
@@ -394,8 +396,14 @@ impl Default for AgentConfig {
             max_subagent_depth: 2,
             extra_instructions: None,
             execution_mode: ExecutionMode::Code,
+            compact_at_tokens: None,
         }
     }
+}
+
+fn is_context_overflow(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<LlmError>()
+        .is_some_and(LlmError::is_context_overflow)
 }
 
 pub struct AgentHarness {
@@ -424,6 +432,10 @@ pub struct AgentHarness {
     session_start_fired: bool,
     activated_skills: std::collections::HashSet<String>,
     skill_index_sent: bool,
+    /// Input tokens the provider reported for the last request, relative to our estimate of it.
+    token_ratio: Option<f64>,
+    /// Raised when compaction cannot get far below the threshold, so it does not run every step.
+    compact_floor: usize,
 }
 
 impl AgentHarness {
@@ -497,6 +509,8 @@ impl AgentHarness {
             session_start_fired: false,
             activated_skills: std::collections::HashSet::new(),
             skill_index_sent: false,
+            token_ratio: None,
+            compact_floor: 0,
         }
     }
 
@@ -618,6 +632,8 @@ impl AgentHarness {
         self.session.model_spec = new_client.spec.canonical_id();
         self.router.executor = new_client.clone();
         self.client = new_client;
+        self.token_ratio = None;
+        self.compact_floor = 0;
         Ok(caps)
     }
 
@@ -843,7 +859,35 @@ impl AgentHarness {
             req.stream = self.config.stream && self.client.capabilities.supports_streaming;
             req.thinking_budget_tokens = self.config.thinking_budget_tokens;
 
-            let (resp, used_fallback, step_cost_usd) = self.call_with_retries(&req, sink)?;
+            let mut result = self.call_with_retries(&req, sink);
+            if result.as_ref().is_err_and(is_context_overflow) {
+                // The window is smaller, or the text denser, than we thought.
+                let estimate = estimate_request_tokens(&req.messages, &req.tools).max(1);
+                let window = self.client.capabilities.context_window as f64;
+                let ratio = self.token_ratio.unwrap_or(1.0);
+                self.token_ratio = Some(ratio.max(window / estimate as f64));
+                let (before, after) = self.compact_now(0)?;
+                if after < before {
+                    sink.on_event(&HarnessEvent::ContextCompacted {
+                        before_est_tokens: before,
+                        after_est_tokens: after,
+                    });
+                    req.messages = self.session.messages.clone();
+                    result = self.call_with_retries(&req, sink);
+                }
+            }
+            let (resp, used_fallback, step_cost_usd, failed_over) = result?;
+            // Another model counts tokens differently.
+            if !failed_over && resp.usage.input_tokens > 0 {
+                let estimate = estimate_request_tokens(&req.messages, &req.tools).max(1);
+                let ratio = resp.usage.input_tokens as f64 / estimate as f64;
+                // Ollama can leave out the part of the prompt it had cached.
+                let lowest = match self.client.spec.provider {
+                    ProviderKind::Ollama => 1.0,
+                    _ => 0.25,
+                };
+                self.token_ratio = Some(ratio.clamp(lowest, 8.0));
+            }
             if used_fallback {
                 sink.on_event(&HarnessEvent::FallbackActivated {
                     reason: "Model rejected native `tools`; switched automatically to XML/ReAct tool mode.".into(),
@@ -860,7 +904,7 @@ impl AgentHarness {
             if tool_calls.is_empty() {
                 final_text = text;
                 if resp.stop_reason == StopReason::MaxTokens {
-                    let note = "\n[response cut off: the model reached its output token limit]";
+                    let note = "\n[response cut off: the model reached its token limit]";
                     sink.on_event(&HarnessEvent::TextDelta(note.into()));
                     final_text.push_str(note);
                 }
@@ -933,43 +977,67 @@ impl AgentHarness {
         Ok(final_text)
     }
 
+    /// Size of the next request in tokens: our estimate, scaled by how the provider counted the
+    /// last one.
+    pub fn context_tokens(&self) -> usize {
+        let estimate = estimate_request_tokens(&self.session.messages, &self.tools.definitions());
+        (estimate as f64 * self.token_ratio.unwrap_or(1.0)) as usize
+    }
+
+    /// Context size at which this session is compacted.
+    pub fn compact_at(&self) -> usize {
+        compaction_threshold(
+            self.client.capabilities.context_window,
+            self.config.compact_at_tokens,
+        )
+    }
+
     fn maybe_compact_context(&mut self, sink: &dyn EventSink) -> Result<()> {
-        let threshold = (self.client.capabilities.context_window as f64 * 0.80) as usize;
-        let before = estimate_messages_tokens(&self.session.messages);
-        if before <= threshold {
+        if self.context_tokens() < self.compact_at() / 2 {
+            self.compact_floor = 0; // the conversation was cleared or undone
+        }
+        let limit = compaction_threshold(self.client.capabilities.context_window, Some(usize::MAX));
+        let threshold = self.compact_at().max(self.compact_floor).min(limit);
+        if self.context_tokens() <= threshold {
             return Ok(());
         }
-
-        prune_old_tool_outputs(&mut self.session.messages, 8, 600);
-        let after_prune = estimate_messages_tokens(&self.session.messages);
-        if after_prune <= threshold {
+        // Aim well below the threshold: each compaction also discards the provider's prompt cache.
+        let (before, after) = self.compact_now(threshold / 4 * 3)?;
+        self.compact_floor = after / 4 * 5;
+        if after < before {
             sink.on_event(&HarnessEvent::ContextCompacted {
                 before_est_tokens: before,
-                after_est_tokens: after_prune,
+                after_est_tokens: after,
             });
-            return Ok(());
         }
-
-        let compacted =
-            compact_conversation(Some(self.router.fast_client()), &self.session.messages, 6)?;
-        let after = estimate_messages_tokens(&compacted);
-        self.session.messages = compacted;
-        // Compaction may summarize away earlier auto-activated skill bodies or the skill index;
-        // allow matching skills and the index to re-attach cleanly on subsequent turns.
-        self.activated_skills.clear();
-        self.skill_index_sent = false;
-        sink.on_event(&HarnessEvent::ContextCompacted {
-            before_est_tokens: before,
-            after_est_tokens: after,
-        });
         Ok(())
+    }
+
+    /// Shortens old tool output, then summarizes older messages if the context is still above
+    /// `target` tokens. Returns its size before and after.
+    pub fn compact_now(&mut self, target: usize) -> Result<(usize, usize)> {
+        let before = self.context_tokens();
+        prune_old_tool_outputs(&mut self.session.messages, 8, 600);
+        if self.context_tokens() > target {
+            let old_len = self.session.messages.len();
+            let compacted =
+                compact_conversation(Some(self.router.fast_client()), &self.session.messages, 6)?;
+            if compacted.len() < old_len {
+                self.session.messages = compacted;
+                // The summary may have replaced skill bodies or the skill index; let them be
+                // attached again.
+                self.activated_skills.clear();
+                self.skill_index_sent = false;
+            }
+        }
+        Ok((before, self.context_tokens()))
     }
 
     fn call_with_retries(
         &self,
         req: &CompletionRequest,
         sink: &dyn EventSink,
-    ) -> Result<(crate::llm::types::CompletionResponse, bool, f64)> {
+    ) -> Result<(crate::llm::types::CompletionResponse, bool, f64, bool)> {
         let mut attempt = 0usize;
         loop {
             let streamed_text = std::cell::Cell::new(false);
@@ -1017,7 +1085,7 @@ impl AgentHarness {
                     if !streamed_text.get() && !text.is_empty() {
                         sink.on_event(&HarnessEvent::TextDelta(text));
                     }
-                    return Ok((resp, used_xml, step_cost_usd));
+                    return Ok((resp, used_xml, step_cost_usd, failover.is_some()));
                 }
                 Err(err) => {
                     let retry_ms = match &err {

@@ -7,14 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Must be resolved before the next release
-- **Context limits and compaction.**
-  - [ ] Use each model's real context window (many are 1M tokens; Claude is fixed at 200K here), with a separate, configurable compaction threshold.
-  - [ ] Measure context from the usage the provider reports. The current estimate (4 characters per token) leaves out tool definitions.
-
 ### Added
 - `kestrel auth login|list|logout` saves API keys in the macOS Keychain, Windows Credential Manager or Linux Secret Service, with an owner-only file as fallback. Keys are typed at a hidden prompt and checked with the provider first.
 - Kestrel asks for a provider and key on first run, and for a missing key at startup, with `/login`, and in the TUI when you switch to a model without one. `kestrel doctor` shows where each key comes from.
+- `compact_at_tokens` in `kestrel.toml`, `--compact-at` and the Rust SDK's `compact_at_tokens()` set the context size at which a conversation is compacted.
 
 ### Security
 - `KESTREL_API_KEY` and `KESTREL_BASE_URL` now apply only to the main model and to other models from the same provider. Before, planner, fast, fallback and subagent models from other providers received that key too. Switching models over JSON-RPC no longer carries a key to a different provider.
@@ -32,7 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **TUI**: approving a request takes `y`; Enter no longer approves.
 - Claude 4.6 and later use adaptive thinking, and the model catalog lists current Claude models. Anthropic input token counts now include cache reads.
 
+- **Context windows** follow the providers' documentation: Claude 4.6 and later 1M (was 200K), GPT-5 272K of input, DeepSeek and several NVIDIA-hosted models 1M. Models on Meta's hosted API are now 128K (was 1M).
+- **Compaction** starts at 200,000 tokens, or at 80% of the window if that is less, instead of always at 80%. Above that size several providers charge more per token. It uses the token counts the provider reports, and counts tool definitions.
+- **Ollama** is asked for the whole `context_window` you configure. It was silently limited to 131,072 tokens.
+
 ### Fixed
+- A request the provider refuses as too long is compacted and sent again instead of ending the turn. Compaction no longer runs on every step when it cannot shrink the conversation, and what it summarizes always fits the summarizing model.
 - With `--no-stream`, `kestrel run` and the REPL never printed the model's answer.
 - **Code Mode**: scripts could crash the process (cyclic values, deep nesting, self-mutating methods, runaway strings). These are now errors, and scripts cannot catch their own resource limits. Compound assignment to elements, `finally`, escapes, number literals, `parseInt` and regular expression replacement follow JavaScript.
 - **Providers**: errors sent inside a stream, cut-off streams and malformed tool arguments are reported instead of being treated as complete answers. Claude's signed and redacted thinking is sent back unchanged.

@@ -85,6 +85,10 @@ pub struct HarnessConfig {
     pub sandbox_passthrough_env: Vec<String>,
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
+    /// Context size at which to compact the conversation. Defaults to 200,000 tokens, or four
+    /// fifths of the model's window if that is less.
+    #[serde(default)]
+    pub compact_at_tokens: Option<usize>,
     #[serde(default = "default_stream")]
     pub stream: bool,
     #[serde(default)]
@@ -133,6 +137,7 @@ impl Default for HarnessConfig {
             sandbox_mode: SandboxMode::Auto,
             sandbox_passthrough_env: Vec::new(),
             max_steps: default_max_steps(),
+            compact_at_tokens: None,
             stream: default_stream(),
             thinking_budget_tokens: None,
             router: RouterConfig::default(),
@@ -158,6 +163,7 @@ struct PartialHarnessConfig {
     #[serde(default)]
     sandbox_passthrough_env: Vec<String>,
     max_steps: Option<usize>,
+    compact_at_tokens: Option<usize>,
     stream: Option<bool>,
     thinking_budget_tokens: Option<u32>,
     #[serde(default)]
@@ -424,6 +430,9 @@ impl HarnessConfig {
         }
         if let Some(ms) = parsed.max_steps {
             self.max_steps = ms;
+        }
+        if parsed.compact_at_tokens.is_some() {
+            self.compact_at_tokens = parsed.compact_at_tokens;
         }
         if let Some(st) = parsed.stream {
             self.stream = st;

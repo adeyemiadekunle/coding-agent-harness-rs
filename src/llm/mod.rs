@@ -736,6 +736,7 @@ pub fn list_provider_models(
                         .get("context_length")
                         .or_else(|| item.get("context_window"))
                         .or_else(|| item.get("max_model_len"))
+                        .or_else(|| item.get("max_input_tokens"))
                         .and_then(|n| n.as_u64())
                         .map(|n| n as usize);
                     let display_name = item

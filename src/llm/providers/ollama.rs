@@ -95,7 +95,7 @@ impl OllamaProvider {
         if let Some(max_tok) = req.max_tokens {
             options.insert("num_predict".into(), json!(max_tok));
         }
-        options.insert("num_ctx".into(), json!(caps.context_window.min(131_072)));
+        options.insert("num_ctx".into(), json!(caps.context_window));
 
         let mut body = serde_json::Map::new();
         body.insert("model".into(), json!(req.model));
