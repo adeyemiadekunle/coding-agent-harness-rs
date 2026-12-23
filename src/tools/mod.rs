@@ -4,6 +4,7 @@ pub mod fs_tools;
 pub mod memory_tools;
 pub mod plan_tool;
 pub mod search_tools;
+pub mod skill_tools;
 pub mod subagent_tool;
 pub mod task_tools;
 pub mod worktree_tools;
@@ -63,6 +64,7 @@ pub struct ToolContext {
     pub memory: Arc<crate::memory::MemoryStore>,
     pub lsp: Arc<LspManager>,
     pub tasks: Arc<crate::tasks::BackgroundTaskManager>,
+    pub skills: Arc<crate::skills::SkillManager>,
     pub depth: usize,
     pub max_depth: usize,
 }
@@ -144,6 +146,9 @@ impl ToolRegistry {
             (Arc::new(RepoMapTool), false),
             (Arc::new(DiagnosticsTool), false),
             (Arc::new(memory_tools::MemorySearchTool), false),
+            (Arc::new(skill_tools::SkillListTool), false),
+            (Arc::new(skill_tools::SkillLoadTool), false),
+            (Arc::new(skill_tools::SkillReadResourceTool), false),
             (Arc::new(worktree_tools::WorktreeListTool), false),
             (Arc::new(worktree_tools::WorktreeDiffTool), false),
             (Arc::new(LspDefinitionTool), true),

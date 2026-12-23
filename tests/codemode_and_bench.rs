@@ -44,6 +44,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             dir.path().to_path_buf(),
         )),
+        skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
     }

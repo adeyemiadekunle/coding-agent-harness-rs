@@ -74,6 +74,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             dir.path().to_path_buf(),
         )),
+        skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
     }
@@ -273,6 +274,7 @@ fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
         tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
             tmp.path().to_path_buf(),
         )),
+        skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
     };

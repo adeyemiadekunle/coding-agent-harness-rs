@@ -266,6 +266,7 @@ pub struct AgentHarness {
     pub plan: Arc<Mutex<Vec<PlanStep>>>,
     pub vm_state: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
     pub memory: Arc<MemoryStore>,
+    pub skills: Arc<crate::skills::SkillManager>,
     pub lsp: Arc<crate::intel::lsp::LspManager>,
     pub tasks: Arc<crate::tasks::BackgroundTaskManager>,
     pub hooks: Arc<crate::hooks::HookRunner>,
@@ -274,6 +275,8 @@ pub struct AgentHarness {
     pub harness_config: Option<Arc<crate::config::HarnessConfig>>,
     pub depth: usize,
     session_start_fired: bool,
+    activated_skills: std::collections::HashSet<String>,
+    skill_index_sent: bool,
 }
 
 impl AgentHarness {
@@ -288,6 +291,10 @@ impl AgentHarness {
         let plan = Arc::new(Mutex::new(Vec::new()));
         let vm_state = Arc::new(Mutex::new(BTreeMap::new()));
         let memory = Arc::new(MemoryStore::new(&policy.canonical_root));
+        let skills = Arc::new(crate::skills::SkillManager::discover(
+            &policy.canonical_root,
+            &[],
+        ));
         let lsp = Arc::new(crate::intel::lsp::LspManager::new(
             policy.canonical_root.clone(),
             Vec::new(),
@@ -316,6 +323,7 @@ impl AgentHarness {
             plan,
             vm_state,
             memory,
+            skills,
             lsp,
             tasks,
             hooks,
@@ -324,7 +332,13 @@ impl AgentHarness {
             harness_config: None,
             depth: 0,
             session_start_fired: false,
+            activated_skills: std::collections::HashSet::new(),
+            skill_index_sent: false,
         }
+    }
+
+    pub fn set_skills(&mut self, skills: Arc<crate::skills::SkillManager>) {
+        self.skills = skills;
     }
 
     pub fn set_hooks(&mut self, hooks: Vec<crate::hooks::HookConfig>) {
@@ -502,6 +516,28 @@ impl AgentHarness {
         if let Some(mem_block) = self.memory.render_recall_prompt(user_prompt, 6) {
             sys.push_str(&mem_block);
         }
+        // Keep untrusted workspace/user skill metadata out of the trusted system prompt;
+        // attach the sanitized `<available_skills>` index once per session on the user turn.
+        let mut auto_skill_blocks = String::new();
+        if !self.skill_index_sent {
+            if let Some(skill_index) = self.skills.render_prompt_index() {
+                auto_skill_blocks.push_str(&skill_index);
+                self.skill_index_sent = true;
+            }
+        }
+        let auto_skills =
+            self.skills
+                .select_auto_activated(user_prompt, &[], &self.activated_skills);
+        for sk in auto_skills {
+            self.activated_skills
+                .insert(sk.meta.name.to_ascii_lowercase());
+            auto_skill_blocks.push_str(&format!(
+                "\n<auto_activated_skill name=\"{}\" source=\"{}\">\n{}\n</auto_activated_skill>\n",
+                sk.meta.name,
+                sk.source.label(),
+                sk.body
+            ));
+        }
         if self
             .session
             .messages
@@ -513,42 +549,49 @@ impl AgentHarness {
             self.session.messages.insert(0, Message::system(sys));
         }
 
-        let effective_prompt = if let Some(ref planner) = self.router.planner {
-            let mut plan_req = CompletionRequest::new(
-                planner.spec.model.clone(),
-                vec![
-                    Message::system("You are the Architect/Planner tier. Produce a concise 3-5 step implementation plan for the coding task. Do not output code blocks unless essential."),
-                    Message::user(user_prompt),
-                ],
-            );
-            plan_req.stream = false;
-            plan_req.max_tokens = Some(512);
-            if let Ok((plan_resp, _)) = planner.complete(&plan_req, None) {
-                self.session.total_usage.accumulate(&plan_resp.usage);
-                self.session.total_cost_usd += planner.estimate_cost_usd(&plan_resp.usage);
-                let plan_txt = plan_resp.message.text_content();
-                if !plan_txt.trim().is_empty() {
-                    let preview: String = plan_txt
-                        .lines()
-                        .take(2)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(120)
-                        .collect();
-                    sink.on_event(&HarnessEvent::ArchitectPlanGenerated {
-                        model: planner.spec.canonical_id(),
-                        plan_preview: preview,
-                    });
-                    format!("{user_prompt}\n\n<architect_plan>\n{plan_txt}\n</architect_plan>")
+        let effective_prompt = {
+            let base = if let Some(ref planner) = self.router.planner {
+                let mut plan_req = CompletionRequest::new(
+                    planner.spec.model.clone(),
+                    vec![
+                        Message::system("You are the Architect/Planner tier. Produce a concise 3-5 step implementation plan for the coding task. Do not output code blocks unless essential."),
+                        Message::user(user_prompt),
+                    ],
+                );
+                plan_req.stream = false;
+                plan_req.max_tokens = Some(512);
+                if let Ok((plan_resp, _)) = planner.complete(&plan_req, None) {
+                    self.session.total_usage.accumulate(&plan_resp.usage);
+                    self.session.total_cost_usd += planner.estimate_cost_usd(&plan_resp.usage);
+                    let plan_txt = plan_resp.message.text_content();
+                    if !plan_txt.trim().is_empty() {
+                        let preview: String = plan_txt
+                            .lines()
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(120)
+                            .collect();
+                        sink.on_event(&HarnessEvent::ArchitectPlanGenerated {
+                            model: planner.spec.canonical_id(),
+                            plan_preview: preview,
+                        });
+                        format!("{user_prompt}\n\n<architect_plan>\n{plan_txt}\n</architect_plan>")
+                    } else {
+                        user_prompt.to_string()
+                    }
                 } else {
                     user_prompt.to_string()
                 }
             } else {
                 user_prompt.to_string()
+            };
+            if auto_skill_blocks.is_empty() {
+                base
+            } else {
+                format!("{base}\n{auto_skill_blocks}")
             }
-        } else {
-            user_prompt.to_string()
         };
 
         let mut user_parts = vec![ContentPart::text(effective_prompt)];
@@ -691,6 +734,10 @@ impl AgentHarness {
             compact_conversation(Some(self.router.fast_client()), &self.session.messages, 6)?;
         let after = estimate_messages_tokens(&compacted);
         self.session.messages = compacted;
+        // Compaction may summarize away earlier auto-activated skill bodies or the skill index;
+        // allow matching skills and the index to re-attach cleanly on subsequent turns.
+        self.activated_skills.clear();
+        self.skill_index_sent = false;
         sink.on_event(&HarnessEvent::ContextCompacted {
             before_est_tokens: before,
             after_est_tokens: after,
@@ -783,6 +830,7 @@ impl AgentHarness {
                 policy: self.policy.clone(),
                 checkpoints: self.checkpoints.clone(),
                 memory: self.memory.clone(),
+                skills: self.skills.clone(),
                 lsp: self.lsp.clone(),
                 tasks: self.tasks.clone(),
                 hooks: self.hooks.clone(),
@@ -806,6 +854,7 @@ impl AgentHarness {
             memory: self.memory.clone(),
             lsp: self.lsp.clone(),
             tasks: self.tasks.clone(),
+            skills: self.skills.clone(),
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
         }
@@ -958,6 +1007,7 @@ struct HarnessSubagentSpawner {
     checkpoints: Arc<CheckpointManager>,
     memory: Arc<MemoryStore>,
     lsp: Arc<crate::intel::lsp::LspManager>,
+    skills: Arc<crate::skills::SkillManager>,
     tasks: Arc<crate::tasks::BackgroundTaskManager>,
     hooks: Arc<crate::hooks::HookRunner>,
     audit: Arc<crate::hooks::AuditLogger>,
@@ -1104,6 +1154,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
             }
         }
         child.memory = self.memory.clone();
+        child.skills = self.skills.clone();
         child.tasks = self.tasks.clone();
         child.hooks = self.hooks.clone();
         child.audit = self.audit.clone();
