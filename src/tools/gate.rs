@@ -1,5 +1,6 @@
 use crate::hooks::{AuditLogger, HookEvent, HookRunner};
 use crate::llm::types::malformed_arguments;
+use crate::policy::PermissionMode;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use serde_json::Value;
 use std::sync::Arc;
@@ -34,12 +35,50 @@ impl GatedOutput {
     }
 }
 
+/// Says why a tool is missing when the permission mode is the reason.
+pub fn unknown_tool(name: &str, ctx: &ToolContext) -> String {
+    let mut text = format!("unknown tool: {name}");
+    if ctx.policy.mode == PermissionMode::ReadOnly {
+        text.push_str(
+            ". This session is read-only, so tools that change files or run commands are not available",
+        );
+    }
+    text
+}
+
+/// Turns `"true"` and `"5"` into the boolean or number the tool declares. Models send such text, and
+/// tools would ignore it and quietly use their default.
+fn fix_argument_types(tool: &dyn Tool, args: &mut Value) {
+    let Some(args) = args.as_object_mut() else {
+        return;
+    };
+    if !args.values().any(Value::is_string) {
+        return;
+    }
+    let schema = tool.definition().parameters;
+    for (name, value) in args.iter_mut() {
+        let Some(text) = value.as_str().map(|s| s.trim().to_ascii_lowercase()) else {
+            continue;
+        };
+        let parsed = serde_json::from_str::<Value>(&text).ok();
+        let fixed = match schema["properties"][name.as_str()]["type"].as_str() {
+            Some("boolean") => parsed.filter(Value::is_boolean),
+            Some("integer") => parsed.filter(|v| v.is_i64() || v.is_u64()),
+            Some("number") => parsed.filter(Value::is_number),
+            _ => None,
+        };
+        if let Some(fixed) = fixed {
+            *value = fixed;
+        }
+    }
+}
+
 impl ToolGate {
     pub fn execute(
         &self,
         name: &str,
         tool: Option<Arc<dyn Tool>>,
-        args: Value,
+        mut args: Value,
         ctx: &ToolContext,
     ) -> GatedOutput {
         let start = Instant::now();
@@ -54,6 +93,9 @@ impl ToolGate {
                 output: ToolOutput::err(msg),
                 hook_context: Vec::new(),
             };
+        }
+        if let Some(tool) = &tool {
+            fix_argument_types(tool.as_ref(), &mut args);
         }
         let root = &ctx.policy.canonical_root;
         let pre = self.hooks.run_event(
@@ -88,7 +130,7 @@ impl ToolGate {
                 t.execute(args.clone(), ctx)
             }))
             .unwrap_or_else(|_| ToolOutput::err(format!("internal error: tool '{name}' panicked"))),
-            None => ToolOutput::err(format!("unknown tool: {name}")),
+            None => ToolOutput::err(unknown_tool(name, ctx)),
         };
         if !output.is_error {
             let ran_check = match name {

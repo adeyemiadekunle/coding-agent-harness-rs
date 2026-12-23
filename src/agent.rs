@@ -1389,15 +1389,17 @@ impl AgentHarness {
     /// Runs one tool on behalf of an external client (MCP, JSON-RPC, HTTP) through the same hook
     /// and audit gate as model-issued calls.
     pub fn execute_tool(&self, name: &str, args: serde_json::Value) -> ToolOutput {
-        let tool = self
-            .catalog
-            .get(name)
-            .cloned()
-            .or_else(|| self.tools.get(name));
         let ctx = self.make_tool_context();
         ctx.gate
-            .execute(name, tool, args, &ctx)
+            .execute(name, self.find_tool(name), args, &ctx)
             .into_output_with_context()
+    }
+
+    /// Models sometimes call a tool by name that only scripts were told about. It is the same tool
+    /// with the same permissions, so there is no reason to refuse.
+    fn find_tool(&self, name: &str) -> Option<Arc<dyn crate::tools::Tool>> {
+        let known = self.catalog.get(name).cloned();
+        known.or_else(|| self.tools.get(name))
     }
 
     /// Runs a Code Mode script regardless of which tools the current execution mode exposes.
@@ -1428,25 +1430,20 @@ impl AgentHarness {
             && self.client.capabilities.supports_parallel_tools
             && calls
                 .iter()
-                .all(|tc| self.tools.get(&tc.name).is_some_and(|t| t.is_read_only()));
+                .all(|tc| self.find_tool(&tc.name).is_some_and(|t| t.is_read_only()));
 
         if all_read_only {
             let results: Vec<(ToolOutput, u64)> = std::thread::scope(|s| {
                 let handles: Vec<_> = calls
                     .iter()
                     .map(|tc| {
-                        let tools = &self.tools;
+                        let tool = self.find_tool(&tc.name);
                         let ctx_ref = &ctx;
                         s.spawn(move || {
                             let start = Instant::now();
                             let out = ctx_ref
                                 .gate
-                                .execute(
-                                    &tc.name,
-                                    tools.get(&tc.name),
-                                    tc.arguments.clone(),
-                                    ctx_ref,
-                                )
+                                .execute(&tc.name, tool, tc.arguments.clone(), ctx_ref)
                                 .into_output_with_context();
                             (out, start.elapsed().as_millis() as u64)
                         })
@@ -1474,7 +1471,7 @@ impl AgentHarness {
                 .gate
                 .execute(
                     &tc.name,
-                    self.tools.get(&tc.name),
+                    self.find_tool(&tc.name),
                     tc.arguments.clone(),
                     &ctx,
                 )

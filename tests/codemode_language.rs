@@ -100,3 +100,122 @@ fn a_script_cannot_catch_its_own_resource_limit() {
     let out = exec("while (true) { try { while (true) {} } catch (e) {} }");
     assert!(out.is_error, "{}", out.content);
 }
+
+#[test]
+fn async_code_and_promises_work() {
+    returns(
+        "async function f(p) { return p + 1 }
+         const g = async (p) => { return await f(p) };
+         const h = async p => p * 2;
+         const k = async function () { return 7 };
+         const all = await Promise.all([1, 2].map(async (n) => await g(n)));
+         const settled = await Promise.allSettled([f(1)]);
+         return [all, await h(4), await k(), settled[0].value, await Promise.resolve(3)];",
+        json!([[2, 3], 8, 7, 2, 3]),
+    );
+    returns("const async = 2; return async * 2;", json!(4));
+}
+
+#[test]
+fn errors_sets_and_maps_work() {
+    returns(
+        "try { throw new TypeError('bad') } catch (e) { return [e.message, 'got: ' + e, e.includes('a')] }",
+        json!(["bad", "got: bad", true]),
+    );
+    returns(
+        "const s = new Set([1, 1, 2]); s.add(3).add(3); s.delete(1);
+         const seen = []; for (const x of s) { seen.push(x) }
+         return [s.size, s.has(2), s.has('2'), [...s], seen, Array.from(s).length, s];",
+        json!([2, true, false, [2, 3], [2, 3], 2, [2, 3]]),
+    );
+    returns(
+        "const m = new Map([['a', 1]]); m.set('b', 2).set('a', 5);
+         const out = []; for (const [k, v] of m) { out.push(k + v) }
+         m.forEach((v, k) => { out.push(k) });
+         return [m.size, m.get('a'), m.get('zz') ?? null, out, [...m.keys()], [...m.values()], m];",
+        json!([2, 5, null, ["a5", "b2", "a", "b"], ["a", "b"], [5, 2], {"a": 5, "b": 2}]),
+    );
+    fails("const s = new Set(); s.add(s); return s;", "circular");
+    fails("return new Foo();", "Foo");
+}
+
+#[test]
+fn switch_falls_through_like_javascript() {
+    let script = |v: &str| {
+        format!(
+            "const out = []; for (const x of [{v}]) {{
+               switch (x) {{
+                 case 1: out.push('one'); break;
+                 case 2: out.push('two');
+                 case 3: {{ out.push('three'); break; }}
+                 default: out.push('other'); continue;
+                 case 'last': return 'returned';
+               }}
+               out.push('after');
+             }} return out;"
+        )
+    };
+    returns(
+        &script("1, 2"),
+        json!(["one", "after", "two", "three", "after"]),
+    );
+    returns(&script("9"), json!(["other"]));
+    returns(&script("'last'"), json!("returned"));
+    returns("const o = { case: 1 }; return o.case;", json!(1));
+}
+
+#[test]
+fn parameters_take_defaults_patterns_and_rest() {
+    returns(
+        "function f(a, b = a + 1, ...rest) { return [a, b, rest] }
+         const g = ({ x, y = 5, z: { q } = { q: 6 } }, [first, , third] = [1, 2, 3]) => [x, y, q, first, third];
+         const { a, ...others } = { a: 1, b: 2, c: 3 };
+         const [head, ...tail] = [1, 2, 3];
+         return [f(1), f(1, 2, 3, 4), g({ x: 4 }), others, tail,
+                 [{ n: 1 }].map(({ n }) => n), [1].map((v, i) => i), ((x: number = 2): number => x)()];",
+        json!([[1, 2, []], [1, 2, [3, 4]], [4, 5, 6, 1, 3], {"b": 2, "c": 3}, [2, 3], [1], [0], 2]),
+    );
+    returns("const a = 1; return a ? (a) : 2;", json!(1));
+    // Neither may take exponential time to parse.
+    let nested = |open: &str, close: &str| format!("{}1{};", open.repeat(100), close.repeat(100));
+    let _ = exec(&nested("(a = ", ")"));
+    let _ = exec(&nested("(a = ", ") => 1"));
+}
+
+#[test]
+fn common_array_and_math_methods_work() {
+    returns(
+        "const out = []; for (const [i, v] of ['a', 'b'].entries()) { out.push(i + v) }
+         const a = [1, 2, 3, 4]; const cut = a.splice(1, 2, 9);
+         return [out, a, cut, a.at(-1), a.shift(), a.unshift(7), a, [1, 2].flatMap((x) => [x, x]),
+                 [5, 6].findIndex((x) => x > 5), Math.round(2.5), Math.trunc(-1.5), Math.pow(2, 3),
+                 Array.from({ length: 3 }, (_, i) => i)];",
+        json!([
+            ["0a", "1b"],
+            [7, 9, 4],
+            [2, 3],
+            4,
+            1,
+            3,
+            [7, 9, 4],
+            [1, 1, 2, 2],
+            1,
+            3,
+            -1,
+            8,
+            [0, 1, 2]
+        ]),
+    );
+}
+
+#[test]
+fn missing_features_say_what_to_use_instead() {
+    for code in [
+        "const fs = require('fs');",
+        "import fs from 'fs';",
+        "fetch('https://example.com');",
+        "process.exit(1);",
+    ] {
+        fails(code, "tools.");
+    }
+}

@@ -278,7 +278,7 @@ cargo run --offline -- exec-code @scripts/migrate.ts
 ```
 
 Inside `code_execute`, scripts have access to:
-- `tools.<name>(args)` and `call(name, args)` returning `{ ok, is_error, content }` (with string methods `.lines()`, `.split()`, `.trim()`, `.includes()`, `.match()`, `.replace()` auto-forwarded to `.content`).
+- `tools.<name>(args)` and `call(name, args)` returning `{ ok, is_error, content }`, with string methods `.lines()`, `.split()`, `.trim()`, `.includes()`, `.match()` and `.replace()` auto-forwarded to `.content`. A failed call does not throw; it is listed in the result. `read_file` gives the exact text, without line numbers.
 - `parallel([{ tool, args }, ...])` for concurrent read-only tool execution.
 - `search_tools(query, limit?)` for BM25/Regex discovery over deferred tools.
 - `state` persistent object across turns in the session.

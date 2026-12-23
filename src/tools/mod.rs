@@ -80,6 +80,10 @@ pub trait Tool: Send + Sync {
         false
     }
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput;
+    /// The variant scripts use, if they need other output than the model does.
+    fn for_scripts(&self) -> Option<Arc<dyn Tool>> {
+        None
+    }
 }
 
 /// Registry holding all active tools for the harness.

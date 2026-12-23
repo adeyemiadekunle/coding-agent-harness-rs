@@ -426,3 +426,41 @@ fn web_pages_are_read_through_redirects_and_never_carry_credentials() {
     let leak = fetch(true, format!("{base}/?k=abcd1234efgh"));
     assert!(leak.is_error && leak.content.contains("credential"));
 }
+
+#[test]
+fn code_mode_runs_known_tools_that_are_called_directly() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+    let run = |mode| {
+        let replies = vec![
+            Call("read_file", json!({ "path": "a.txt" })),
+            write("b.txt", "x"),
+            Call("no_such_tool", json!({})),
+            Say("done"),
+        ];
+        let (provider, _) = harness(dir.path(), replies, AgentConfig::default());
+        let spec = ModelSpec::parse("anthropic/claude-opus-5-6");
+        let caps = ModelCapabilities::infer(&spec);
+        let client = LlmClient::with_custom_provider(spec, caps, provider.clone());
+        let config = AgentConfig {
+            stream: false,
+            verify: false,
+            ..Default::default()
+        };
+        let policy = WorkspacePolicy::new(dir.path().into(), mode).unwrap();
+        let mut h = AgentHarness::new(Arc::new(client), policy, config);
+        h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+            .unwrap();
+        [1, 2, 3].map(|n| provider.last_message(n))
+    };
+    let [read, written, unknown] = run(PermissionMode::WorkspaceWrite);
+    assert_eq!(read, "   1 | hello\n");
+    assert!(written.starts_with("Wrote b.txt"), "{written}");
+    assert!(unknown.contains("unknown tool"), "{unknown}");
+    std::fs::remove_file(dir.path().join("b.txt")).unwrap();
+
+    let [read, written, _] = run(PermissionMode::ReadOnly);
+    assert_eq!(read, "   1 | hello\n");
+    assert!(written.contains("read-only"), "{written}");
+    assert!(!dir.path().join("b.txt").exists());
+}

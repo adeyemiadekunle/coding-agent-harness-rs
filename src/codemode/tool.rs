@@ -1,4 +1,4 @@
-use crate::codemode::vm::{CodeModeVm, VmLimits};
+use crate::codemode::vm::{describe_failed_calls, CodeModeVm, VmLimits};
 use crate::llm::types::ToolDefinition;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use serde_json::{json, Value};
@@ -44,8 +44,8 @@ impl Tool for CodeExecuteTool {
         } else {
             None
         };
-        match CodeModeVm::execute(code, ctx, limits) {
-            Ok(report) => {
+        match CodeModeVm::execute_with_images(code, ctx, limits) {
+            Ok((report, images)) => {
                 let mut sections = Vec::new();
                 if dry_run {
                     if let Some(prev_state) = saved_vm_state {
@@ -86,11 +86,15 @@ impl Tool for CodeExecuteTool {
                     report.tool_calls_executed, report.steps_executed, report.elapsed_us
                 ));
 
-                ToolOutput::ok(truncate_output(
-                    &sections.join("\n\n"),
-                    max_output_bytes,
-                    300,
-                ))
+                let mut text = truncate_output(&sections.join("\n\n"), max_output_bytes, 300);
+                if let Some(failed) = describe_failed_calls(&report.failed_calls) {
+                    text.push_str(&format!("\n\n{failed}"));
+                }
+                ToolOutput {
+                    content: text,
+                    is_error: false,
+                    extra_parts: images,
+                }
             }
             Err(err) => {
                 let rollback_note = if use_savepoint {
@@ -103,6 +107,7 @@ impl Tool for CodeExecuteTool {
                 } else {
                     String::new()
                 };
+                let err = truncate_output(&err.to_string(), max_output_bytes, 300);
                 ToolOutput::err(format!("CodeMode execution error: {err}{rollback_note}"))
             }
         }

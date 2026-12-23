@@ -3,7 +3,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -80,9 +80,28 @@ impl Default for VmLimits {
 pub struct VmExecutionReport {
     pub return_value: Value,
     pub logs: Vec<String>,
+    /// Tool calls that returned an error, which the script may have ignored.
+    #[serde(default)]
+    pub failed_calls: Vec<String>,
     pub tool_calls_executed: usize,
     pub steps_executed: usize,
     pub elapsed_us: u128,
+}
+
+/// A note for the model about tool calls that failed, whether or not the script looked.
+pub fn describe_failed_calls(failed: &[String]) -> Option<String> {
+    const SHOWN: usize = 8;
+    if failed.is_empty() {
+        return None;
+    }
+    let mut text = format!("[{} tool call(s) failed]", failed.len());
+    for call in failed.iter().take(SHOWN) {
+        text.push_str(&format!("\n- {call}"));
+    }
+    if failed.len() > SHOWN {
+        text.push_str(&format!("\n- and {} more", failed.len() - SHOWN));
+    }
+    Some(text)
 }
 
 /// Script-wide limits that `try/catch` must not be able to swallow: otherwise a script could keep
@@ -118,7 +137,8 @@ const MAX_CHAIN: usize = if MAX_EVAL_DEPTH < 1_000 { 300 } else { 2_000 };
 /// Stack the host should provide when running scripts on a thread of its own.
 pub const RECOMMENDED_STACK_BYTES: usize = 256 * 1024 * 1024;
 
-const MAX_STRING_BYTES: usize = 8 * 1024 * 1024;
+/// Longest string a script can hold.
+pub const MAX_STRING_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ARRAY_LEN: usize = 1_000_000;
 /// Copying this many bytes costs one unit of fuel.
 const BYTES_PER_STEP: usize = 32 * 1024;
@@ -694,12 +714,33 @@ fn find_interpolation_end(src: &str, start: usize, depth: usize) -> Option<usize
 #[derive(Debug, Clone)]
 enum Pattern {
     Ident(String),
-    Obj(Vec<(String, String)>),
-    Arr(Vec<String>),
+    Obj(Vec<(String, Param)>, Option<String>),
+    /// `None` is a hole, as in `[, second]`.
+    Arr(Vec<Option<Param>>, Option<String>),
+}
+
+/// A pattern with an optional default, as in parameters and destructuring.
+#[derive(Debug, Clone)]
+struct Param {
+    pat: Pattern,
+    default: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+struct Params {
+    list: Vec<Param>,
+    rest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 enum Stmt {
+    /// A statement and the line it starts on, for error messages.
+    Line(usize, Box<Stmt>),
+    Switch {
+        value: Expr,
+        /// `None` is `default`.
+        cases: Vec<(Option<Expr>, Vec<Stmt>)>,
+    },
     Block(Vec<Stmt>),
     Let(Pattern, Expr),
     Noop,
@@ -737,7 +778,7 @@ enum Stmt {
     },
     FnDecl {
         name: String,
-        params: Rc<Vec<String>>,
+        params: Rc<Params>,
         body: Rc<Vec<Stmt>>,
     },
 }
@@ -765,7 +806,7 @@ enum Expr {
     Array(Vec<ArrayElem>),
     Object(Vec<ObjEntry>),
     Lambda {
-        params: Rc<Vec<String>>,
+        params: Rc<Params>,
         body: Rc<Vec<Stmt>>,
     },
     Unary(TokKind, Box<Expr>),
@@ -780,6 +821,7 @@ enum Expr {
     OptionalMember(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     OptionalIndex(Box<Expr>, Box<Expr>),
+    New(String, Vec<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     OptionalCall(Box<Expr>, Vec<Expr>),
 }
@@ -920,10 +962,129 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
-        self.nested(Self::parse_stmt_inner)
+        let line = self.peek().line;
+        let stmt = self.nested(Self::parse_stmt_inner)?;
+        Ok(match stmt {
+            Stmt::Block(_) | Stmt::Noop | Stmt::FnDecl { .. } => stmt,
+            other => Stmt::Line(line, Box::new(other)),
+        })
+    }
+
+    fn at_ident(&self, name: &str) -> bool {
+        matches!(&self.peek().kind, TokKind::Ident(s) if s == name)
+    }
+
+    fn parse_switch(&mut self) -> Result<Stmt> {
+        self.bump(); // `switch`
+        self.expect(&TokKind::LParen, "`(`")?;
+        let value = self.parse_expr()?;
+        self.expect(&TokKind::RParen, "`)`")?;
+        self.expect(&TokKind::LBrace, "`{`")?;
+        let mut cases: Vec<(Option<Expr>, Vec<Stmt>)> = Vec::new();
+        while !self.eat(&TokKind::RBrace) {
+            let is_default = self.at_ident("default") && self.peek_next().kind == TokKind::Colon;
+            if is_default || self.at_ident("case") {
+                self.bump();
+                let test = if is_default {
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                };
+                self.expect(&TokKind::Colon, "`:`")?;
+                cases.push((test, Vec::new()));
+            } else if let (Some((_, body)), false) =
+                (cases.last_mut(), self.peek().kind == TokKind::Eof)
+            {
+                body.push(self.parse_stmt()?);
+            } else {
+                bail!(
+                    "line {}: expected `case`, `default` or `}}` in `switch`",
+                    self.peek().line
+                );
+            }
+        }
+        Ok(Stmt::Switch { value, cases })
+    }
+
+    /// Parses `(a, b = 1, { c }, ...rest)` and a return type.
+    fn parse_params(&mut self) -> Result<Params> {
+        self.expect(&TokKind::LParen, "`(`")?;
+        let mut params = Params {
+            list: Vec::new(),
+            rest: None,
+        };
+        while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
+            if self.eat(&TokKind::DotDotDot) {
+                params.rest = Some(self.expect_ident("rest parameter")?);
+                if self.eat(&TokKind::Colon) {
+                    self.skip_ts_type();
+                }
+            } else {
+                params.list.push(self.parse_param()?);
+            }
+            if !self.eat(&TokKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokKind::RParen, "`)`")?;
+        if self.eat(&TokKind::Colon) {
+            self.skip_ts_type();
+        }
+        Ok(params)
+    }
+
+    fn parse_param(&mut self) -> Result<Param> {
+        let pat = self.nested(Self::parse_let_pattern)?;
+        let _ = self.eat(&TokKind::Question);
+        if self.eat(&TokKind::Colon) {
+            self.skip_ts_type();
+        }
+        let default = if self.eat(&TokKind::Eq) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Param { pat, default })
+    }
+
+    fn parse_new(&mut self) -> Result<Expr> {
+        self.bump(); // `new`
+        let class = self.expect_ident("class name")?;
+        if self.peek().kind == TokKind::Lt {
+            let mut depth = 0usize;
+            loop {
+                match self.bump().kind {
+                    TokKind::Lt => depth += 1,
+                    TokKind::Gt => depth -= 1,
+                    TokKind::Eof => break,
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        let mut args = Vec::new();
+        if self.eat(&TokKind::LParen) {
+            while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
+                args.push(self.parse_expr()?);
+                if !self.eat(&TokKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokKind::RParen, "`)`")?;
+        }
+        Ok(Expr::New(class, args))
     }
 
     fn parse_stmt_inner(&mut self) -> Result<Stmt> {
+        // Tools answer before the script goes on, so `async` changes nothing.
+        if self.at_ident("async") && self.peek_next().kind == TokKind::KwFunction {
+            self.bump();
+        }
+        if self.at_ident("switch") && self.peek_next().kind == TokKind::LParen {
+            return self.parse_switch();
+        }
         match &self.peek().kind {
             TokKind::LBrace => self.parse_block(),
             TokKind::KwInterface => {
@@ -1079,22 +1240,7 @@ impl Parser {
             TokKind::KwFunction => {
                 self.bump();
                 let name = self.expect_ident("function name")?;
-                self.expect(&TokKind::LParen, "`(`")?;
-                let mut params = Vec::new();
-                while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
-                    params.push(self.expect_ident("parameter")?);
-                    let _ = self.eat(&TokKind::Question);
-                    if self.eat(&TokKind::Colon) {
-                        self.skip_ts_type();
-                    }
-                    if !self.eat(&TokKind::Comma) {
-                        break;
-                    }
-                }
-                self.expect(&TokKind::RParen, "`)`")?;
-                if self.eat(&TokKind::Colon) {
-                    self.skip_ts_type();
-                }
+                let params = self.parse_params()?;
                 let Stmt::Block(body) = self.parse_block()? else {
                     unreachable!();
                 };
@@ -1383,16 +1529,40 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
+        if self.at_ident("async") {
+            let starts_function = match &self.peek_next().kind {
+                TokKind::KwFunction => true,
+                TokKind::Ident(_) => {
+                    self.toks.get(self.pos + 2).map(|t| &t.kind) == Some(&TokKind::Arrow)
+                }
+                TokKind::LParen => self.arrow_follows(self.pos + 1),
+                _ => false,
+            };
+            if starts_function {
+                self.bump();
+            }
+        }
+        if self.at_ident("new") && matches!(self.peek_next().kind, TokKind::Ident(_)) {
+            return self.parse_new();
+        }
+
         // Single-param arrow function `x => ...`
         if let (TokKind::Ident(_), TokKind::Arrow) = (&self.peek().kind, &self.peek_next().kind) {
             let param = self.expect_ident("lambda param")?;
             self.bump(); // `=>`
-            return self.parse_lambda_body(vec![param]);
+            let param = Param {
+                pat: Pattern::Ident(param),
+                default: None,
+            };
+            return self.parse_lambda_body(Params {
+                list: vec![param],
+                rest: None,
+            });
         }
 
         // Multi-param arrow function `(a, b) => ...`
         if self.peek().kind == TokKind::LParen {
-            if let Some(params) = self.try_parse_arrow_params() {
+            if let Some(params) = self.parse_arrow_params()? {
                 return self.parse_lambda_body(params);
             }
         }
@@ -1414,22 +1584,7 @@ impl Parser {
                 if matches!(self.peek().kind, TokKind::Ident(_)) {
                     self.bump();
                 }
-                self.expect(&TokKind::LParen, "`(`")?;
-                let mut params = Vec::new();
-                while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
-                    params.push(self.expect_ident("parameter")?);
-                    let _ = self.eat(&TokKind::Question);
-                    if self.eat(&TokKind::Colon) {
-                        self.skip_ts_type();
-                    }
-                    if !self.eat(&TokKind::Comma) {
-                        break;
-                    }
-                }
-                self.expect(&TokKind::RParen, "`)`")?;
-                if self.eat(&TokKind::Colon) {
-                    self.skip_ts_type();
-                }
+                let params = self.parse_params()?;
                 let Stmt::Block(body) = self.parse_block()? else {
                     unreachable!();
                 };
@@ -1507,35 +1662,58 @@ impl Parser {
     }
 
     fn parse_let_pattern(&mut self) -> Result<Pattern> {
+        let mut rest = None;
         if self.eat(&TokKind::LBrace) {
             let mut fields = Vec::new();
             while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-                let key = self.expect_ident("destructured key")?;
-                let alias = if self.eat(&TokKind::Colon) {
-                    self.expect_ident("destructured alias")?
+                if self.eat(&TokKind::DotDotDot) {
+                    rest = Some(self.expect_ident("rest binding")?);
                 } else {
-                    key.clone()
-                };
-                fields.push((key, alias));
+                    let key = self.expect_ident("destructured key")?;
+                    let pat = if self.eat(&TokKind::Colon) {
+                        self.nested(Self::parse_let_pattern)?
+                    } else {
+                        Pattern::Ident(key.clone())
+                    };
+                    let default = self.parse_default()?;
+                    fields.push((key, Param { pat, default }));
+                }
                 if !self.eat(&TokKind::Comma) {
                     break;
                 }
             }
             self.expect(&TokKind::RBrace, "`}`")?;
-            Ok(Pattern::Obj(fields))
+            Ok(Pattern::Obj(fields, rest))
         } else if self.eat(&TokKind::LBracket) {
-            let mut names = Vec::new();
+            let mut items = Vec::new();
             while self.peek().kind != TokKind::RBracket && self.peek().kind != TokKind::Eof {
-                names.push(self.expect_ident("destructured array binding")?);
+                if self.eat(&TokKind::Comma) {
+                    items.push(None);
+                    continue;
+                }
+                if self.eat(&TokKind::DotDotDot) {
+                    rest = Some(self.expect_ident("rest binding")?);
+                } else {
+                    let pat = self.nested(Self::parse_let_pattern)?;
+                    let default = self.parse_default()?;
+                    items.push(Some(Param { pat, default }));
+                }
                 if !self.eat(&TokKind::Comma) {
                     break;
                 }
             }
             self.expect(&TokKind::RBracket, "`]`")?;
-            Ok(Pattern::Arr(names))
+            Ok(Pattern::Arr(items, rest))
         } else {
             Ok(Pattern::Ident(self.expect_ident("variable name")?))
         }
+    }
+
+    fn parse_default(&mut self) -> Result<Option<Expr>> {
+        if self.eat(&TokKind::Eq) {
+            return self.parse_expr().map(Some);
+        }
+        Ok(None)
     }
 
     fn skip_ts_type(&mut self) {
@@ -1616,44 +1794,75 @@ impl Parser {
         }
     }
 
-    fn try_parse_arrow_params(&mut self) -> Option<Vec<String>> {
-        let saved = self.pos;
-        self.bump(); // `(`
-        let mut params = Vec::new();
-        while self.peek().kind != TokKind::RParen {
-            match &self.peek().kind {
-                TokKind::Ident(s) => {
-                    params.push(s.clone());
-                    self.bump();
-                    let _ = self.eat(&TokKind::Question);
-                    if self.eat(&TokKind::Colon) {
-                        self.skip_ts_type();
+    /// Whether the parenthesis at `open` holds the parameters of an arrow function. Looking ahead
+    /// instead of trying to parse keeps nested parentheses cheap.
+    fn arrow_follows(&self, open: usize) -> bool {
+        let mut depth = 0usize;
+        for (i, tok) in self.toks.iter().enumerate().skip(open) {
+            match tok.kind {
+                TokKind::LParen => depth += 1,
+                TokKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.toks.get(i + 1).map(|t| &t.kind) == Some(&TokKind::Arrow);
                     }
                 }
-                _ => {
-                    self.pos = saved;
-                    return None;
-                }
-            }
-            if !self.eat(&TokKind::Comma) {
-                break;
+                _ => {}
             }
         }
-        if !self.eat(&TokKind::RParen) {
-            self.pos = saved;
-            return None;
-        }
-        if self.eat(&TokKind::Colon) {
-            self.skip_ts_type();
-        }
-        if !self.eat(&TokKind::Arrow) {
-            self.pos = saved;
-            return None;
-        }
-        Some(params)
+        false
     }
 
-    fn parse_lambda_body(&mut self, params: Vec<String>) -> Result<Expr> {
+    /// Parses the parameters and `=>` of an arrow function, if that is what comes next.
+    fn parse_arrow_params(&mut self) -> Result<Option<Params>> {
+        let saved = self.pos;
+        if !self.arrow_follows(self.pos) {
+            // `(a): number => a`, unless it is part of `b ? (a) : c`. A quick look at the tokens
+            // decides whether these can be parameters with a return type.
+            let mut depth = 0usize;
+            let mut end = self.pos;
+            loop {
+                match self.toks.get(end).map(|t| &t.kind) {
+                    Some(TokKind::LParen) => depth += 1,
+                    Some(TokKind::RParen) => depth -= 1,
+                    Some(TokKind::Eof) | None => return Ok(None),
+                    _ => {}
+                }
+                end += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            if self.toks.get(end).map(|t| &t.kind) != Some(&TokKind::Colon) {
+                return Ok(None);
+            }
+            self.pos = end + 1;
+            self.skip_ts_type();
+            let is_arrow = self.peek().kind == TokKind::Arrow;
+            self.pos = saved;
+            let next = &self.peek_next().kind;
+            let can_be_params = matches!(
+                next,
+                TokKind::Ident(_)
+                    | TokKind::RParen
+                    | TokKind::LBrace
+                    | TokKind::LBracket
+                    | TokKind::DotDotDot
+            );
+            if !is_arrow || !can_be_params {
+                return Ok(None);
+            }
+            // `a ? (b) : c => d` looks the same up to here; parameters win, as in TypeScript.
+        }
+        let params = self.parse_params()?;
+        if !self.eat(&TokKind::Arrow) {
+            self.pos = saved;
+            return Ok(None);
+        }
+        Ok(Some(params))
+    }
+
+    fn parse_lambda_body(&mut self, params: Params) -> Result<Expr> {
         let body = if self.peek().kind == TokKind::LBrace {
             let Stmt::Block(stmts) = self.parse_block()? else {
                 unreachable!();
@@ -1711,17 +1920,88 @@ enum VmVal {
     Arr(Rc<RefCell<Vec<VmVal>>>),
     Obj(Rc<RefCell<BTreeMap<String, VmVal>>>),
     Func {
-        params: Rc<Vec<String>>,
+        params: Rc<Params>,
         body: Rc<Vec<Stmt>>,
         env: Env,
     },
     Builtin(String),
+    /// A thrown error. Behaves like its message, which it also has as `.message`.
+    Error(String),
+    Collection(Rc<RefCell<Collection>>),
+    PromiseNamespace,
     ToolsNamespace,
     JsonNamespace,
     ObjectNamespace,
     MathNamespace,
     ArrayNamespace,
     ConsoleNamespace,
+}
+
+/// A `Map`, or a `Set`, whose keys are its values. Keeps insertion order.
+#[derive(Default)]
+struct Collection {
+    is_set: bool,
+    /// Removed entries leave a gap, so that `index` stays right.
+    entries: Vec<Option<(VmVal, VmVal)>>,
+    index: HashMap<String, usize>,
+}
+
+impl Collection {
+    fn key(v: &VmVal) -> String {
+        match v {
+            VmVal::Arr(a) => format!("array {:p}", Rc::as_ptr(a)),
+            VmVal::Obj(o) => format!("object {:p}", Rc::as_ptr(o)),
+            VmVal::Collection(c) => format!("collection {:p}", Rc::as_ptr(c)),
+            other => format!("{} {}", type_of(other), val_to_display(other)),
+        }
+    }
+
+    fn get(&self, key: &VmVal) -> Option<&VmVal> {
+        let at = *self.index.get(&Self::key(key))?;
+        self.entries[at].as_ref().map(|(_, value)| value)
+    }
+
+    fn set(&mut self, key: VmVal, value: VmVal) -> Result<()> {
+        let id = Self::key(&key);
+        if let Some(at) = self.index.get(&id) {
+            self.entries[*at] = Some((key, value));
+            return Ok(());
+        }
+        check_array_len(self.entries.len() + 1)?;
+        self.index.insert(id, self.entries.len());
+        self.entries.push(Some((key, value)));
+        Ok(())
+    }
+
+    fn remove(&mut self, key: &VmVal) -> bool {
+        let Some(at) = self.index.remove(&Self::key(key)) else {
+            return false;
+        };
+        self.entries[at] = None;
+        true
+    }
+
+    /// What iterating yields: values of a set, `[key, value]` pairs of a map.
+    fn items(&self) -> Vec<VmVal> {
+        let entries = self.entries.iter().flatten().cloned();
+        entries
+            .map(|(k, v)| if self.is_set { v } else { array(vec![k, v]) })
+            .collect()
+    }
+}
+
+fn array(items: Vec<VmVal>) -> VmVal {
+    VmVal::Arr(Rc::new(RefCell::new(items)))
+}
+
+/// The items `for...of`, spread, `Array.from`, `Set` and `Map` see, if `v` can be iterated.
+fn iterate(v: &VmVal) -> Option<Vec<VmVal>> {
+    match v {
+        VmVal::Arr(a) => Some(a.borrow().clone()),
+        VmVal::Collection(c) => Some(c.borrow().items()),
+        VmVal::Str(s) => Some(s.chars().map(|c| VmVal::Str(c.to_string())).collect()),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -1785,6 +2065,9 @@ pub struct CodeModeVm<'a, H: VmHost> {
     eval_depth: usize,
     logs: Vec<String>,
     log_bytes: usize,
+    /// Where the script is, for error messages.
+    line: usize,
+    failed_calls: Vec<String>,
 }
 
 impl<'a, H: VmHost> CodeModeVm<'a, H> {
@@ -1812,6 +2095,7 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             g.vars.insert("console".into(), VmVal::ConsoleNamespace);
             g.vars.insert("NaN".into(), VmVal::Num(f64::NAN));
             g.vars.insert("Infinity".into(), VmVal::Num(f64::INFINITY));
+            g.vars.insert("Promise".into(), VmVal::PromiseNamespace);
             for b in [
                 "call",
                 "parallel",
@@ -1837,9 +2121,24 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             eval_depth: 0,
             logs: Vec::new(),
             log_bytes: 0,
+            line: 0,
+            failed_calls: Vec::new(),
         };
 
-        let outcome = vm.run_program(&stmts, &global);
+        // What a script logged is often what explains its failure.
+        let outcome = vm.run_program(&stmts, &global).map_err(|e| {
+            let mut text = match vm.line {
+                0 => e.to_string(),
+                line => format!("line {line}: {e}"),
+            };
+            if !vm.logs.is_empty() {
+                text.push_str(&format!("\n\nlogs:\n{}", vm.logs.join("\n")));
+            }
+            if let Some(failed) = describe_failed_calls(&vm.failed_calls) {
+                text.push_str(&format!("\n\n{failed}"));
+            }
+            anyhow::anyhow!(text)
+        });
         // Functions declared at the top level point back at this scope; break that cycle so the
         // script's values are freed.
         global.borrow_mut().vars.clear();
@@ -1858,6 +2157,7 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
         Ok(VmExecutionReport {
             return_value,
             logs: vm.logs,
+            failed_calls: vm.failed_calls,
             tool_calls_executed: vm.tool_calls,
             steps_executed: vm.steps,
             elapsed_us,
@@ -1939,6 +2239,13 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt, env: &Env) -> Result<Flow> {
+        let stmt = match stmt {
+            Stmt::Line(line, stmt) => {
+                self.line = *line;
+                stmt
+            }
+            stmt => stmt,
+        };
         self.enter()?;
         let out = self.exec_stmt_inner(stmt, env);
         self.eval_depth -= 1;
@@ -1947,6 +2254,32 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
 
     fn exec_stmt_inner(&mut self, stmt: &Stmt, env: &Env) -> Result<Flow> {
         match stmt {
+            Stmt::Line(_, stmt) => self.exec_stmt(stmt, env),
+            Stmt::Switch { value, cases } => {
+                let value = self.eval_expr(value, env)?;
+                let mut start = None;
+                for (i, (test, _)) in cases.iter().enumerate() {
+                    if let Some(test) = test {
+                        if vals_equal(&value, &self.eval_expr(test, env)?) {
+                            start = Some(i);
+                            break;
+                        }
+                    }
+                }
+                let start = start.or_else(|| cases.iter().position(|(test, _)| test.is_none()));
+                let inner = new_env(Some(env.clone()));
+                for (_, body) in cases.iter().skip(start.unwrap_or(cases.len())) {
+                    hoist_functions(body, &inner);
+                    for stmt in body {
+                        match self.exec_stmt(stmt, &inner)? {
+                            Flow::None(_) => {}
+                            Flow::Break => return Ok(Flow::None(VmVal::Null)),
+                            other => return Ok(other),
+                        }
+                    }
+                }
+                Ok(Flow::None(VmVal::Null))
+            }
             Stmt::Block(stmts) => {
                 let inner = new_env(Some(env.clone()));
                 hoist_functions(stmts, &inner);
@@ -1962,7 +2295,7 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             Stmt::Noop => Ok(Flow::None(VmVal::Null)),
             Stmt::Let(pat, expr) => {
                 let val = self.eval_expr(expr, env)?;
-                bind_pattern(pat, val, env);
+                self.bind_pattern(pat, val, env)?;
                 Ok(Flow::None(VmVal::Null))
             }
             Stmt::Expr(expr) => {
@@ -2008,14 +2341,12 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     VmVal::Arr(arr) if *keys_only => (0..arr.borrow().len())
                         .map(|i| VmVal::Str(i.to_string()))
                         .collect(),
-                    VmVal::Arr(arr) => arr.borrow().clone(),
                     VmVal::Obj(obj) => obj.borrow().keys().cloned().map(VmVal::Str).collect(),
-                    VmVal::Str(s) => s.chars().map(|c| VmVal::Str(c.to_string())).collect(),
-                    _ => Vec::new(),
+                    other => iterate(&other).unwrap_or_default(),
                 };
                 for item in items {
                     let loop_env = new_env(Some(env.clone()));
-                    bind_pattern(pat, item, &loop_env);
+                    self.bind_pattern(pat, item, &loop_env)?;
                     match self.exec_stmt(body, &loop_env)? {
                         Flow::Break => break,
                         Flow::Continue | Flow::None(_) => {}
@@ -2077,16 +2408,18 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                         catch_env
                             .borrow_mut()
                             .vars
-                            .insert(err_var.clone(), VmVal::Str(e.to_string()));
+                            .insert(err_var.clone(), VmVal::Error(e.to_string()));
                         result = self.exec_stmt(catch_block, &catch_env);
                     }
                 }
                 if let Some(fin) = finally_block {
+                    let failed_at = self.line;
                     if !result.as_ref().is_err_and(|e| e.is::<VmAbort>()) {
                         match self.exec_stmt(fin, env)? {
                             Flow::None(_) => {}
                             other => return Ok(other),
                         }
+                        self.line = failed_at;
                     }
                 }
                 result
@@ -2147,20 +2480,23 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 multiline: *multiline,
             }),
             Expr::Ident(name) => {
-                env_get(env, name).ok_or_else(|| anyhow::anyhow!("{name} is not defined"))
+                env_get(env, name).ok_or_else(|| anyhow::anyhow!("{}", not_defined(name)))
             }
             Expr::Array(items) => {
                 let mut vec = Vec::with_capacity(items.len());
                 for it in items {
                     match it {
                         ArrayElem::Single(e) => vec.push(self.eval_expr(e, env)?),
-                        ArrayElem::Spread(e) => match self.eval_expr(e, env)? {
-                            VmVal::Arr(a) => {
-                                check_array_len(vec.len() + a.borrow().len())?;
-                                vec.extend(a.borrow().iter().cloned());
+                        ArrayElem::Spread(e) => {
+                            let value = self.eval_expr(e, env)?;
+                            match iterate(&value) {
+                                Some(items) => {
+                                    check_array_len(vec.len() + items.len())?;
+                                    vec.extend(items);
+                                }
+                                None => vec.push(value),
                             }
-                            other => vec.push(other),
-                        },
+                        }
                     }
                 }
                 Ok(VmVal::Arr(Rc::new(RefCell::new(vec))))
@@ -2230,14 +2566,14 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             }
             Expr::Member(obj_expr, prop) => {
                 let obj = self.eval_expr(obj_expr, env)?;
-                Ok(eval_member(&obj, prop))
+                eval_member(&obj, prop)
             }
             Expr::OptionalMember(obj_expr, prop) => {
                 let obj = self.eval_expr(obj_expr, env)?;
                 if matches!(obj, VmVal::Null) {
                     Ok(VmVal::Null)
                 } else {
-                    Ok(eval_member(&obj, prop))
+                    eval_member(&obj, prop)
                 }
             }
             Expr::OptionalIndex(obj_expr, idx_expr) => {
@@ -2252,6 +2588,13 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 let obj = self.eval_expr(obj_expr, env)?;
                 let idx = self.eval_expr(idx_expr, env)?;
                 eval_index(&obj, &idx)
+            }
+            Expr::New(class, arg_exprs) => {
+                let mut args = Vec::with_capacity(arg_exprs.len());
+                for ae in arg_exprs {
+                    args.push(self.eval_expr(ae, env)?);
+                }
+                self.construct(class, args)
             }
             Expr::Call(callee, arg_exprs) => self.eval_call(callee, arg_exprs, env),
             Expr::OptionalCall(callee, arg_exprs) => {
@@ -2416,12 +2759,14 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 self.call_depth += 1;
                 let fn_env = new_env(Some(env));
                 hoist_functions(&body, &fn_env);
-                for (i, p) in params.iter().enumerate() {
-                    let v = args.get(i).cloned().unwrap_or(VmVal::Null);
-                    fn_env.borrow_mut().vars.insert(p.clone(), v);
-                }
-                let mut result = Ok(VmVal::Null);
+                let called_from = self.line;
+                let mut result = self
+                    .bind_params(&params, args, &fn_env)
+                    .map(|()| VmVal::Null);
                 for st in body.iter() {
+                    if result.is_err() {
+                        break;
+                    }
                     match self.exec_stmt(st, &fn_env) {
                         Ok(Flow::Return(v)) => {
                             result = Ok(v);
@@ -2436,10 +2781,164 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     }
                 }
                 self.call_depth -= 1;
+                if result.is_ok() {
+                    self.line = called_from;
+                }
                 result
             }
             VmVal::Builtin(name) => self.call_builtin(&name, args),
             _ => bail!("value is not callable"),
+        }
+    }
+
+    fn bind_params(&mut self, params: &Params, args: Vec<VmVal>, env: &Env) -> Result<()> {
+        let mut args = args.into_iter();
+        for param in &params.list {
+            self.bind_param(param, args.next().unwrap_or(VmVal::Null), env)?;
+        }
+        if let Some(rest) = &params.rest {
+            env_declare(env, rest, array(args.collect()));
+        }
+        Ok(())
+    }
+
+    fn bind_param(&mut self, param: &Param, val: VmVal, env: &Env) -> Result<()> {
+        let val = match (&param.default, val) {
+            (Some(default), VmVal::Null) => self.eval_expr(default, env)?,
+            (_, val) => val,
+        };
+        self.bind_pattern(&param.pat, val, env)
+    }
+
+    fn bind_pattern(&mut self, pat: &Pattern, val: VmVal, env: &Env) -> Result<()> {
+        match pat {
+            Pattern::Ident(name) => env_declare(env, name, val),
+            Pattern::Obj(fields, rest) => {
+                for (key, param) in fields {
+                    let v = match &val {
+                        VmVal::Null => VmVal::Null,
+                        val => eval_member(val, key)?,
+                    };
+                    self.bind_param(param, v, env)?;
+                }
+                if let Some(rest) = rest {
+                    let mut left: BTreeMap<_, _> = own_entries(&val).into_iter().collect();
+                    left.retain(|key, _| !fields.iter().any(|(taken, _)| taken == key));
+                    env_declare(env, rest, VmVal::Obj(Rc::new(RefCell::new(left))));
+                }
+            }
+            Pattern::Arr(items, rest) => {
+                let mut values = iterate(&val).unwrap_or_default().into_iter();
+                for item in items {
+                    let v = values.next().unwrap_or(VmVal::Null);
+                    if let Some(param) = item {
+                        self.bind_param(param, v, env)?;
+                    }
+                }
+                if let Some(rest) = rest {
+                    env_declare(env, rest, array(values.collect()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn construct(&mut self, class: &str, args: Vec<VmVal>) -> Result<VmVal> {
+        let first = args.first();
+        if class.ends_with("Error") {
+            return Ok(VmVal::Error(first.map(val_to_display).unwrap_or_default()));
+        }
+        if class == "Array" {
+            let len = first.map_or(Some(0), array_index);
+            let len = len.ok_or_else(|| anyhow::anyhow!("invalid array length"))?;
+            check_array_len(len)?;
+            return Ok(array(vec![VmVal::Null; len]));
+        }
+        let is_set = class == "Set";
+        if !is_set && class != "Map" {
+            bail!("`new {class}()` is not available here; only Error, Set, Map and Array are");
+        }
+        let mut made = Collection {
+            is_set,
+            ..Default::default()
+        };
+        let items = match first {
+            None | Some(VmVal::Null) => Vec::new(),
+            Some(from) => iterate(from).ok_or_else(|| {
+                anyhow::anyhow!("new {class}() needs an array or another {class}")
+            })?,
+        };
+        for item in items {
+            self.tick()?;
+            if is_set {
+                made.set(item.clone(), item)?;
+            } else {
+                let mut pair = iterate(&item).unwrap_or_default().into_iter();
+                let key = pair.next().unwrap_or(VmVal::Null);
+                made.set(key, pair.next().unwrap_or(VmVal::Null))?;
+            }
+        }
+        Ok(VmVal::Collection(Rc::new(RefCell::new(made))))
+    }
+
+    fn call_collection_method(
+        &mut self,
+        coll: &Rc<RefCell<Collection>>,
+        method: &str,
+        args: Vec<VmVal>,
+    ) -> Result<VmVal> {
+        let is_set = coll.borrow().is_set;
+        let mut args = args.into_iter();
+        let first = args.next().unwrap_or(VmVal::Null);
+        match method {
+            "has" => Ok(VmVal::Bool(coll.borrow().get(&first).is_some())),
+            "get" if !is_set => Ok(coll.borrow().get(&first).cloned().unwrap_or(VmVal::Null)),
+            "add" if is_set => {
+                coll.borrow_mut().set(first.clone(), first)?;
+                Ok(VmVal::Collection(coll.clone()))
+            }
+            "set" if !is_set => {
+                let value = args.next().unwrap_or(VmVal::Null);
+                coll.borrow_mut().set(first, value)?;
+                Ok(VmVal::Collection(coll.clone()))
+            }
+            "delete" => Ok(VmVal::Bool(coll.borrow_mut().remove(&first))),
+            "clear" => {
+                let mut c = coll.borrow_mut();
+                c.entries.clear();
+                c.index.clear();
+                Ok(VmVal::Null)
+            }
+            "keys" | "values" | "entries" | "forEach" => {
+                let entries: Vec<_> = coll.borrow().entries.iter().flatten().cloned().collect();
+                if method == "forEach" {
+                    for (k, v) in entries {
+                        self.invoke_value(first.clone(), vec![v, k])?;
+                    }
+                    return Ok(VmVal::Null);
+                }
+                let items = entries.into_iter().map(|(k, v)| match method {
+                    "keys" => k,
+                    "values" => v,
+                    _ => array(vec![k, v]),
+                });
+                Ok(array(items.collect()))
+            }
+            _ => bail!(
+                "{} has no method '{method}'",
+                if is_set { "Set" } else { "Map" }
+            ),
+        }
+    }
+
+    fn note_result(&mut self, name: &str, out: &VmToolOutput) {
+        if out.is_error {
+            let mut text: String = out.content.chars().take(300).collect();
+            if text.len() < out.content.len() {
+                text.push_str("...");
+            }
+            self.failed_calls
+                .push(format!("{name}: {}", text.trim_end()));
         }
     }
 
@@ -2546,6 +3045,7 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             );
         }
         let out = self.host.call_tool(name, args)?;
+        self.note_result(name, &out);
         Ok(tool_output_to_vm(&out))
     }
 
@@ -2557,7 +3057,11 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
             );
         }
         self.tool_calls += specs.len();
+        let names: Vec<String> = specs.iter().map(|(name, _)| name.clone()).collect();
         let outputs = self.host.call_tools_parallel(specs);
+        for (name, out) in names.iter().zip(&outputs) {
+            self.note_result(name, out);
+        }
         let vals = outputs.iter().map(tool_output_to_vm).collect();
         Ok(VmVal::Arr(Rc::new(RefCell::new(vals))))
     }
@@ -2645,9 +3149,67 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                 "floor" => Ok(VmVal::Num(args.first().map(as_num).unwrap_or(0.0).floor())),
                 "ceil" => Ok(VmVal::Num(args.first().map(as_num).unwrap_or(0.0).ceil())),
                 "abs" => Ok(VmVal::Num(args.first().map(as_num).unwrap_or(0.0).abs())),
+                "round" | "trunc" | "sqrt" | "sign" | "pow" => {
+                    let n = args.first().map_or(f64::NAN, as_num);
+                    Ok(VmVal::Num(match method {
+                        // JavaScript rounds halves up, also below zero.
+                        "round" => (n + 0.5).floor(),
+                        "trunc" => n.trunc(),
+                        "sqrt" => n.sqrt(),
+                        "sign" if n == 0.0 || n.is_nan() => n,
+                        "sign" => n.signum(),
+                        _ => n.powf(args.get(1).map_or(f64::NAN, as_num)),
+                    }))
+                }
                 _ => bail!("unknown Math method: {method}"),
             },
+            VmVal::PromiseNamespace => {
+                // Every call has already finished, so a promise is simply its value.
+                let first = args.into_iter().next().unwrap_or(VmVal::Null);
+                match method {
+                    "resolve" => Ok(first),
+                    "reject" => bail!("{}", val_to_display(&first)),
+                    "all" => iterate(&first)
+                        .map(array)
+                        .ok_or_else(|| anyhow::anyhow!("Promise.all() needs an array")),
+                    "allSettled" => {
+                        let settled = iterate(&first).unwrap_or_default().into_iter().map(|v| {
+                            let status = VmVal::Str("fulfilled".into());
+                            let entry = [("status".to_string(), status), ("value".to_string(), v)];
+                            VmVal::Obj(Rc::new(RefCell::new(entry.into_iter().collect())))
+                        });
+                        Ok(array(settled.collect()))
+                    }
+                    _ => bail!("Promise.{method} is not available; use Promise.all or parallel()"),
+                }
+            }
+            VmVal::Error(message) => match method {
+                "toString" => Ok(VmVal::Str(message)),
+                _ => self.call_string_method(&message, method, args),
+            },
+            VmVal::Collection(coll) => self.call_collection_method(&coll, method, args),
             VmVal::ArrayNamespace => match method {
+                "from" => {
+                    let mut args = args.into_iter();
+                    let source = args.next().unwrap_or(VmVal::Null);
+                    let items = match iterate(&source) {
+                        Some(items) => items,
+                        None => {
+                            // `{ length: n }`
+                            let len = match &source {
+                                VmVal::Obj(o) => o.borrow().get("length").and_then(array_index),
+                                _ => None,
+                            };
+                            check_array_len(len.unwrap_or(0))?;
+                            vec![VmVal::Null; len.unwrap_or(0)]
+                        }
+                    };
+                    match args.next() {
+                        Some(f) => self.eval_method_call(array(items), "map", vec![f]),
+                        None => Ok(array(items)),
+                    }
+                }
+                "of" => Ok(array(args)),
                 "isArray" => Ok(VmVal::Bool(matches!(args.first(), Some(VmVal::Arr(_))))),
                 _ => bail!("unknown Array method: {method}"),
             },
@@ -2774,17 +3336,66 @@ impl<'a, H: VmHost> CodeModeVm<'a, H> {
                     }
                     Ok(VmVal::Arr(Rc::new(RefCell::new(out))))
                 }
-                "find" => {
+                "find" | "findIndex" => {
                     let func = args.first().cloned().unwrap_or(VmVal::Null);
                     let items = arr.borrow().clone();
+                    let index = method == "findIndex";
                     for (i, item) in items.into_iter().enumerate() {
-                        let keep = self
-                            .invoke_value(func.clone(), vec![item.clone(), VmVal::Num(i as f64)])?;
+                        let at = VmVal::Num(i as f64);
+                        let keep =
+                            self.invoke_value(func.clone(), vec![item.clone(), at.clone()])?;
                         if is_truthy(&keep) {
-                            return Ok(item);
+                            return Ok(if index { at } else { item });
                         }
                     }
-                    Ok(VmVal::Null)
+                    Ok(if index { VmVal::Num(-1.0) } else { VmVal::Null })
+                }
+                "flatMap" => {
+                    let mapped = self.eval_method_call(VmVal::Arr(arr), "map", args)?;
+                    self.eval_method_call(mapped, "flat", Vec::new())
+                }
+                "entries" | "keys" | "values" => {
+                    let items = arr.borrow().clone().into_iter().enumerate();
+                    let items = items.map(|(i, v)| match method {
+                        "keys" => VmVal::Num(i as f64),
+                        "values" => v,
+                        _ => array(vec![VmVal::Num(i as f64), v]),
+                    });
+                    Ok(array(items.collect()))
+                }
+                "at" => {
+                    let b = arr.borrow();
+                    let i = args.first().map_or(0.0, as_num);
+                    let i = if i < 0.0 { i + b.len() as f64 } else { i };
+                    let at = array_index(&VmVal::Num(i.trunc()));
+                    Ok(at.and_then(|i| b.get(i).cloned()).unwrap_or(VmVal::Null))
+                }
+                "shift" => {
+                    let mut b = arr.borrow_mut();
+                    Ok(if b.is_empty() {
+                        VmVal::Null
+                    } else {
+                        b.remove(0)
+                    })
+                }
+                "unshift" => {
+                    let mut b = arr.borrow_mut();
+                    check_array_len(b.len() + args.len())?;
+                    b.splice(0..0, args);
+                    Ok(VmVal::Num(b.len() as f64))
+                }
+                "splice" => {
+                    let mut b = arr.borrow_mut();
+                    let len = b.len();
+                    let start = args.first().map_or(0.0, as_num) as isize;
+                    let start = norm_slice_idx(start, len as isize);
+                    let count = args.get(1).map_or(f64::INFINITY, as_num).max(0.0) as usize;
+                    let end = start.saturating_add(count).min(len);
+                    check_array_len(len + args.len())?;
+                    let removed = b.splice(start..end, args.into_iter().skip(2));
+                    let removed = removed.collect();
+                    drop(b);
+                    Ok(array(removed))
                 }
                 "some" => {
                     let func = args.first().cloned().unwrap_or(VmVal::Null);
@@ -3188,38 +3799,26 @@ fn norm_slice_idx(idx: isize, len: isize) -> usize {
     }
 }
 
-fn bind_pattern(pat: &Pattern, val: VmVal, env: &Env) {
-    match pat {
-        Pattern::Ident(name) => {
-            env.borrow_mut().vars.insert(name.clone(), val);
+fn env_declare(env: &Env, name: &str, val: VmVal) {
+    env.borrow_mut().vars.insert(name.to_string(), val);
+}
+
+/// Names from Node.js and browsers that scripts often reach for.
+fn not_defined(name: &str) -> String {
+    let hint = match name {
+        "require" | "import" | "module" | "fs" | "process" | "Buffer" | "Deno" | "Bun" => {
+            "; this is not Node.js, so use `tools.*`, such as `tools.read_file` or `tools.bash`"
         }
-        Pattern::Obj(fields) => {
-            let map_opt = match val {
-                VmVal::Obj(m) => Some(m),
-                _ => None,
-            };
-            for (key, alias) in fields {
-                let v = map_opt
-                    .as_ref()
-                    .and_then(|m| m.borrow().get(key).cloned())
-                    .unwrap_or(VmVal::Null);
-                env.borrow_mut().vars.insert(alias.clone(), v);
-            }
+        "fetch" | "XMLHttpRequest" => {
+            "; scripts have no network access of their own, only `tools.*`"
         }
-        Pattern::Arr(names) => {
-            let arr_opt = match val {
-                VmVal::Arr(a) => Some(a),
-                _ => None,
-            };
-            for (idx, name) in names.iter().enumerate() {
-                let v = arr_opt
-                    .as_ref()
-                    .and_then(|a| a.borrow().get(idx).cloned())
-                    .unwrap_or(VmVal::Null);
-                env.borrow_mut().vars.insert(name.clone(), v);
-            }
+        "setTimeout" | "setInterval" | "Date" => {
+            "; scripts have no clock or timers, but `tools.bash` can run commands"
         }
-    }
+        "class" => "; use functions and objects instead of classes",
+        _ => "",
+    };
+    format!("{name} is not defined{hint}")
 }
 
 fn apply_assign_op(op: AssignOp, cur: VmVal, rval: VmVal) -> VmVal {
@@ -3268,23 +3867,43 @@ fn eval_index(obj: &VmVal, idx: &VmVal) -> Result<VmVal> {
     }
 }
 
-fn eval_member(obj: &VmVal, prop: &str) -> VmVal {
-    match obj {
+fn eval_member(obj: &VmVal, prop: &str) -> Result<VmVal> {
+    Ok(match obj {
+        VmVal::Error(message) => match prop {
+            "message" => VmVal::Str(message.clone()),
+            "name" => VmVal::Str("Error".into()),
+            _ => VmVal::Null,
+        },
+        VmVal::Collection(c) if prop == "size" => VmVal::Num(c.borrow().index.len() as f64),
         VmVal::Arr(arr) if prop == "length" => VmVal::Num(arr.borrow().len() as f64),
         VmVal::Str(s) if prop == "length" => VmVal::Num(s.chars().count() as f64),
         VmVal::Obj(map) => {
             if let Some(v) = map.borrow().get(prop) {
-                return v.clone();
+                return Ok(v.clone());
             }
             if prop == "length" {
                 if let Some(VmVal::Str(c)) = map.borrow().get("content") {
-                    return VmVal::Num(c.chars().count() as f64);
+                    return Ok(VmVal::Num(c.chars().count() as f64));
                 }
+            }
+            let map = map.borrow();
+            // A tool result. A missing field would look like empty output.
+            if let (3, Some(VmVal::Bool(failed)), Some(content), true) = (
+                map.len(),
+                map.get("is_error"),
+                map.get("content"),
+                map.contains_key("ok"),
+            ) {
+                return match (prop, failed) {
+                    ("error", true) => Ok(content.clone()),
+                    ("error", false) => Ok(VmVal::Null),
+                    _ => bail!("a tool result has no field '{prop}'; its text is in .content"),
+                };
             }
             VmVal::Null
         }
         _ => VmVal::Null,
-    }
+    })
 }
 
 fn tool_output_to_vm(out: &VmToolOutput) -> VmVal {
@@ -3309,9 +3928,10 @@ fn vm_to_json(v: &VmVal) -> Result<Value> {
         let id = match v {
             VmVal::Arr(a) => Rc::as_ptr(a) as *const (),
             VmVal::Obj(o) => Rc::as_ptr(o) as *const (),
+            VmVal::Collection(c) => Rc::as_ptr(c) as *const (),
             VmVal::Null => return Ok(Value::Null),
             VmVal::Bool(b) => return Ok(json!(b)),
-            VmVal::Str(s) => return Ok(json!(s)),
+            VmVal::Str(s) | VmVal::Error(s) => return Ok(json!(s)),
             VmVal::Num(n) => {
                 let integral = n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0;
                 return Ok(if integral { json!(*n as i64) } else { json!(n) });
@@ -3339,6 +3959,26 @@ fn vm_to_json(v: &VmVal) -> Result<Value> {
                     obj.insert(k.clone(), walk(x, parents, budget)?);
                 }
                 Value::Object(obj)
+            }
+            // JavaScript would write `{}`, which tells the model nothing.
+            VmVal::Collection(c) => {
+                let c = c.borrow();
+                let entries = c.entries.iter().flatten();
+                if c.is_set {
+                    let items = entries.map(|(_, x)| walk(x, parents, budget));
+                    Value::Array(items.collect::<Result<_>>()?)
+                } else {
+                    let mut obj = serde_json::Map::new();
+                    for (k, x) in entries {
+                        let key = match k {
+                            VmVal::Str(s) => s.clone(),
+                            k => walk(k, parents, budget)?.to_string(),
+                        };
+                        *budget = budget.saturating_sub(key.len());
+                        obj.insert(key, walk(x, parents, budget)?);
+                    }
+                    Value::Object(obj)
+                }
             }
             _ => Value::Null,
         };
@@ -3425,7 +4065,7 @@ fn val_to_display(v: &VmVal) -> String {
                 n.to_string()
             }
         }
-        VmVal::Str(s) => s.clone(),
+        VmVal::Str(s) | VmVal::Error(s) => s.clone(),
         VmVal::Func { .. } | VmVal::Builtin(_) => "[function]".into(),
         VmVal::Regex { pattern, .. } => format!("/{pattern}/"),
         other => match vm_to_json(other) {
@@ -3437,8 +4077,7 @@ fn val_to_display(v: &VmVal) -> String {
 
 fn add_vals(l: &VmVal, r: &VmVal) -> VmVal {
     match (l, r) {
-        (VmVal::Str(a), _) | (_, VmVal::Str(a)) => {
-            let _ = a;
+        (VmVal::Str(_) | VmVal::Error(_), _) | (_, VmVal::Str(_) | VmVal::Error(_)) => {
             VmVal::Str(format!("{}{}", val_to_display(l), val_to_display(r)))
         }
         _ => VmVal::Num(as_num(l) + as_num(r)),
@@ -3450,7 +4089,8 @@ fn vals_equal(l: &VmVal, r: &VmVal) -> bool {
         (VmVal::Null, VmVal::Null) => true,
         (VmVal::Bool(a), VmVal::Bool(b)) => a == b,
         (VmVal::Num(a), VmVal::Num(b)) => a == b,
-        (VmVal::Str(a), VmVal::Str(b)) => a == b,
+        (VmVal::Str(a) | VmVal::Error(a), VmVal::Str(b) | VmVal::Error(b)) => a == b,
+        (VmVal::Collection(a), VmVal::Collection(b)) => Rc::ptr_eq(a, b),
         (VmVal::Arr(a), VmVal::Arr(b)) => Rc::ptr_eq(a, b),
         (VmVal::Obj(a), VmVal::Obj(b)) => Rc::ptr_eq(a, b),
         _ => false,

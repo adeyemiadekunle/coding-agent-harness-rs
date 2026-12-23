@@ -1,37 +1,59 @@
-use crate::tools::gate::GatedOutput;
-use crate::tools::{ToolContext, ToolOutput};
+use crate::llm::types::ContentPart;
+use crate::tools::gate::{unknown_tool, GatedOutput};
+use crate::tools::{Tool, ToolContext, ToolOutput};
 use anyhow::{bail, Result};
 pub use kestrel_core::vm::{
-    CodeModeVm as CoreCodeModeVm, VmExecutionReport, VmHost, VmLimits, VmToolOutput,
-    VmToolSearchHit, RECOMMENDED_STACK_BYTES,
+    describe_failed_calls, CodeModeVm as CoreCodeModeVm, VmExecutionReport, VmHost, VmLimits,
+    VmToolOutput, VmToolSearchHit, RECOMMENDED_STACK_BYTES,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct NativeVmHost<'a> {
     ctx: &'a ToolContext,
     start: Instant,
+    /// Time spent in tools, which have limits of their own and may wait for an approval.
+    in_tools: Duration,
     hook_context: Vec<String>,
+    images: Vec<ContentPart>,
+}
+
+impl NativeVmHost<'_> {
+    fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        let tool = self.ctx.catalog.as_ref()?.get(name)?;
+        Some(tool.for_scripts().unwrap_or_else(|| tool.clone()))
+    }
+
+    fn take(&mut self, out: GatedOutput) -> VmToolOutput {
+        const MAX_IMAGES: usize = 5;
+        self.hook_context.extend(out.hook_context);
+        let room = MAX_IMAGES.saturating_sub(self.images.len());
+        self.images
+            .extend(out.output.extra_parts.into_iter().take(room));
+        VmToolOutput {
+            is_error: out.output.is_error,
+            content: out.output.content,
+        }
+    }
 }
 
 impl<'a> VmHost for NativeVmHost<'a> {
     fn call_tool(&mut self, name: &str, args: Value) -> Result<VmToolOutput> {
-        let Some(ref catalog) = self.ctx.catalog else {
+        if self.ctx.catalog.is_none() {
             bail!("host tool catalog unavailable");
+        }
+        let Some(tool) = self.tool(name) else {
+            bail!(
+                "{} (use search_tools() to discover tools)",
+                unknown_tool(name, self.ctx)
+            );
         };
-        let Some(tool) = catalog.get(name) else {
-            bail!("unknown tool '{name}' (use search_tools() to discover tools)");
-        };
-        let out = self
-            .ctx
-            .gate
-            .execute(name, Some(tool.clone()), args, self.ctx);
-        self.hook_context.extend(out.hook_context);
-        Ok(VmToolOutput {
-            is_error: out.output.is_error,
-            content: out.output.content,
-        })
+        let start = Instant::now();
+        let out = self.ctx.gate.execute(name, Some(tool), args, self.ctx);
+        self.in_tools += start.elapsed();
+        Ok(self.take(out))
     }
 
     fn call_tools_parallel(&mut self, specs: Vec<(String, Value)>) -> Vec<VmToolOutput> {
@@ -49,15 +71,20 @@ impl<'a> VmHost for NativeVmHost<'a> {
             .iter()
             .all(|(n, _)| catalog.get(n).is_some_and(|t| t.is_read_only()));
 
+        let start = Instant::now();
         let gate = &self.ctx.gate;
+        let specs: Vec<_> = specs
+            .into_iter()
+            .map(|(name, args)| (self.tool(&name), name, args))
+            .collect();
         let outputs: Vec<GatedOutput> = if all_read_only && gate.hooks.is_empty() && specs.len() > 1
         {
             std::thread::scope(|s| {
                 let handles: Vec<_> = specs
                     .into_iter()
-                    .map(|(name, args)| {
+                    .map(|(tool, name, args)| {
                         let ctx = self.ctx;
-                        s.spawn(move || gate.execute(&name, catalog.get(&name).cloned(), args, ctx))
+                        s.spawn(move || gate.execute(&name, tool, args, ctx))
                     })
                     .collect();
                 handles
@@ -73,22 +100,12 @@ impl<'a> VmHost for NativeVmHost<'a> {
         } else {
             specs
                 .into_iter()
-                .map(|(name, args)| {
-                    gate.execute(&name, catalog.get(&name).cloned(), args, self.ctx)
-                })
+                .map(|(tool, name, args)| gate.execute(&name, tool, args, self.ctx))
                 .collect()
         };
 
-        outputs
-            .into_iter()
-            .map(|o| {
-                self.hook_context.extend(o.hook_context);
-                VmToolOutput {
-                    is_error: o.output.is_error,
-                    content: o.output.content,
-                }
-            })
-            .collect()
+        self.in_tools += start.elapsed();
+        outputs.into_iter().map(|out| self.take(out)).collect()
     }
 
     fn search_tools(&self, query: &str, limit: usize) -> Vec<VmToolSearchHit> {
@@ -121,7 +138,7 @@ impl<'a> VmHost for NativeVmHost<'a> {
     }
 
     fn is_timed_out(&self, timeout: Duration) -> bool {
-        self.start.elapsed() > timeout
+        self.start.elapsed().saturating_sub(self.in_tools) > timeout
     }
 }
 
@@ -130,6 +147,15 @@ pub struct CodeModeVm;
 
 impl CodeModeVm {
     pub fn execute(src: &str, ctx: &ToolContext, limits: VmLimits) -> Result<VmExecutionReport> {
+        Self::execute_with_images(src, ctx, limits).map(|(report, _)| report)
+    }
+
+    /// Also returns the images that tools gave the script, which cannot hold them itself.
+    pub fn execute_with_images(
+        src: &str,
+        ctx: &ToolContext,
+        limits: VmLimits,
+    ) -> Result<(VmExecutionReport, Vec<ContentPart>)> {
         // The interpreter recurses with the script, and callers may be on small worker stacks.
         std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -146,18 +172,20 @@ impl CodeModeVm {
         src: &str,
         ctx: &ToolContext,
         limits: VmLimits,
-    ) -> Result<VmExecutionReport> {
+    ) -> Result<(VmExecutionReport, Vec<ContentPart>)> {
         let mut host = NativeVmHost {
             ctx,
             start: Instant::now(),
+            in_tools: Duration::ZERO,
             hook_context: Vec::new(),
+            images: Vec::new(),
         };
         let result = CoreCodeModeVm::execute(src, &mut host, limits);
         // Hook context is for the model, not the script, so surface it next to `console.log`.
         match result {
             Ok(mut report) => {
                 report.logs.extend(host.hook_context);
-                Ok(report)
+                Ok((report, host.images))
             }
             Err(e) if host.hook_context.is_empty() => Err(e),
             Err(e) => Err(anyhow::anyhow!("{e}\n{}", host.hook_context.join("\n"))),
