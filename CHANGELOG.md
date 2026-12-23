@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Must be resolved before the next release
+- **Connecting API keys.** Keys can only come from environment variables, a plaintext `.env` or `kestrel.toml`, or `--api-key`. Needed:
+  - [ ] `kestrel auth login|list|logout <provider>` with hidden input, storing keys in the OS credential store (macOS Keychain, Windows Credential Manager, Linux Secret Service), with an owner-only (0600) file as fallback.
+  - [ ] Setup on first run, and from the TUI, when the chosen model has no key, instead of an error on the first request.
+  - [ ] Check a new key with the provider before saving it, and show in `kestrel doctor` where each key comes from without printing it.
+  - [ ] Stop sending `KESTREL_API_KEY` to every provider. It currently overrides provider keys, so with a planner, fast or fallback model from another provider, that provider receives the wrong key.
+  - [ ] Keep `read_file`, search and shell tools from exposing keys in a workspace `.env` to the model.
+- **Context limits and compaction.**
+  - [ ] Use each model's real context window (many are 1M tokens; Claude is fixed at 200K here), with a separate, configurable compaction threshold.
+  - [ ] Measure context from the usage the provider reports. The current estimate (4 characters per token) leaves out tool definitions.
+
 ### Security
 - A workspace's own config can no longer run commands, redirect API traffic or loosen permissions until you approve it with `kestrel trust`. Approval lapses when the config changes.
 - `kestrel serve --http` requires a bearer token (`KESTREL_HTTP_TOKEN`, or one generated at startup) and refuses foreign `Origin` and `Host` headers.
