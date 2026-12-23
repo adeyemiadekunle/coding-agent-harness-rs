@@ -4,7 +4,7 @@ A fast, zero-bloat coding agent harness written from scratch in Rust that suppor
 
 - **Cold Engine Init**: `237 µs` (`--release`)
 - **Peak RSS Footprint**: `16.95 MiB` (benchmark suite) / `6.38 MiB` (`eval`)
-- **Code Mode Efficiency**: **98.6% input token reduction** and **15.70x projected E2E speedup** vs. Classic JSON tool-calling
+- **Code Mode Efficiency**: **97.6% fewer input tokens** and **14.45x projected speedup** vs. Classic mode in the scripted benchmark, whose tasks suit scripts (real tasks vary)
 - **Tests**: 78+ offline workspace unit, integration, security, CLI & doc-tests passing with zero external network dependencies
 
 ---
@@ -58,7 +58,7 @@ Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_6
 +---------------------------------------------------+   +-------------------------------------------+
 |      UNIVERSAL LLM NORMALIZATION & WIRE LAYER     |   |      CODE MODE & TOOL EXECUTION LAYER     |
 |                                                   |   |                                           |
-|  ModelSpec & ModelCapabilities Inference          |   |  ExecutionMode: Code | Hybrid | Classic   |
+|  ModelSpec & ModelCapabilities Inference          |   |  ExecutionMode: Code | Classic            |
 |  normalize.rs (MergeFirstUser, Strict Turns,      |   |  ToolCatalog (Okapi BM25 + Regex Search)  |
 |    Temp/Thinking/Vision Adaptation)               |   |                                           |
 |  react_xml.rs (<think>, <tool_call>, <code_mode>) |   |  CodeModeVm (TS-tolerant Lexer/AST/Eval,  |
@@ -236,7 +236,7 @@ cargo run -- repl --model ollama/qwen4:35b-a3b --execution-mode classic
 | `/model <spec>` | Hot-swap active LLM mid-session while keeping conversation history |
 | `/models` | List built-in supported model families |
 | `/mode <mode>` | Switch permission mode (`read-only`, `workspace-write`, `interactive`) |
-| `/exec-mode <mode>` | Switch execution paradigm (`code`, `hybrid`, `classic`) |
+| `/exec-mode <mode>` | Switch between `code` (scripts, plus direct tools to read, write, edit and run commands) and `classic` (every tool called directly) |
 | `/tool-mode <mode>` | Override wire tool strategy (`auto`, `native`, `xml`, `none`) |
 | `/bench` | Run the speed & token-efficiency benchmark suite inside the REPL |
 | `/plan` | Display current structured `task_plan` steps |
@@ -495,7 +495,7 @@ with KestrelClient(workspace=".", model="gemini/gemini-4-neon") as client:
 ### 10. Benchmarking (`kestrel bench`) & Multi-Model Evaluation (`kestrel eval`)
 
 ```bash
-# Run Paradigm A/B/C (classic vs hybrid vs code, 9 workload rows) + 7 Rust engine micro-benchmarks
+# Run Paradigm A/B (classic vs code, 6 workload rows) + 7 Rust engine micro-benchmarks
 cargo run --offline --release -- bench --assert-budgets
 
 # Run 6-task default eval suite or 4-task multi-file real-repo suite (with hidden post-run grading tests)
@@ -508,8 +508,8 @@ kestrel eval --suite polyglot --models gemini/gemini-4-neon --modes code
 
 Observed `--release` benchmark & eval highlights:
 - **Cold Init**: `348 µs` | **Peak RSS**: `17.17 MiB`
-- **Code Mode vs Classic**: `98.6%` input token reduction | `15.68x` projected E2E speedup
-- **6-Task Executable Eval**: `6/6 (100.0%)` Pass@1 in both `code` (`12,245` input tokens) and `classic` (`34,586` input tokens)
+- **Code Mode vs Classic** (scripted replies, no real model): `97.6%` input token reduction | `14.45x` projected E2E speedup
+- **6-Task Executable Eval**: `6/6 (100.0%)` Pass@1 in both `code` (`23,252` input tokens) and `classic` (`65,254` input tokens)
 - **Micro-Benchmarks**: `codemode_vm_parse_and_exec` (`7 µs` p50), `ts_codemode_vm_typed_script` (`42 µs` p50), `repo_map_index_50_files` (`450 µs` p50), `tool_search_bm25_1000_tools` (`23 µs` p50 / `45 µs` p95), `sse_stream_parser_1000_ev` (`91 µs` p50).
 
 ### 11. Configuration & Project Instructions

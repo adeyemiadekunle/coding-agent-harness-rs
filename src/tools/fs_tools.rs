@@ -208,6 +208,13 @@ impl Tool for WriteFileTool {
         if let Err(e) = check_overwrite(&path, content) {
             return ToolOutput::err(e);
         }
+        // Not an edit, so nothing is recorded; a model that repeats itself has to notice.
+        if std::fs::read(&path).is_ok_and(|now| now == content.as_bytes()) {
+            ctx.checkpoints.mark_unchanged(&path, content.as_bytes());
+            return ToolOutput::ok(format!(
+                "Nothing changed: {raw_path} already has exactly this content."
+            ));
+        }
         if let Err(e) = ctx.checkpoints.record_before_write(&path) {
             return ToolOutput::err(e.to_string());
         }
@@ -318,6 +325,11 @@ impl Tool for EditFileTool {
             ));
         }
 
+        if old_str == new_str {
+            return ToolOutput::err(format!(
+                "old_string and new_string are the same, so {raw_path} was not changed."
+            ));
+        }
         let was_current = !ctx.checkpoints.changed_since_seen(&path);
         if let Err(e) = check_overwrite(&path, new_str) {
             return ToolOutput::err(e);

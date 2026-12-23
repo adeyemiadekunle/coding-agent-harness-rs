@@ -35,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Code Mode**: `read_file` gives scripts the exact text of a file, without line numbers. Tool calls that fail are listed in the result even if the script ignores them, and time spent in tools no longer counts towards a script's 30 seconds. A wrong field on a tool result, such as `.stdout`, is an error.
 - **The `yolo` permission mode is gone**, because it did the same as `workspace-write`. Config files that name it still load, as `workspace-write`; `--mode yolo` and `/mode yolo` do not work any more.
+- **Two execution modes instead of three**: `hybrid` is gone, and `code` now has its direct `read_file`, `edit_file` and `bash` tools, plus `write_file`. Configs and commands that say `hybrid` use `code`.
+- **Classic mode** no longer sends tools for language servers, background tasks and worktrees with every request, which saves about 40% of its tool tokens. The model loads them with `tool_search`.
+- The model learns sooner that something went wrong: scripts report which lines they changed, writes that change nothing say so, broken Python is reported right after the edit, and a call that gives the same result three times gets a hint.
 - `/exec-mode` switches the execution mode in both the TUI and the REPL. `/codemode` still works.
 - **Long tasks**: a turn can take 50 steps (was 24). The model is told when 5 are left, and reports what is done and what is left at the limit.
 - The system prompt no longer changes with the Git status and memories, which now come with your message. Providers can reuse more of their cached prompt, and signed reasoning stays valid between turns.

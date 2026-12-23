@@ -382,7 +382,7 @@ fn agent_preserves_extra_deferred_tools_across_mode_switches() {
     let mut harness = AgentHarness::new(client, policy, AgentConfig::default());
     harness.set_extra_deferred_tools(vec![Arc::new(ProbeTool)]);
 
-    harness.set_execution_mode(ExecutionMode::Hybrid);
+    harness.set_execution_mode(ExecutionMode::Classic);
     harness.set_permission_mode(PermissionMode::ReadOnly);
     harness.set_execution_mode(ExecutionMode::Code);
 

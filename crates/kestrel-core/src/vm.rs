@@ -3855,6 +3855,10 @@ fn not_defined(name: &str) -> String {
             "; scripts have no clock or timers, but `tools.bash` can run commands"
         }
         "class" => "; use functions and objects instead of classes",
+        "read_file" | "write_file" | "edit_file" | "apply_patch" | "bash" | "list_dir"
+        | "glob_files" | "grep_search" | "repo_map" => {
+            return format!("{name} is not defined; call it as `tools.{name}({{ ... }})`");
+        }
         _ => "",
     };
     format!("{name} is not defined{hint}")

@@ -214,7 +214,7 @@ fn handle_slash_command(
                  /login [provider]     Save an API key\n\
                  /models               Show built-in supported model families\n\
                  /mode <mode>          Switch permission mode (read-only|workspace-write|interactive)\n\
-                 /exec-mode <mode>     Switch execution mode (code|hybrid|classic)\n\
+                 /exec-mode <mode>     Switch execution mode (code|classic)\n\
                  /tool-mode <mode>     Switch tool mode (auto|native|xml|none)\n\
                  /bench                Run speed & token-efficiency benchmark suite\n\
                  /plan                 Show current task plan\n\
@@ -402,21 +402,13 @@ fn handle_slash_command(
                 None => println!("Usage: /mode <read-only|workspace-write|interactive>"),
             }
         }
-        "/exec-mode" | "/codemode" => {
-            let em = match arg {
-                "code" => Some(ExecutionMode::Code),
-                "hybrid" => Some(ExecutionMode::Hybrid),
-                "classic" => Some(ExecutionMode::Classic),
-                _ => None,
-            };
-            match em {
-                Some(m) => {
-                    harness.set_execution_mode(m);
-                    println!("Execution mode set to {}", m.as_str());
-                }
-                None => println!("Usage: /exec-mode <code|hybrid|classic>"),
+        "/exec-mode" | "/codemode" => match ExecutionMode::parse(arg) {
+            Some(m) => {
+                harness.set_execution_mode(m);
+                println!("Execution mode set to {}", m.as_str());
             }
-        }
+            None => println!("Usage: /exec-mode <code|classic>"),
+        },
         "/bench" => {
             let report = crate::bench::run_benchmark_suite(30, 350, 85);
             println!("{}", crate::bench::format_benchmark_report(&report));

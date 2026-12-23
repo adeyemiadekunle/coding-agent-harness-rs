@@ -556,3 +556,148 @@ fn a_tool_call_the_provider_cannot_read_is_tried_again() {
         .is_err());
     assert_eq!(provider.count(), 1);
 }
+
+fn tool_names(h: &AgentHarness) -> Vec<String> {
+    h.tools.definitions().into_iter().map(|d| d.name).collect()
+}
+
+#[test]
+fn old_hybrid_configs_mean_code_mode() {
+    assert_eq!(ExecutionMode::parse("Hybrid"), Some(ExecutionMode::Code));
+    assert_eq!(
+        ExecutionMode::parse("classic"),
+        Some(ExecutionMode::Classic)
+    );
+    assert_eq!(ExecutionMode::parse("turbo"), None);
+    let old: ExecutionMode = serde_json::from_str("\"hybrid\"").unwrap();
+    assert_eq!(serde_json::to_string(&old).unwrap(), "\"code\"");
+}
+
+#[test]
+fn code_mode_offers_direct_file_and_shell_tools() {
+    let dir = TempDir::new().unwrap();
+    let (_, mut h) = harness(dir.path(), Vec::new(), AgentConfig::default());
+    h.set_execution_mode(ExecutionMode::Code);
+    assert_eq!(
+        tool_names(&h),
+        [
+            "bash",
+            "code_execute",
+            "edit_file",
+            "read_file",
+            "tool_search",
+            "write_file"
+        ]
+    );
+    h.set_permission_mode(PermissionMode::ReadOnly);
+    assert_eq!(tool_names(&h), ["code_execute", "read_file", "tool_search"]);
+}
+
+#[test]
+fn classic_mode_loads_rare_tools_when_they_are_searched_for() {
+    let dir = TempDir::new().unwrap();
+    let (provider, mut h) = harness(
+        dir.path(),
+        vec![
+            Call("tool_search", json!({ "query": "background task" })),
+            Say("Done"),
+        ],
+        AgentConfig::default(),
+    );
+    let before = tool_names(&h);
+    assert!(before.contains(&"grep_search".into()) && before.contains(&"memory_save".into()));
+    assert!(!before.contains(&"task_start".into()) && !before.contains(&"worktree_create".into()));
+    h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    assert!(tool_names(&h).contains(&"task_start".into()));
+    let requests = provider.requests.lock().unwrap();
+    assert!(
+        requests[1].1 > requests[0].1,
+        "the next request offers them"
+    );
+}
+
+#[test]
+fn a_call_that_keeps_giving_the_same_result_is_pointed_out() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let look = || Call("read_file", json!({ "path": "a.txt" }));
+    let script = || {
+        Call(
+            "code_execute",
+            json!({ "code": "tools.write_file({path: 'a.txt', content: 'two\\n'}); console.log('Written');" }),
+        )
+    };
+    let (provider, mut h) = harness(
+        dir.path(),
+        vec![
+            look(),
+            look(),
+            script(),
+            look(),
+            look(),
+            look(),
+            script(),
+            script(),
+            script(),
+            Say("Done"),
+        ],
+        AgentConfig::default(),
+    );
+    h.set_execution_mode(ExecutionMode::Code);
+    h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    let hinted: Vec<bool> = (1..provider.count())
+        .map(|i| provider.last_message(i).contains("same result 3 times"))
+        .collect();
+    // The edit in between starts the count again; scripts that write the same text do not.
+    assert_eq!(
+        hinted,
+        [false, false, false, false, false, true, false, false, true]
+    );
+    assert!(
+        provider.last_message(3).contains("+ two"),
+        "{}",
+        provider.last_message(3)
+    );
+    let idle = provider.last_message(7);
+    assert!(idle.contains("1 write(s) changed nothing"), "{idle}");
+}
+
+#[test]
+fn broken_python_is_reported_right_after_the_edit() {
+    if !python_available() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let (provider, mut h) = harness(
+        dir.path(),
+        vec![
+            write("a.py", "print(1))\n"),
+            write("a.py", "print(1)\n"),
+            Say("Done"),
+        ],
+        AgentConfig::default(),
+    );
+    h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    let broken = provider.last_message(1);
+    assert!(
+        broken.contains("does not parse") && broken.contains("a.py:1:"),
+        "{broken}"
+    );
+    assert!(!provider.last_message(2).contains("does not parse"));
+}
+
+#[test]
+fn script_mistakes_come_with_advice() {
+    let dir = TempDir::new().unwrap();
+    let run = |code: &str| {
+        let (_, h) = harness(dir.path(), Vec::new(), AgentConfig::default());
+        h.execute_code(json!({ "code": code })).content
+    };
+    let bare = run("write_file({path: 'a', content: 'b'})");
+    assert!(bare.contains("tools.write_file({ ... })"), "{bare}");
+    let long = run("const text = 'one");
+    assert!(long.contains("call the write_file tool directly"), "{long}");
+}

@@ -28,6 +28,8 @@ pub struct CheckpointManager {
     /// Files edited since the project was last checked.
     unchecked: Mutex<BTreeSet<PathBuf>>,
     edits: AtomicUsize,
+    /// Writes that left the file as it was.
+    idle_writes: AtomicUsize,
     /// Hash of each file as the model last read or wrote it, and when that was.
     seen: Mutex<HashMap<PathBuf, (u64, usize)>>,
     clock: AtomicUsize,
@@ -83,6 +85,16 @@ impl CheckpointManager {
 
     pub fn unchecked_files(&self) -> Vec<PathBuf> {
         self.unchecked.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Notes a write of exactly what the file already holds.
+    pub fn mark_unchanged(&self, path: &Path, bytes: &[u8]) {
+        self.mark_seen(path, bytes);
+        self.idle_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn idle_write_count(&self) -> usize {
+        self.idle_writes.load(Ordering::Relaxed)
     }
 
     /// Number of edits made in this session.
@@ -163,6 +175,62 @@ impl CheckpointManager {
             }
         }
         Ok(restored)
+    }
+
+    /// Shows the lines that the active savepoint changed.
+    pub fn savepoint_changes(&self) -> Option<String> {
+        const SHOWN_LINES: usize = 40;
+        let sp_guard = self.savepoints.lock().unwrap();
+        let mut shown = Vec::new();
+        let mut files = 0;
+        for (path, snap) in sp_guard.last()?.iter() {
+            let now = std::fs::read(path).unwrap_or_default();
+            let before = snap.previous_bytes.as_deref().unwrap_or_default();
+            if now == before {
+                continue;
+            }
+            files += 1;
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            let (old, new) = (
+                String::from_utf8_lossy(before),
+                String::from_utf8_lossy(&now),
+            );
+            let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+            let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+            let end = old[start..]
+                .iter()
+                .rev()
+                .zip(new[start..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            shown.push(format!(
+                "{}: {} -> {} lines",
+                name.to_string_lossy(),
+                old.len(),
+                new.len()
+            ));
+            // The content of a new file is what the script just wrote.
+            if snap.previous_bytes.is_none() || shown.len() > SHOWN_LINES {
+                continue;
+            }
+            let line = |mark: &str, text: &str| {
+                format!("{mark} {}", text.chars().take(160).collect::<String>())
+            };
+            let changed = &new[start..new.len() - end];
+            shown.extend(changed.iter().take(8).map(|l| line("+", l)));
+            if changed.len() > 8 {
+                shown.push(format!("  ... {} more lines", changed.len() - 8));
+            }
+        }
+        if files == 0 {
+            return None;
+        }
+        let more = shown.len().saturating_sub(SHOWN_LINES);
+        shown.truncate(SHOWN_LINES);
+        if more > 0 {
+            shown.push(format!("... {more} more lines"));
+        }
+        Some(format!("[{files} file(s) changed]\n{}", shown.join("\n")))
     }
 
     /// Returns `+`/`-`/`M` diff lines for the active savepoint before commit or rollback.

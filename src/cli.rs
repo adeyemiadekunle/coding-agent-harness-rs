@@ -51,7 +51,7 @@ pub struct Cli {
     #[arg(long, value_enum, global = true)]
     pub mode: Option<PermissionMode>,
 
-    /// Tool execution paradigm (code = Code Mode, hybrid, classic)
+    /// Tool execution paradigm (code = scripts plus direct file and shell tools, classic = every tool called directly)
     #[arg(
         long = "execution-mode",
         alias = "exec-mode",
@@ -180,7 +180,7 @@ pub enum Commands {
     /// List saved sessions in .kestrel/sessions/
     Sessions,
 
-    /// Run Code Mode vs Hybrid vs Classic token & speed benchmarks
+    /// Run Code Mode vs Classic token & speed benchmarks
     Bench {
         /// Output machine-readable JSON report
         #[arg(long)]

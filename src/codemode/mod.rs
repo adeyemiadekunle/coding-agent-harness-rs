@@ -10,12 +10,13 @@ use tool_search::ToolCatalog;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExecutionMode {
-    /// Latest Code Mode: exposes only `tool_search` and `code_execute` (~350 tokens).
+    /// Scripts that can call every tool, plus direct tools to read, write, edit and run commands.
+    /// Configs written for the old hybrid mode mean this one.
     #[default]
+    #[serde(alias = "hybrid")]
+    #[value(alias = "hybrid")]
     Code,
-    /// Hybrid Mode: exposes `tool_search`, `code_execute`, plus `read_file`, `edit_file`, `bash`.
-    Hybrid,
-    /// Classic Mode: exposes all individual tool JSON schemas upfront.
+    /// Every tool is called directly. Rarely used ones are loaded with `tool_search`.
     Classic,
 }
 
@@ -23,9 +24,12 @@ impl ExecutionMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Code => "code",
-            Self::Hybrid => "hybrid",
             Self::Classic => "classic",
         }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        <Self as ValueEnum>::from_str(name.trim(), true).ok()
     }
 }
 
@@ -33,7 +37,14 @@ impl ExecutionMode {
 /// knows how to call `tools.*`, `parallel(...)`, and `search_tools(...)` inside `code_execute`.
 pub fn render_codemode_system_section(catalog: &ToolCatalog, mode: ExecutionMode) -> String {
     if mode == ExecutionMode::Classic {
-        return String::new();
+        let has = |name: &str| catalog.get(name).is_some();
+        return if has("lsp_definition") || has("task_list") || has("worktree_list") {
+            "\nMore tools are loaded with `tool_search`: code navigation through language servers, \
+             background tasks and Git worktrees.\n"
+                .into()
+        } else {
+            String::new()
+        };
     }
 
     let mut sigs = Vec::new();
@@ -56,7 +67,9 @@ pub fn render_codemode_system_section(catalog: &ToolCatalog, mode: ExecutionMode
 
     format!(
         "\n<code_mode_sdk>\n\
-         You are running in `{}` execution mode. Prefer batching multi-step file discovery, filtering, and multi-file edits inside a single `code_execute` script instead of making sequential tool calls.\n\
+         Call `read_file`, `write_file`, `edit_file` and `bash` directly. Change code with `edit_file`, even in many files: send several calls in one reply. \
+         Do not rewrite code with regular expressions, in scripts or in the shell. \
+         Use one `code_execute` script when it replaces many calls, such as searching and filtering across files, or replacing one exact text everywhere, and look at what it changed. Every other tool is called from scripts.\n\
          Inside `code_execute`, you have a sandboxed JS/TS-subset runtime with:\n\
          ```ts\n\
          // A failed call does not throw: check `ok`. `read_file` gives the exact text, without line numbers.\n\
@@ -73,7 +86,6 @@ pub fn render_codemode_system_section(catalog: &ToolCatalog, mode: ExecutionMode
          There are no classes, imports, timers, `fetch` or Node.js modules: use `tools.*`.\n\
          Scripts run atomically by default (`atomic: true`): any unhandled error or `assert()` failure automatically rolls back file writes.\n\
          </code_mode_sdk>\n",
-        mode.as_str(),
         sigs.join("\n"),
         deferred_note
     )

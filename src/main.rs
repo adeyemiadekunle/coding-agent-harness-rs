@@ -208,12 +208,7 @@ fn main() -> Result<()> {
                 .collect();
             let mode_list: Vec<kestrel::codemode::ExecutionMode> = modes
                 .split(',')
-                .filter_map(|s| match s.trim().to_ascii_lowercase().as_str() {
-                    "code" => Some(kestrel::codemode::ExecutionMode::Code),
-                    "hybrid" => Some(kestrel::codemode::ExecutionMode::Hybrid),
-                    "classic" => Some(kestrel::codemode::ExecutionMode::Classic),
-                    _ => None,
-                })
+                .filter_map(kestrel::codemode::ExecutionMode::parse)
                 .collect();
             let tasks = kestrel::eval::load_eval_suite(suite.as_deref())?;
             if let Some(first) = model_list.first() {

@@ -981,11 +981,7 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                         .get("mode")
                         .and_then(|s| s.as_str())
                         .unwrap_or("code");
-                    let em = match mode_str {
-                        "hybrid" => ExecutionMode::Hybrid,
-                        "classic" => ExecutionMode::Classic,
-                        _ => ExecutionMode::Code,
-                    };
+                    let em = ExecutionMode::parse(mode_str).unwrap_or_default();
                     harness.set_execution_mode(em);
                     json!({ "jsonrpc": "2.0", "id": req_id, "result": { "execution_mode": em.as_str() } })
                 }

@@ -939,8 +939,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 
 fn cycle_exec_mode(cur: ExecutionMode) -> ExecutionMode {
     match cur {
-        ExecutionMode::Code => ExecutionMode::Hybrid,
-        ExecutionMode::Hybrid => ExecutionMode::Classic,
+        ExecutionMode::Code => ExecutionMode::Classic,
         ExecutionMode::Classic => ExecutionMode::Code,
     }
 }
@@ -1741,20 +1740,14 @@ fn handle_tui_slash(
             }
         }
         "/exec-mode" | "/codemode" => {
-            let em = match arg {
-                "code" => Some(ExecutionMode::Code),
-                "hybrid" => Some(ExecutionMode::Hybrid),
-                "classic" => Some(ExecutionMode::Classic),
-                _ => None,
-            };
+            let em = ExecutionMode::parse(arg);
             if let (Some(mode), Some(h)) = (em, harness_slot.as_mut()) {
                 h.set_execution_mode(mode);
                 app.execution_mode = mode;
                 app.status_message = format!("Execution mode: {}", mode.as_str());
             } else {
-                app.chat.push(ChatEntry::System(
-                    "Usage: /exec-mode <code|hybrid|classic>".into(),
-                ));
+                app.chat
+                    .push(ChatEntry::System("Usage: /exec-mode <code|classic>".into()));
             }
         }
         "/undo" => {

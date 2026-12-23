@@ -34,6 +34,7 @@ impl Tool for CodeExecuteTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let idle_before = ctx.checkpoints.idle_write_count();
         let use_savepoint = atomic || dry_run;
         if use_savepoint {
             ctx.checkpoints.begin_savepoint();
@@ -49,6 +50,7 @@ impl Tool for CodeExecuteTool {
         match CodeModeVm::execute_with_images(code, ctx, limits) {
             Ok((report, images)) => {
                 let mut sections = Vec::new();
+                let mut changes = None;
                 if dry_run {
                     if let Some(prev_state) = saved_vm_state {
                         *ctx.vm_state.lock().unwrap() = prev_state;
@@ -68,6 +70,7 @@ impl Tool for CodeExecuteTool {
                         }
                     ));
                 } else if atomic {
+                    changes = ctx.checkpoints.savepoint_changes();
                     if let Err(e) = ctx.checkpoints.commit_savepoint() {
                         return ToolOutput::err(format!("failed committing savepoint: {e}"));
                     }
@@ -89,6 +92,15 @@ impl Tool for CodeExecuteTool {
                 ));
 
                 let mut text = truncate_output(&sections.join("\n\n"), max_output_bytes, 300);
+                let idle = ctx.checkpoints.idle_write_count() - idle_before;
+                if idle > 0 {
+                    text.push_str(&format!(
+                        "\n\n[{idle} write(s) changed nothing: the file already had exactly that content]"
+                    ));
+                }
+                if let Some(changes) = changes {
+                    text.push_str(&format!("\n\n{changes}"));
+                }
                 if let Some(failed) = describe_failed_calls(&report.failed_calls) {
                     text.push_str(&format!("\n\n{failed}"));
                 }
@@ -110,7 +122,10 @@ impl Tool for CodeExecuteTool {
                     String::new()
                 };
                 let err = truncate_output(&err.to_string(), max_output_bytes, 300);
-                let hint = if looks_like_python(code) {
+                let hint = if err.contains("unterminated string literal") {
+                    "\nCheck the quotes and backslashes in it. To write a long file, call the \
+                     write_file tool directly instead of putting the file into a script."
+                } else if looks_like_python(code) {
                     "\nThis looks like Python, but scripts are JavaScript. To run Python, use \
                      tools.bash({command: \"python3 ...\"})."
                 } else {

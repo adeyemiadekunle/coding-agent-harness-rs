@@ -528,6 +528,8 @@ const MAX_CHECK_ROUNDS: usize = 3;
 const MAX_BROKEN_REPLIES: usize = 3;
 /// Steps left when the model is told to wrap up.
 const WRAP_UP_STEPS: usize = 5;
+/// Recent successful calls to look through for one that keeps giving the same result.
+const REPEAT_MEMORY: usize = 40;
 /// Recent failures to look through for a repeated call.
 const FAILURE_MEMORY: usize = 12;
 
@@ -546,6 +548,17 @@ impl Default for AgentConfig {
             verify_command: None,
         }
     }
+}
+
+/// Identifies a call and its result, leaving out how long a script took.
+fn call_hash(call: &ToolCall, output: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&call.name, call.arguments.to_string()).hash(&mut hasher);
+    for line in output.lines().filter(|l| !l.starts_with("[codemode: ")) {
+        line.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn is_context_overflow(err: &anyhow::Error) -> bool {
@@ -1129,6 +1142,8 @@ impl AgentHarness {
         let sink: &dyn EventSink = &RememberText(sink, unsaved_text);
 
         let mut failures: VecDeque<(usize, String)> = VecDeque::new();
+        // Calls that worked, with a hash of what they returned.
+        let mut done: VecDeque<(usize, u64)> = VecDeque::new();
         let mut check_rounds = 0usize;
         let mut broken_replies = 0usize;
         // The start of an answer that was cut off by the output limit.
@@ -1147,7 +1162,11 @@ impl AgentHarness {
                 model: self.client.spec.canonical_id(),
             });
 
+            let messages_before = self.session.messages.len();
             self.maybe_compact_context(sink)?;
+            if self.session.messages.len() < messages_before {
+                done.clear(); // The model no longer has those results.
+            }
 
             let mut req = CompletionRequest::new(
                 self.client.spec.model.clone(),
@@ -1280,7 +1299,15 @@ impl AgentHarness {
                 break;
             }
 
-            let outputs = self.execute_tool_calls(&tool_calls, sink);
+            let edits_before = self.checkpoints.edit_count();
+            let mut outputs = self.execute_tool_calls(&tool_calls, sink);
+            if self.checkpoints.edit_count() != edits_before {
+                if let (Some(problems), Some(last)) = (self.syntax_errors(), outputs.last_mut()) {
+                    last.content.push_str(&format!(
+                        "\n\n[harness: the edited code does not parse]\n{problems}"
+                    ));
+                }
+            }
             let (usage, cost) = std::mem::take(&mut *self.subagent_usage.lock().unwrap());
             self.session.total_usage.accumulate(&usage);
             self.session.total_cost_usd += cost;
@@ -1305,6 +1332,27 @@ impl AgentHarness {
                     if failures.len() > FAILURE_MEMORY {
                         failures.pop_front();
                     }
+                } else if !out.is_error {
+                    let call = (self.checkpoints.edit_count(), call_hash(&tc, &out.content));
+                    let earlier = done.iter().filter(|d| **d == call).count();
+                    if earlier >= 2 {
+                        out.content.push_str(&format!(
+                            "\n[harness hint: this identical call has now given the same result {} \
+                             times and nothing has changed in between. Doing it again will not help: \
+                             use what you have, or do something different.]",
+                            earlier + 1
+                        ));
+                    }
+                    done.push_back(call);
+                    if done.len() > REPEAT_MEMORY {
+                        done.pop_front();
+                    }
+                }
+                if tc.name == "tool_search"
+                    && self.config.execution_mode == ExecutionMode::Classic
+                    && !out.is_error
+                {
+                    self.load_found_tools(&tc.arguments);
                 }
 
                 extra_image_parts.extend(out.extra_parts);
@@ -1352,6 +1400,30 @@ impl AgentHarness {
         }
 
         Ok(final_text)
+    }
+
+    /// Syntax errors in edited files, from checks quick enough to run after every edit.
+    fn syntax_errors(&self) -> Option<String> {
+        if !self.config.verify || self.config.verify_command.is_some() || crate::turn::stopped() {
+            return None;
+        }
+        let mut files = self.checkpoints.unchecked_files();
+        files.retain(|f| f.extension().is_some_and(|e| e == "py"));
+        let root = &self.policy.canonical_root;
+        let checks = crate::verify::checks_for(root, &files);
+        let (_, problems) = crate::verify::first_failure(&self.policy, &checks);
+        problems.map(|p| crate::secrets::redact(&p, root).unwrap_or(p))
+    }
+
+    /// Classic mode: tools the model found can be called directly from now on.
+    fn load_found_tools(&mut self, args: &serde_json::Value) {
+        let query = args["query"].as_str().unwrap_or_default();
+        let limit = args["limit"].as_u64().unwrap_or(8) as usize;
+        for hit in self.catalog.search(query, limit) {
+            if let Some(tool) = self.catalog.get(&hit.name).cloned() {
+                self.tools.register(tool);
+            }
+        }
     }
 
     /// Checks files edited since the last check, and returns what is wrong with them.

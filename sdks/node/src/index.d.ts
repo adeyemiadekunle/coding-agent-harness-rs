@@ -1,4 +1,4 @@
-export type ExecutionMode = "code" | "hybrid" | "classic";
+export type ExecutionMode = "code" | "classic";
 export type PermissionMode = "read-only" | "workspace-write" | "interactive";
 export type SandboxMode = "auto" | "env-only" | "os-strict" | "none";
 

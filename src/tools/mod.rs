@@ -126,7 +126,7 @@ impl ToolRegistry {
     }
 
     /// Builds both the LLM-visible `ToolRegistry` and the full `ToolCatalog` for
-    /// `Code`, `Hybrid`, or `Classic` execution mode.
+    /// `Code` or `Classic` execution mode.
     pub fn for_mode(
         exec_mode: ExecutionMode,
         read_only: bool,
@@ -191,6 +191,10 @@ impl ToolRegistry {
                 host_entries.push((Arc::new(subagent_tool::ParallelSubagentsTool), false));
             }
         }
+        let extra_names: Vec<String> = extra_deferred_tools
+            .iter()
+            .map(|t| t.definition().name)
+            .collect();
         for extra in extra_deferred_tools {
             if read_only && !extra.is_read_only() {
                 continue;
@@ -198,13 +202,12 @@ impl ToolRegistry {
             host_entries.push((extra, true));
         }
 
+        let allowed_tools = allowed_tools.filter(|allow| !allow.is_empty());
         if let Some(allow) = allowed_tools {
-            if !allow.is_empty() {
-                host_entries.retain(|(t, _)| {
-                    let name = t.definition().name;
-                    allow.iter().any(|a| a.eq_ignore_ascii_case(&name))
-                });
-            }
+            host_entries.retain(|(t, _)| {
+                let name = t.definition().name;
+                allow.iter().any(|a| a.eq_ignore_ascii_case(&name))
+            });
         }
 
         let catalog = Arc::new(ToolCatalog::build(host_entries.clone()));
@@ -214,25 +217,30 @@ impl ToolRegistry {
             ExecutionMode::Code => {
                 visible.register(Arc::new(ToolSearchTool));
                 visible.register(Arc::new(CodeExecuteTool));
-            }
-            ExecutionMode::Hybrid => {
-                visible.register(Arc::new(ToolSearchTool));
-                visible.register(Arc::new(CodeExecuteTool));
-                for (tool, defer) in &host_entries {
-                    if !defer {
-                        let name = tool.definition().name;
-                        if matches!(
-                            name.as_str(),
-                            "read_file" | "repo_map" | "edit_file" | "bash"
-                        ) {
-                            visible.register(tool.clone());
-                        }
+                for (tool, _) in &host_entries {
+                    if matches!(
+                        tool.definition().name.as_str(),
+                        "read_file" | "write_file" | "edit_file" | "bash"
+                    ) {
+                        visible.register(tool.clone());
                     }
                 }
             }
             ExecutionMode::Classic => {
-                for (tool, _defer) in host_entries {
-                    visible.register(tool);
+                let mut hidden = false;
+                for (tool, defer) in host_entries {
+                    let name = tool.definition().name;
+                    let rare = (defer || name.starts_with("worktree_"))
+                        && !extra_names.contains(&name)
+                        && allowed_tools.is_none();
+                    if rare {
+                        hidden = true;
+                    } else {
+                        visible.register(tool);
+                    }
+                }
+                if hidden {
+                    visible.register(Arc::new(ToolSearchTool));
                 }
             }
         }
