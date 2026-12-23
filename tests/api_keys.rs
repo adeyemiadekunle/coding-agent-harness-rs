@@ -2,11 +2,12 @@
 //! runs the real binary against local servers, with a throwaway home directory.
 #![cfg(unix)]
 
+use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
@@ -93,8 +94,8 @@ impl Home {
         self
     }
 
-    fn run(&self, args: &[&str], stdin: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kestrel"))
+    fn start(&self, args: &[&str]) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_kestrel"))
             .args(args)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
@@ -105,7 +106,34 @@ impl Home {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Sends each request to `serve --stdio` once the one before it was answered.
+    fn call(&self, args: &[&str], requests: &[Value]) -> String {
+        let mut child = self.start(args);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut said = String::new();
+        for request in requests {
+            writeln!(stdin, "{request}").unwrap();
+            loop {
+                let line = lines.next().expect(&said).unwrap();
+                said.push_str(&line);
+                said.push('\n');
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message["id"] == request["id"] {
+                    break;
+                }
+            }
+        }
+        drop(stdin);
+        child.wait().unwrap();
+        said
+    }
+
+    fn run(&self, args: &[&str], stdin: &str) -> Output {
+        let mut child = self.start(args);
         // A command that does not read stdin may already have closed it.
         let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
         child.wait_with_output().unwrap()
@@ -295,32 +323,29 @@ fn switching_models_over_rpc_keeps_keys_with_their_provider() {
     let home = Home::new()
         .env("ANTHROPIC_API_KEY", "claude-key-123")
         .env("ANTHROPIC_BASE_URL", &anthropic.url);
-    let rpc = |id: u32, method: &str, params: String| {
-        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}\n")
-    };
-    let prompt = || r#"{"prompt":"hi"}"#.to_string();
-    let input = [
-        rpc(
-            1,
+    let first = json!({
+        "model": "openai/a",
+        "api_key": "rpc-key-12345",
+        "base_url": openai.url,
+    });
+    let requests = [
+        ("session.switch_model", first),
+        ("session.switch_model", json!({ "model": "openai/b" })),
+        ("session.prompt", json!({ "prompt": "hi" })),
+        (
             "session.switch_model",
-            format!(
-                r#"{{"model":"openai/a","api_key":"rpc-key-12345","base_url":"{}"}}"#,
-                openai.url
-            ),
+            json!({ "model": "anthropic/claude-sonnet-5-6" }),
         ),
-        rpc(2, "session.switch_model", r#"{"model":"openai/b"}"#.into()),
-        rpc(3, "session.prompt", prompt()),
-        rpc(
-            4,
-            "session.switch_model",
-            r#"{"model":"anthropic/claude-sonnet-5-6"}"#.into(),
-        ),
-        rpc(5, "session.prompt", prompt()),
-    ]
-    .concat();
-    let out = home.run(&["--no-stream", "serve", "--stdio"], &input);
-    assert_eq!(openai.seen(), ["rpc-key-12345"], "{}", text(&out));
-    assert_eq!(anthropic.seen(), ["claude-key-123"], "{}", text(&out));
+        ("session.prompt", json!({ "prompt": "hi" })),
+    ];
+    let requests: Vec<Value> = requests
+        .into_iter()
+        .enumerate()
+        .map(|(id, (method, params))| json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+        .collect();
+    let said = home.call(&["--no-stream", "serve", "--stdio"], &requests);
+    assert_eq!(openai.seen(), ["rpc-key-12345"], "{said}");
+    assert_eq!(anthropic.seen(), ["claude-key-123"], "{said}");
 }
 
 #[test]
