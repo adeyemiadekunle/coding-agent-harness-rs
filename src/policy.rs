@@ -11,11 +11,14 @@ use std::sync::{mpsc, Arc, Mutex};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
+    /// Reads files, and changes and runs nothing.
     ReadOnly,
+    /// Changes files in the workspace and runs commands, without asking.
     #[default]
+    #[serde(alias = "yolo")] // An old name for the same behavior, still found in config files.
     WorkspaceWrite,
+    /// Asks before each change and command.
     Interactive,
-    Yolo,
 }
 
 impl PermissionMode {
@@ -24,7 +27,6 @@ impl PermissionMode {
             Self::ReadOnly => "read-only",
             Self::WorkspaceWrite => "workspace-write",
             Self::Interactive => "interactive",
-            Self::Yolo => "yolo",
         }
     }
 }
@@ -140,7 +142,6 @@ pub struct WorkspacePolicy {
     pub workspace_root: PathBuf,
     pub canonical_root: PathBuf,
     pub mode: PermissionMode,
-    pub allow_shell_in_workspace: bool,
     pub sandbox_mode: SandboxMode,
     pub sandbox_passthrough_env: Vec<String>,
     pub approval: Arc<dyn ApprovalHandler>,
@@ -158,7 +159,6 @@ impl WorkspacePolicy {
             workspace_root,
             canonical_root,
             mode,
-            allow_shell_in_workspace: true,
             sandbox_mode: SandboxMode::Auto,
             sandbox_passthrough_env: Vec::new(),
             approval: Arc::new(StdinApprovalHandler),
@@ -230,7 +230,7 @@ impl WorkspacePolicy {
                 PermissionMode::ReadOnly => {
                     bail!("write blocked in read-only mode: {}", path.display())
                 }
-                PermissionMode::WorkspaceWrite | PermissionMode::Yolo => Ok(()),
+                PermissionMode::WorkspaceWrite => Ok(()),
                 PermissionMode::Interactive => {
                     if self
                         .approval
@@ -246,7 +246,7 @@ impl WorkspacePolicy {
                 PermissionMode::ReadOnly => {
                     bail!("external tool '{name}' blocked in read-only mode")
                 }
-                PermissionMode::WorkspaceWrite | PermissionMode::Yolo => Ok(()),
+                PermissionMode::WorkspaceWrite => Ok(()),
                 PermissionMode::Interactive => {
                     if self.approval.confirm(&format!("use external tool {name}")) {
                         Ok(())
@@ -263,16 +263,7 @@ impl WorkspacePolicy {
                     PermissionMode::ReadOnly => {
                         bail!("shell command blocked in read-only mode: {cmd}")
                     }
-                    PermissionMode::Yolo => Ok(()),
-                    PermissionMode::WorkspaceWrite => {
-                        if self.allow_shell_in_workspace
-                            || self.approval.confirm(&format!("run command `{cmd}`"))
-                        {
-                            Ok(())
-                        } else {
-                            bail!("user denied shell command: {cmd}")
-                        }
-                    }
+                    PermissionMode::WorkspaceWrite => Ok(()),
                     PermissionMode::Interactive => {
                         if self.approval.confirm(&format!("run command `{cmd}`")) {
                             Ok(())

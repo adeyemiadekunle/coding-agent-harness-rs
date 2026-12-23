@@ -93,8 +93,8 @@ fn handle_slash_command(
                  /model <spec>         Hot-swap active LLM model mid-session\n\
                  /login [provider]     Save an API key\n\
                  /models               Show built-in supported model families\n\
-                 /mode <mode>          Switch permission mode (read-only|workspace-write|interactive|yolo)\n\
-                 /codemode <mode>      Switch execution mode (code|hybrid|classic)\n\
+                 /mode <mode>          Switch permission mode (read-only|workspace-write|interactive)\n\
+                 /exec-mode <mode>     Switch execution mode (code|hybrid|classic)\n\
                  /tool-mode <mode>     Switch tool mode (auto|native|xml|none)\n\
                  /bench                Run speed & token-efficiency benchmark suite\n\
                  /plan                 Show current task plan\n\
@@ -267,7 +267,6 @@ fn handle_slash_command(
                 "read-only" => Some(PermissionMode::ReadOnly),
                 "workspace-write" | "workspace" => Some(PermissionMode::WorkspaceWrite),
                 "interactive" => Some(PermissionMode::Interactive),
-                "yolo" => Some(PermissionMode::Yolo),
                 _ => None,
             };
             match new_mode {
@@ -275,10 +274,10 @@ fn handle_slash_command(
                     harness.set_permission_mode(m);
                     println!("Permission mode set to {}", m.as_str());
                 }
-                None => println!("Usage: /mode <read-only|workspace-write|interactive|yolo>"),
+                None => println!("Usage: /mode <read-only|workspace-write|interactive>"),
             }
         }
-        "/codemode" => {
+        "/exec-mode" | "/codemode" => {
             let em = match arg {
                 "code" => Some(ExecutionMode::Code),
                 "hybrid" => Some(ExecutionMode::Hybrid),
@@ -290,7 +289,7 @@ fn handle_slash_command(
                     harness.set_execution_mode(m);
                     println!("Execution mode set to {}", m.as_str());
                 }
-                None => println!("Usage: /codemode <code|hybrid|classic>"),
+                None => println!("Usage: /exec-mode <code|hybrid|classic>"),
             }
         }
         "/bench" => {

@@ -220,7 +220,6 @@ fn permission_rank(mode: PermissionMode) -> u8 {
         PermissionMode::ReadOnly => 0,
         PermissionMode::Interactive => 1,
         PermissionMode::WorkspaceWrite => 2,
-        PermissionMode::Yolo => 3,
     }
 }
 
@@ -880,6 +879,22 @@ impl HarnessConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_untrusted_workspace_cannot_leave_interactive_mode() {
+        let current = HarnessConfig {
+            default_mode: PermissionMode::Interactive,
+            ..Default::default()
+        };
+        for mode in ["workspace-write", "yolo"] {
+            let mut partial: PartialHarnessConfig =
+                toml::from_str(&format!("default_mode = \"{mode}\"")).unwrap();
+            assert_eq!(partial.default_mode, Some(PermissionMode::WorkspaceWrite));
+            let ignored = partial.strip_untrusted(&current);
+            assert_eq!(ignored, ["default_mode = workspace-write"]);
+            assert_eq!(partial.default_mode, None);
+        }
+    }
 
     #[test]
     fn layered_merge_preserves_unspecified_defaults_and_propagates_headers() {

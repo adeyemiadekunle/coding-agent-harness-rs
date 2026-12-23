@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Session ids can no longer point outside the sessions directory, language servers no longer receive API keys, and control characters in model output are not sent to the terminal by the REPL.
 
 ### Changed
+- **The `yolo` permission mode is gone**, because it did the same as `workspace-write`. Config files that name it still load, as `workspace-write`; `--mode yolo` and `/mode yolo` do not work any more.
+- `/exec-mode` switches the execution mode in both the TUI and the REPL. `/codemode` still works.
 - **Long tasks**: a turn can take 50 steps (was 24). The model is told when 5 are left, and reports what is done and what is left at the limit.
 - The system prompt no longer changes with the Git status and memories, which now come with your message. Providers can reuse more of their cached prompt, and signed reasoning stays valid between turns.
 - **Compaction** keeps your own messages word for word, shortening only very long ones, and loads up to five recently used files again. Summaries are written from more of each tool result, including its end, where errors usually are.

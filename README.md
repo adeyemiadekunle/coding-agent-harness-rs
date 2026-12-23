@@ -142,7 +142,7 @@ sequenceDiagram
 | [src/mcp/mod.rs](src/mcp/mod.rs) | `McpClient` (`stdio` and `HTTP`) bridging external MCP servers into `ToolCatalog` |
 | [src/server.rs](src/server.rs) | `kestrel serve` implementations (`serve_mcp_stdio`, `serve_jsonrpc_stdio`, `handle_http_daemon_request` / `serve_http`) |
 | [src/sandbox.rs](src/sandbox.rs) | Secret env scrubbing + OS kernel sandboxing (`sandbox-exec` / `bwrap`) with nested-sandbox detection |
-| [src/policy.rs](src/policy.rs) | Workspace path confinement and `read-only` / `workspace-write` / `interactive` / `yolo` permission enforcement |
+| [src/policy.rs](src/policy.rs) | Workspace path confinement and `read-only` / `workspace-write` / `interactive` permission enforcement |
 | [src/checkpoint.rs](src/checkpoint.rs) | Turn checkpoints (`/diff`, `/undo`) and nested transactional savepoints (`atomic`, `dry_run`) |
 | [src/llm/](src/llm/mod.rs) | Canonical message types, capability inference, request normalization, XML/CodeMode extractor, transport, and 6 provider adapters |
 | [src/tools/](src/tools/mod.rs) | `Tool` trait, `ToolRegistry`, built-in coding/memory/dynamic-subagent tools, and declarative user `[[custom_tools]]` (`custom_tools.rs`) |
@@ -235,8 +235,8 @@ cargo run -- repl --model ollama/qwen4:35b-a3b --execution-mode classic
 | `/help` | Show available slash commands |
 | `/model <spec>` | Hot-swap active LLM mid-session while keeping conversation history |
 | `/models` | List built-in supported model families |
-| `/mode <mode>` | Switch permission mode (`read-only`, `workspace-write`, `interactive`, `yolo`) |
-| `/codemode <mode>` | Switch execution paradigm (`code`, `hybrid`, `classic`) |
+| `/mode <mode>` | Switch permission mode (`read-only`, `workspace-write`, `interactive`) |
+| `/exec-mode <mode>` | Switch execution paradigm (`code`, `hybrid`, `classic`) |
 | `/tool-mode <mode>` | Override wire tool strategy (`auto`, `native`, `xml`, `none`) |
 | `/bench` | Run the speed & token-efficiency benchmark suite inside the REPL |
 | `/plan` | Display current structured `task_plan` steps |

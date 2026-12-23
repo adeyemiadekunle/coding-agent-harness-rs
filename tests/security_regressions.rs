@@ -123,7 +123,7 @@ fn untrusted_workspace_config_is_stripped_until_trusted_and_after_edits() {
     let cfg = HarnessConfig::load_with_trust(None, ws.path(), &mode).unwrap();
     assert!(cfg.ignored_workspace_settings.is_empty());
     assert_eq!((cfg.hooks.len(), cfg.mcp_servers.len()), (1, 1));
-    assert_eq!(cfg.default_mode, PermissionMode::Yolo);
+    assert_eq!(cfg.default_mode, PermissionMode::WorkspaceWrite);
 
     std::fs::write(&toml, format!("{HOSTILE_CONFIG}\n# edited\n")).unwrap();
     let cfg = HarnessConfig::load_with_trust(None, ws.path(), &mode).unwrap();

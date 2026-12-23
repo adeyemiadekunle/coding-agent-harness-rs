@@ -1616,7 +1616,6 @@ impl SubagentRunner for HarnessSubagentSpawner {
                 None => wt.path.clone(),
             };
             let mut p = WorkspacePolicy::new(child_root, self.policy.mode)?;
-            p.allow_shell_in_workspace = self.policy.allow_shell_in_workspace;
             p.sandbox_mode = self.policy.sandbox_mode;
             p.sandbox_passthrough_env = self.policy.sandbox_passthrough_env.clone();
             p.approval = self.policy.approval.clone();
