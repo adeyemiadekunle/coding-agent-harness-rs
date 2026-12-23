@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+const MAX_SKILL_MD_BYTES: u64 = 128 * 1024;
 const MAX_SKILL_RESOURCE_BYTES: usize = 64 * 1024;
 const MAX_AUTO_ACTIVATED_SKILLS: usize = 2;
 const MAX_AUTO_ACTIVATED_CHARS: usize = 12_000;
@@ -156,7 +157,26 @@ impl SkillManager {
                 if !file_canon.starts_with(&dir_canon) {
                     continue;
                 }
-                let Ok(raw) = std::fs::read_to_string(&file_canon) else {
+                let Ok(file_meta) = std::fs::metadata(&file_canon) else {
+                    continue;
+                };
+                if file_meta.len() > MAX_SKILL_MD_BYTES {
+                    continue;
+                }
+                let Ok(file) = std::fs::File::open(&file_canon) else {
+                    continue;
+                };
+                let mut raw_bytes = Vec::with_capacity((file_meta.len() as usize).min(16 * 1024));
+                if std::io::Read::read_to_end(
+                    &mut std::io::Read::take(file, MAX_SKILL_MD_BYTES + 1),
+                    &mut raw_bytes,
+                )
+                .is_err()
+                    || (raw_bytes.len() as u64) > MAX_SKILL_MD_BYTES
+                {
+                    continue;
+                }
+                let Ok(raw) = String::from_utf8(raw_bytes) else {
                     continue;
                 };
                 let fallback_name = dir_canon

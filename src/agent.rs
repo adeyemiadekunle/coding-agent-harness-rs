@@ -276,6 +276,7 @@ pub struct AgentHarness {
     pub depth: usize,
     session_start_fired: bool,
     activated_skills: std::collections::HashSet<String>,
+    skill_index_sent: bool,
 }
 
 impl AgentHarness {
@@ -332,6 +333,7 @@ impl AgentHarness {
             depth: 0,
             session_start_fired: false,
             activated_skills: std::collections::HashSet::new(),
+            skill_index_sent: false,
         }
     }
 
@@ -514,13 +516,18 @@ impl AgentHarness {
         if let Some(mem_block) = self.memory.render_recall_prompt(user_prompt, 6) {
             sys.push_str(&mem_block);
         }
-        if let Some(skill_index) = self.skills.render_prompt_index() {
-            sys.push_str(&skill_index);
+        // Keep untrusted workspace/user skill metadata out of the trusted system prompt;
+        // attach the sanitized `<available_skills>` index once per session on the user turn.
+        let mut auto_skill_blocks = String::new();
+        if !self.skill_index_sent {
+            if let Some(skill_index) = self.skills.render_prompt_index() {
+                auto_skill_blocks.push_str(&skill_index);
+                self.skill_index_sent = true;
+            }
         }
         let auto_skills =
             self.skills
                 .select_auto_activated(user_prompt, &[], &self.activated_skills);
-        let mut auto_skill_blocks = String::new();
         for sk in auto_skills {
             self.activated_skills
                 .insert(sk.meta.name.to_ascii_lowercase());
@@ -727,9 +734,10 @@ impl AgentHarness {
             compact_conversation(Some(self.router.fast_client()), &self.session.messages, 6)?;
         let after = estimate_messages_tokens(&compacted);
         self.session.messages = compacted;
-        // Compaction may summarize away earlier auto-activated skill bodies; allow matching
-        // skills to re-activate cleanly on subsequent turns.
+        // Compaction may summarize away earlier auto-activated skill bodies or the skill index;
+        // allow matching skills and the index to re-attach cleanly on subsequent turns.
         self.activated_skills.clear();
+        self.skill_index_sent = false;
         sink.on_event(&HarnessEvent::ContextCompacted {
             before_est_tokens: before,
             after_est_tokens: after,
