@@ -221,24 +221,56 @@ impl CommandRegistry {
     }
 }
 
-/// Expands `$ARGUMENTS` and positional `$1`, `$2`, ... placeholders inside a command template.
-/// If `$ARGUMENTS` is absent and `args` is non-empty, appends `User request: <args>`.
+/// Expands `$ARGUMENTS` and positional `$1`, `$2`, ... placeholders inside a command template
+/// using a single-pass token scanner (so `$10` is never corrupted by `$1` and expanded values
+/// are never re-scanned). If no placeholder is matched and `args` is non-empty, appends
+/// `User request: <args>`.
 pub fn expand_template(template: &str, args: &str) -> String {
-    let mut rendered = template.to_string();
     let positional: Vec<&str> = args.split_whitespace().collect();
+    let bytes = template.as_bytes();
+    let mut rendered = String::with_capacity(template.len() + args.len());
     let mut used_placeholder = false;
+    let mut i = 0usize;
 
-    if rendered.contains("$ARGUMENTS") {
-        rendered = rendered.replace("$ARGUMENTS", args);
-        used_placeholder = true;
-    }
-    for (idx, val) in positional.iter().enumerate() {
-        let token = format!("${}", idx + 1);
-        if rendered.contains(&token) {
-            rendered = rendered.replace(&token, val);
-            used_placeholder = true;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let rest = &template[i + 1..];
+            if rest.starts_with("ARGUMENTS") {
+                let after = i + 1 + "ARGUMENTS".len();
+                let is_boundary = after >= bytes.len()
+                    || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                if is_boundary {
+                    rendered.push_str(args);
+                    used_placeholder = true;
+                    i = after;
+                    continue;
+                }
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                if let Ok(n) = template[i + 1..j].parse::<usize>() {
+                    if n >= 1 && n <= positional.len() {
+                        rendered.push_str(positional[n - 1]);
+                        used_placeholder = true;
+                        i = j;
+                        continue;
+                    }
+                }
+                // Preserve unmatched multi-digit token (e.g. `$10` when fewer than 10 args) verbatim
+                // without letting a shorter prefix like `$1` collide with it.
+                rendered.push_str(&template[i..j]);
+                i = j;
+                continue;
+            }
         }
+        let ch = template[i..].chars().next().unwrap();
+        rendered.push(ch);
+        i += ch.len_utf8();
     }
+
     if !used_placeholder && !args.trim().is_empty() {
         rendered.push_str("\n\nUser request: ");
         rendered.push_str(args.trim());

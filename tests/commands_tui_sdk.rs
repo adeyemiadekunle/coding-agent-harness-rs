@@ -60,3 +60,20 @@ fn builtin_starter_commands_and_workspace_overrides_with_argument_expansion() {
     assert!(sk_prompt.contains("Run flamegraph."));
     assert!(sk_prompt.contains("User request: src/vm.rs"));
 }
+
+#[test]
+fn expand_template_handles_multi_digit_positional_placeholders_without_prefix_collision() {
+    use kestrel::commands::expand_template;
+
+    let args = "one two three four five six seven eight nine ten eleven";
+    let rendered = expand_template("first=$1 tenth=$10 eleventh=$11 missing=$12", args);
+    assert_eq!(rendered, "first=one tenth=ten eleventh=eleven missing=$12");
+
+    // Ensure an expanded argument containing `$2` is not re-expanded in a second pass.
+    let no_rescan = expand_template("a=$1 b=$2", "$2 literal");
+    assert_eq!(no_rescan, "a=$2 b=literal");
+
+    // Ensure `$10` is not partially corrupted when fewer than 10 args are supplied.
+    let short = expand_template("first=$1 tenth=$10", "onlyone");
+    assert_eq!(short, "first=onlyone tenth=$10");
+}
