@@ -559,3 +559,106 @@ description = "Requires future Kestrel"
         "unexpected error: {install_err}"
     );
 }
+
+#[test]
+fn overlapping_install_rejected_and_subagent_allowlist_and_hooks_resolved() {
+    // 1. Installing a workspace root plugin into `<ws>/.kestrel/plugins/<name>` overlaps source
+    //    and destination and must fail cleanly without recursive copying.
+    let ws = TempDir::new().unwrap();
+    std::fs::write(
+        ws.path().join("kestrel-plugin.toml"),
+        "name = \"self-plug\"\nversion = \"0.1.0\"\ndescription = \"Root plugin\"\n",
+    )
+    .unwrap();
+    let trust_store = TrustedPluginsStore::new(ws.path().join("trusted-plugins.json"));
+    let overlap_err = PluginManager::install(
+        &ws.path().join(".kestrel/plugins"),
+        &ws.path().join(".kestrel/plugins-lock.json"),
+        ws.path().to_str().unwrap(),
+        &trust_store,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        overlap_err
+            .to_string()
+            .contains("overlaps install destination"),
+        "expected overlap error, got: {overlap_err}"
+    );
+
+    // 2. Trusted plugin with bundled hook script and subagent allowlist referencing both a
+    //    plugin custom tool and a built-in tool.
+    let plug_root_parent = TempDir::new().unwrap();
+    let plug_dir = plug_root_parent.path().join("sec-suite");
+    std::fs::create_dir_all(plug_dir.join("hooks")).unwrap();
+    let hook_script = plug_dir.join("hooks/pre.sh");
+    std::fs::write(&hook_script, "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::write(
+        plug_dir.join("kestrel-plugin.toml"),
+        r#"
+name = "sec-suite"
+version = "0.1.0"
+description = "Security suite"
+
+[[custom_tools]]
+name = "scan"
+description = "Scan code"
+command = "echo scan"
+read_only = true
+
+[[hooks]]
+event = "PreToolUse"
+matcher = "edit_file"
+command = "sh ./hooks/pre.sh"
+
+[[subagents]]
+name = "auditor"
+role = "Security Auditor"
+mode = "explore"
+allowed_tools = ["read_file", "scan"]
+"#,
+    )
+    .unwrap();
+
+    let state_store = PluginStateStore::new(plug_root_parent.path().join("state.json"));
+    let mgr0 = PluginManager::discover_from_roots(
+        &[(
+            plug_root_parent.path().to_path_buf(),
+            PluginScope::User,
+            &state_store,
+        )],
+        &trust_store,
+    );
+    let rec = mgr0.get("sec-suite").unwrap();
+    trust_store
+        .trust("sec-suite", &rec.manifest_path, &rec.manifest_sha256)
+        .unwrap();
+
+    let mgr = PluginManager::discover_from_roots(
+        &[(
+            plug_root_parent.path().to_path_buf(),
+            PluginScope::User,
+            &state_store,
+        )],
+        &trust_store,
+    );
+    let mut cfg = HarnessConfig::default();
+    mgr.apply_to_config(&mut cfg);
+
+    let sa = cfg
+        .subagents
+        .iter()
+        .find(|s| s.name == "sec-suite:auditor")
+        .expect("subagent preset should load");
+    assert_eq!(sa.allowed_tools, vec!["read_file", "sec-suite:scan"]);
+
+    assert_eq!(cfg.hooks.len(), 1);
+    let canon_hook = hook_script.canonicalize().unwrap();
+    assert!(
+        cfg.hooks[0]
+            .command
+            .contains(&canon_hook.display().to_string()),
+        "hook command should resolve against plugin root, got: {}",
+        cfg.hooks[0].command
+    );
+}

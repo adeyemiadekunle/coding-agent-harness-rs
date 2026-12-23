@@ -93,7 +93,7 @@ fn shell_single_quote(s: &str) -> String {
 
 /// Resolves `{{plugin_root}}` placeholders and relative script paths bundled inside `plugin_root`
 /// before argument interpolation, while strictly confining resolved paths within `plugin_root`.
-fn resolve_plugin_command_template(cmd_tmpl: &str, plugin_root: &Path) -> String {
+pub(crate) fn resolve_plugin_command_template(cmd_tmpl: &str, plugin_root: &Path) -> String {
     let root_canon = plugin_root
         .canonicalize()
         .unwrap_or_else(|_| plugin_root.to_path_buf());

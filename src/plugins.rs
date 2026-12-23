@@ -3,7 +3,7 @@ use crate::hooks::HookConfig;
 use crate::intel::lsp::LspServerConfig;
 use crate::mcp::McpServerConfig;
 use crate::skills::SkillSource;
-use crate::tools::custom_tools::CustomToolConfig;
+use crate::tools::custom_tools::{resolve_plugin_command_template, CustomToolConfig};
 use crate::tools::subagent_tool::SubagentPreset;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -698,6 +698,16 @@ impl PluginManager {
             }
             let prefix = &plugin.manifest.name;
             let exec_allowed = plugin.trust.allows_executable();
+            let plugin_root = plugin
+                .root_dir
+                .canonicalize()
+                .unwrap_or_else(|_| plugin.root_dir.clone());
+            let plugin_tool_names: HashSet<String> = plugin
+                .manifest
+                .custom_tools
+                .iter()
+                .map(|ct| ct.name.trim().to_ascii_lowercase())
+                .collect();
 
             for sa in &plugin.manifest.subagents {
                 let is_read_only = sa.mode.eq_ignore_ascii_case("explore");
@@ -706,6 +716,18 @@ impl PluginManager {
                 }
                 let mut namespaced = sa.clone();
                 namespaced.name = namespace_identifier(prefix, &sa.name);
+                namespaced.allowed_tools = sa
+                    .allowed_tools
+                    .iter()
+                    .map(|tool_name| {
+                        let key = tool_name.trim().to_ascii_lowercase();
+                        if !tool_name.contains(':') && plugin_tool_names.contains(&key) {
+                            namespace_identifier(prefix, tool_name)
+                        } else {
+                            tool_name.clone()
+                        }
+                    })
+                    .collect();
                 cfg.subagents.retain(|e| e.name != namespaced.name);
                 cfg.subagents.push(namespaced);
             }
@@ -717,18 +739,16 @@ impl PluginManager {
             for ct in &plugin.manifest.custom_tools {
                 let mut namespaced = ct.clone();
                 namespaced.name = namespace_identifier(prefix, &ct.name);
-                namespaced.plugin_root = Some(
-                    plugin
-                        .root_dir
-                        .canonicalize()
-                        .unwrap_or_else(|_| plugin.root_dir.clone()),
-                );
+                namespaced.plugin_root = Some(plugin_root.clone());
                 cfg.custom_tools.retain(|e| e.name != namespaced.name);
                 cfg.custom_tools.push(namespaced);
             }
 
             for hook in &plugin.manifest.hooks {
-                cfg.hooks.push(hook.clone());
+                let mut resolved_hook = hook.clone();
+                resolved_hook.command =
+                    resolve_plugin_command_template(&hook.command, &plugin_root);
+                cfg.hooks.push(resolved_hook);
             }
 
             for mcp in &plugin.manifest.mcp_servers {
@@ -874,12 +894,27 @@ impl PluginManager {
                 }
             }
 
-            std::fs::create_dir_all(plugins_root)?;
+            let stage_canon = stage_dir
+                .canonicalize()
+                .unwrap_or_else(|_| stage_dir.clone());
             let dest_dir = plugins_root.join(&manifest.name);
+            let dest_resolved = resolve_path_for_overlap(&dest_dir);
+            if dest_resolved == stage_canon
+                || dest_resolved.starts_with(&stage_canon)
+                || stage_canon.starts_with(&dest_resolved)
+            {
+                bail!(
+                    "plugin source '{}' overlaps install destination '{}' (install from a separate directory or use --global)",
+                    stage_canon.display(),
+                    dest_resolved.display()
+                );
+            }
+
+            std::fs::create_dir_all(plugins_root)?;
             if dest_dir.exists() {
                 std::fs::remove_dir_all(&dest_dir)?;
             }
-            copy_dir_safely(&stage_dir, &stage_dir, &dest_dir)?;
+            copy_dir_safely(&stage_canon, &stage_canon, &dest_dir)?;
 
             let dest_canon = dest_dir.canonicalize().unwrap_or(dest_dir);
             let manifest_dest = dest_canon.join("kestrel-plugin.toml");
@@ -1189,6 +1224,31 @@ pub fn parse_git_source_spec(raw: &str) -> (String, Option<String>, Option<Strin
         }
         None => (without_sub.to_string(), None, subdir),
     }
+}
+
+/// Canonicalizes `path` (or its deepest existing ancestor plus remaining normalized components)
+/// so overlap checks work accurately even before `dest_dir` exists on disk.
+fn resolve_path_for_overlap(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut existing = abs.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut base = existing.canonicalize().unwrap_or(existing);
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    base
 }
 
 fn expand_command_placeholders(template: &str, args: &str) -> String {
