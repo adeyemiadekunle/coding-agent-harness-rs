@@ -870,12 +870,7 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                             },
                         )
                     };
-                    if opts.base_url.is_none() {
-                        opts.base_url = harness.client.base_url_override.clone();
-                    }
-                    if opts.api_key.is_none() {
-                        opts.api_key = harness.client.api_key_override.clone();
-                    }
+                    harness.client.share_connection(&resolved, &mut opts);
                     match harness.switch_model(&resolved, opts) {
                         Ok(caps) => json!({
                             "jsonrpc": "2.0",

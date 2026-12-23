@@ -131,11 +131,13 @@ pub struct LlmClient {
     pub cost_per_m: Option<(f64, f64)>,
     pub base_url_override: Option<String>,
     pub api_key_override: Option<String>,
+    options: ClientOptions,
     pub force_xml_fallback: AtomicBool,
 }
 
 impl LlmClient {
     pub fn from_spec(spec_str: &str, opts: ClientOptions) -> Self {
+        let options = opts.clone();
         let spec = ModelSpec::parse(spec_str);
         let mut capabilities = ModelCapabilities::infer(&spec);
         if let Some(tm) = opts.tool_mode_override {
@@ -162,12 +164,13 @@ impl LlmClient {
             .unwrap_or_else(|| Arc::new(DefaultHttpTransport));
         let base_url_override = opts.base_url.clone();
         let api_key_override = opts.api_key.clone();
-        let base_url = opts
-            .base_url
-            .or_else(|| resolve_base_url_env(spec.provider))
-            .or_else(|| spec.provider.default_base_url().map(ToString::to_string))
-            .unwrap_or_default();
-        let api_key = opts.api_key.or_else(|| resolve_api_key_env(spec.provider));
+        let base_url = effective_base_url(spec.provider, opts.base_url.as_deref());
+        let api_key = opts
+            .api_key
+            .or_else(|| resolve_api_key(spec.provider, &base_url));
+        if let Some(key) = &api_key {
+            crate::secrets::register(key);
+        }
 
         let provider: Arc<dyn LlmProvider> = match spec.provider {
             ProviderKind::Anthropic => {
@@ -208,7 +211,25 @@ impl LlmClient {
             cost_per_m,
             base_url_override,
             api_key_override,
+            options,
             force_xml_fallback: AtomicBool::new(false),
+        }
+    }
+
+    /// The options this client was built with, for building a variation of it.
+    pub fn options(&self) -> ClientOptions {
+        self.options.clone()
+    }
+
+    /// Fills in this client's key and endpoint for another model, if it uses the same provider and
+    /// `opts` names neither. They are never split up or handed to a different provider.
+    pub fn share_connection(&self, spec: &str, opts: &mut ClientOptions) {
+        if crate::credentials::same_provider(self.spec.provider, ModelSpec::parse(spec).provider)
+            && opts.api_key.is_none()
+            && (opts.base_url.is_none() || opts.base_url == self.base_url_override)
+        {
+            opts.base_url = self.base_url_override.clone();
+            opts.api_key = self.api_key_override.clone();
         }
     }
 
@@ -225,6 +246,7 @@ impl LlmClient {
             cost_per_m: None,
             base_url_override: None,
             api_key_override: None,
+            options: ClientOptions::default(),
             force_xml_fallback: AtomicBool::new(false),
         }
     }
@@ -389,10 +411,17 @@ fn make_tool_call_ids_unique(message: &mut Message, history: &[Message]) {
     }
 }
 
+/// The endpoint a client for `provider` talks to: `explicit`, the provider's own environment
+/// variable, or its default.
+pub fn effective_base_url(provider: ProviderKind, explicit: Option<&str>) -> String {
+    explicit
+        .map(ToString::to_string)
+        .or_else(|| resolve_base_url_env(provider))
+        .or_else(|| provider.default_base_url().map(ToString::to_string))
+        .unwrap_or_default()
+}
+
 fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
-    if let Some(v) = get_env_var("KESTREL_BASE_URL").or_else(|| get_env_var("HARNESS_BASE_URL")) {
-        return Some(v);
-    }
     match provider {
         ProviderKind::Ollama => get_env_var("OLLAMA_HOST"),
         ProviderKind::OpenAi | ProviderKind::OpenAiResponses => get_env_var("OPENAI_BASE_URL"),
@@ -412,7 +441,125 @@ pub fn has_provider_credentials(provider: ProviderKind) -> bool {
     match provider {
         ProviderKind::Ollama => get_env_var("OLLAMA_HOST").is_some(),
         ProviderKind::Command | ProviderKind::Mock => false,
-        _ => resolve_api_key_env(provider).is_some(),
+        _ => key_source(provider, &effective_base_url(provider, None)).is_some(),
+    }
+}
+
+/// Says where the key for this endpoint comes from, without revealing it or opening the system's
+/// credential store.
+pub fn key_source(provider: ProviderKind, base_url: &str) -> Option<String> {
+    for var in provider.env_api_key_vars() {
+        if std::env::var(var).is_ok_and(|v| !v.trim().is_empty()) {
+            return Some(format!("{var} in the environment"));
+        }
+        if get_env_var(var).is_some() {
+            return Some(format!("{var} in a .env file"));
+        }
+    }
+    crate::credentials::find(provider, base_url).map(|k| k.location)
+}
+
+/// True when requests to this model would fail for want of an API key.
+pub fn is_key_missing(spec: &str, opts: &ClientOptions) -> bool {
+    let provider = ModelSpec::parse(spec).provider;
+    // Compatible servers often run locally without a key.
+    provider != ProviderKind::OpenAiCompatible
+        && crate::credentials::account(provider).is_some()
+        && opts.api_key.is_none()
+        && key_source(
+            provider,
+            &effective_base_url(provider, opts.base_url.as_deref()),
+        )
+        .is_none()
+}
+
+/// The error for a request that has no API key to send.
+pub(crate) fn auth_missing(provider: ProviderKind) -> LlmError {
+    let account = crate::credentials::account(provider).unwrap_or(provider.as_str());
+    let problem = saved_key_problem()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|p| format!(" ({p})"))
+        .unwrap_or_default();
+    LlmError::AuthMissing(format!(
+        "no API key for {provider}{problem}. Run `kestrel auth login {account}`, or set {}",
+        provider.env_api_key_vars().join(" or ")
+    ))
+}
+
+/// Why the last attempt to read a saved key failed, for use in [`auth_missing`].
+fn saved_key_problem() -> &'static std::sync::Mutex<Option<String>> {
+    static PROBLEM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    &PROBLEM
+}
+
+/// What happened when a key was tried out.
+#[derive(Debug)]
+pub enum KeyCheck {
+    /// The provider accepted it and offers these models.
+    Accepted(Vec<RemoteModelInfo>),
+    Rejected(String),
+    /// The endpoint answers the same way to any key, so nothing was learned.
+    NotChecked,
+    Failed(String),
+}
+
+/// Asks the provider whether a key works, by listing its models, which costs nothing.
+pub fn check_api_key(
+    provider: ProviderKind,
+    base_url: &str,
+    key: &str,
+    transport: Option<Arc<dyn HttpTransport>>,
+) -> KeyCheck {
+    let list = |key: &str| {
+        list_provider_models(
+            provider,
+            &ClientOptions {
+                base_url: Some(base_url.to_string()),
+                api_key: Some(key.to_string()),
+                transport: transport.clone(),
+                ..Default::default()
+            },
+        )
+    };
+    // Some providers quote the key in the error.
+    let explain = |text: &str| -> String {
+        let text = text.replace(key, "***");
+        let message = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| {
+                let e = v.get("error").unwrap_or(&v);
+                e.get("message")
+                    .or(Some(e))?
+                    .as_str()
+                    .map(ToString::to_string)
+            })
+            .unwrap_or(text);
+        message
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(300)
+            .collect()
+    };
+    match list(key) {
+        Ok(models) => match list("kestrel-key-check") {
+            Ok(_) => KeyCheck::NotChecked,
+            Err(_) => KeyCheck::Accepted(models),
+        },
+        Err(LlmError::HttpStatus { status, body })
+            if status == 401
+                || (status == 400
+                    && ["api key", "api_key"]
+                        .iter()
+                        .any(|t| body.to_ascii_lowercase().contains(t))) =>
+        {
+            KeyCheck::Rejected(explain(&body))
+        }
+        Err(LlmError::HttpStatus { status, body }) => {
+            KeyCheck::Failed(format!("HTTP {status}: {}", explain(&body)))
+        }
+        Err(e) => KeyCheck::Failed(explain(&e.to_string())),
     }
 }
 
@@ -451,12 +598,7 @@ pub fn list_provider_models(
         .transport
         .clone()
         .unwrap_or_else(|| Arc::new(DefaultHttpTransport));
-    let base_url = opts
-        .base_url
-        .clone()
-        .or_else(|| resolve_base_url_env(provider))
-        .or_else(|| provider.default_base_url().map(ToString::to_string))
-        .unwrap_or_default()
+    let base_url = effective_base_url(provider, opts.base_url.as_deref())
         .trim_end_matches('/')
         .to_string();
     if base_url.is_empty() {
@@ -467,21 +609,17 @@ pub fn list_provider_models(
     let api_key = opts
         .api_key
         .clone()
-        .or_else(|| resolve_api_key_env(provider));
+        .or_else(|| resolve_api_key(provider, &base_url));
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let url = match provider {
         ProviderKind::Gemini => {
-            let key = api_key.ok_or_else(|| {
-                LlmError::AuthMissing("set GEMINI_API_KEY / GOOGLE_API_KEY or --api-key".into())
-            })?;
+            let key = api_key.ok_or_else(|| auth_missing(provider))?;
             headers.push(("x-goog-api-key".into(), key));
             format!("{base_url}/models")
         }
         ProviderKind::Anthropic => {
-            let key = api_key.ok_or_else(|| {
-                LlmError::AuthMissing("set ANTHROPIC_API_KEY or --api-key".into())
-            })?;
+            let key = api_key.ok_or_else(|| auth_missing(provider))?;
             headers.push(("x-api-key".into(), key));
             headers.push(("anthropic-version".into(), "2023-06-01".into()));
             format!("{base_url}/models")
@@ -493,11 +631,7 @@ pub fn list_provider_models(
             } else if !provider.env_api_key_vars().is_empty()
                 && provider != ProviderKind::OpenAiCompatible
             {
-                return Err(LlmError::AuthMissing(format!(
-                    "set {} or pass --api-key for {}",
-                    provider.env_api_key_vars().join(" / "),
-                    provider
-                )));
+                return Err(auth_missing(provider));
             }
             format!("{base_url}/models")
         }
@@ -692,6 +826,9 @@ pub fn load_dotenv_filtered(path: &std::path::Path, accept: impl Fn(&str) -> boo
     if let Ok(raw) = std::fs::read_to_string(path) {
         let mut store = dotenv_store().lock().unwrap();
         for (k, v) in parse_dotenv(&raw) {
+            if crate::sandbox::is_secret_env_var(&k) {
+                crate::secrets::register(&v);
+            }
             if accept(&k) {
                 store.insert(k, v);
             } else {
@@ -718,14 +855,21 @@ pub fn get_env_var(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn resolve_api_key_env(provider: ProviderKind) -> Option<String> {
-    if let Some(v) = get_env_var("KESTREL_API_KEY").or_else(|| get_env_var("HARNESS_API_KEY")) {
+/// Finds the provider's own key: its environment variables first, then the key saved for this
+/// endpoint. `KESTREL_API_KEY` belongs to the main model only; see
+/// [`HarnessConfig::resolve_main_model`](crate::config::HarnessConfig::resolve_main_model).
+fn resolve_api_key(provider: ProviderKind, base_url: &str) -> Option<String> {
+    if let Some(v) = provider
+        .env_api_key_vars()
+        .iter()
+        .find_map(|var| get_env_var(var))
+    {
         return Some(v);
     }
-    for var in provider.env_api_key_vars() {
-        if let Some(v) = get_env_var(var) {
-            return Some(v);
-        }
-    }
-    None
+    let (key, problem) = match crate::credentials::load(provider, base_url) {
+        Ok(key) => (key, None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
+    *saved_key_problem().lock().unwrap() = problem;
+    key
 }

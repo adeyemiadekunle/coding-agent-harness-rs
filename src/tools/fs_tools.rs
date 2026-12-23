@@ -1,5 +1,6 @@
 use crate::llm::types::{ContentPart, ToolDefinition};
 use crate::policy::ActionKind;
+use crate::secrets::{check_overwrite, visible_text};
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use base64::Engine;
 use serde_json::{json, Value};
@@ -68,7 +69,7 @@ impl Tool for ReadFileTool {
             ));
         }
 
-        let text = String::from_utf8_lossy(&bytes);
+        let text = visible_text(&path, String::from_utf8_lossy(&bytes).into_owned());
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
         let start = args
@@ -150,6 +151,9 @@ impl Tool for WriteFileTool {
         {
             return ToolOutput::err(e.to_string());
         }
+        if let Err(e) = check_overwrite(&path, content) {
+            return ToolOutput::err(e);
+        }
         if let Err(e) = ctx.checkpoints.record_before_write(&path) {
             return ToolOutput::err(e.to_string());
         }
@@ -227,7 +231,7 @@ impl Tool for EditFileTool {
         let count = original.matches(old_str).count();
         if count == 0 {
             let first_line = old_str.lines().next().unwrap_or("").trim();
-            let hints: Vec<String> = original
+            let hints: Vec<String> = visible_text(&path, original)
                 .lines()
                 .enumerate()
                 .filter(|(_, l)| !first_line.is_empty() && l.contains(first_line))
@@ -247,6 +251,9 @@ impl Tool for EditFileTool {
             ));
         }
 
+        if let Err(e) = check_overwrite(&path, new_str) {
+            return ToolOutput::err(e);
+        }
         if let Err(e) = ctx.checkpoints.record_before_write(&path) {
             return ToolOutput::err(e.to_string());
         }

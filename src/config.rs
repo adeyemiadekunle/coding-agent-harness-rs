@@ -1,4 +1,5 @@
 use crate::codemode::ExecutionMode;
+use crate::credentials::same_provider;
 use crate::hooks::HookConfig;
 use crate::intel::lsp::LspServerConfig;
 use crate::llm::capabilities::{
@@ -51,6 +52,25 @@ pub struct CatalogItem {
     pub is_custom: bool,
 }
 
+/// The key and endpoint given for the main model, by flag, `KESTREL_API_KEY` / `KESTREL_BASE_URL`
+/// or SDK option. They stay together, and other models get them only if they use the same provider.
+#[derive(Clone, Default)]
+pub struct MainConnection {
+    provider: Option<ProviderKind>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+}
+
+impl std::fmt::Debug for MainConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MainConnection")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessConfig {
     #[serde(default = "default_model_spec")]
@@ -88,6 +108,8 @@ pub struct HarnessConfig {
     /// Workspace-supplied settings that were skipped because the workspace is not trusted.
     #[serde(skip)]
     pub ignored_workspace_settings: Vec<String>,
+    #[serde(skip)]
+    pub main_connection: MainConnection,
 }
 
 fn default_model_spec() -> String {
@@ -122,6 +144,7 @@ impl Default for HarnessConfig {
             plugin_catalogs: Vec::new(),
             profiles: BTreeMap::new(),
             ignored_workspace_settings: Vec::new(),
+            main_connection: MainConnection::default(),
         }
     }
 }
@@ -384,6 +407,9 @@ impl HarnessConfig {
     }
 
     fn merge(&mut self, parsed: PartialHarnessConfig) {
+        for key in parsed.profiles.values().filter_map(|p| p.api_key.as_ref()) {
+            crate::secrets::register(key);
+        }
         if let Some(m) = parsed.default_model {
             self.default_model = m;
         }
@@ -529,8 +555,60 @@ impl HarnessConfig {
         tools
     }
 
+    /// Resolves the main model, applying `KESTREL_API_KEY` and `KESTREL_BASE_URL` (or their
+    /// `HARNESS_*` names) where no value is given, and remembers both for later calls to
+    /// [`Self::resolve_model_and_options`] that name a model from the same provider.
+    pub fn resolve_main_model(
+        &mut self,
+        requested: &str,
+        base_url: Option<String>,
+        api_key: Option<String>,
+        tool_mode: Option<ToolCallMode>,
+    ) -> (String, ClientOptions) {
+        self.main_connection = MainConnection::default();
+        let env = |name: &str| {
+            crate::llm::get_env_var(&format!("KESTREL_{name}"))
+                .or_else(|| crate::llm::get_env_var(&format!("HARNESS_{name}")))
+        };
+        let base_given = base_url.is_some();
+        let api_key = api_key.or_else(|| env("API_KEY"));
+        let (spec, mut opts) =
+            self.resolve_model_and_options(requested, base_url, api_key.clone(), tool_mode);
+        let env_base = env("BASE_URL").filter(|_| opts.base_url.is_none());
+        if env_base.is_some() || base_given || api_key.is_some() {
+            opts.base_url = opts.base_url.or(env_base);
+            self.main_connection = MainConnection {
+                provider: Some(ModelSpec::parse(&spec).provider),
+                base_url: opts.base_url.clone(),
+                api_key,
+            };
+        }
+        (spec, opts)
+    }
+
     /// Resolves either a `[profiles.<name>]` entry or a direct `provider/model` spec.
     pub fn resolve_model_and_options(
+        &self,
+        requested: &str,
+        base_url: Option<String>,
+        api_key: Option<String>,
+        tool_mode: Option<ToolCallMode>,
+    ) -> (String, ClientOptions) {
+        let (spec, mut opts) = self.resolve_profile(requested, base_url, api_key, tool_mode);
+        let main = &self.main_connection;
+        if main
+            .provider
+            .is_some_and(|p| same_provider(p, ModelSpec::parse(&spec).provider))
+            && opts.api_key.is_none()
+            && (opts.base_url.is_none() || opts.base_url == main.base_url)
+        {
+            opts.base_url = main.base_url.clone();
+            opts.api_key = main.api_key.clone();
+        }
+        (spec, opts)
+    }
+
+    fn resolve_profile(
         &self,
         requested: &str,
         cli_base_url: Option<String>,
@@ -670,6 +748,23 @@ impl HarnessConfig {
             });
         }
         items
+    }
+
+    /// Saves the model to use when none is named, keeping the rest of the file's settings.
+    pub fn set_default_model(path: &Path, model: &str) -> Result<()> {
+        let mut doc: toml::Table = if path.is_file() {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("failed reading {}", path.display()))?;
+            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?
+        } else {
+            toml::Table::new()
+        };
+        doc.insert("default_model".into(), model.into());
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, toml::to_string_pretty(&doc)?)
+            .with_context(|| format!("failed writing {}", path.display()))
     }
 
     /// Persists a user-added model profile into the given `harness.toml` file without

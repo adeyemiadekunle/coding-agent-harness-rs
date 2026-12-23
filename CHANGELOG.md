@@ -8,17 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Must be resolved before the next release
-- **Connecting API keys.** Keys can only come from environment variables, a plaintext `.env` or `kestrel.toml`, or `--api-key`. Needed:
-  - [ ] `kestrel auth login|list|logout <provider>` with hidden input, storing keys in the OS credential store (macOS Keychain, Windows Credential Manager, Linux Secret Service), with an owner-only (0600) file as fallback.
-  - [ ] Setup on first run, and from the TUI, when the chosen model has no key, instead of an error on the first request.
-  - [ ] Check a new key with the provider before saving it, and show in `kestrel doctor` where each key comes from without printing it.
-  - [ ] Stop sending `KESTREL_API_KEY` to every provider. It currently overrides provider keys, so with a planner, fast or fallback model from another provider, that provider receives the wrong key.
-  - [ ] Keep `read_file`, search and shell tools from exposing keys in a workspace `.env` to the model.
 - **Context limits and compaction.**
   - [ ] Use each model's real context window (many are 1M tokens; Claude is fixed at 200K here), with a separate, configurable compaction threshold.
   - [ ] Measure context from the usage the provider reports. The current estimate (4 characters per token) leaves out tool definitions.
 
+### Added
+- `kestrel auth login|list|logout` saves API keys in the macOS Keychain, Windows Credential Manager or Linux Secret Service, with an owner-only file as fallback. Keys are typed at a hidden prompt and checked with the provider first.
+- Kestrel asks for a provider and key on first run, and for a missing key at startup, with `/login`, and in the TUI when you switch to a model without one. `kestrel doctor` shows where each key comes from.
+
 ### Security
+- `KESTREL_API_KEY` and `KESTREL_BASE_URL` now apply only to the main model and to other models from the same provider. Before, planner, fast, fallback and subagent models from other providers received that key too. Switching models over JSON-RPC no longer carries a key to a different provider.
+- `compatible/` models no longer receive `OPENAI_API_KEY`. If your server needs it, set `api_key_env = "OPENAI_API_KEY"` in a profile.
+- API keys in `.env` files, and those Kestrel uses, are hidden from the model in file, search and shell tool output. Sandboxed commands cannot read Kestrel's own key files.
 - A workspace's own config can no longer run commands, redirect API traffic or loosen permissions until you approve it with `kestrel trust`. Approval lapses when the config changes.
 - `kestrel serve --http` requires a bearer token (`KESTREL_HTTP_TOKEN`, or one generated at startup) and refuses foreign `Origin` and `Host` headers.
 - Hooks, approvals and the audit log now cover tools called from Code Mode, and custom shell tools and the diagnostics command respect the permission mode.
@@ -32,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Claude 4.6 and later use adaptive thinking, and the model catalog lists current Claude models. Anthropic input token counts now include cache reads.
 
 ### Fixed
+- With `--no-stream`, `kestrel run` and the REPL never printed the model's answer.
 - **Code Mode**: scripts could crash the process (cyclic values, deep nesting, self-mutating methods, runaway strings). These are now errors, and scripts cannot catch their own resource limits. Compound assignment to elements, `finally`, escapes, number literals, `parseInt` and regular expression replacement follow JavaScript.
 - **Providers**: errors sent inside a stream, cut-off streams and malformed tool arguments are reported instead of being treated as complete answers. Claude's signed and redacted thinking is sent back unchanged.
 - **Shell commands**: timeouts apply to child processes too. Multi-file patches apply completely or not at all.

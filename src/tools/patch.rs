@@ -309,6 +309,11 @@ fn apply_ops(ops: Vec<FileOp>, ctx: &ToolContext) -> Result<String> {
         }
     }
 
+    for (path, content) in &staged {
+        if let Some(text) = content {
+            crate::secrets::check_overwrite(path, text).map_err(anyhow::Error::msg)?;
+        }
+    }
     for path in staged.keys() {
         ctx.checkpoints.record_before_write(path)?;
     }

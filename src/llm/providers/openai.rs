@@ -421,11 +421,7 @@ impl OpenAiChatProvider {
         } else if !self.provider_kind.env_api_key_vars().is_empty()
             && self.provider_kind != ProviderKind::OpenAiCompatible
         {
-            return Err(LlmError::AuthMissing(format!(
-                "set {} or pass --api-key for {}",
-                self.provider_kind.env_api_key_vars().join(" / "),
-                self.provider_kind
-            )));
+            return Err(crate::llm::auth_missing(self.provider_kind));
         }
         for (k, v) in &prep.request.extra_headers {
             header_pairs.push((k.clone(), v.clone()));

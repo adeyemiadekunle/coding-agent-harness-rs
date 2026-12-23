@@ -233,7 +233,10 @@ impl Tool for GrepSearchTool {
             if bytes.iter().take(2048).any(|&b| b == 0) {
                 continue;
             }
-            let text = String::from_utf8_lossy(&bytes);
+            let text = crate::secrets::visible_text(
+                entry.path(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            );
             let lines: Vec<&str> = text.lines().collect();
             let rel = entry
                 .path()

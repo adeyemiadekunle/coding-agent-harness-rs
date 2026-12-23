@@ -133,7 +133,7 @@ sequenceDiagram
 
 | Path | Responsibility |
 | :--- | :--- |
-| [src/main.rs](src/main.rs) | CLI entrypoint dispatching `tui`, `repl`, `run`, `models`, `memory`, `tools`, `doctor`, `demo`, `sessions`, `bench`, `exec-code`, `serve`, and `eval` |
+| [src/main.rs](src/main.rs) | CLI entrypoint dispatching `tui`, `repl`, `run`, `auth`, `models`, `memory`, `tools`, `doctor`, `demo`, `sessions`, `bench`, `exec-code`, `serve`, and `eval` |
 | [src/agent.rs](src/agent.rs) | Core `AgentHarness` loop, `HarnessEvent` stream, durable memory recall injection, parallel read-only tools, loop-breaker, retries, and dynamic/parallel subagent spawner |
 | [src/memory.rs](src/memory.rs) | Atomic cross-session `MemoryStore` (`<workspace>/.kestrel/memory.json` + global config, with legacy `.harness` fallback) with BM25 + importance recall |
 | [src/router.rs](src/router.rs) | `ModelRouter` (`Planner` / `Executor` / `Fast`) and automatic failover across fallback models |
@@ -166,9 +166,26 @@ Pass any model via `--model <spec>` or `KESTREL_MODEL` (with automatic fallback 
 | `meta/Llama-4-Maverick-17B-128E-Instruct-FP8` | Meta Llama API | `META_API_KEY` / `LLAMA_API_KEY` | `api.llama.com/compat/v1`, 1M context multimodal & coding |
 | `deepseek/deepseek-reasoner` | DeepSeek | `DEEPSEEK_API_KEY` | `reasoning_content` round-tripping, auto XML fallback if needed |
 | `ollama/qwen2.5-coder:32b` | Ollama Local | *(none; `OLLAMA_HOST`)* | NDJSON streaming, object `arguments`, auto XML fallback |
-| `compatible/<model>` *(or custom alias)* | OpenAI-Compatible | `OPENAI_API_KEY` / `LLM_API_KEY` | Any user-added endpoint via `kestrel models add` or `[profiles.*]` |
+| `compatible/<model>` *(or custom alias)* | OpenAI-Compatible | `LLM_API_KEY` / `API_KEY` | Any user-added endpoint via `kestrel models add` or `[profiles.*]` |
 | `cmd://<command>` | Local Subprocess | *(none)* | Stdin/stdout execution using XML/CodeMode tool extraction |
 | `mock://demo` / `mock://eval-solver` | Offline Mock | *(none)* | Built-in offline coding demo & 6-task eval solver |
+
+### Connecting an API key
+
+Run `kestrel` and pick a provider, or add a key yourself:
+
+```bash
+kestrel auth login anthropic                                # hidden prompt, or pipe the key in
+kestrel auth login compatible --base-url https://my.host/v1 # a key for one particular server
+kestrel auth list                                           # where each key comes from, never the key
+kestrel auth logout anthropic
+```
+
+- Keys are checked with the provider, then saved in the macOS Keychain, Windows Credential Manager or, on Linux, the Secret Service keyring (needs `secret-tool`). If there is none, or `KESTREL_CREDENTIAL_STORE=file` is set, they go into an unencrypted `credentials.json` that only your user account can read.
+- In a session, `/login [provider]` does the same, and the TUI asks when you choose a model that has no key.
+- A provider's environment variable is used before a saved key. A saved key is only sent to the endpoint it was saved for.
+- `--api-key`, `KESTREL_API_KEY` and `KESTREL_BASE_URL` apply to the main model, and to planner, fast and fallback models from the same provider. Other providers use their own keys.
+- Key values in `.env` files, and keys Kestrel itself uses, are hidden from the model in tool output. This prevents accidents; it does not stop a command that encodes a key before printing it.
 
 ---
 
@@ -484,6 +501,6 @@ Config files load in priority order (with automatic backward-compatible fallback
 2. `~/.config/coding-agent-harness/harness.toml` (legacy) -> `~/.config/kestrel/kestrel.toml`
 3. `./harness.toml` (legacy) -> `./kestrel.toml`
 4. `--config <PATH>`
-5. Environment variables (`KESTREL_MODEL`, `KESTREL_BASE_URL`, `KESTREL_API_KEY`, fallback `HARNESS_*`, provider keys — auto-loaded from `.env` if not already exported) and CLI flags
+5. Environment variables (`KESTREL_MODEL`, `KESTREL_BASE_URL`, `KESTREL_API_KEY`, fallback `HARNESS_*`, provider keys: auto-loaded from `.env` if not already exported) and CLI flags
 
 Workspace rule files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`) are automatically discovered and injected into the system prompt. See [kestrel.example.toml](kestrel.example.toml) and [CHANGELOG.md](CHANGELOG.md).

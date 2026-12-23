@@ -314,7 +314,7 @@ impl HeadlessHarnessBuilder {
         ));
         plugins_mgr.apply_to_config(&mut config);
         let requested_model = self.model.unwrap_or_else(|| config.default_model.clone());
-        let (resolved_spec, opts) = config.resolve_model_and_options(
+        let (resolved_spec, opts) = config.resolve_main_model(
             &requested_model,
             self.base_url,
             self.api_key,

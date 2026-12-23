@@ -3,11 +3,11 @@ use crate::codemode::ExecutionMode;
 use crate::config::{HarnessConfig, ModelProfile};
 use crate::context::{compact_conversation, estimate_messages_tokens};
 use crate::llm::capabilities::{ModelSpec, ProviderKind, ToolCallMode};
-use crate::llm::{has_provider_credentials, list_provider_models, ClientOptions};
+use crate::llm::{has_provider_credentials, is_key_missing, list_provider_models, ClientOptions};
 use crate::policy::PermissionMode;
 use crate::session::Session;
 use anyhow::Result;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 pub fn run_repl(
     harness: &mut AgentHarness,
@@ -92,6 +92,7 @@ fn handle_slash_command(
                 "Slash commands:\n\
                  /help                 Show this help\n\
                  /model <spec>         Hot-swap active LLM model mid-session\n\
+                 /login [provider]     Save an API key\n\
                  /models               Show built-in supported model families\n\
                  /mode <mode>          Switch permission mode (read-only|workspace-write|interactive|yolo)\n\
                  /codemode <mode>      Switch execution mode (code|hybrid|classic)\n\
@@ -117,6 +118,13 @@ fn handle_slash_command(
                 println!("Active model: {}", harness.client.spec.canonical_id());
             } else {
                 let (resolved, opts) = config.resolve_model_and_options(arg, None, None, None);
+                if is_key_missing(&resolved, &opts)
+                    && io::stdin().is_terminal()
+                    && io::stdout().is_terminal()
+                {
+                    let provider = ModelSpec::parse(&resolved).provider;
+                    crate::auth::prompt_for_key(provider, opts.base_url.as_deref())?;
+                }
                 let caps = harness.switch_model(&resolved, opts)?;
                 println!(
                     "Switched model to {} (tool_mode={:?}, system_role={:?}, ctx={})",
@@ -125,6 +133,22 @@ fn handle_slash_command(
                     caps.system_role_mode,
                     caps.context_window
                 );
+            }
+        }
+        "/login" => {
+            let provider = if arg.is_empty() {
+                harness.client.spec.provider
+            } else {
+                crate::auth::parse_provider(arg)?
+            };
+            if crate::credentials::account(provider).is_none() {
+                println!("{provider} needs no API key. Usage: /login <provider>");
+            } else {
+                let current = harness.client.spec.provider == provider;
+                let base_url = harness.client.base_url_override.clone().filter(|_| current);
+                if crate::auth::prompt_for_key(provider, base_url.as_deref())? {
+                    harness.use_saved_key(provider)?;
+                }
             }
         }
         "/models" => {
@@ -287,7 +311,7 @@ fn handle_slash_command(
                     let cur = harness.client.spec.canonical_id();
                     let opts = ClientOptions {
                         tool_mode_override: Some(mode),
-                        ..Default::default()
+                        ..harness.client.options()
                     };
                     harness.switch_model(&cur, opts)?;
                     println!("Tool mode overridden to {:?}", mode);

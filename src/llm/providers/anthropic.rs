@@ -446,8 +446,8 @@ impl AnthropicProvider {
         on_event: &mut Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let Some(key) = &self.api_key else {
-            return Err(LlmError::AuthMissing(
-                "set ANTHROPIC_API_KEY or pass --api-key for anthropic".into(),
+            return Err(crate::llm::auth_missing(
+                crate::llm::capabilities::ProviderKind::Anthropic,
             ));
         };
 

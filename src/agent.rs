@@ -10,7 +10,7 @@ use crate::llm::types::{
     strip_signed_reasoning, CompletionRequest, ContentPart, Message, Role, StopReason, StreamEvent,
     TokenUsage, ToolCall, ToolChoice,
 };
-use crate::llm::{ClientOptions, LlmClient};
+use crate::llm::{effective_base_url, ClientOptions, LlmClient};
 use crate::memory::MemoryStore;
 use crate::policy::{PermissionMode, WorkspacePolicy};
 use crate::router::{ModelRole, ModelRouter};
@@ -577,6 +577,34 @@ impl AgentHarness {
         }
     }
 
+    /// Starts using a key saved for `provider` during the session, for every model of this session
+    /// that it belongs to.
+    pub fn use_saved_key(&mut self, provider: ProviderKind) -> Result<()> {
+        use crate::credentials::{account, load};
+        let renew = |client: &mut Arc<LlmClient>| -> Result<()> {
+            if account(client.spec.provider) != account(provider) {
+                return Ok(());
+            }
+            let mut opts = client.options();
+            let base_url = effective_base_url(client.spec.provider, opts.base_url.as_deref());
+            if let Some(key) = load(provider, &base_url)? {
+                opts.api_key = Some(key);
+                *client = Arc::new(LlmClient::from_spec(&client.spec.canonical_id(), opts));
+            }
+            Ok(())
+        };
+        renew(&mut self.client)?;
+        self.router.executor = self.client.clone();
+        let others = self.router.planner.iter_mut();
+        for client in others
+            .chain(self.router.fast.iter_mut())
+            .chain(self.router.fallbacks.iter_mut())
+        {
+            renew(client)?;
+        }
+        Ok(())
+    }
+
     pub fn switch_model(
         &mut self,
         new_model_spec: &str,
@@ -944,8 +972,12 @@ impl AgentHarness {
     ) -> Result<(crate::llm::types::CompletionResponse, bool, f64)> {
         let mut attempt = 0usize;
         loop {
+            let streamed_text = std::cell::Cell::new(false);
             let mut stream_cb = |ev: StreamEvent| match ev {
-                StreamEvent::TextDelta(t) => sink.on_event(&HarnessEvent::TextDelta(t)),
+                StreamEvent::TextDelta(t) => {
+                    streamed_text.set(true);
+                    sink.on_event(&HarnessEvent::TextDelta(t));
+                }
                 StreamEvent::ThinkingDelta(t) => sink.on_event(&HarnessEvent::ThinkingDelta(t)),
                 _ => {}
             };
@@ -980,6 +1012,11 @@ impl AgentHarness {
                     } else {
                         self.client.estimate_cost_usd(&resp.usage)
                     };
+                    // Without streaming, the answer still has to reach whoever is watching.
+                    let text = resp.message.text_content();
+                    if !streamed_text.get() && !text.is_empty() {
+                        sink.on_event(&HarnessEvent::TextDelta(text));
+                    }
                     return Ok((resp, used_xml, step_cost_usd));
                 }
                 Err(err) => {

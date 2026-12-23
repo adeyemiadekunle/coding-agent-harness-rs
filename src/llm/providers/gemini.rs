@@ -324,8 +324,8 @@ impl GeminiProvider {
         on_event: &mut Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let Some(key) = &self.api_key else {
-            return Err(LlmError::AuthMissing(
-                "set GEMINI_API_KEY (or GOOGLE_API_KEY) or pass --api-key for gemini".into(),
+            return Err(crate::llm::auth_missing(
+                crate::llm::capabilities::ProviderKind::Gemini,
             ));
         };
 

@@ -279,8 +279,8 @@ impl LlmProvider for OpenAiResponsesProvider {
         on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let Some(key) = &self.api_key else {
-            return Err(LlmError::AuthMissing(
-                "set OPENAI_API_KEY or pass --api-key for openai-responses".into(),
+            return Err(crate::llm::auth_missing(
+                crate::llm::capabilities::ProviderKind::OpenAiResponses,
             ));
         };
 

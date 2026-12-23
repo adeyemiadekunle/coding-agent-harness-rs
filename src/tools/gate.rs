@@ -82,7 +82,7 @@ impl ToolGate {
             hook_context.push(format!("[hook context]\n{extra}"));
         }
         let args = pre.modified_args.unwrap_or(args);
-        let output = match tool {
+        let mut output = match tool {
             // A bug in one tool must not take down the session (or a daemon) with it.
             Some(t) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 t.execute(args.clone(), ctx)
@@ -90,6 +90,9 @@ impl ToolGate {
             .unwrap_or_else(|_| ToolOutput::err(format!("internal error: tool '{name}' panicked"))),
             None => ToolOutput::err(format!("unknown tool: {name}")),
         };
+        if let Some(safe) = crate::secrets::redact(&output.content, root) {
+            output.content = safe;
+        }
 
         let post = self.hooks.run_event(
             HookEvent::PostToolUse,

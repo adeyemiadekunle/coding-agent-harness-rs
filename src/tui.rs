@@ -1,7 +1,9 @@
 use crate::agent::{AgentHarness, EventSink, HarnessEvent};
 use crate::codemode::ExecutionMode;
 use crate::config::{CatalogItem, HarnessConfig, ModelProfile};
-use crate::llm::capabilities::ModelSpec;
+use crate::credentials::{account, clean_key};
+use crate::llm::capabilities::{ModelSpec, ProviderKind};
+use crate::llm::{check_api_key, effective_base_url, is_key_missing, KeyCheck, LlmClient};
 use crate::policy::{ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode};
 use anyhow::Result;
 use crossterm::event::{
@@ -53,6 +55,17 @@ impl EventSink for ChannelEventSink {
     }
 }
 
+/// The hidden input box shown when a model needs an API key.
+pub struct KeyPrompt {
+    provider: ProviderKind,
+    base_url: String,
+    input: String,
+    message: String,
+    /// Set once the provider could not be reached, when Enter saves the same key anyway.
+    unchecked: Option<String>,
+    checking: Option<(String, Receiver<KeyCheck>)>,
+}
+
 /// Entry displayed in the TUI `F3` Skills & Commands Palette.
 #[derive(Debug, Clone)]
 pub struct PaletteEntry {
@@ -95,6 +108,7 @@ pub struct TuiApp {
     pub command_picker_idx: usize,
     pub palette_entries: Vec<PaletteEntry>,
     pub pending_approval: Option<ApprovalRequest>,
+    pub key_prompt: Option<KeyPrompt>,
     pub should_quit: bool,
 }
 
@@ -104,6 +118,19 @@ impl TuiApp {
             && self.pending_approval.is_none()
             && !self.show_model_picker
             && !self.show_command_palette
+            && self.key_prompt.is_none()
+    }
+
+    /// Asks for an API key. Nothing typed into the box is shown or kept in the history.
+    pub fn open_key_prompt(&mut self, provider: ProviderKind, base_url: Option<&str>) {
+        self.key_prompt = Some(KeyPrompt {
+            provider,
+            base_url: effective_base_url(provider, base_url),
+            input: String::new(),
+            message: "Paste the key and press Enter. Esc closes this box.".into(),
+            unchecked: None,
+            checking: None,
+        });
     }
 
     /// Inserts at the cursor, which is a byte offset on a character boundary.
@@ -169,6 +196,7 @@ impl TuiApp {
             command_picker_idx: 0,
             palette_entries: Self::build_palette_entries(harness),
             pending_approval: None,
+            key_prompt: None,
             should_quit: false,
         };
         app.chat.push(ChatEntry::System(format!(
@@ -641,6 +669,24 @@ impl TuiApp {
             f.render_widget(list_widget, modal_chunks[1]);
         }
 
+        if let Some(p) = &self.key_prompt {
+            let area = centered_rect(76, 40, f.area());
+            f.render_widget(Clear, area);
+            let typed = match p.input.chars().count() {
+                0 => String::new(),
+                n => format!("({n} characters entered)"),
+            };
+            let body = format!("{typed}\n\n{}\n\nFor {}", p.message, p.base_url);
+            let title = format!(" API key for {} ", p.provider);
+            let widget = Paragraph::new(body).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(title),
+            );
+            f.render_widget(widget, area);
+        }
+
         if self.show_command_palette {
             let area = centered_rect(76, 68, f.area());
             f.render_widget(Clear, area);
@@ -923,12 +969,14 @@ fn run_tui_loop(
                     app.streaming_thinking.clear();
                     app.chat.push(ChatEntry::Error(err));
                     app.status_message = "Turn failed — see conversation pane".into();
+                    offer_key_prompt(&mut app, &h.client);
                 }
             }
             harness_slot = Some(*h);
             worker_rx = None;
         }
 
+        poll_key_check(&mut app, &mut harness_slot);
         terminal.draw(|f| app.render(f))?;
 
         if app.should_quit {
@@ -941,6 +989,11 @@ fn run_tui_loop(
                     handle_key(&mut app, key, &mut harness_slot, &mut worker_rx, config);
                 }
                 // Arrives whole, so a multi-line paste is not submitted at its first newline.
+                Event::Paste(text) if app.key_prompt.is_some() => {
+                    if let Some(p) = app.key_prompt.as_mut().filter(|p| p.checking.is_none()) {
+                        p.input.push_str(&text);
+                    }
+                }
                 Event::Paste(text) if app.accepts_text() => {
                     app.insert_text(&text.replace("\r\n", "\n").replace('\r', "\n"));
                 }
@@ -953,6 +1006,104 @@ fn run_tui_loop(
         let _ = h.session.save();
     }
     Ok(())
+}
+
+/// Opens the key box if the model in use has no key.
+fn offer_key_prompt(app: &mut TuiApp, client: &LlmClient) {
+    let opts = client.options();
+    if is_key_missing(&client.spec.canonical_id(), &opts) {
+        app.open_key_prompt(client.spec.provider, opts.base_url.as_deref());
+    }
+}
+
+fn handle_key_prompt(app: &mut TuiApp, key: KeyEvent, harness_slot: &mut Option<AgentHarness>) {
+    let Some(p) = app.key_prompt.as_mut() else {
+        return;
+    };
+    if key.code == KeyCode::Esc {
+        app.key_prompt = None;
+        return;
+    }
+    if p.checking.is_some() {
+        return;
+    }
+    match key.code {
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => p.input.clear(),
+        KeyCode::Char(c) => p.input.push(c),
+        KeyCode::Backspace => {
+            p.input.pop();
+        }
+        KeyCode::Enter => match clean_key(&p.input) {
+            Err(e) => {
+                p.input.clear();
+                p.message = format!("{e:#}");
+            }
+            Ok(key) if p.unchecked.as_ref() == Some(&key) => {
+                save_prompted_key(app, harness_slot, &key)
+            }
+            Ok(key) => {
+                p.message = "Checking the key...".into();
+                let (tx, rx) = mpsc::channel();
+                p.checking = Some((key.clone(), rx));
+                let (provider, base_url) = (p.provider, p.base_url.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(check_api_key(provider, &base_url, &key, None));
+                });
+            }
+        },
+        _ => {}
+    }
+}
+
+/// Picks up the provider's answer about a key that was just entered.
+fn poll_key_check(app: &mut TuiApp, harness_slot: &mut Option<AgentHarness>) {
+    let Some(p) = app.key_prompt.as_mut() else {
+        return;
+    };
+    let answer = match &p.checking {
+        Some((_, rx)) => match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                KeyCheck::Failed("the check stopped unexpectedly".into())
+            }
+            Ok(answer) => answer,
+        },
+        None => return,
+    };
+    let Some((key, _)) = p.checking.take() else {
+        return;
+    };
+    match answer {
+        KeyCheck::Accepted(_) | KeyCheck::NotChecked => save_prompted_key(app, harness_slot, &key),
+        KeyCheck::Rejected(why) => {
+            p.input.clear();
+            p.message = format!("The provider rejected this key: {why}");
+        }
+        KeyCheck::Failed(why) => {
+            p.message =
+                format!("Could not check the key: {why}\nPress Enter again to save it anyway.");
+            p.unchecked = Some(key);
+        }
+    }
+}
+
+fn save_prompted_key(app: &mut TuiApp, harness_slot: &mut Option<AgentHarness>, key: &str) {
+    let Some(p) = app.key_prompt.take() else {
+        return;
+    };
+    let result = crate::credentials::save(p.provider, &p.base_url, key).and_then(|saved| {
+        if let Some(h) = harness_slot.as_mut() {
+            h.use_saved_key(p.provider)?;
+        }
+        Ok(crate::auth::saved_message(p.provider, &saved))
+    });
+    match result {
+        Ok(msg) => {
+            app.status_message = format!("API key for {} saved", p.provider);
+            app.chat.push(ChatEntry::System(msg));
+        }
+        Err(e) => app.chat.push(ChatEntry::Error(format!("{e:#}"))),
+    }
 }
 
 fn handle_key(
@@ -989,6 +1140,11 @@ fn handle_key(
                 let _ = req.reply_tx.send(dec);
             }
         }
+        return;
+    }
+
+    if app.key_prompt.is_some() {
+        handle_key_prompt(app, key, harness_slot);
         return;
     }
 
@@ -1031,6 +1187,7 @@ fn handle_key(
                                 app.active_model, caps.context_window, caps.supports_vision
                             )));
                             app.status_message = format!("Active model: {}", app.active_model);
+                            offer_key_prompt(app, &h.client);
                         }
                         Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
                     }
@@ -1237,7 +1394,7 @@ fn handle_tui_slash(
         }
         "/help" => {
             app.chat.push(ChatEntry::System(
-                "Commands: /model <spec>, /models, /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /exec-mode <mode>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking), F5 (Exec Mode).".into(),
+                "Commands: /model <spec>, /models, /login [provider], /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /exec-mode <mode>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking), F5 (Exec Mode).".into(),
             ));
         }
         "/skills" => {
@@ -1335,6 +1492,30 @@ fn handle_tui_slash(
                 app.show_model_picker = true;
             }
         }
+        "/login" => {
+            let current = harness_slot.as_ref().map(|h| &h.client);
+            let provider = if arg.is_empty() {
+                current.map_or(ProviderKind::Mock, |c| c.spec.provider)
+            } else {
+                match crate::auth::parse_provider(arg) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        app.chat.push(ChatEntry::Error(format!("{e:#}")));
+                        return None;
+                    }
+                }
+            };
+            if account(provider).is_none() {
+                app.chat.push(ChatEntry::System(
+                    "This model needs no API key. Usage: /login <provider>".into(),
+                ));
+            } else {
+                let base_url = current
+                    .filter(|c| c.spec.provider == provider)
+                    .and_then(|c| c.base_url_override.clone());
+                app.open_key_prompt(provider, base_url.as_deref());
+            }
+        }
         "/model" => {
             if arg.is_empty() {
                 app.show_model_picker = true;
@@ -1347,6 +1528,7 @@ fn handle_tui_slash(
                             "Switched model to {} (ctx={})",
                             app.active_model, caps.context_window
                         )));
+                        offer_key_prompt(app, &h.client);
                     }
                     Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
                 }

@@ -107,6 +107,18 @@ pub fn os_sandbox_available() -> bool {
     })
 }
 
+/// Kestrel's own files that may hold API keys. Sandboxed commands have no reason to read them.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn key_files() -> Vec<std::path::PathBuf> {
+    let Some(dir) = dirs::config_dir().map(|d| d.join("kestrel")) else {
+        return Vec::new();
+    };
+    ["credentials.json", ".env"]
+        .iter()
+        .filter_map(|name| dir.join(name).canonicalize().ok())
+        .collect()
+}
+
 /// Builds a `std::process::Command` configured with secret environment scrubbing and
 /// optional OS kernel sandboxing.
 pub fn build_sandboxed_command(
@@ -138,6 +150,16 @@ pub fn build_sandboxed_command(
                     .to_string_lossy()
                     .replace('\\', "\\\\")
                     .replace('"', "\\\"");
+                let deny_keys = key_files()
+                    .iter()
+                    .map(|p| {
+                        let p = p
+                            .to_string_lossy()
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"");
+                        format!("(deny file-read* (literal \"{p}\"))\n")
+                    })
+                    .collect::<String>();
                 let profile = format!(
                     "(version 1)\n\
                      (deny default)\n\
@@ -145,6 +167,7 @@ pub fn build_sandboxed_command(
                      (allow sysctl-read)\n\
                      (allow mach-lookup)\n\
                      (allow file-read*)\n\
+                     {deny_keys}\
                      (allow file-write* (subpath \"{ws_esc}\") (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/var/folders\") (subpath \"/dev\"))\n\
                      (deny network*)"
                 );
@@ -174,10 +197,11 @@ pub fn build_sandboxed_command(
                     "--proc",
                     "/proc",
                     "--unshare-net",
-                    "sh",
-                    "-c",
-                    shell_cmd,
                 ]);
+                for file in key_files() {
+                    c.arg("--ro-bind").arg("/dev/null").arg(file);
+                }
+                c.args(["sh", "-c", shell_cmd]);
                 c
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]

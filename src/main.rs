@@ -3,12 +3,15 @@ use base64::Engine;
 use clap::Parser;
 use kestrel::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
 use kestrel::cli::{
-    Cli, Commands, MemoryAction, ModelAction, PluginAction, SkillAction, ToolAction, WorktreeAction,
+    AuthAction, Cli, Commands, MemoryAction, ModelAction, PluginAction, SkillAction, ToolAction,
+    WorktreeAction,
 };
 use kestrel::config::{HarnessConfig, ModelProfile};
 use kestrel::llm::capabilities::{ModelSpec, ProviderKind};
 use kestrel::llm::types::ContentPart;
-use kestrel::llm::{has_provider_credentials, list_provider_models, ClientOptions, LlmClient};
+use kestrel::llm::{
+    has_provider_credentials, is_key_missing, list_provider_models, ClientOptions, LlmClient,
+};
 use kestrel::memory::{MemoryScope, MemoryStore};
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
 use kestrel::repl::run_repl;
@@ -57,6 +60,8 @@ fn main() -> Result<()> {
             if let Some(act) = action {
                 cmd_models_action(act, &workspace)?;
             } else {
+                let main = cli.model.as_ref().unwrap_or(&config.default_model).clone();
+                config.resolve_main_model(&main, None, None, None);
                 cmd_models(
                     spec.as_deref(),
                     provider.as_deref(),
@@ -67,6 +72,23 @@ fn main() -> Result<()> {
                 );
             }
             return Ok(());
+        }
+        Some(Commands::Auth { action }) => {
+            if cli.api_key.is_some() {
+                anyhow::bail!("don't pass the key as an argument, where other programs can see it; type it at the prompt or pipe it in");
+            }
+            let base_url = cli.base_url.as_deref();
+            return match action {
+                AuthAction::Login {
+                    provider,
+                    no_verify,
+                } => kestrel::auth::login(provider, base_url, *no_verify),
+                AuthAction::List => {
+                    kestrel::auth::print_sources();
+                    Ok(())
+                }
+                AuthAction::Logout { provider } => kestrel::auth::logout(provider, base_url),
+            };
         }
         Some(Commands::Doctor) => {
             cmd_doctor(&workspace, &config);
@@ -194,6 +216,9 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let tasks = kestrel::eval::load_eval_suite(suite.as_deref())?;
+            if let Some(first) = model_list.first() {
+                config.resolve_main_model(first, cli.base_url.clone(), cli.api_key.clone(), None);
+            }
             let report = kestrel::eval::run_eval_suite_k(
                 &model_list,
                 &mode_list,
@@ -238,17 +263,30 @@ fn main() -> Result<()> {
         _ => {}
     }
 
-    let requested_model = cli
+    let mut requested_model = cli
         .model
         .clone()
         .unwrap_or_else(|| config.default_model.clone());
-    let tool_override = cli.tool_mode.map(Into::into);
-    let (resolved_spec, client_opts) = config.resolve_model_and_options(
+    let can_ask = matches!(cli.command, None | Some(Commands::Tui | Commands::Repl))
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    if can_ask && cli.model.is_none() && requested_model == HarnessConfig::default().default_model {
+        let path = HarnessConfig::default_user_config_path(&workspace, false);
+        if let Some(model) = kestrel::auth::first_run_setup(&path)? {
+            config.default_model = model.clone();
+            requested_model = model;
+        }
+    }
+    let (resolved_spec, client_opts) = config.resolve_main_model(
         &requested_model,
         cli.base_url.clone(),
-        cli.effective_api_key(),
-        tool_override,
+        cli.api_key.clone(),
+        cli.tool_mode.map(Into::into),
     );
+    if can_ask && is_key_missing(&resolved_spec, &client_opts) {
+        let provider = ModelSpec::parse(&resolved_spec).provider;
+        kestrel::auth::prompt_for_key(provider, client_opts.base_url.as_deref())?;
+    }
 
     let client = Arc::new(LlmClient::from_spec(&resolved_spec, client_opts));
     let mut router = kestrel::router::ModelRouter::new(client);
@@ -475,28 +513,26 @@ fn cmd_models(
         };
 
         if targets.is_empty() {
-            println!("No provider credentials detected in environment. Set e.g. GEMINI_API_KEY, NVIDIA_API_KEY, OPENAI_API_KEY, or pass `kestrel models --live <provider>`.");
+            println!("No provider has an API key. Add one with `kestrel auth login <provider>`, or pass `kestrel models --live <provider>`.");
             return;
         }
 
         for provider in targets {
             let opts = if let Some(raw) = spec_opt {
-                if config.profiles.contains_key(raw) {
-                    config
-                        .resolve_model_and_options(
-                            raw,
-                            cli.base_url.clone(),
-                            cli.effective_api_key(),
-                            None,
-                        )
-                        .1
+                // A bare provider name resolves like one of its models.
+                let spec = if config.profiles.contains_key(raw) {
+                    raw.to_string()
                 } else {
-                    ClientOptions {
-                        base_url: cli.base_url.clone(),
-                        api_key: cli.effective_api_key(),
-                        ..Default::default()
-                    }
-                }
+                    format!("{provider}/")
+                };
+                config
+                    .resolve_model_and_options(
+                        &spec,
+                        cli.base_url.clone(),
+                        cli.api_key.clone(),
+                        None,
+                    )
+                    .1
             } else {
                 ClientOptions::default()
             };
@@ -541,12 +577,8 @@ fn cmd_models(
     }
 
     if let Some(raw) = spec_opt {
-        let (resolved, opts) = config.resolve_model_and_options(
-            raw,
-            cli.base_url.clone(),
-            cli.effective_api_key(),
-            None,
-        );
+        let (resolved, opts) =
+            config.resolve_model_and_options(raw, cli.base_url.clone(), cli.api_key.clone(), None);
         let client = LlmClient::from_spec(&resolved, opts);
         let caps = &client.capabilities;
         println!("Model Spec:        {}", client.spec.canonical_id());
@@ -604,19 +636,11 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
         let status = if p.is_file() { "FOUND" } else { "missing" };
         println!("  [{status:<7}] {}", p.display());
     }
-    println!("\nDetected Provider Credentials:");
-    let mut seen = std::collections::BTreeSet::new();
-    for provider in ProviderKind::all() {
-        for &var in provider.env_api_key_vars() {
-            if seen.insert(var) {
-                let present = kestrel::llm::get_env_var(var).is_some();
-                println!("  {var:<26} {}", if present { "set" } else { "not set" });
-            }
-        }
-    }
+    println!("\nDetected Provider Credentials (add one with `kestrel auth login <provider>`):");
+    kestrel::auth::print_sources();
     let ollama_present = kestrel::llm::get_env_var("OLLAMA_HOST").is_some();
     println!(
-        "  {:<26} {}",
+        "  {:<12} {}",
         "OLLAMA_HOST",
         if ollama_present { "set" } else { "not set" }
     );

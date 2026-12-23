@@ -84,7 +84,8 @@ impl ProviderKind {
             Self::Meta => &["META_API_KEY", "LLAMA_API_KEY"],
             Self::DeepSeek => &["DEEPSEEK_API_KEY"],
             Self::Ollama => &[],
-            Self::OpenAiCompatible => &["OPENAI_API_KEY", "LLM_API_KEY", "API_KEY"],
+            // Not `OPENAI_API_KEY`: these endpoints can be anyone's server.
+            Self::OpenAiCompatible => &["LLM_API_KEY", "API_KEY"],
             Self::Command | Self::Mock => &[],
         }
     }

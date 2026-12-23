@@ -39,7 +39,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub base_url: Option<String>,
 
-    /// Override provider API key (prefer KESTREL_API_KEY env var over CLI argv)
+    /// API key for the main model. Other programs can see it here: prefer `kestrel auth login` or KESTREL_API_KEY
     #[arg(long, global = true)]
     pub api_key: Option<String>,
 
@@ -108,18 +108,6 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
-impl Cli {
-    /// Returns `--api-key` if passed explicitly, or falls back to the `KESTREL_API_KEY` env var
-    /// so SDKs and scripts can pass provider secrets without exposing them in process argv.
-    pub fn effective_api_key(&self) -> Option<String> {
-        self.api_key.clone().or_else(|| {
-            std::env::var("KESTREL_API_KEY")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-    }
-}
-
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Start full-screen interactive coding agent TUI (default on TTY)
@@ -163,7 +151,13 @@ pub enum Commands {
         all: bool,
     },
 
-    /// Diagnose environment API keys, config files, and workspace status
+    /// Save, list or remove provider API keys
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+
+    /// Diagnose API keys, config files, and workspace status
     Doctor,
 
     /// Run a self-contained offline multi-turn coding agent repair demo
@@ -290,6 +284,26 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<PluginAction>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthAction {
+    /// Save an API key in the system's credential store. Reads it from a hidden prompt, or from
+    /// stdin when piped. Use --base-url for a key that belongs to another endpoint
+    Login {
+        /// Provider: anthropic, openai, gemini, grok, nvidia, meta, deepseek or compatible
+        provider: String,
+
+        /// Save without asking the provider whether the key works
+        #[arg(long)]
+        no_verify: bool,
+    },
+
+    /// Show which providers have a key and where it comes from, never the key itself
+    List,
+
+    /// Remove a provider's saved keys, or only the one for --base-url
+    Logout { provider: String },
 }
 
 #[derive(Debug, Subcommand)]
