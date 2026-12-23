@@ -14,6 +14,7 @@ pub mod intel;
 pub mod llm;
 pub mod mcp;
 pub mod memory;
+pub mod paths;
 pub mod plugins;
 pub mod policy;
 pub mod process;

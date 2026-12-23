@@ -1,3 +1,4 @@
+use crate::paths::PathExt;
 use anyhow::{bail, Context, Result};
 use kestrel_core::skills::{
     parse_skill_markdown, PortableSkillCatalog, SkillFrontmatter, SkillSummary,
@@ -137,7 +138,7 @@ impl SkillManager {
             if !root.is_dir() {
                 continue;
             }
-            let Ok(root_canon) = root.canonicalize() else {
+            let Ok(root_canon) = root.canonical() else {
                 continue;
             };
             let Ok(entries) = std::fs::read_dir(&root_canon) else {
@@ -158,7 +159,7 @@ impl SkillManager {
                     break 'roots;
                 }
                 examined_dirs += 1;
-                let Ok(dir_canon) = dir.canonicalize() else {
+                let Ok(dir_canon) = dir.canonical() else {
                     continue;
                 };
                 if !dir_canon.starts_with(&root_canon) {
@@ -169,7 +170,7 @@ impl SkillManager {
                 if !skill_file.is_file() {
                     continue;
                 }
-                let Ok(file_canon) = skill_file.canonicalize() else {
+                let Ok(file_canon) = skill_file.canonical() else {
                     continue;
                 };
                 if !file_canon.starts_with(&dir_canon) {
@@ -316,7 +317,7 @@ impl SkillManager {
         if !rec.root_dir.is_dir() {
             return Ok(Vec::new());
         }
-        let root_canon = rec.root_dir.canonicalize().with_context(|| {
+        let root_canon = rec.root_dir.canonical().with_context(|| {
             format!(
                 "failed canonicalizing skill root {}",
                 rec.root_dir.display()
@@ -356,10 +357,10 @@ impl SkillManager {
 
         let root_canon = rec
             .root_dir
-            .canonicalize()
+            .canonical()
             .with_context(|| format!("skill root unavailable: {}", rec.root_dir.display()))?;
         let candidate = root_canon.join(rel);
-        let target_canon = candidate.canonicalize().with_context(|| {
+        let target_canon = candidate.canonical().with_context(|| {
             format!(
                 "resource '{}' not found in skill '{}'",
                 rel_path, rec.meta.name
@@ -408,7 +409,7 @@ impl SkillManager {
         std::fs::create_dir_all(base_dir)
             .with_context(|| format!("failed creating skills root {}", base_dir.display()))?;
         let base_canon = base_dir
-            .canonicalize()
+            .canonical()
             .with_context(|| format!("failed canonicalizing skills root {}", base_dir.display()))?;
         let skill_dir = base_canon.join(clean);
         if let Ok(meta) = std::fs::symlink_metadata(&skill_dir) {
@@ -418,7 +419,7 @@ impl SkillManager {
                     skill_dir.display()
                 );
             }
-            if let Ok(dir_canon) = skill_dir.canonicalize() {
+            if let Ok(dir_canon) = skill_dir.canonical() {
                 if !dir_canon.starts_with(&base_canon) {
                     bail!(
                         "refusing to scaffold skill outside root {}",
@@ -443,7 +444,7 @@ impl SkillManager {
         std::fs::create_dir_all(&refs_dir)
             .with_context(|| format!("failed creating skill dir {}", skill_dir.display()))?;
         let skill_dir_canon = skill_dir
-            .canonicalize()
+            .canonical()
             .with_context(|| format!("failed canonicalizing {}", skill_dir.display()))?;
         if !skill_dir_canon.starts_with(&base_canon) {
             bail!(
@@ -490,7 +491,7 @@ fn collect_confined_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        let Ok(canon) = path.canonicalize() else {
+        let Ok(canon) = path.canonical() else {
             continue;
         };
         if !canon.starts_with(root_canon) {

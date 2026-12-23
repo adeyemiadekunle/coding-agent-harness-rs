@@ -116,7 +116,7 @@ fn key_files() -> Vec<std::path::PathBuf> {
     };
     ["credentials.json", ".env"]
         .iter()
-        .filter_map(|name| dir.join(name).canonicalize().ok())
+        .filter_map(|name| crate::paths::PathExt::canonical(dir.join(name).as_path()).ok())
         .collect()
 }
 

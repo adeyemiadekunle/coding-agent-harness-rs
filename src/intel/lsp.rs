@@ -1,6 +1,7 @@
 use crate::intel::diagnostics::run_workspace_diagnostics;
 use crate::intel::repo_map::build_repo_map;
 use crate::llm::types::ToolDefinition;
+use crate::paths::PathExt;
 use crate::sandbox::is_secret_env_var;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use anyhow::{bail, Context, Result};
@@ -168,7 +169,7 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 pub fn path_to_file_uri(path: &Path) -> String {
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canon = path.canonical().unwrap_or_else(|_| path.to_path_buf());
     let s = canon.to_string_lossy().replace('\\', "/");
     let encoded = percent_encode_path(&s);
     if encoded.starts_with('/') {
@@ -180,16 +181,19 @@ pub fn path_to_file_uri(path: &Path) -> String {
 
 pub fn file_uri_to_rel(uri: &str, workspace_root: &Path) -> String {
     let raw = uri.strip_prefix("file://").unwrap_or(uri);
-    let decoded = percent_decode_path(raw);
+    let mut decoded = percent_decode_path(raw);
+    // `file:///C:/x` names the path `C:/x`.
+    if cfg!(windows) && decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
+        decoded.remove(0);
+    }
     let p = Path::new(&decoded);
     let canon_root = workspace_root
-        .canonicalize()
+        .canonical()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
     p.strip_prefix(&canon_root)
         .or_else(|_| p.strip_prefix(workspace_root))
         .unwrap_or(p)
-        .display()
-        .to_string()
+        .slashed()
 }
 
 fn write_lsp_message(stdin: &mut ChildStdin, payload: &Value) -> Result<()> {

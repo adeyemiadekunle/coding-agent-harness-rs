@@ -24,4 +24,4 @@ jobs:
         with:
           key: nightly-${{ matrix.os }}
       - name: Workspace Test Suite
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast

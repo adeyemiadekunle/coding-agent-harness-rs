@@ -3,6 +3,7 @@ use crate::hooks::HookConfig;
 use crate::intel::lsp::LspServerConfig;
 use crate::llm::capabilities::{ModelSpec, ProviderKind};
 use crate::mcp::McpServerConfig;
+use crate::paths::PathExt;
 use crate::skills::SkillSource;
 use crate::tools::custom_tools::{resolve_plugin_command_template, CustomToolConfig};
 use crate::tools::subagent_tool::SubagentPreset;
@@ -169,7 +170,7 @@ fn subagent_is_prompt_only(preset: &SubagentPreset) -> bool {
 /// relative path). Any edit to a bundled script, hook, or server binary invalidates trust.
 pub fn compute_plugin_bundle_sha256(root_canon: &Path) -> Result<String> {
     let root_c = root_canon
-        .canonicalize()
+        .canonical()
         .unwrap_or_else(|_| root_canon.to_path_buf());
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut visited = HashSet::new();
@@ -213,7 +214,7 @@ fn collect_bundle_files(
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
-            let Ok(target_c) = path.canonicalize() else {
+            let Ok(target_c) = path.canonical() else {
                 continue;
             };
             let Ok(rel) = path.strip_prefix(root_c) else {
@@ -234,13 +235,13 @@ fn collect_bundle_files(
             continue;
         }
         if meta.is_dir() {
-            if let Ok(dir_c) = path.canonicalize() {
+            if let Ok(dir_c) = path.canonical() {
                 if dir_c.starts_with(root_c) && visited.insert(dir_c.clone()) {
                     collect_bundle_files(root_c, &dir_c, visited, out)?;
                 }
             }
         } else if meta.is_file() {
-            if let Ok(file_c) = path.canonicalize() {
+            if let Ok(file_c) = path.canonical() {
                 if file_c.starts_with(root_c) {
                     if let Ok(rel) = file_c.strip_prefix(root_c) {
                         out.push((rel.to_string_lossy().replace('\\', "/"), file_c));
@@ -446,7 +447,7 @@ impl TrustedPluginsStore {
 
     fn key_for_manifest(manifest_path: &Path) -> String {
         manifest_path
-            .canonicalize()
+            .canonical()
             .unwrap_or_else(|_| manifest_path.to_path_buf())
             .to_string_lossy()
             .to_string()
@@ -704,7 +705,7 @@ impl PluginManager {
             if !root.is_dir() {
                 continue;
             }
-            let Ok(root_canon) = root.canonicalize() else {
+            let Ok(root_canon) = root.canonical() else {
                 continue;
             };
             // Support pointing an extra_dir directly at a single plugin directory containing kestrel-plugin.toml.
@@ -724,7 +725,7 @@ impl PluginManager {
             };
 
             for dir in candidate_dirs {
-                let Ok(dir_canon) = dir.canonicalize() else {
+                let Ok(dir_canon) = dir.canonical() else {
                     continue;
                 };
                 if !dir_canon.starts_with(&root_canon) {
@@ -734,7 +735,7 @@ impl PluginManager {
                 if !manifest_path.is_file() {
                     continue;
                 }
-                let Ok(manifest_canon) = manifest_path.canonicalize() else {
+                let Ok(manifest_canon) = manifest_path.canonical() else {
                     continue;
                 };
                 if !manifest_canon.starts_with(&dir_canon) {
@@ -910,7 +911,7 @@ impl PluginManager {
             let exec_allowed = plugin.trust.allows_executable();
             let plugin_root = plugin
                 .root_dir
-                .canonicalize()
+                .canonical()
                 .unwrap_or_else(|_| plugin.root_dir.clone());
             let plugin_tool_names: HashSet<String> = plugin
                 .manifest
@@ -1079,7 +1080,7 @@ impl PluginManager {
                 )
             } else {
                 let p = PathBuf::from(trimmed);
-                let canon = p.canonicalize().with_context(|| {
+                let canon = p.canonical().with_context(|| {
                     format!("local plugin path '{}' does not exist", p.display())
                 })?;
                 if !canon.is_dir() {
@@ -1126,9 +1127,7 @@ impl PluginManager {
                 }
             }
 
-            let stage_canon = stage_dir
-                .canonicalize()
-                .unwrap_or_else(|_| stage_dir.clone());
+            let stage_canon = stage_dir.canonical().unwrap_or_else(|_| stage_dir.clone());
             let normalized_name = manifest.name.to_ascii_lowercase();
             let dest_dir = plugins_root.join(&normalized_name);
             let dest_resolved = resolve_path_for_overlap(&dest_dir);
@@ -1227,7 +1226,7 @@ impl PluginManager {
                 }
             }
 
-            let dest_canon = dest_dir.canonicalize().unwrap_or(dest_dir);
+            let dest_canon = dest_dir.canonical().unwrap_or(dest_dir);
             let manifest_dest = dest_canon.join("kestrel-plugin.toml");
             let sha256 = compute_plugin_bundle_sha256(&dest_canon)?;
 
@@ -1518,7 +1517,7 @@ fn resolve_confined_relative_file(val: &str, plugin_root: &Path) -> String {
     {
         return val.to_string();
     }
-    if let Ok(canon) = plugin_root.join(val).canonicalize() {
+    if let Ok(canon) = plugin_root.join(val).canonical() {
         if canon.starts_with(plugin_root) && canon.is_file() {
             return canon.display().to_string();
         }
@@ -1548,12 +1547,12 @@ fn confined_subdir(root: &Path, rel: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    let root_canon = root.canonicalize().ok()?;
+    let root_canon = root.canonical().ok()?;
     let candidate = root_canon.join(rel_path);
     if !candidate.is_dir() {
         return None;
     }
-    let canon = candidate.canonicalize().ok()?;
+    let canon = candidate.canonical().ok()?;
     if canon.starts_with(&root_canon) {
         Some(canon)
     } else {
@@ -1642,7 +1641,7 @@ fn resolve_path_for_overlap(path: &Path) -> PathBuf {
             break;
         }
     }
-    let mut base = existing.canonicalize().unwrap_or(existing);
+    let mut base = existing.canonical().unwrap_or(existing);
     for seg in tail.into_iter().rev() {
         base.push(seg);
     }
@@ -1699,10 +1698,10 @@ fn expand_command_placeholders(template: &str, args: &str) -> String {
 
 fn copy_dir_safely(root_canon: &Path, src: &Path, dst: &Path) -> Result<()> {
     let root_c = root_canon
-        .canonicalize()
+        .canonical()
         .unwrap_or_else(|_| root_canon.to_path_buf());
     let mut visited_dirs = HashSet::new();
-    if let Ok(src_c) = src.canonicalize() {
+    if let Ok(src_c) = src.canonical() {
         visited_dirs.insert(src_c);
     }
     copy_dir_safely_inner(&root_c, src, dst, &mut visited_dirs)
@@ -1726,7 +1725,7 @@ fn copy_dir_safely_inner(
         if meta.file_type().is_symlink() {
             // Skip broken symlinks, symlinks pointing outside the plugin root, and all directory
             // symlinks (prevents ancestor loops like `loop -> .` and exponential tree duplication).
-            let Ok(target_canon) = path.canonicalize() else {
+            let Ok(target_canon) = path.canonical() else {
                 continue;
             };
             if !target_canon.starts_with(root_c) || target_canon.is_dir() {
@@ -1740,7 +1739,7 @@ fn copy_dir_safely_inner(
         }
         let dst_path = dst.join(&name);
         if meta.is_dir() {
-            if let Ok(dir_c) = path.canonicalize() {
+            if let Ok(dir_c) = path.canonical() {
                 if !dir_c.starts_with(root_c) || !visited_dirs.insert(dir_c) {
                     continue;
                 }

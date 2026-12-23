@@ -1,4 +1,5 @@
 use crate::llm::types::ToolDefinition;
+use crate::paths::PathExt;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use glob::Pattern;
 use regex::Regex;
@@ -74,8 +75,7 @@ impl Tool for ListDirTool {
                 .path()
                 .strip_prefix(&root)
                 .unwrap_or(entry.path())
-                .display()
-                .to_string();
+                .slashed();
             let suffix = if entry.file_type().is_dir() { "/" } else { "" };
             lines.push(format!("{rel}{suffix}"));
             if lines.len() >= 500 {
@@ -242,8 +242,7 @@ impl Tool for GrepSearchTool {
                 .path()
                 .strip_prefix(&ctx.policy.canonical_root)
                 .unwrap_or(entry.path())
-                .display()
-                .to_string();
+                .slashed();
 
             for (idx, line) in lines.iter().enumerate() {
                 if re.is_match(line) {

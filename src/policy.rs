@@ -1,3 +1,4 @@
+use crate::paths::PathExt;
 use crate::sandbox::SandboxMode;
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
@@ -147,7 +148,7 @@ pub struct WorkspacePolicy {
 
 impl WorkspacePolicy {
     pub fn new(workspace_root: PathBuf, mode: PermissionMode) -> Result<Self> {
-        let canonical_root = workspace_root.canonicalize().with_context(|| {
+        let canonical_root = workspace_root.canonical().with_context(|| {
             format!(
                 "failed to canonicalize workspace {}",
                 workspace_root.display()
@@ -180,7 +181,7 @@ impl WorkspacePolicy {
         };
 
         let normalized = lexical_normalize(&joined);
-        if let Ok(canon) = normalized.canonicalize() {
+        if let Ok(canon) = normalized.canonical() {
             if !canon.starts_with(&self.canonical_root) {
                 bail!(
                     "path '{}' resolves outside workspace root '{}'",
@@ -205,7 +206,7 @@ impl WorkspacePolicy {
         }
 
         let canon_ancestor = cursor
-            .canonicalize()
+            .canonical()
             .with_context(|| format!("failed to canonicalize ancestor for '{}'", raw_path))?;
         if !canon_ancestor.starts_with(&self.canonical_root) {
             bail!(

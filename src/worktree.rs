@@ -1,3 +1,4 @@
+use crate::paths::PathExt;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -71,14 +72,14 @@ impl WorktreeManager {
     /// Returns the workspace's relative path inside the Git repository root, if nested.
     pub fn repo_relative_subdir(workspace_root: &Path) -> Option<PathBuf> {
         let canon = workspace_root
-            .canonicalize()
+            .canonical()
             .unwrap_or_else(|_| workspace_root.to_path_buf());
         let (true, top_raw, _) = Self::git_run(&canon, &["rev-parse", "--show-toplevel"]).ok()?
         else {
             return None;
         };
         let top = PathBuf::from(top_raw.trim());
-        let top_canon = top.canonicalize().unwrap_or(top);
+        let top_canon = top.canonical().unwrap_or(top);
         let rel = canon.strip_prefix(&top_canon).ok()?;
         if rel.as_os_str().is_empty() {
             None
@@ -163,7 +164,7 @@ impl WorktreeManager {
     ) -> Result<WorktreeInfo> {
         let _guard = GIT_WORKTREE_LOCK.lock().unwrap();
         let canon_root = workspace_root
-            .canonicalize()
+            .canonical()
             .unwrap_or_else(|_| workspace_root.to_path_buf());
         if !Self::is_git_repo(&canon_root) {
             bail!(
@@ -218,7 +219,7 @@ impl WorktreeManager {
             bail!("git worktree add failed: {}", stderr.trim());
         }
 
-        let canonical_wt = wt_path.canonicalize().unwrap_or(wt_path);
+        let canonical_wt = wt_path.canonical().unwrap_or(wt_path);
         Ok(WorktreeInfo {
             id,
             branch,
@@ -231,17 +232,17 @@ impl WorktreeManager {
     /// `<workspace>/.harness/worktrees/` so in-flight legacy worktrees remain discoverable.
     pub fn list(workspace_root: &Path) -> Result<Vec<WorktreeInfo>> {
         let canon_root = workspace_root
-            .canonicalize()
+            .canonical()
             .unwrap_or_else(|_| workspace_root.to_path_buf());
         if !Self::is_git_repo(&canon_root) {
             return Ok(Vec::new());
         }
         let [kestrel_dir, legacy_dir] = Self::managed_worktrees_dirs(&canon_root);
         let kestrel_dir_canon = kestrel_dir
-            .canonicalize()
+            .canonical()
             .unwrap_or_else(|_| kestrel_dir.clone());
         let legacy_dir_canon = legacy_dir
-            .canonicalize()
+            .canonical()
             .unwrap_or_else(|_| legacy_dir.clone());
 
         let (ok, stdout, stderr) =
@@ -260,7 +261,7 @@ impl WorktreeManager {
                      cur_branch: &mut String,
                      out: &mut Vec<WorktreeInfo>| {
             if let Some(p) = cur_path.take() {
-                let cp = p.canonicalize().unwrap_or(p);
+                let cp = p.canonical().unwrap_or(p);
                 let in_kestrel = cp.starts_with(&kestrel_dir_canon) || cp.starts_with(&kestrel_dir);
                 let in_legacy = cp.starts_with(&legacy_dir_canon) || cp.starts_with(&legacy_dir);
                 if in_kestrel || in_legacy {
@@ -355,7 +356,7 @@ impl WorktreeManager {
     /// relative to the parent workspace's current `HEAD`.
     pub fn diff(workspace_root: &Path, id_or_branch: &str) -> Result<String> {
         let canon_root = workspace_root
-            .canonicalize()
+            .canonical()
             .unwrap_or_else(|_| workspace_root.to_path_buf());
         let wt = Self::resolve(&canon_root, id_or_branch)?;
 
@@ -415,7 +416,7 @@ impl WorktreeManager {
     ) -> Result<WorktreeMergeOutcome> {
         let _guard = GIT_WORKTREE_LOCK.lock().unwrap();
         let canon_root = workspace_root
-            .canonicalize()
+            .canonical()
             .unwrap_or_else(|_| workspace_root.to_path_buf());
         let wt = Self::resolve(&canon_root, id_or_branch)?;
 
@@ -565,7 +566,7 @@ impl WorktreeManager {
     pub fn remove(workspace_root: &Path, id_or_branch: &str, force: bool) -> Result<()> {
         let _guard = GIT_WORKTREE_LOCK.lock().unwrap();
         let canon_root = workspace_root
-            .canonicalize()
+            .canonical()
             .unwrap_or_else(|_| workspace_root.to_path_buf());
         let wt = Self::resolve(&canon_root, id_or_branch)?;
         Self::remove_unlocked(&canon_root, &wt, force)

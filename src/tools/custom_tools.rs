@@ -1,5 +1,6 @@
 use crate::llm::transport::{DefaultHttpTransport, HttpTransport};
 use crate::llm::types::ToolDefinition;
+use crate::paths::PathExt;
 use crate::policy::ActionKind;
 use crate::process::run_captured;
 use crate::sandbox::build_sandboxed_command;
@@ -101,9 +102,9 @@ fn shell_single_quote(s: &str) -> String {
 /// before argument interpolation, while strictly confining resolved paths within `plugin_root`.
 pub(crate) fn resolve_plugin_command_template(cmd_tmpl: &str, plugin_root: &Path) -> String {
     let root_canon = plugin_root
-        .canonicalize()
+        .canonical()
         .unwrap_or_else(|_| plugin_root.to_path_buf());
-    let root_quoted = shell_single_quote(&root_canon.display().to_string());
+    let root_quoted = shell_single_quote(&root_canon.slashed());
     let with_root = cmd_tmpl.replace("{{plugin_root}}", &root_quoted);
 
     let mut out = String::with_capacity(with_root.len());
@@ -138,9 +139,9 @@ pub(crate) fn resolve_plugin_command_template(cmd_tmpl: &str, plugin_root: &Path
                     && (inner.starts_with("./") || inner.contains('/') || inner.contains('\\'))
                     && !Path::new(inner).is_absolute();
                 if should_resolve_quoted {
-                    if let Ok(canon) = root_canon.join(inner).canonicalize() {
+                    if let Ok(canon) = root_canon.join(inner).canonical() {
                         if canon.starts_with(&root_canon) && canon.is_file() {
-                            out.push_str(&shell_single_quote(&canon.display().to_string()));
+                            out.push_str(&shell_single_quote(&canon.slashed()));
                             continue;
                         }
                     }
@@ -165,9 +166,9 @@ pub(crate) fn resolve_plugin_command_template(cmd_tmpl: &str, plugin_root: &Path
             && (tok.starts_with("./") || tok.contains('/') || tok.contains('\\'))
             && !Path::new(tok).is_absolute();
         if should_resolve {
-            if let Ok(canon) = root_canon.join(tok).canonicalize() {
+            if let Ok(canon) = root_canon.join(tok).canonical() {
                 if canon.starts_with(&root_canon) && canon.is_file() {
-                    out.push_str(&shell_single_quote(&canon.display().to_string()));
+                    out.push_str(&shell_single_quote(&canon.slashed()));
                     continue;
                 }
             }
