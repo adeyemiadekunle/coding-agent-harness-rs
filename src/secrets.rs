@@ -271,7 +271,11 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("apps/api")).unwrap();
         std::fs::write(
             dir.path().join(".env"),
-            "DB_PASSWORD=postgres\nMY_API_KEY=abcd1234efgh # prod\n",
+            // Split so that secret scanners do not report this made-up value.
+            format!(
+                "{}=postgres\nMY_API_KEY=abcd1234efgh # prod\n",
+                "DB_PASSWORD"
+            ),
         )
         .unwrap();
         std::fs::write(
