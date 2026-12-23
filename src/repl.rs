@@ -44,10 +44,9 @@ pub fn run_repl(
 
         if input.starts_with('/') {
             match handle_slash_command(input, harness, config)? {
-                SlashAction::Continue => continue,
-                SlashAction::Quit => break,
-                SlashAction::RunPrompt(label, expanded) => {
-                    println!("\x1b[2m[/{label}]\x1b[0m");
+                SlashOutcome::Continue => continue,
+                SlashOutcome::Quit => break,
+                SlashOutcome::RunPrompt(expanded) => {
                     match harness.run_prompt(&expanded, Vec::new(), &sink) {
                         Ok(_) => {}
                         Err(e) => eprintln!("\x1b[31m[error]\x1b[0m {e:#}"),
@@ -66,17 +65,17 @@ pub fn run_repl(
     Ok(())
 }
 
-enum SlashAction {
+enum SlashOutcome {
     Continue,
     Quit,
-    RunPrompt(String, String),
+    RunPrompt(String),
 }
 
 fn handle_slash_command(
     input: &str,
     harness: &mut AgentHarness,
     config: &mut HarnessConfig,
-) -> Result<SlashAction> {
+) -> Result<SlashOutcome> {
     let mut parts = input.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
@@ -99,11 +98,14 @@ fn handle_slash_command(
                  /tokens               Show token usage & context estimate\n\
                  /save                 Save session to .kestrel/sessions/\n\
                  /sessions             List saved sessions\n\
+                 /skills               List discovered SKILL.md skills\n\
+                 /plugins              List discovered plugins & trust status\n\
+                 /commands             List built-in & custom /commands (/review, /fix, /test, /refactor)\n\
                  /clear                Clear conversation messages\n\
                  /quit | /exit         Exit REPL"
             );
         }
-        "/quit" | "/exit" => return Ok(SlashAction::Quit),
+        "/quit" | "/exit" => return Ok(SlashOutcome::Quit),
         "/model" => {
             if arg.is_empty() {
                 println!("Active model: {}", harness.client.spec.canonical_id());
@@ -350,17 +352,59 @@ fn handle_slash_command(
                 }
             }
         }
+        "/skills" => {
+            if harness.skills.is_empty() {
+                println!("No SKILL.md skills discovered.");
+            } else {
+                for sk in harness.skills.list() {
+                    println!(
+                        "  /{:<22} [{}] {}",
+                        sk.meta.name,
+                        sk.source.label(),
+                        sk.meta.description
+                    );
+                }
+            }
+        }
+        "/plugins" => {
+            if harness.plugins.is_empty() {
+                println!("No plugins installed.");
+            } else {
+                for pl in harness.plugins.list() {
+                    let st = if pl.enabled { "enabled" } else { "disabled" };
+                    println!(
+                        "  {:<22} v{:<8} [{:<9} | {:<8} | {}] {}",
+                        pl.manifest.name,
+                        pl.manifest.version,
+                        pl.scope.label(),
+                        st,
+                        pl.trust.label(),
+                        pl.manifest.description
+                    );
+                }
+            }
+        }
+        "/commands" => {
+            for c in harness.commands.list() {
+                println!("  /{:<22} [{}] {}", c.name, c.source.label(), c.description);
+            }
+        }
         "/clear" => {
             harness.session.messages.clear();
             println!("Cleared conversation history.");
         }
         other => {
-            if let Some((name, prompt)) = harness.plugins.expand_plugin_command(input) {
-                return Ok(SlashAction::RunPrompt(name, prompt));
+            if let Some((resolved, expanded)) =
+                harness.commands.expand_slash_input(input, &harness.skills)
+            {
+                println!("\x1b[36m[/{resolved}]\x1b[0m expanding command/skill...");
+                return Ok(SlashOutcome::RunPrompt(expanded));
             }
-            println!("Unknown command `{other}`. Type `/help` for available commands.");
+            println!(
+                "Unknown command `{other}`. Type `/help` or `/commands` for available commands."
+            );
         }
     }
 
-    Ok(SlashAction::Continue)
+    Ok(SlashOutcome::Continue)
 }

@@ -5,6 +5,7 @@ use anyhow::Result;
 pub use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent};
 use kestrel::codemode::tool::CodeExecuteTool;
 pub use kestrel::codemode::ExecutionMode;
+pub use kestrel::commands::{CommandRegistry, CommandSource, SlashCommand};
 pub use kestrel::config::{CatalogItem, HarnessConfig, ModelProfile};
 pub use kestrel::hooks::{AuditEntry, AuditLogger, HookConfig, HookEvent, HookRunner};
 pub use kestrel::intel::lsp::{LspManager, LspServerConfig};
@@ -15,10 +16,15 @@ pub use kestrel::llm::capabilities::{
 pub use kestrel::llm::types::{ContentPart, TokenUsage, ToolDefinition};
 pub use kestrel::llm::{list_provider_models, ClientOptions, LlmClient, RemoteModelInfo};
 pub use kestrel::memory::{MemoryEntry, MemoryScope, MemoryStore};
+pub use kestrel::plugins::{
+    PluginManager, PluginManifest, PluginRecord, PluginScope, PluginTrustStatus,
+    TrustedPluginsStore,
+};
 pub use kestrel::policy::{PermissionMode, WorkspacePolicy};
 pub use kestrel::router::ModelRouter;
 pub use kestrel::sandbox::SandboxMode;
 use kestrel::server::{handle_http_daemon_request, handle_jsonrpc_line};
+pub use kestrel::skills::{SkillManager, SkillRecord, SkillSource};
 pub use kestrel::tasks::{BackgroundTaskManager, BackgroundTaskState, TaskSummary};
 pub use kestrel::tools::custom_tools::CustomToolConfig;
 pub use kestrel::tools::subagent_tool::{SubagentPreset, SubagentSpec};
@@ -123,6 +129,9 @@ pub struct HeadlessHarnessBuilder {
     fallback_models: Vec<String>,
     custom_tools: Vec<Arc<dyn Tool>>,
     subagent_presets: Vec<SubagentPreset>,
+    skill_dirs: Vec<PathBuf>,
+    plugin_dirs: Vec<PathBuf>,
+    trust_store_path: Option<PathBuf>,
 }
 
 impl HeadlessHarnessBuilder {
@@ -145,6 +154,9 @@ impl HeadlessHarnessBuilder {
             fallback_models: Vec::new(),
             custom_tools: Vec::new(),
             subagent_presets: Vec::new(),
+            skill_dirs: Vec::new(),
+            plugin_dirs: Vec::new(),
+            trust_store_path: None,
         }
     }
 
@@ -256,8 +268,33 @@ impl HeadlessHarnessBuilder {
         self
     }
 
+    pub fn skill_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.skill_dirs.push(dir.into());
+        self
+    }
+
+    pub fn plugin_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.plugin_dirs.push(dir.into());
+        self
+    }
+
+    pub fn trust_store_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.trust_store_path = Some(path.into());
+        self
+    }
+
     pub fn build(self) -> Result<HeadlessHarness> {
         let mut config = HarnessConfig::load(self.config_path.as_deref(), &self.workspace)?;
+        let trust_store = TrustedPluginsStore::new(
+            self.trust_store_path
+                .unwrap_or_else(TrustedPluginsStore::default_path),
+        );
+        let plugins_mgr = Arc::new(PluginManager::discover(
+            &self.workspace,
+            &self.plugin_dirs,
+            &trust_store,
+        ));
+        plugins_mgr.apply_to_config(&mut config);
         let requested_model = self.model.unwrap_or_else(|| config.default_model.clone());
         let (resolved_spec, opts) = config.resolve_model_and_options(
             &requested_model,
@@ -316,7 +353,17 @@ impl HeadlessHarnessBuilder {
         };
 
         let mut harness = AgentHarness::with_router(router, policy, agent_cfg);
-        harness.plugins.apply_to_config(&mut config);
+        harness.set_plugins(plugins_mgr.clone());
+        if !self.skill_dirs.is_empty() {
+            let mut extra_skill_dirs = plugins_mgr.enabled_skill_dirs();
+            for d in self.skill_dirs {
+                extra_skill_dirs.push((d, SkillSource::ExtraDir));
+            }
+            harness.set_skills(Arc::new(SkillManager::discover(
+                &harness.policy.canonical_root,
+                &extra_skill_dirs,
+            )));
+        }
         harness.set_harness_config(config.clone());
         let mut presets = config.subagents.clone();
         presets.extend(self.subagent_presets);
@@ -543,6 +590,25 @@ impl HeadlessHarness {
     pub fn canonical_root(&self) -> &Path {
         &self.inner.policy.canonical_root
     }
+
+    pub fn skills(&self) -> Arc<SkillManager> {
+        self.inner.skills.clone()
+    }
+
+    pub fn plugins(&self) -> Arc<PluginManager> {
+        self.inner.plugins.clone()
+    }
+
+    pub fn commands(&self) -> Arc<CommandRegistry> {
+        self.inner.commands.clone()
+    }
+
+    /// Expands a `/command [args]` or `/skill [args]` input into its rendered prompt.
+    pub fn expand_command(&self, input: &str) -> Option<(String, String)> {
+        self.inner
+            .commands
+            .expand_slash_input(input, &self.inner.skills)
+    }
 }
 
 #[cfg(test)]
@@ -668,5 +734,49 @@ return { mem, custom };
             .memory_delete("rust_style", Some(MemoryScope::Workspace))
             .unwrap());
         assert!(sdk.memory_list(Some(MemoryScope::Workspace)).is_empty());
+    }
+
+    #[test]
+    fn kestrel_sdk_builder_loads_custom_skill_and_plugin_dirs_and_expands_commands() {
+        let ws = TempDir::new().unwrap();
+        let extra_skills = TempDir::new().unwrap();
+        let extra_plugins = TempDir::new().unwrap();
+        let trust_file = ws.path().join("sdk-trust.json");
+
+        std::fs::create_dir_all(extra_skills.path().join("api-design")).unwrap();
+        std::fs::write(
+            extra_skills.path().join("api-design/SKILL.md"),
+            "---\nname: api-design\ndescription: REST API conventions\n---\nUse plural nouns.\n",
+        )
+        .unwrap();
+
+        let plug = extra_plugins.path().join("qa-pack");
+        std::fs::create_dir_all(plug.join("commands")).unwrap();
+        std::fs::write(
+            plug.join("kestrel-plugin.toml"),
+            "name = \"qa-pack\"\nversion = \"0.1.0\"\ndescription = \"QA commands\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plug.join("commands/smoke.md"),
+            "---\ndescription: Run smoke checks\n---\nRun smoke suite on $ARGUMENTS\n",
+        )
+        .unwrap();
+
+        let client = KestrelClient::builder(ws.path())
+            .model("mock://echo")
+            .execution_mode(ExecutionMode::Code)
+            .permission_mode(PermissionMode::ReadOnly)
+            .skill_dir(extra_skills.path())
+            .plugin_dir(extra_plugins.path())
+            .trust_store_path(trust_file)
+            .build()
+            .unwrap();
+
+        assert!(client.skills().get("api-design").is_some());
+        assert!(client.plugins().get("qa-pack").is_some());
+        let (cmd_name, expanded) = client.expand_command("/qa-pack:smoke checkout").unwrap();
+        assert_eq!(cmd_name, "qa-pack:smoke");
+        assert!(expanded.contains("Run smoke suite on checkout"));
     }
 }

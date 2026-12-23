@@ -3,6 +3,7 @@ pub mod bench;
 pub mod checkpoint;
 pub mod cli;
 pub mod codemode;
+pub mod commands;
 pub mod config;
 pub mod context;
 pub mod eval;
