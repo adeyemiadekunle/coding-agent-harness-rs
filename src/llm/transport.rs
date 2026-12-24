@@ -172,6 +172,9 @@ fn reject_control_chars(method: &str, url: &str, headers: &[(&str, &str)]) -> Re
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The largest answer `send_raw` accepts. A larger one is an error: half of it would be useless.
+const MAX_RAW_BODY: usize = 64 << 20;
+
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
@@ -258,38 +261,20 @@ impl HttpTransport for DefaultHttpTransport {
             return Err(LlmError::Transport("the user stopped the turn".into()));
         }
         let mut collected = Vec::new();
+        let mut collect = |chunk: &[u8]| {
+            if collected.len() + chunk.len() > MAX_RAW_BODY {
+                return Err(LlmError::Transport(format!(
+                    "the answer is larger than {} MiB",
+                    MAX_RAW_BODY >> 20
+                )));
+            }
+            collected.extend_from_slice(chunk);
+            Ok(())
+        };
         let (status, resp_headers) = if url.starts_with("http://") {
-            send_http_plain_inner(
-                method,
-                url,
-                headers,
-                body,
-                timeout_secs,
-                true,
-                &mut |chunk| {
-                    if collected.len() < 1024 * 1024 {
-                        let take = (1024 * 1024 - collected.len()).min(chunk.len());
-                        collected.extend_from_slice(&chunk[..take]);
-                    }
-                    Ok(())
-                },
-            )?
+            send_http_plain_inner(method, url, headers, body, timeout_secs, true, &mut collect)?
         } else if url.starts_with("https://") {
-            send_https_curl_inner(
-                method,
-                url,
-                headers,
-                body,
-                timeout_secs,
-                true,
-                &mut |chunk| {
-                    if collected.len() < 1024 * 1024 {
-                        let take = (1024 * 1024 - collected.len()).min(chunk.len());
-                        collected.extend_from_slice(&chunk[..take]);
-                    }
-                    Ok(())
-                },
-            )?
+            send_https_curl_inner(method, url, headers, body, timeout_secs, true, &mut collect)?
         } else {
             return Err(LlmError::Transport(format!(
                 "unsupported URL scheme: {url}"

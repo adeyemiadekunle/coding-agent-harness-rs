@@ -131,6 +131,15 @@ jobs:
           SIZE=$(stat -c%s "$WASM_PATH")
           echo "WASM bundle size: ${SIZE} bytes"
           test "$SIZE" -le 3670016
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test & Build the Browser Example
+        working-directory: examples/wasm-vite
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm run build
 
   bench-and-eval:
     name: Benchmarks & Executable Evals (Release)

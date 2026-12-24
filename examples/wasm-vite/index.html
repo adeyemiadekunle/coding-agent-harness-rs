@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Scripts only from this page, and connections only to it and OpenRouter: a key is in here. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://openrouter.ai; base-uri 'none'; form-action 'none'" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Kestrel: a coding agent for your terminal</title>
+    <meta name="description" content="Kestrel is a fast, open-source coding agent for your terminal. It edits code, runs commands and checks its work, with the AI model you choose. Try it in your browser." />
+    <link rel="canonical" href="https://adeyemiadekunle.github.io/kestrel/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Kestrel" />
+    <meta property="og:title" content="Kestrel: a coding agent for your terminal" />
+    <meta property="og:description" content="Kestrel is a fast, open-source coding agent for your terminal. It edits code, runs commands and checks its work, with the AI model you choose. Try it in your browser." />
+    <meta property="og:url" content="https://adeyemiadekunle.github.io/kestrel/" />
+    <meta property="og:image" content="https://adeyemiadekunle.github.io/kestrel/share.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Kestrel, a coding agent, fixing a failing test in a terminal" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Kestrel",
+        "url": "https://adeyemiadekunle.github.io/kestrel/",
+        "description": "Kestrel is a fast, open-source coding agent for your terminal. It edits code, runs commands and checks its work, with the AI model you choose. Try it in your browser.",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "macOS, Linux, Windows",
+        "license": "https://opensource.org/license/mit",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "author": {
+          "@type": "Organization",
+          "name": "Kunemi Technology Limited",
+          "url": "https://kunemi.com"
+        },
+        "sameAs": [
+          "https://github.com/adeyemiadekunle/kestrel"
+        ]
+      }
+    </script>
+    <!-- In the page itself, because some browsers do not load it from a file. -->
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0.5 1.5 15 15'%3E%3Cpath fill='%23e07a42' d='M1 4l7 3 7-3-5 6-2 4-2-4z'/%3E%3C/svg%3E" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.ico" sizes="96x96" />
+    <link rel="icon" href="/favicon.png" type="image/png" sizes="96x96" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 4l7 3 7-3-5 6-2 4-2-4z" /></svg>
+        kestrel
+      </h1>
+      <nav aria-label="Site">
+        <a href="./docs/">docs</a>
+        <a href="./code/">code</a>
+        <a href="./changelog/">changelog</a>
+        <a href="https://github.com/adeyemiadekunle/kestrel">github</a>
+      </nav>
+      <div class="actions">
+        <button id="open-key" type="button">use your key</button>
+        <button id="install" type="button" title="Copy the install command">copy install</button>
+      </div>
+    </header>
+    <main>
+      <p class="about">
+        Kestrel is a fast coding agent for your terminal. Try it here: its core runs as WebAssembly, with
+        files and a shell in this page's memory, so nothing touches your computer.
+      </p>
+      <dl id="facts"></dl>
+      <noscript><p class="about">This page needs JavaScript.</p></noscript>
+      <section id="terminal" aria-label="Terminal">
+        <div class="bar">
+          <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span>kestrel</span>
+          <button id="expand" type="button" aria-pressed="false">expand</button>
+        </div>
+        <div id="screen">
+          <div id="log" role="log" aria-label="Conversation"></div>
+          <div id="suggestions"></div>
+          <form id="form">
+            <label for="input" class="mark" aria-hidden="true">›</label>
+            <textarea id="input" rows="1" aria-label="Message" autocomplete="off" autocapitalize="off" spellcheck="false" disabled></textarea>
+          </form>
+          <p id="hints" aria-live="polite"></p>
+          <p id="status">loading…</p>
+        </div>
+      </section>
+    </main>
+    <footer id="credit">
+      <span>Developed by Kunemi Technology Limited</span>
+      <span><a href="./privacy/">Privacy</a> · <a href="https://kunemi.com">kunemi.com</a></span>
+    </footer>
+    <dialog id="key-dialog" aria-labelledby="key-title">
+      <h2 id="key-title">Use a real model</h2>
+      <p>
+        OpenRouter has models that cost nothing. The page uses your own account there, and starts with a
+        free one. What you type goes to OpenRouter and the company that runs the model, and free models
+        may learn from it, so leave out anything private.
+      </p>
+      <button id="sign-in" type="button" class="primary">Sign in with OpenRouter</button>
+      <form id="key-form">
+        <label for="key-input">Or paste a key</label>
+        <div>
+          <input id="key-input" type="password" placeholder="sk-or-…" autocomplete="off" spellcheck="false" />
+          <button type="submit">Use key</button>
+        </div>
+        <p id="key-error" role="alert"></p>
+      </form>
+      <p>The key stays in this tab, is only sent to OpenRouter, and is gone when you close the tab. <a href="./privacy/">Privacy</a></p>
+      <footer>
+        <button id="forget" type="button">Forget the key</button>
+        <button id="key-close" type="button">Close</button>
+      </footer>
+    </dialog>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -657,22 +657,7 @@ fn oauth_preregistered_client_without_dcr_and_proactive_expiry_refresh() {
 }
 
 #[test]
-fn oauth_security_rejects_state_mismatch_plain_pkce_and_insecure_http_endpoints() {
-    // 1. State mismatch rejected on loopback callback.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let url = format!("http://127.0.0.1:{port}/callback?code=abc&state=wrong-state");
-    let t = thread::spawn(move || {
-        let resp = DefaultHttpTransport
-            .send_raw("GET", &url, &[], None, 5)
-            .expect("callback HTTP response");
-        assert_eq!(resp.status, 400);
-    });
-    let err = wait_for_loopback_callback(listener, "expected-state", Duration::from_secs(5))
-        .expect_err("state mismatch must fail");
-    t.join().unwrap();
-    assert!(err.to_string().contains("state"), "{err}");
-
+fn oauth_security_rejects_plain_pkce_and_insecure_http_endpoints() {
     // 2. Server advertising only `plain` PKCE is rejected.
     let mut raw = MockOAuthState::new();
     Arc::get_mut(&mut raw).unwrap().s256_only_plain = true;
@@ -737,4 +722,261 @@ client_id = "evil-client"
         resource: None,
     };
     assert!(kestrel::mcp::oauth::refresh_access_token(&DefaultHttpTransport, &mut no_rt).is_err());
+}
+
+fn open(port: u16, query: &str) -> u16 {
+    let url = format!("http://127.0.0.1:{port}/callback?{query}");
+    let answer = DefaultHttpTransport.send_raw("GET", &url, &[], None, 5);
+    answer.expect("callback").status
+}
+
+#[test]
+fn only_the_page_that_kestrel_opened_can_end_the_sign_in() {
+    let wait = |query: &'static str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let browser = thread::spawn(move || {
+            assert_eq!(open(port, "error=access_denied"), 400);
+            assert_eq!(open(port, "error=access_denied&state=guess"), 400);
+            assert_eq!(open(port, "code=theirs&state=guess"), 400);
+            open(port, query)
+        });
+        let limit = Duration::from_secs(10);
+        let code = wait_for_loopback_callback(listener, "right", Some("https://auth.test"), limit);
+        (code.map_err(|e| e.to_string()), browser.join().unwrap())
+    };
+    let (code, status) = wait("code=ours&state=right&iss=https%3A%2F%2Fauth.test%2F");
+    assert_eq!((code.as_deref(), status), (Ok("ours"), 200));
+    let (code, _) = wait("code=ours&state=right&iss=https%3A%2F%2Fother.test");
+    assert!(code.unwrap_err().contains("instead of https://auth.test"));
+    let (code, _) = wait("error=access_denied&state=right");
+    assert!(code.unwrap_err().contains("access_denied"));
+}
+
+/// Answers GET requests from a list of addresses, and everything else with 404.
+struct Site(Vec<(&'static str, String)>);
+
+impl HttpTransport for Site {
+    fn send_stream(
+        &self,
+        _method: &str,
+        url: &str,
+        _headers: &[(&str, &str)],
+        _body: Option<&[u8]>,
+        _timeout_secs: u64,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), kestrel::llm::transport::LlmError>,
+    ) -> Result<(u16, Vec<(String, String)>), kestrel::llm::transport::LlmError> {
+        let Some((_, body)) = self.0.iter().find(|(at, _)| *at == url) else {
+            return Ok((404, Vec::new()));
+        };
+        on_chunk(body.as_bytes())?;
+        Ok((200, Vec::new()))
+    }
+}
+
+const AT_PATH: &str = "https://mcp.test/.well-known/oauth-protected-resource/mcp";
+const AT_ROOT: &str = "https://mcp.test/.well-known/oauth-protected-resource";
+const AUTH: &str = "https://auth.test/.well-known/oauth-authorization-server";
+
+fn resource(name: &str) -> String {
+    json!({ "resource": name, "authorization_servers": ["https://auth.test"] }).to_string()
+}
+
+fn auth_server(issuer: &str, endpoint: &str, methods: Value) -> String {
+    json!({
+        "issuer": issuer,
+        "authorization_endpoint": endpoint,
+        "token_endpoint": "https://auth.test/token",
+        "code_challenge_methods_supported": methods,
+    })
+    .to_string()
+}
+
+#[test]
+fn sign_in_details_must_be_about_the_server_they_come_from() {
+    let good = || auth_server("https://auth.test", "https://auth.test/go", json!(["S256"]));
+    let find = |site: Vec<(&'static str, String)>| {
+        discover_oauth(&Site(site), "https://mcp.test/mcp", None)
+            .map(|found| found.resource)
+            .map_err(|e| format!("{e:#}"))
+    };
+    for name in [
+        "https://mcp.test/mcp",
+        "https://MCP.test:443/",
+        "https://mcp.test",
+    ] {
+        let found = find(vec![(AT_PATH, resource(name)), (AUTH, good())]);
+        assert_eq!(found.as_deref(), Ok(name));
+    }
+    for name in [
+        "https://bank.test/mcp",
+        "https://mcp.test.evil.test/mcp",
+        "https://mcp.test/m",
+        "https://mcp.test/other",
+        "http://mcp.test/mcp",
+    ] {
+        let found = find(vec![(AT_PATH, resource(name)), (AUTH, good())]);
+        assert!(found.unwrap_err().contains("another server"), "{name}");
+    }
+
+    // A site that answers every address with a page.
+    let page = "<html>app</html>".to_string();
+    let site = vec![
+        (AT_PATH, page),
+        (AT_ROOT, resource("https://mcp.test")),
+        (AUTH, good()),
+    ];
+    assert_eq!(find(site).as_deref(), Ok("https://mcp.test"));
+
+    let with = |auth: String| {
+        find(vec![
+            (AT_PATH, resource("https://mcp.test/mcp")),
+            (AUTH, auth),
+        ])
+    };
+    let go = "https://auth.test/go";
+    let refused = with(auth_server("https://bank.test", go, json!(["S256"])));
+    assert!(refused
+        .unwrap_err()
+        .contains("calls itself https://bank.test"));
+    let refused = with(auth_server("https://auth.test", go, json!([])));
+    assert!(refused.unwrap_err().contains("S256"));
+    for endpoint in [
+        "https://auth.test/\"&calc",
+        "https://auth.test/a b",
+        "https://auth.test/\u{1b}[2J",
+    ] {
+        let refused = with(auth_server("https://auth.test", endpoint, json!(["S256"])));
+        assert!(
+            refused.unwrap_err().contains("not allowed in a URL"),
+            "{endpoint:?}"
+        );
+    }
+}
+
+#[test]
+fn a_long_answer_arrives_whole() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 4096]);
+        send_json(&mut stream, "200 OK", &[], json!("x".repeat(3_000_000)));
+    });
+    let answer = DefaultHttpTransport.send_raw("GET", &url, &[], None, 10);
+    assert_eq!(answer.unwrap().body.len(), 3_000_002);
+}
+
+#[test]
+fn secrets_stay_out_of_debug_output() {
+    let bundle: OAuthTokenBundle = serde_json::from_value(json!({
+        "access_token": "secret-a", "refresh_token": "secret-b", "client_secret": "secret-c",
+        "token_endpoint": "https://auth.test/token", "client_id": "me"
+    }))
+    .unwrap();
+    let shown = format!("{bundle:?}");
+    assert!(
+        shown.contains("auth.test") && !shown.contains("secret-"),
+        "{shown}"
+    );
+}
+
+#[cfg(unix)]
+mod program {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    struct Home {
+        dir: tempfile::TempDir,
+        url: String,
+    }
+
+    impl Home {
+        fn new(url: String) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = format!("[[mcp_servers]]\nname = \"demo\"\nurl = \"{url}\"\n");
+            std::fs::write(dir.path().join("settings.toml"), settings).unwrap();
+            Self { dir, url }
+        }
+
+        fn start(&self, args: &[&str], stdin: &str) -> Child {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_kestrel"))
+                .args(args)
+                .arg("--config")
+                .arg(self.dir.path().join("settings.toml"))
+                .env_clear()
+                .env("PATH", std::env::var("PATH").unwrap())
+                .env("HOME", self.dir.path())
+                .env("KESTREL_CREDENTIAL_STORE", "file")
+                .current_dir(self.dir.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+            child
+        }
+
+        fn key_file(&self) -> std::path::PathBuf {
+            let config = if cfg!(target_os = "macos") {
+                "Library/Application Support"
+            } else {
+                ".config"
+            };
+            self.dir
+                .path()
+                .join(config)
+                .join("kestrel/credentials.json")
+        }
+
+        /// Saves a sign-in whose token has run out.
+        fn sign_in(&self) {
+            let token = json!({
+                "access_token": "tok-old", "refresh_token": "ref-initial-secret-654321",
+                "expires_at_epoch_secs": 1, "client_id": "me",
+                "token_endpoint": self.url.replace("/mcp", "/oauth/token"),
+            });
+            let entry = json!({
+                "location": "file", "provider": "mcp-oauth", "base_url": self.url,
+                "key": token.to_string(),
+            });
+            let keys = json!({ "keys": { format!("mcp-oauth@{}", self.url): entry } });
+            std::fs::create_dir_all(self.key_file().parent().unwrap()).unwrap();
+            std::fs::write(self.key_file(), keys.to_string()).unwrap();
+        }
+    }
+
+    fn shown(child: Child) -> String {
+        let out = child.wait_with_output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        String::from_utf8_lossy(&text).into_owned()
+    }
+
+    #[test]
+    fn sessions_that_renew_a_sign_in_at_once_do_not_break_it() {
+        let state = MockOAuthState::new();
+        let server = spawn_mock_oauth_mcp_server(state.clone());
+        let home = Home::new(format!("{}/mcp", server.base_url));
+        home.sign_in();
+        let sessions: Vec<Child> = (0..4).map(|_| home.start(&["mcp", "list"], "")).collect();
+        for session in sessions {
+            let shown = shown(session);
+            assert!(shown.contains("connected: 1 tools"), "{shown}");
+        }
+        assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 1);
+        let saved = std::fs::read_to_string(home.key_file()).unwrap();
+        assert!(saved.contains("ref-rotated-secret-1-fedcba"));
+    }
+
+    #[test]
+    fn a_piped_key_is_used_even_if_the_server_has_a_sign_in() {
+        let state = MockOAuthState::new();
+        let server = spawn_mock_oauth_mcp_server(state.clone());
+        let home = Home::new(format!("{}/mcp", server.base_url));
+        let login = home.start(&["mcp", "login", "demo"], "tok-initial-secret-123456\n");
+        let shown = shown(login);
+        assert!(shown.contains("Saved the key for `demo`"), "{shown}");
+        assert!(state.registered_clients.lock().unwrap().is_empty());
+    }
 }

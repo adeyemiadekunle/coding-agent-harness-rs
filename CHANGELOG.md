@@ -8,12 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **MCP OAuth 2.1 browser sign-in & silent refresh**: `kestrel mcp login <name>` auto-detects OAuth 2.1 (RFC 9728 Protected Resource Metadata, RFC 8414 / OIDC discovery, PKCE `S256`, RFC 7591 Dynamic Client Registration, RFC 8707 `resource` indicator, loopback callback) or falls back to a static Bearer key prompt, with `--oauth`, `--token`, and `--no-browser` flags and optional `[mcp_servers.oauth]` settings (`client_id`, `client_secret_env`, `scopes`, `redirect_port`). Sessions are saved in the OS credential store (or owner-only fallback), redacted from outputs/audit logs, and silently refreshed on expiry or HTTP 401.
-- **MCP Resources**: `resources/list`, `resources/templates/list`, and `resources/read` (with cursor pagination, size caps, and image attachments) exposed via read-only deferred tools `mcp_list_resources` and `mcp_read_resource`.
-- **MCP Prompts**: `prompts/list` and `prompts/get` surfaced as `/mcp:<server>:<prompt> [args]` slash commands (supporting positional, `key=value`, and quoted arguments) in the TUI (`F3` palette), REPL, JSON-RPC/HTTP daemon, and Rust SDK.
-- **Rich MCP Content & Tool Annotations**: `tools/call`, `resources/read`, and `prompts/get` now preserve image attachments and embedded resources (with size caps and secret redaction), and MCP tool `annotations` (`readOnlyHint`, `destructiveHint`) are shown in tool descriptions and approval prompts while keeping remote tools strictly gated under `ExternalTool` policy. `kestrel mcp list` now reports tools, skills, resources, and prompts counts.
+- **Sign in to MCP servers in your browser**: `kestrel mcp login <server>` now does this for servers with OAuth, and Kestrel renews the sign-in by itself. `--no-browser` only prints the link, and `--token` asks for a key instead. A server that gives sign-in details of another server is refused.
+- **Resources and prompts of MCP servers**: the model can list and read a server's resources (`mcp_list_resources`, `mcp_read_resource`), with your approval like any other tool of a server. A server's prompts are commands, `/mcp:<server>:<prompt>`. `kestrel mcp list` counts both.
+- Images in the answers of MCP servers reach the model, after Kestrel has checked that they are whole and not too large. Hints such as "destructive" are shown when Kestrel asks for approval.
+
+## [0.9.0] - 2026-12-24
+
+One OpenRouter key now gives Kestrel hundreds of models from many companies, and a live status shows what Kestrel is doing while you wait. You can also try Kestrel in your browser.
+
+### Added
+- [Kestrel in your browser](https://adeyemiadekunle.github.io/kestrel/): the example in `examples/wasm-vite` is a coding agent on a web page, with files and a shell in memory. Visitors can use their own OpenRouter key.
+- **OpenRouter is built in**: `kestrel auth login openrouter`, then `--model openrouter/<company>/<model>`. Kestrel reads each model's size and abilities from OpenRouter's list, shows what each request really cost, sends a model's reasoning back to it between tool calls, and turns on prompt caching for Claude.
+- **Live status**: while Kestrel works, the terminal and the TUI show what it is doing and for how long, such as `Waiting for glm-5.3… 4s`, `Thinking… 12s` or `Reading src/main.rs…`. JSON output has `status` events. Output that does not go to a terminal, and `kestrel repl`, get a line after 10 seconds instead.
+
+### Changed
+- For Rust programs: `ProviderKind` has a new variant, `OpenRouter`, and `TokenUsage` a new field, `cost_usd`, and is no longer `Eq`. `HarnessEvent` has a new variant, `Status`.
+
+### Fixed
+- Asked why something fails, Kestrel often fixed it without being told to. Now it answers, and offers the fix: when your message has a question in it, the first edit is held back until the model confirms that you asked for a change. A model can still get this wrong; `--mode read-only` rules out every change.
+- `@kestrel-code/wasm`: `stream_filter_push` and `stream_filter_finish` return the filtered text. They always returned an empty list.
+- The install instructions name the packages on crates.io, npm and PyPI, and the Homebrew commands work.
 
 ## [0.8.0] - 2026-12-24
+
+Kestrel now checks its own edits before it finishes, and you can steer, queue or stop its work while it runs. API keys are kept in your system's credential store. Eight skills are built in, and there is one way of working instead of three modes. Projects can no longer run programs or change permissions through their own settings until you trust them.
 
 ### Added
 - **Checked edits**: before finishing, Kestrel checks edited Rust, TypeScript, Go and Python code and sends errors back to the model. Set `verify_command` to use your own command, or `verify = false` to turn it off.

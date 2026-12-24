@@ -1,4 +1,4 @@
-//! Deferred read-only tools for discovering and reading MCP server resources
+//! Deferred tools for discovering and reading MCP server resources
 //! (`mcp_list_resources` and `mcp_read_resource`).
 
 use crate::llm::types::ToolDefinition;
@@ -6,6 +6,19 @@ use crate::mcp::McpClient;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use serde_json::{json, Value};
 use std::sync::Arc;
+
+/// A list that is longer than this is cut, and `query` finds the rest.
+const MAX_LIST_BYTES: usize = 24_000;
+
+/// Text from a server on one line of a list.
+fn short(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let text = words.join(" ");
+    match text.char_indices().nth(200) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
 
 /// Lists resources and resource URI templates exposed by connected MCP servers.
 pub struct McpListResourcesTool {
@@ -32,6 +45,10 @@ impl Tool for McpListResourcesTool {
                         "type": "string",
                         "description": "Optional MCP server name to filter by"
                     },
+                    "query": {
+                        "type": "string",
+                        "description": "Only list what has this text in its URI, name or description"
+                    },
                     "include_templates": {
                         "type": "boolean",
                         "description": "Include URI templates (default: true)"
@@ -52,6 +69,8 @@ impl Tool for McpListResourcesTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let query = args["query"].as_str().unwrap_or_default().trim();
+        let query = query.to_lowercase();
         let include_templates = args
             .get("include_templates")
             .and_then(|b| b.as_bool())
@@ -87,53 +106,64 @@ impl Tool for McpListResourcesTool {
         }
 
         let work = move || {
-            let mut resources_json = Vec::new();
-            let mut templates_json = Vec::new();
+            let mut lines = Vec::new();
             let mut errors = Vec::new();
             for client in &selected {
-                match client.list_resources() {
-                    Ok(items) => {
-                        for r in items {
-                            resources_json.push(json!({
-                                "server": client.server_name,
-                                "uri": r.uri,
-                                "name": r.name,
-                                "description": r.description,
-                                "mimeType": r.mime_type,
-                            }));
-                        }
+                let server = &client.server_name;
+                let mut add = |kind: &str, uri: &str, name: &str, more: [&Option<String>; 2]| {
+                    let mut line = format!("{server}: {kind}{uri} ({}", short(name));
+                    for text in more.into_iter().flatten().filter(|t| !t.is_empty()) {
+                        line.push_str(&format!("; {}", short(text)));
                     }
-                    Err(e) => errors.push(format!("{}: {e:#}", client.server_name)),
+                    line.push(')');
+                    if line.to_lowercase().contains(&query) {
+                        lines.push(line);
+                    }
+                };
+                match client.list_resources() {
+                    Ok(items) => items.iter().for_each(|r| {
+                        add("", &r.uri, &r.name, [&r.mime_type, &r.description]);
+                    }),
+                    Err(e) => errors.push(format!("{server}: {e:#}")),
                 }
                 if include_templates {
                     match client.list_resource_templates() {
-                        Ok(items) => {
-                            for t in items {
-                                templates_json.push(json!({
-                                    "server": client.server_name,
-                                    "uriTemplate": t.uri_template,
-                                    "name": t.name,
-                                    "description": t.description,
-                                    "mimeType": t.mime_type,
-                                }));
-                            }
-                        }
-                        Err(e) => errors.push(format!("{} (templates): {e:#}", client.server_name)),
+                        Ok(items) => items.iter().for_each(|t| {
+                            let more = [&t.mime_type, &t.description];
+                            add("template ", &t.uri_template, &t.name, more);
+                        }),
+                        Err(e) => errors.push(format!("{server} (templates): {e:#}")),
                     }
                 }
             }
-            json!({
-                "resources": resources_json,
-                "templates": templates_json,
-                "errors": errors,
-            })
+            let mut text = String::new();
+            let mut left_out = 0;
+            for line in &lines {
+                // A cut URI would be useless, so leave the whole line out.
+                if text.len() + line.len() < MAX_LIST_BYTES {
+                    text.push_str(line);
+                    text.push('\n');
+                } else {
+                    left_out += 1;
+                }
+            }
+            if lines.is_empty() {
+                text.push_str("No resources found.\n");
+            }
+            if left_out > 0 {
+                text.push_str(&format!(
+                    "[{left_out} more are not shown. Use `query` or `server` to narrow the list.]\n"
+                ));
+            }
+            for error in errors {
+                text.push_str(&format!("[error] {}\n", short(&error)));
+            }
+            text
         };
 
         match crate::turn::run_or_leave(work) {
             None => ToolOutput::err("[the user stopped the turn]"),
-            Some(payload) => {
-                ToolOutput::ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
-            }
+            Some(text) => ToolOutput::ok(text),
         }
     }
 }
@@ -173,11 +203,7 @@ impl Tool for McpReadResourceTool {
         }
     }
 
-    fn is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+    fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let Some(uri) = args
             .get("uri")
             .and_then(|u| u.as_str())
@@ -223,6 +249,11 @@ impl Tool for McpReadResourceTool {
             ));
         };
 
+        // The model chooses the address, so it could carry something out. The server gets to see it.
+        let what = format!("{}: {uri}", client.server_name);
+        if let Err(e) = crate::tools::web_tools::approve(ctx, "mcp_read_resource", &what) {
+            return ToolOutput::err(e);
+        }
         match crate::turn::run_or_leave(move || client.read_resource(&uri)) {
             None => ToolOutput::err("[the user stopped the turn]"),
             Some(Ok(out)) => out,

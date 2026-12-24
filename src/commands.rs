@@ -210,7 +210,26 @@ impl CommandRegistry {
             if server.is_empty() || prompt_name.is_empty() {
                 continue;
             }
-            let cmd_name = format!("mcp:{server}:{prompt_name}");
+            // A command ends at the first space.
+            let word = |text: &str| -> String {
+                let fits = |c: char| !c.is_whitespace() && !c.is_control();
+                text.chars()
+                    .map(|c| if fits(c) { c } else { '_' })
+                    .collect()
+            };
+            let first = format!("mcp:{}:{}", word(&server), word(prompt_name));
+            let taken = |name: &String| {
+                let other = self.commands.get(&name.to_ascii_lowercase());
+                let other = other.map(|c| c.mcp_prompt.as_ref());
+                other.is_some_and(|b| {
+                    b.is_none_or(|b| b.client.server_name != server || b.spec.name != spec.name)
+                })
+            };
+            let names = (1..).map(|n| match n {
+                1 => first.clone(),
+                n => format!("{first}_{n}"),
+            });
+            let cmd_name = names.into_iter().find(|name| !taken(name)).unwrap();
             let key = cmd_name.to_ascii_lowercase();
             let base_desc = spec
                 .description
@@ -218,8 +237,12 @@ impl CommandRegistry {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("MCP server prompt");
+            let base_desc: String = base_desc
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
             let desc = if spec.arguments.is_empty() {
-                base_desc.to_string()
+                base_desc
             } else {
                 let arg_list: Vec<String> = spec
                     .arguments
@@ -266,6 +289,16 @@ impl CommandRegistry {
     pub fn get(&self, name: &str) -> Option<&SlashCommand> {
         let key = name.trim().trim_start_matches('/').to_ascii_lowercase();
         self.commands.get(&key)
+    }
+
+    /// The command or skill that this input starts, without running anything.
+    pub fn find<'a>(&'a self, input: &str, skills: &'a SkillManager) -> Option<&'a str> {
+        let name = input.trim().strip_prefix('/')?;
+        let name = name.split_whitespace().next()?;
+        match self.get(name) {
+            Some(command) => Some(&command.name),
+            None => skills.get(name).map(|skill| skill.meta.name.as_str()),
+        }
     }
 
     /// Expands a slash input (`/<cmd> [args]`) against registered commands (including MCP
@@ -445,10 +478,9 @@ pub fn parse_mcp_prompt_args(
         .collect();
     if !missing.is_empty() {
         bail!(
-            "MCP prompt `{}` requires argument(s): {} (usage: /mcp:<server>:{} {})",
+            "MCP prompt `{}` requires argument(s): {} (give them as: {})",
             spec.name,
             missing.join(", "),
-            spec.name,
             spec.arguments
                 .iter()
                 .map(|a| format!("{}=<value>", a.name))

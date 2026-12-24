@@ -192,6 +192,7 @@ fn mk_resp(parts: Vec<ContentPart>, out_tokens: u64) -> CompletionResponse {
             output_tokens: out_tokens,
             reasoning_tokens: 0,
             cached_tokens: 0,
+            cost_usd: None,
         },
         model: "bench-sim".into(),
         raw_provider: "mock".into(),

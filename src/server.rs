@@ -344,6 +344,17 @@ fn control_turn(control: &TurnControl, queue: &RpcQueue, method: &str, params: &
 
 /// Dispatches thread-safe RPC methods that can execute both on the main loop and re-entrantly
 /// while `session.prompt` or `codemode.exec` is awaiting a host `tool.invoke` callback.
+/// The answer to `commands.expand`. Only prompts of MCP servers can have images.
+fn expanded_command(
+    (name, prompt, images): (String, String, Vec<crate::llm::types::ContentPart>),
+) -> Value {
+    let mut answer = json!({ "name": name, "prompt": prompt });
+    if !images.is_empty() {
+        answer["images"] = json!(images);
+    }
+    answer
+}
+
 fn dispatch_shared_rpc(
     state: &SharedRpcState,
     req_id: &Value,
@@ -481,10 +492,10 @@ fn dispatch_shared_rpc(
                 &state.skills,
                 Some(&state.workspace_root),
             ) {
-                Ok(Some((name, prompt, _))) => json!({
+                Ok(Some(expanded)) => json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": { "name": name, "prompt": prompt }
+                    "result": expanded_command(expanded)
                 }),
                 Ok(None) => json!({
                     "jsonrpc": "2.0",
@@ -1334,10 +1345,10 @@ pub fn handle_http_daemon_request(
                 &harness.skills,
                 Some(&harness.policy.canonical_root),
             ) {
-                Ok(Some((name, prompt, _))) => (
+                Ok(Some(expanded)) => (
                     200,
                     "application/json",
-                    json!({ "name": name, "prompt": prompt }).to_string(),
+                    expanded_command(expanded).to_string(),
                 ),
                 Ok(None) => (
                     404,

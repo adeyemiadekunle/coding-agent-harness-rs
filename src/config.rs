@@ -78,8 +78,6 @@ pub struct McpConnections {
     pub tools: Vec<std::sync::Arc<dyn Tool>>,
     pub skills: Vec<SkillRecord>,
     pub prompts: Vec<(std::sync::Arc<McpClient>, McpPromptSpec)>,
-    pub resource_count: usize,
-    pub prompt_count: usize,
     pub connected: bool,
     pub problems: Vec<String>,
 }
@@ -617,7 +615,7 @@ impl HarnessConfig {
         let mut resource_clients = Vec::new();
         for (cfg, found) in self.mcp_servers.iter().zip(self.connect_each_mcp()) {
             for client in &found.clients {
-                if client.supports_resources() || found.resource_count > 0 {
+                if client.supports_resources() {
                     resource_clients.push(client.clone());
                 }
             }
@@ -625,8 +623,6 @@ impl HarnessConfig {
             all.tools.extend(found.tools);
             all.skills.extend(found.skills);
             all.prompts.extend(found.prompts);
-            all.resource_count += found.resource_count;
-            all.prompt_count += found.prompt_count;
             all.connected |= found.connected;
             let problems = found.problems.iter();
             all.problems
@@ -663,19 +659,9 @@ impl HarnessConfig {
                 }
                 Err(e) => found.problems.push(format!("no skills: {e:#}")),
             }
-            if client.supports_resources() {
-                match client.list_resources() {
-                    Ok(resources) => found.resource_count += resources.len(),
-                    Err(e) => found.problems.push(format!("no resources: {e:#}")),
-                }
-                if let Ok(templates) = client.list_resource_templates() {
-                    found.resource_count += templates.len();
-                }
-            }
             if client.supports_prompts() {
                 match client.list_prompts() {
                     Ok(prompts) => {
-                        found.prompt_count = prompts.len();
                         found.prompts = prompts.into_iter().map(|p| (client.clone(), p)).collect();
                     }
                     Err(e) => found.problems.push(format!("no prompts: {e:#}")),
@@ -686,8 +672,8 @@ impl HarnessConfig {
                 // A server may have only skills, resources, or prompts.
                 Err(_)
                     if !found.skills.is_empty()
-                        || found.resource_count > 0
-                        || found.prompt_count > 0 => {}
+                        || !found.prompts.is_empty()
+                        || client.supports_resources() => {}
                 Err(e) => found.problems.push(format!("no tools: {e:#}")),
             }
             found

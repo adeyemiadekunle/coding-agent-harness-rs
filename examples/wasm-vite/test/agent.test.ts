@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import type { WasmHarness } from "@kestrel-code/wasm";
+import { Agent, type Listener } from "../src/agent.ts";
+import { demoModel } from "../src/demo-model.ts";
+import type { Delta, Model, ModelRequest } from "../src/models.ts";
+import { PROJECT } from "../src/project.ts";
+import { compare, Workspace } from "../src/workspace.ts";
+
+// KESTREL_WASM can name the folder of a package built from this checkout.
+const entry = createRequire(import.meta.url).resolve("@kestrel-code/wasm/kestrel_wasm_bg.wasm");
+const folder = process.env.KESTREL_WASM ?? entry.replace(/\/[^/]+$/, "");
+const wasm: typeof import("@kestrel-code/wasm") = await import(`${folder}/kestrel_wasm.js`);
+wasm.initSync({ module: readFileSync(`${folder}/kestrel_wasm_bg.wasm`) });
+
+function setUp() {
+  const kestrel: WasmHarness = new wasm.WasmHarness();
+  const workspace = new Workspace(PROJECT);
+  const seen: string[] = [];
+  const on: Listener = {
+    text: (delta) => seen.push(delta),
+    thinking: () => {},
+    toolStart: (call) => seen.push(`[${call.name}]`),
+    toolEnd: (result) => seen.push(result.is_error ? "[error]" : "[ok]"),
+  };
+  return { agent: new Agent(kestrel, workspace), workspace, seen, on, signal: new AbortController().signal };
+}
+
+/** Sends the given replies one after another, in small pieces, and keeps what it was asked. */
+function replies(...texts: string[]): { model: Model; asked: ModelRequest[] } {
+  const asked: ModelRequest[] = [];
+  const model: Model = async function* (request): AsyncIterable<Delta> {
+    asked.push(request);
+    for (const text of (texts.shift() ?? "").match(/[^]{1,7}/g) ?? []) yield { text };
+  };
+  return { model, asked };
+}
+const call = (name: string, args: object) => `<tool_call>${JSON.stringify({ name, arguments: args })}</tool_call>`;
+
+test("the demo model fixes the test, and undo brings the bug back", async () => {
+  const { agent, workspace, seen, on, signal } = setUp();
+  assert.equal((await workspace.run("./test.sh")).is_error, true);
+  await agent.run("Fix the failing test", "demo", demoModel, on, signal);
+  assert.equal((await workspace.run("./test.sh")).is_error, false);
+  const text = seen.join("");
+  assert.match(text, /\[bash\]\[error\].*\[read_file\]\[ok\].*\[edit_file\]\[ok\].*\[bash\]\[ok\]Fixed/s);
+  assert.doesNotMatch(text, /tool_call|<think>/);
+  assert.equal(await agent.undo(), true);
+  assert.equal((await workspace.run("./test.sh")).is_error, true);
+});
+
+test("the demo model finds TODOs with a script", async () => {
+  const { agent, seen, on, signal } = setUp();
+  await agent.run("Find every TODO", "demo", demoModel, on, signal);
+  assert.match(seen.join(""), /\[code_execute\]\[ok\]Those are all/);
+  const { content } = await agent.script(`return search_tools("find lines", 1)[0].name`);
+  assert.equal(content, "grep_search");
+});
+
+test("a script that fails leaves no changes behind", async () => {
+  const { agent, workspace } = setUp();
+  const before = await workspace.files();
+  const write = `tools.write_file({ path: "new.txt", content: "x" });`;
+  assert.equal((await agent.script(`${write} assert(false, "no");`)).is_error, true);
+  assert.deepEqual(compare(before, await workspace.files()), []);
+  assert.equal((await agent.script(write)).is_error, false);
+  assert.deepEqual(compare(before, await workspace.files()).map((c) => c.path), ["new.txt"]);
+});
+
+test("the model gets the tools, and the result of each call", async () => {
+  const { agent, on, signal } = setUp();
+  const { model, asked } = replies(call("read_file", { path: "../secret" }) + call("bash", { command: "echo hi" }), "Done.");
+  await agent.run("Go", "openai/gpt-6.2-sol", model, on, signal);
+  assert.match(String(asked[0].messages[0].content), /<tool name="code_execute">/);
+  const results = asked[1].messages.slice(-2).map((m) => m.content).join("\n");
+  assert.match(results, /status="error"[^]*outside the project[^]*status="ok"[^]*hi/);
+});
+
+test("a provider's own tool calls arrive in pieces and go back in its format", async () => {
+  const { agent, workspace, on, signal } = setUp();
+  const asked: ModelRequest[] = [];
+  const model: Model = async function* (request) {
+    asked.push(request);
+    if (asked.length > 1) return yield { text: "Done." };
+    yield { toolCalls: [{ index: 0, id: "a", name: "write_file", signature: "sig", arguments: '{"path":"a.txt",' }] };
+    yield { toolCalls: [{ index: 0, arguments: '"content":"hi"}' }] };
+    yield { toolCalls: [{ index: 1, id: "b", name: "read_file", arguments: '{"path":' }] };
+  };
+  await agent.run("Go", "gemini/gemini-4-neon", model, on, signal);
+  assert.equal((await workspace.files()).get("a.txt"), "hi");
+  assert.equal(asked[0].tools?.length, 7);
+  const [calls, first, second] = asked[1].messages.slice(-3) as any[];
+  assert.equal(calls.tool_calls[0].extra_content.google.thought_signature, "sig");
+  assert.deepEqual([first.role, first.tool_call_id], ["tool", calls.tool_calls[0].id]);
+  assert.equal(second.tool_call_id, calls.tool_calls[1].id);
+  assert.match(second.content, /not valid JSON/);
+});
+
+test("after a stop, the next message still works", async () => {
+  const { agent, on } = setUp();
+  const stop = new AbortController();
+  const stopping: Listener = { ...on, toolStart: () => stop.abort() };
+  const first = replies(call("bash", { command: "echo 1" }) + call("bash", { command: "echo 2" }));
+  await assert.rejects(agent.run("Go", "demo", first.model, stopping, stop.signal));
+  const second = replies("Fine.");
+  await agent.run("And now?", "demo", second.model, on, new AbortController().signal);
+  assert.match(second.asked[0].messages.map((m) => m.content).join("\n"), /stopped the turn[^]*And now\?/);
+});
+
+test("a question holds the first edit back once", async () => {
+  const edit = call("write_file", { path: "a.txt", content: "new" });
+  for (const [prompt, sent, edited] of [
+    ["Why is a.txt missing?", [edit, "Because"], false],
+    ["Can you add a.txt?", [edit, edit, "Done"], true],
+    ["Is a.txt there?", [edit + call("bash", { command: "touch a.txt" }), "No"], false],
+    ["Add a.txt from x.com/?q=1", [edit, "Done"], true],
+  ] as const) {
+    const { agent, workspace, on, signal } = setUp();
+    const { model, asked } = replies(...sent);
+    await agent.run(prompt, "demo", model, on, signal);
+    assert.equal(asked.length, sent.length, prompt);
+    assert.equal(!(await workspace.run("cat a.txt")).is_error, edited, prompt);
+  }
+});

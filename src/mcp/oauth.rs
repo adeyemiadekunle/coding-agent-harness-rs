@@ -13,7 +13,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,7 +26,7 @@ const EXPIRY_REFRESH_MARGIN_SECS: u64 = 60;
 pub(crate) const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Persisted OAuth 2.1 token bundle stored in the system credential store (or owner-only fallback).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OAuthTokenBundle {
     pub access_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,6 +43,18 @@ pub struct OAuthTokenBundle {
     pub client_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+}
+
+/// Leaves the secrets out.
+impl std::fmt::Debug for OAuthTokenBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTokenBundle")
+            .field("token_endpoint", &self.token_endpoint)
+            .field("client_id", &self.client_id)
+            .field("resource", &self.resource)
+            .field("expires_at_epoch_secs", &self.expires_at_epoch_secs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OAuthTokenBundle {
@@ -137,7 +149,11 @@ pub(crate) fn now_epoch_secs() -> u64 {
 }
 
 pub(crate) fn load_saved_bundle(server_url: &str) -> Result<Option<OAuthTokenBundle>> {
-    let Some(raw) = credentials::load_for(OAUTH_ACCOUNT, server_url)? else {
+    parse_bundle(credentials::load_for(OAUTH_ACCOUNT, server_url)?)
+}
+
+fn parse_bundle(raw: Option<String>) -> Result<Option<OAuthTokenBundle>> {
+    let Some(raw) = raw else {
         return Ok(None);
     };
     let bundle: OAuthTokenBundle = serde_json::from_str(&raw)
@@ -150,6 +166,27 @@ pub(crate) fn save_bundle(server_url: &str, bundle: &OAuthTokenBundle) -> Result
     bundle.register_secrets();
     let json = serde_json::to_string(bundle)?;
     credentials::save_for(OAUTH_ACCOUNT, server_url, &json)
+}
+
+/// Gets a new access token for a session that is saved on this computer, and saves it. Most servers
+/// accept a refresh token only once, so sessions of Kestrel take turns, and one that finds a newer
+/// token than its own uses that.
+pub(crate) fn refresh_saved_bundle(
+    transport: &dyn HttpTransport,
+    server_url: &str,
+    bundle: &mut OAuthTokenBundle,
+) -> Result<()> {
+    let _turn = credentials::lock_for(OAUTH_ACCOUNT, server_url)?;
+    let saved = parse_bundle(credentials::reload_for(OAUTH_ACCOUNT, server_url)?)?
+        .context("you signed out of it")?;
+    let newer = saved.access_token != bundle.access_token;
+    *bundle = saved;
+    if newer && !bundle.needs_refresh() {
+        return Ok(());
+    }
+    refresh_access_token(transport, bundle)?;
+    save_bundle(server_url, bundle).context("the renewed sign-in could not be saved")?;
+    Ok(())
 }
 
 pub(crate) fn find_saved_bundle(server_url: &str) -> Option<SavedKey> {
@@ -188,10 +225,52 @@ fn split_origin_and_path(url: &str) -> Result<(String, String)> {
 }
 
 fn ensure_private_url(url: &str, label: &str) -> Result<()> {
+    // Servers choose most of these, and they reach the terminal and the browser.
+    if !url
+        .chars()
+        .all(|c| c.is_ascii_graphic() && !"\"<>\\^`{|}".contains(c))
+    {
+        bail!("{label} contains characters that are not allowed in a URL");
+    }
     if !is_private(url) {
         bail!("{label} ({url}) must use https:// (or loopback http://)");
     }
     Ok(())
+}
+
+/// The start of an error text from a server, fit to print.
+fn excerpt(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&body[..body.len().min(2000)]).into_owned();
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    text.trim().chars().take(300).collect()
+}
+
+/// Whether metadata for `resource` is also about `server_url`: the same address, or one above it.
+/// Without this check, a server could get hold of a token that is meant for another one.
+fn covers(resource: &str, server_url: &str) -> bool {
+    let parts = |url: &str| {
+        let (origin, path) = split_origin_and_path(url).ok()?;
+        let origin = origin.to_ascii_lowercase();
+        let port = if origin.starts_with("https:") {
+            ":443"
+        } else {
+            ":80"
+        };
+        Some((origin.trim_end_matches(port).to_string(), path))
+    };
+    let (Some((origin, path)), Some((server_origin, server_path))) =
+        (parts(resource), parts(server_url))
+    else {
+        return false;
+    };
+    origin == server_origin
+        && server_path
+            .strip_prefix(&path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn same_issuer(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 /// Parses `WWW-Authenticate` response headers for a `Bearer` challenge and its parameters.
@@ -323,15 +402,15 @@ fn fetch_json_checked<T: for<'de> Deserialize<'de>>(
     if resp.body.len() > MAX_OAUTH_RESPONSE_BYTES {
         bail!("{label} response from {url} exceeded {MAX_OAUTH_RESPONSE_BYTES} bytes");
     }
-    let parsed: T = serde_json::from_slice(&resp.body)
-        .with_context(|| format!("invalid JSON in {label} from {url}"))?;
-    Ok(Some(parsed))
+    // Many sites answer every address with the same page.
+    Ok(serde_json::from_slice(&resp.body).ok())
 }
 
 /// Probes an MCP server endpoint to determine whether it advertises OAuth 2.1 authentication.
 ///
-/// Returns `Ok(Some(discovery))` if OAuth metadata is found, or `Ok(None)` if the server does not
-/// appear to use OAuth (e.g. expects a static API key or allows unauthenticated access).
+/// Returns `Ok(Some(discovery))` if OAuth metadata is found, `Ok(None)` if the server does not
+/// appear to use OAuth (e.g. expects a static API key or allows unauthenticated access), and an
+/// error if it does but not in a way that is safe to use.
 pub fn probe_server_oauth(
     transport: &dyn HttpTransport,
     server_url: &str,
@@ -364,10 +443,7 @@ pub fn probe_server_oauth(
         return Ok(None);
     }
     let challenge = parse_www_authenticate_bearer(&resp.headers);
-    match discover_oauth(transport, server_url, challenge) {
-        Ok(discovery) => Ok(Some(discovery)),
-        Err(_) => Ok(None),
-    }
+    find_oauth(transport, server_url, challenge)
 }
 
 /// Performs RFC 9728 + RFC 8414 / OIDC OAuth 2.1 discovery for `server_url`.
@@ -376,6 +452,20 @@ pub fn discover_oauth(
     server_url: &str,
     challenge: Option<WwwAuthenticateBearer>,
 ) -> Result<OAuthDiscovery> {
+    find_oauth(transport, server_url, challenge)?.with_context(|| {
+        format!(
+            "no OAuth authorization server metadata found for {server_url} \
+             (checked RFC 9728 / RFC 8414 / OIDC well-known endpoints)"
+        )
+    })
+}
+
+/// Like [`discover_oauth`], with `None` for a server that says nothing about OAuth.
+fn find_oauth(
+    transport: &dyn HttpTransport,
+    server_url: &str,
+    challenge: Option<WwwAuthenticateBearer>,
+) -> Result<Option<OAuthDiscovery>> {
     ensure_private_url(server_url, "MCP server URL")?;
     let (origin, path) = split_origin_and_path(server_url)?;
 
@@ -399,6 +489,16 @@ pub fn discover_oauth(
             candidate,
             "OAuth protected resource metadata",
         )? {
+            if meta.resource.is_none() && meta.authorization_servers.is_empty() {
+                continue;
+            }
+            if let Some(other) = meta.resource.as_deref().filter(|r| !covers(r, server_url)) {
+                bail!(
+                    "the sign-in details of {server_url} are for another server ({}), \
+                     so signing in could give that server's access away",
+                    excerpt(other.as_bytes())
+                );
+            }
             protected_resource = Some(meta);
             break;
         }
@@ -439,6 +539,12 @@ pub fn discover_oauth(
                 &candidate,
                 "OAuth authorization server metadata",
             )? {
+                if let Some(other) = meta.issuer.as_deref().filter(|i| !same_issuer(i, issuer)) {
+                    bail!(
+                        "the OAuth server {issuer} calls itself {}, so it cannot be trusted",
+                        excerpt(other.as_bytes())
+                    );
+                }
                 auth_server = Some(meta);
                 break;
             }
@@ -448,12 +554,9 @@ pub fn discover_oauth(
         }
     }
 
-    let auth_server = auth_server.with_context(|| {
-        format!(
-            "no OAuth authorization server metadata found for {server_url} \
-             (checked RFC 9728 / RFC 8414 / OIDC well-known endpoints)"
-        )
-    })?;
+    let Some(auth_server) = auth_server else {
+        return Ok(None);
+    };
 
     ensure_private_url(
         &auth_server.authorization_endpoint,
@@ -463,16 +566,17 @@ pub fn discover_oauth(
     if let Some(ref reg) = auth_server.registration_endpoint {
         ensure_private_url(reg, "OAuth registration_endpoint")?;
     }
-    if !auth_server.code_challenge_methods_supported.is_empty()
-        && !auth_server
-            .code_challenge_methods_supported
-            .iter()
-            .any(|m| m == "S256")
-    {
+    // MCP requires clients to stop when a server does not name it.
+    let methods = &auth_server.code_challenge_methods_supported;
+    if !methods.iter().any(|m| m == "S256") {
         bail!(
             "OAuth server for {server_url} does not support required PKCE method S256 \
              (advertised: {})",
-            auth_server.code_challenge_methods_supported.join(", ")
+            if methods.is_empty() {
+                "none".to_string()
+            } else {
+                excerpt(methods.join(", ").as_bytes())
+            }
         );
     }
 
@@ -482,18 +586,17 @@ pub fn discover_oauth(
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| canonical_resource_uri(server_url));
 
-    Ok(OAuthDiscovery {
+    Ok(Some(OAuthDiscovery {
         resource,
         challenge,
         protected_resource,
         auth_server,
-    })
+    }))
 }
 
 /// Generates cryptographic random bytes from the OS CSPRNG without external crate dependencies.
 #[cfg(unix)]
 fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
-    use std::io::Read;
     let mut f = std::fs::File::open("/dev/urandom").context("failed opening /dev/urandom")?;
     f.read_exact(buf).context("failed reading random bytes")?;
     Ok(())
@@ -636,11 +739,10 @@ pub fn register_dynamic_client(
         )
         .map_err(|e| anyhow::anyhow!("OAuth dynamic client registration failed: {e}"))?;
     if !(200..300).contains(&resp.status) {
-        let body = String::from_utf8_lossy(&resp.body);
         bail!(
             "OAuth dynamic client registration rejected (HTTP {}): {}",
             resp.status,
-            body.trim()
+            excerpt(&resp.body)
         );
     }
     if resp.body.len() > MAX_OAUTH_RESPONSE_BYTES {
@@ -772,9 +874,13 @@ fn write_callback_http_response(
 }
 
 /// Waits for the OAuth authorization redirect on a bound loopback `TcpListener`.
+///
+/// Any page in the browser can open this address, so an answer without the right state is refused
+/// and the wait goes on.
 pub fn wait_for_loopback_callback(
     listener: TcpListener,
     expected_state: &str,
+    issuer: Option<&str>,
     timeout: Duration,
 ) -> Result<String> {
     listener
@@ -795,7 +901,7 @@ pub fn wait_for_loopback_callback(
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-                let mut reader = BufReader::new(stream.try_clone()?);
+                let mut reader = BufReader::new(stream.try_clone()?.take(64 * 1024));
                 let mut request_line = String::new();
                 if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
                     continue;
@@ -831,29 +937,46 @@ pub fn wait_for_loopback_callback(
                     params.insert(percent_decode(k), percent_decode(v));
                 }
 
-                if let Some(err) = params.get("error") {
-                    let desc = params
-                        .get("error_description")
-                        .map(|d| format!(": {d}"))
-                        .unwrap_or_default();
-                    write_callback_http_response(
-                        &mut stream,
-                        "400 Bad Request",
-                        "Sign-in cancelled or failed",
-                        &format!("The authorization server returned an error: {err}{desc}"),
-                    );
-                    bail!("OAuth authorization failed: {err}{desc}");
-                }
-
                 let received_state = params.get("state").map(String::as_str).unwrap_or("");
                 if !constant_time_eq(received_state.as_bytes(), expected_state.as_bytes()) {
                     write_callback_http_response(
                         &mut stream,
                         "400 Bad Request",
                         "Invalid OAuth state",
-                        "The sign-in state parameter did not match. Please restart `kestrel mcp login`.",
+                        "The sign-in state parameter did not match. Kestrel is still waiting for the right page.",
                     );
-                    bail!("OAuth callback rejected: state parameter mismatch");
+                    continue;
+                }
+
+                // RFC 9207: the answer names the server that gave it.
+                if let (Some(from), Some(issuer)) = (params.get("iss"), issuer) {
+                    if !same_issuer(from, issuer) {
+                        write_callback_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Wrong server",
+                            "This answer came from a server that Kestrel did not ask.",
+                        );
+                        bail!(
+                            "the sign-in was answered by {} instead of {issuer}",
+                            excerpt(from.as_bytes())
+                        );
+                    }
+                }
+
+                if let Some(err) = params.get("error") {
+                    let desc = params
+                        .get("error_description")
+                        .map(|d| format!(": {d}"))
+                        .unwrap_or_default();
+                    let reason = excerpt(format!("{err}{desc}").as_bytes());
+                    write_callback_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "Sign-in cancelled or failed",
+                        &format!("The authorization server returned an error: {reason}"),
+                    );
+                    bail!("OAuth authorization failed: {reason}");
                 }
 
                 let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
@@ -884,7 +1007,7 @@ pub fn wait_for_loopback_callback(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenEndpointResponse {
     access_token: String,
     #[serde(default)]
@@ -908,9 +1031,9 @@ fn parse_token_response(status: u16, body: &[u8]) -> Result<TokenEndpointRespons
                     .and_then(|d| d.as_str())
                     .map(|d| format!(": {d}"))
                     .unwrap_or_default();
-                Some(format!("{err}{desc}"))
+                Some(excerpt(format!("{err}{desc}").as_bytes()))
             })
-            .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_string());
+            .unwrap_or_else(|| excerpt(body));
         bail!("OAuth token endpoint returned HTTP {status}: {msg}");
     }
     if body.len() > MAX_OAUTH_RESPONSE_BYTES {
@@ -1062,8 +1185,9 @@ pub fn open_browser(url: &str) -> Result<()> {
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", url]);
+        // Not `cmd /C start`, which would run what follows an `&` in the URL.
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
         c
     };
     cmd.stdin(Stdio::null())
@@ -1072,6 +1196,13 @@ pub fn open_browser(url: &str) -> Result<()> {
         .spawn()
         .context("could not open the system browser")?;
     Ok(())
+}
+
+/// Whether Kestrel has, or can get, the client ID that signing in to this server needs.
+pub(crate) fn can_sign_in(server: &McpServerConfig, discovery: &OAuthDiscovery) -> bool {
+    let id = server.oauth.as_ref().and_then(|o| o.client_id.as_deref());
+    id.is_some_and(|id| !id.trim().is_empty())
+        || discovery.auth_server.registration_endpoint.is_some()
 }
 
 /// Runs the complete OAuth 2.1 browser PKCE login flow for an HTTP MCP server.
@@ -1148,7 +1279,12 @@ where
     );
 
     on_auth_url(&auth_url)?;
-    let code = wait_for_loopback_callback(listener, &state, opts.callback_timeout)?;
+    let code = wait_for_loopback_callback(
+        listener,
+        &state,
+        discovery.auth_server.issuer.as_deref(),
+        opts.callback_timeout,
+    )?;
 
     exchange_authorization_code(
         transport,
@@ -1239,5 +1375,29 @@ mod tests {
         assert!(url.contains("state=state_xyz"));
         assert!(url.contains("resource=https%3A%2F%2Fmcp.example.com%2Fmcp"));
         assert!(url.contains("scope=mcp%3Aread%20mcp%3Awrite"));
+    }
+
+    #[test]
+    fn a_browser_sign_in_needs_a_client_id_from_somewhere() {
+        let mut found: OAuthDiscovery = OAuthDiscovery {
+            resource: "https://mcp.test".into(),
+            challenge: None,
+            protected_resource: None,
+            auth_server: serde_json::from_value(json!({
+                "authorization_endpoint": "https://auth.test/go",
+                "token_endpoint": "https://auth.test/token",
+            }))
+            .unwrap(),
+        };
+        let mut server = McpServerConfig::default();
+        assert!(!can_sign_in(&server, &found));
+        server.oauth = Some(McpOAuthConfig {
+            client_id: Some("me".into()),
+            ..Default::default()
+        });
+        assert!(can_sign_in(&server, &found));
+        server.oauth = None;
+        found.auth_server.registration_endpoint = Some("https://auth.test/register".into());
+        assert!(can_sign_in(&server, &found));
     }
 }

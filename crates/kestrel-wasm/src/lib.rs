@@ -5,7 +5,7 @@ use kestrel_core::normalize::prepare_request;
 use kestrel_core::react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
 use kestrel_core::skills::{parse_skill_markdown, ParsedSkill, PortableSkillCatalog, SkillSummary};
 use kestrel_core::tool_search::PortableToolCatalog;
-use kestrel_core::types::{CompletionRequest, ToolDefinition};
+use kestrel_core::types::{CompletionRequest, StreamEvent, ToolDefinition};
 use kestrel_core::vm::{CodeModeVm, VmHost, VmLimits, VmToolOutput, VmToolSearchHit};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,11 +21,27 @@ struct CustomWasmModel {
     notes: String,
 }
 
+/// `StreamEvent` cannot be serialized itself: its text variants hold a bare string, which has no
+/// place for the `type` tag. The filter only produces text and thinking.
+fn stream_events_json(events: Vec<StreamEvent>) -> String {
+    let events: Vec<Value> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            StreamEvent::TextDelta(text) => Some(json!({"type": "text_delta", "text": text})),
+            StreamEvent::ThinkingDelta(text) => {
+                Some(json!({"type": "thinking_delta", "text": text}))
+            }
+            _ => None,
+        })
+        .collect();
+    Value::Array(events).to_string()
+}
+
 /// WebAssembly coding-agent harness instance for browser, Edge, and JS/TS apps.
 ///
 /// Exposes:
 /// - Curated 7-provider model catalog + user custom model registration
-/// - Request normalization (`normalize_request`) for Gemini/OpenAI/Anthropic/Grok/NVIDIA/Meta/DeepSeek
+/// - Request normalization (`normalize_request`) for Gemini/OpenAI/Anthropic/Grok/NVIDIA/Meta/DeepSeek/OpenRouter
 /// - Live `<think>` / `<tool_call>` / `<code_mode>` XML stream filtering & extraction
 /// - Inverted-index Okapi BM25 + Regex tool discovery (`register_tools`, `search_tools`)
 /// - Full TypeScript-tolerant `CodeModeVm` sandbox with JS callback tool execution (`execute_code`)
@@ -240,17 +256,18 @@ impl WasmHarness {
         .unwrap_or_else(|_| "{}".into())
     }
 
-    /// Feeds a streamed text delta through the live XML tag filter and returns JSON `StreamEvent[]`.
+    /// Feeds a streamed text delta through the live XML tag filter and returns a JSON array of
+    /// `{"type": "text_delta" | "thinking_delta", "text": string}`. Tool calls are left out; get
+    /// them from the whole reply with `extract_xml`.
     pub fn stream_filter_push(&mut self, chunk: &str) -> String {
-        let events = self.xml_filter.push(chunk);
-        serde_json::to_string(&events).unwrap_or_else(|_| "[]".into())
+        stream_events_json(self.xml_filter.push(chunk))
     }
 
     /// Flushes buffered state from the live XML stream filter and resets it.
     pub fn stream_filter_finish(&mut self) -> String {
         let events = self.xml_filter.finish();
         self.xml_filter = XmlStreamFilter::default();
-        serde_json::to_string(&events).unwrap_or_else(|_| "[]".into())
+        stream_events_json(events)
     }
 
     /// Executes a TypeScript/JS Code Mode script in-browser inside `CodeModeVm`.
@@ -386,6 +403,31 @@ return { top: found[0].name, count: [1, 2, 3].reduce((a, b) => a + b, 0) };
         assert_eq!(rep["return_value"]["top"], "read_buffer");
         assert_eq!(rep["return_value"]["count"], 6);
         assert!(h.get_vm_state().contains("read_buffer"));
+    }
+
+    #[test]
+    fn stream_filter_returns_the_text_it_filtered() {
+        let mut h = WasmHarness::new();
+        let mut events = Vec::new();
+        for chunk in [
+            "Hi <thi",
+            "nk>hm</think>there <tool_call>{\"name\":",
+            "\"x\"}</tool_call> bye",
+        ] {
+            let out: Vec<Value> = serde_json::from_str(&h.stream_filter_push(chunk)).unwrap();
+            events.extend(out);
+        }
+        let rest: Vec<Value> = serde_json::from_str(&h.stream_filter_finish()).unwrap();
+        events.extend(rest);
+        let joined = |kind: &str| -> String {
+            events
+                .iter()
+                .filter(|e| e["type"] == kind)
+                .map(|e| e["text"].as_str().unwrap())
+                .collect()
+        };
+        assert_eq!(joined("text_delta"), "Hi there  bye");
+        assert_eq!(joined("thinking_delta"), "hm");
     }
 
     #[test]

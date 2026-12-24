@@ -1,5 +1,6 @@
 use crate::llm::capabilities::{ModelCapabilities, ProviderKind, SystemRoleMode};
 use crate::llm::normalize::PreparedRequest;
+use crate::llm::openrouter::add_reasoning_details;
 use crate::llm::transport::{provider_error, HttpTransport, LlmError, SseReader};
 use crate::llm::types::{
     parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
@@ -141,6 +142,12 @@ impl OpenAiChatProvider {
                     if !thinking.is_empty() && self.provider_kind == ProviderKind::DeepSeek {
                         obj.insert("reasoning_content".into(), json!(thinking));
                     }
+                    if self.provider_kind == ProviderKind::OpenRouter {
+                        let details = signed_reasoning_details(msg);
+                        if !details.is_empty() {
+                            obj.insert("reasoning_details".into(), Value::Array(details));
+                        }
+                    }
                     if !tool_calls.is_empty() {
                         let tcs: Vec<Value> = tool_calls
                             .iter()
@@ -241,10 +248,38 @@ impl OpenAiChatProvider {
                 } else {
                     "high"
                 };
-                body.insert("reasoning_effort".into(), json!(effort));
+                if self.provider_kind == ProviderKind::OpenRouter {
+                    body.insert("reasoning".into(), json!({ "effort": effort }));
+                } else {
+                    body.insert("reasoning_effort".into(), json!(effort));
+                }
             }
         }
+        // Most companies cache on their own. Claude does only when asked, and an agent sends the same
+        // long beginning at every step.
+        if self.provider_kind == ProviderKind::OpenRouter
+            && req.model.trim_start_matches('~').starts_with("anthropic/")
+        {
+            body.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+        }
         Value::Object(body)
+    }
+
+    fn parse_usage(&self, usage: Option<&Value>) -> TokenUsage {
+        let mut parsed = parse_openai_usage(usage);
+        if self.provider_kind == ProviderKind::OpenRouter {
+            parsed.cost_usd = usage.and_then(openrouter_cost);
+        }
+        parsed
+    }
+
+    /// The reasoning in a reply. OpenRouter's structured form is kept as the signature, since it has
+    /// to go back unchanged and means nothing to other providers.
+    fn thinking_part(&self, text: String, details: Vec<Value>) -> Option<ContentPart> {
+        let signature = (self.provider_kind == ProviderKind::OpenRouter && !details.is_empty())
+            .then(|| Value::Array(details).to_string());
+        (!text.is_empty() || signature.is_some())
+            .then_some(ContentPart::Thinking { text, signature })
     }
 
     fn parse_non_streaming(
@@ -267,18 +302,17 @@ impl OpenAiChatProvider {
             .ok_or_else(|| LlmError::Parse("missing message in OpenAI choice".into()))?;
 
         let mut parts = Vec::new();
-        if let Some(reasoning) = msg_obj
+        let reasoning = msg_obj
             .get("reasoning_content")
             .or_else(|| msg_obj.get("reasoning"))
             .and_then(|r| r.as_str())
-        {
-            if !reasoning.is_empty() {
-                parts.push(ContentPart::Thinking {
-                    text: reasoning.to_string(),
-                    signature: None,
-                });
-            }
-        }
+            .unwrap_or("");
+        let details = msg_obj
+            .get("reasoning_details")
+            .and_then(|d| d.as_array())
+            .cloned()
+            .unwrap_or_default();
+        parts.extend(self.thinking_part(reasoning.to_string(), details));
 
         if let Some(content) = msg_obj.get("content").and_then(|c| c.as_str()) {
             if !content.is_empty() {
@@ -328,7 +362,7 @@ impl OpenAiChatProvider {
             }
         };
 
-        let usage = parse_openai_usage(v.get("usage"));
+        let usage = self.parse_usage(v.get("usage"));
 
         Ok(CompletionResponse {
             message: Message {
@@ -345,6 +379,33 @@ impl OpenAiChatProvider {
             raw_provider: self.provider_kind.as_str().to_string(),
         })
     }
+}
+
+/// The structured reasoning that [`OpenAiChatProvider::thinking_part`] kept in a message.
+fn signed_reasoning_details(msg: &Message) -> Vec<Value> {
+    msg.parts
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::Thinking {
+                signature: Some(s), ..
+            } => serde_json::from_str::<Vec<Value>>(s).ok(),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// What a request cost in dollars. With the user's own key for a company, OpenRouter's charge is
+/// only its fee, and that company bills the rest.
+fn openrouter_cost(usage: &Value) -> Option<f64> {
+    let valid = |v: Option<&Value>| {
+        v.and_then(Value::as_f64)
+            .filter(|c| c.is_finite() && *c >= 0.0)
+    };
+    let charged = valid(usage.get("cost"))?;
+    let own_key = usage.get("is_byok").and_then(Value::as_bool) == Some(true);
+    let upstream = valid(usage.pointer("/cost_details/upstream_inference_cost"));
+    Some(charged + upstream.filter(|_| own_key).unwrap_or(0.0))
 }
 
 fn parse_openai_usage(usage_opt: Option<&Value>) -> TokenUsage {
@@ -371,6 +432,7 @@ fn parse_openai_usage(usage_opt: Option<&Value>) -> TokenUsage {
         output_tokens,
         reasoning_tokens,
         cached_tokens,
+        cost_usd: None,
     }
 }
 
@@ -441,6 +503,7 @@ impl OpenAiChatProvider {
         let mut sse = SseReader::default();
         let mut text_buf = String::new();
         let mut thinking_buf = String::new();
+        let mut reasoning_details: Vec<Value> = Vec::new();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
         let mut usage = TokenUsage::default();
@@ -462,7 +525,7 @@ impl OpenAiChatProvider {
                 resp_model = m.to_string();
             }
             if v.get("usage").is_some_and(|u| !u.is_null()) {
-                usage = parse_openai_usage(v.get("usage"));
+                usage = self.parse_usage(v.get("usage"));
                 if let Some(ref mut f) = cb {
                     f(StreamEvent::Usage(usage));
                 }
@@ -472,6 +535,10 @@ impl OpenAiChatProvider {
                     finish_reason = Some(fr.to_string());
                 }
                 if let Some(delta) = choice.get("delta") {
+                    if let Some(pieces) = delta.get("reasoning_details").and_then(|d| d.as_array())
+                    {
+                        add_reasoning_details(&mut reasoning_details, pieces);
+                    }
                     if let Some(r) = delta
                         .get("reasoning_content")
                         .or_else(|| delta.get("reasoning"))
@@ -564,12 +631,7 @@ impl OpenAiChatProvider {
         }
 
         let mut parts = Vec::new();
-        if !thinking_buf.is_empty() {
-            parts.push(ContentPart::Thinking {
-                text: thinking_buf,
-                signature: None,
-            });
-        }
+        parts.extend(self.thinking_part(thinking_buf, reasoning_details));
         if !text_buf.is_empty() {
             parts.push(ContentPart::text(text_buf));
         }

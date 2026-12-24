@@ -371,9 +371,11 @@ fn mcp_resources_pagination_read_images_and_deferred_tools() {
     assert_eq!(templates.len(), 1);
     assert_eq!(templates[0].uri_template, "issue://{repo}/{number}");
 
-    // Deferred tools work in ReadOnly mode and return both text and image attachments.
+    // Reading sends an address that the model chose, so it needs the same permission as a tool.
     let ws = tempfile::tempdir().unwrap();
-    let ctx = test_tool_ctx(ws.path(), PermissionMode::ReadOnly, false);
+    let ctx = test_tool_ctx(ws.path(), PermissionMode::WorkspaceWrite, false);
+    let read_only = test_tool_ctx(ws.path(), PermissionMode::ReadOnly, false);
+    let asks = test_tool_ctx(ws.path(), PermissionMode::Interactive, false);
 
     let list_tool = McpListResourcesTool::new(vec![client.clone()]);
     assert!(list_tool.is_read_only());
@@ -382,9 +384,19 @@ fn mcp_resources_pagination_read_images_and_deferred_tools() {
     assert!(listed.content.contains("docs://architecture.md"));
     assert!(listed.content.contains("docs://diagram.png"));
     assert!(listed.content.contains("issue://{repo}/{number}"));
+    let some = list_tool.execute(json!({ "query": "DIAGRAM" }), &read_only);
+    assert!(some.content.contains("docs://diagram.png"));
+    assert!(
+        !some.content.contains("architecture.md"),
+        "{}",
+        some.content
+    );
 
     let read_tool = McpReadResourceTool::new(vec![client.clone()]);
-    assert!(read_tool.is_read_only());
+    for ctx in [&read_only, &asks] {
+        let refused = read_tool.execute(json!({ "uri": "docs://architecture.md" }), ctx);
+        assert!(refused.is_error, "{}", refused.content);
+    }
 
     let text_res = read_tool.execute(json!({ "uri": "docs://architecture.md" }), &ctx);
     assert!(!text_res.is_error, "{}", text_res.content);
@@ -555,4 +567,150 @@ fn mcp_prompt_arg_parser_handles_quotes_named_and_positional_args() {
         parsed.get("note").map(String::as_str),
         Some("hotfix for auth")
     );
+}
+
+/// A server that answers each method with what `answer` gives, or never if that is nothing.
+fn serve(answer: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let answer = Arc::new(answer);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, answer) = (stream.unwrap(), answer.clone());
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let method = request["method"].as_str().unwrap_or_default();
+                let result = match method {
+                    "initialize" => Some(json!({
+                        "capabilities": { "tools": {}, "resources": {}, "prompts": {} }
+                    })),
+                    _ => answer(method, &request["params"]),
+                };
+                match result {
+                    Some(result) => send_json(
+                        &mut stream,
+                        json!({ "id": request["id"], "result": result }),
+                    ),
+                    None => thread::sleep(Duration::from_secs(20)),
+                }
+            });
+        }
+    });
+    url
+}
+
+#[test]
+fn a_long_list_of_resources_is_cut_between_entries() {
+    let url = serve(|method, _| {
+        let long = "words ".repeat(500);
+        let item = |i| json!({ "uri": format!("doc://{i}"), "name": "n", "description": long });
+        Some(match method {
+            "resources/list" => json!({ "resources": (0..400).map(item).collect::<Vec<_>>() }),
+            _ => json!({}),
+        })
+    });
+    let client = McpClient::connect_http("docs", &url, None).unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let ctx = test_tool_ctx(ws.path(), PermissionMode::ReadOnly, false);
+    let tool = McpListResourcesTool::new(vec![client]);
+    let all = tool.execute(json!({}), &ctx).content;
+    assert!(all.len() < 25_000, "{}", all.len());
+    assert!(all.contains("doc://0 ") && all.contains("more are not shown"));
+    let one = tool.execute(json!({ "query": "doc://399" }), &ctx).content;
+    assert!(
+        one.contains("doc://399 ") && !one.contains("not shown"),
+        "{one}"
+    );
+}
+
+#[test]
+fn broken_images_do_not_reach_the_conversation() {
+    let url = serve(|_, _| {
+        let image = |data: &str| json!({ "type": "image", "mimeType": "image/png", "data": data });
+        let cut = &TINY_PNG_B64[..40];
+        // The type is wrong here, but the image is fine.
+        let good = json!({ "type": "image", "mimeType": "image/jpeg", "data": TINY_PNG_B64 });
+        Some(json!({ "content": [image("%%%"), image("aGVsbG8="), image(cut), good] }))
+    });
+    let client = McpClient::connect_http("pics", &url, None).unwrap();
+    let out = client.call_tool("look", json!({})).unwrap();
+    assert_eq!(
+        out.content.matches("[image left out").count(),
+        3,
+        "{}",
+        out.content
+    );
+    let [ContentPart::Image { media_type, .. }] = &out.extra_parts[..] else {
+        panic!("{:?}", out.extra_parts);
+    };
+    assert_eq!(media_type, "image/png");
+}
+
+fn prompts_of(url: &str) -> CommandRegistry {
+    let client = McpClient::connect_http("my server", url, None).unwrap();
+    let prompts = client.list_prompts().unwrap();
+    let prompts = prompts.into_iter().map(|p| (client.clone(), p)).collect();
+    let mut registry = CommandRegistry::default();
+    registry.add_mcp_prompts(prompts);
+    registry
+}
+
+#[test]
+fn prompts_with_spaces_in_their_names_can_be_used() {
+    let url = serve(|method, params| {
+        Some(match method {
+            "prompts/list" => json!({ "prompts": [{ "name": "fix it" }, { "name": "fix_it" }] }),
+            _ => json!({ "messages": [{ "role": "user", "content": params["name"] }] }),
+        })
+    });
+    let registry = prompts_of(&url);
+    let skills = SkillManager::default();
+    for (command, prompt) in [
+        ("/mcp:my_server:fix_it", "fix it"),
+        ("/mcp:my_server:fix_it_2", "fix_it"),
+    ] {
+        assert!(registry.find(command, &skills).is_some());
+        let expanded = registry.expand_slash_input(command, &skills).unwrap();
+        assert_eq!(expanded.1, prompt);
+    }
+}
+
+#[test]
+fn a_turn_that_waits_for_a_prompt_can_be_stopped() {
+    let url = serve(|method, _| {
+        (method == "prompts/list").then(|| json!({ "prompts": [{ "name": "slow" }] }))
+    });
+    let ws = tempfile::tempdir().unwrap();
+    let client = Arc::new(kestrel::llm::LlmClient::from_spec(
+        "mock://echo",
+        kestrel::llm::ClientOptions::default(),
+    ));
+    let policy =
+        WorkspacePolicy::new(ws.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
+    let mut harness = kestrel::agent::AgentHarness::new(client, policy, Default::default());
+    harness.commands = Arc::new(prompts_of(&url));
+    harness.control.begin();
+    let control = harness.control.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        control.stop();
+    });
+    let start = std::time::Instant::now();
+    let sink = kestrel::agent::CollectingEventSink::default();
+    harness.run_command("/mcp:my_server:slow", &sink).unwrap();
+    assert!(harness.was_stopped && !harness.control.is_running());
+    assert!(start.elapsed() < Duration::from_secs(10));
 }

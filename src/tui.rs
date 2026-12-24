@@ -4,6 +4,7 @@ use crate::credentials::{account, clean_key};
 use crate::llm::capabilities::{ModelSpec, ProviderKind};
 use crate::llm::{check_api_key, effective_base_url, is_key_missing, KeyCheck, LlmClient};
 use crate::policy::{ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode};
+use crate::status::{self, Activity};
 use crate::turn::TurnControl;
 use anyhow::Result;
 use crossterm::event::{
@@ -99,6 +100,8 @@ pub struct TuiApp {
     pub total_cost_usd: f64,
     pub running_bg_tasks: usize,
     pub status_message: String,
+    /// What the agent does, and since when.
+    activity: Option<(String, Instant)>,
     pub show_model_picker: bool,
     pub model_filter: String,
     pub model_picker_idx: usize,
@@ -270,6 +273,7 @@ impl TuiApp {
             total_out_tokens: harness.session.total_usage.output_tokens,
             total_cost_usd: harness.session.total_cost_usd,
             running_bg_tasks: harness.tasks.running_count(),
+            activity: None,
             status_message:
                 "Ready — F2/Ctrl+P: Models | F3/Ctrl+K: Skills & Commands | F4: Thinking | Ctrl+C: Quit"
                     .into(),
@@ -361,7 +365,15 @@ impl TuiApp {
                 max_steps,
                 model,
             } => {
-                self.status_message = format!("Running step {step}/{max_steps} on {model}...");
+                self.status_message = format!("step {step}/{max_steps} on {model}");
+            }
+            HarnessEvent::Status { activity, detail } => {
+                // It says "Answering" too, because the text may be out of sight.
+                let label = match activity {
+                    Activity::Answering => Some("Answering".to_string()),
+                    _ => activity.label(&detail),
+                };
+                self.activity = label.map(|label| (label, Instant::now()));
             }
             HarnessEvent::TextDelta(t) => {
                 self.streaming_text.push_str(&t);
@@ -471,6 +483,7 @@ impl TuiApp {
                 self.chat.push(ChatEntry::System("Stopped.".into()));
             }
             HarnessEvent::TurnFinished { steps, usage } => {
+                self.activity = None;
                 self.finish_streaming();
                 // The usage is that of the whole session.
                 let added_in = usage.input_tokens.saturating_sub(self.total_in_tokens);
@@ -721,7 +734,15 @@ impl TuiApp {
         f.render_widget(info_widget, right_rows[1]);
 
         // 3. Bottom input bar
-        let input_title = format!(" {} ", self.status_message);
+        let input_title = match self.activity.as_ref().filter(|_| self.busy) {
+            Some((label, since)) => format!(
+                " {}…{} · {} ",
+                status::fit(label, 60),
+                status::seconds(since.elapsed()),
+                self.status_message
+            ),
+            None => format!(" {} ", self.status_message),
+        };
         // Scroll sideways so the cursor stays visible in long input.
         let before_cursor = Line::raw(display_input(&self.input[..self.cursor])).width();
         let input_w = chunks[2].width.saturating_sub(5) as usize;
@@ -1514,14 +1535,10 @@ fn submit(
     worker_rx: &mut Option<Receiver<WorkerMsg>>,
     config: &mut HarnessConfig,
 ) {
-    let (prompt_to_run, images_to_run) = if line.starts_with('/') {
-        match handle_tui_slash(app, &line, harness_slot, config) {
-            Some(expanded) => expanded,
-            None => return,
-        }
-    } else {
-        (line.clone(), Vec::new())
-    };
+    let is_command = line.starts_with('/');
+    if is_command && !handle_tui_slash(app, &line, harness_slot, config) {
+        return;
+    }
 
     if let Some(mut h) = harness_slot.take() {
         app.chat.push(ChatEntry::User(line.clone()));
@@ -1535,8 +1552,12 @@ fn submit(
         std::thread::spawn(move || {
             let sink = ChannelEventSink(tx.clone());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                h.run_prompt(&prompt_to_run, images_to_run, &sink)
-                    .map_err(|e| format!("{e:#}"))
+                let result = if is_command {
+                    h.run_command(&line, &sink)
+                } else {
+                    h.run_prompt(&line, Vec::new(), &sink)
+                };
+                result.map_err(|e| format!("{e:#}"))
             }))
             .unwrap_or_else(|_| Err("internal error: the agent crashed".into()));
             let _ = tx.send(WorkerMsg::Finished(Box::new(h), res));
@@ -1544,12 +1565,13 @@ fn submit(
     }
 }
 
+/// Runs a command of the TUI itself. Returns whether the line starts a turn instead.
 fn handle_tui_slash(
     app: &mut TuiApp,
     line: &str,
     harness_slot: &mut Option<AgentHarness>,
     config: &mut HarnessConfig,
-) -> Option<(String, Vec<crate::llm::types::ContentPart>)> {
+) -> bool {
     let mut parts = line.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
@@ -1675,7 +1697,7 @@ fn handle_tui_slash(
                     Ok(p) => p,
                     Err(e) => {
                         app.chat.push(ChatEntry::Error(format!("{e:#}")));
-                        return None;
+                        return false;
                     }
                 }
             };
@@ -1732,20 +1754,8 @@ fn handle_tui_slash(
         }
         _ => {
             if let Some(h) = harness_slot.as_ref() {
-                match h.commands.expand_slash_input_with_parts(
-                    line,
-                    &h.skills,
-                    Some(&h.policy.canonical_root),
-                ) {
-                    Ok(Some((resolved, expanded, images))) => {
-                        app.status_message = format!("Running /{resolved}...");
-                        return Some((expanded, images));
-                    }
-                    Err(e) => {
-                        app.chat.push(ChatEntry::Error(format!("{e:#}")));
-                        return None;
-                    }
-                    Ok(None) => {}
+                if h.commands.find(line, &h.skills).is_some() {
+                    return true;
                 }
             }
             app.chat.push(ChatEntry::System(format!(
@@ -1753,7 +1763,7 @@ fn handle_tui_slash(
             )));
         }
     }
-    None
+    false
 }
 
 #[cfg(test)]
@@ -1780,6 +1790,14 @@ mod tests {
         let cfg = HarnessConfig::default();
 
         let mut app = TuiApp::from_harness(&harness, &cfg, true);
+        app.busy = true;
+        app.ingest_event(HarnessEvent::Status {
+            activity: Activity::RunningTool,
+            detail: "Reading a.rs".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert!(format!("{:?}", terminal.backend().buffer()).contains(" Reading a.rs… · "));
         app.ingest_event(HarnessEvent::ToolCallRequested {
             id: "t1".into(),
             name: "code_execute".into(),
@@ -1800,6 +1818,7 @@ mod tests {
                 output_tokens: 10,
                 reasoning_tokens: 0,
                 cached_tokens: 0,
+                cost_usd: None,
             },
         });
 
@@ -1810,6 +1829,7 @@ mod tests {
         assert!(rendered.contains("KESTREL TUI"));
         assert!(rendered.contains("code_execute"));
         assert!(rendered.contains("Result is 42."));
+        assert!(!rendered.contains("Reading a.rs"));
 
         // Open model picker and filter to Gemini
         app.show_model_picker = true;

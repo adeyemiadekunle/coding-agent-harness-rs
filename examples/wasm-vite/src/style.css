@@ -1,0 +1,202 @@
+:root {
+  --back: #12100e;
+  --text: #ebe4dc;
+  --dim: #a0968b;
+  --line: #312b26;
+  --window: #181512;
+  --accent: #e58a55;
+  --good: #8fbf7f;
+  --bad: #ee8375;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --back: #fbf8f4;
+    --text: #2a231d;
+    --dim: #6f645a;
+    --line: #e2d9cf;
+    --window: #fffdfa;
+    --accent: #a94c1b;
+    --good: #37702a;
+    --bad: #b23425;
+    color-scheme: light;
+  }
+}
+
+* { box-sizing: border-box; margin: 0; }
+body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+  background: var(--back);
+  color: var(--text);
+  font: 14px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+a, button { color: var(--dim); }
+a:hover, button:hover { color: var(--text); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+textarea:focus-visible { outline: none; }
+button { background: none; border: 0; padding: 0; font: inherit; cursor: pointer; }
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 28px;
+  align-items: center;
+  padding: 28px 0;
+}
+header :is(h1, .logo) { display: flex; gap: 8px; align-items: center; color: var(--text); font-size: 15px; font-weight: 700; text-decoration: none; }
+header svg { width: 18px; fill: var(--accent); }
+header nav { display: flex; gap: 20px; }
+header nav a { text-decoration: none; }
+header nav [aria-current] { color: var(--accent); }
+.actions { display: flex; gap: 10px; margin-left: auto; }
+.actions > * { padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; }
+.actions > :hover { border-color: var(--accent); }
+#open-key { color: var(--text); }
+
+header, main, #credit { width: min(880px, 100% - 48px); margin-inline: auto; }
+main { flex: 1; padding-block: 12px 56px; }
+.about { max-width: 68ch; color: var(--dim); }
+
+#facts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; min-height: 78px; margin-top: 28px; }
+#facts div { padding-left: 14px; border-left: 1px solid var(--line); }
+#facts dt, #facts dd { color: var(--dim); font-size: 13px; }
+#facts dt + dd { color: var(--text); font-size: 20px; font-weight: 600; line-height: 1.5; }
+
+#credit {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 24px;
+  padding-block: 28px 32px;
+  border-top: 1px solid var(--line);
+  color: var(--dim);
+  font-size: 13px;
+}
+
+/* The window keeps its size, which depends on the screen. Output scrolls inside it. */
+#terminal {
+  display: flex;
+  flex-direction: column;
+  height: min(clamp(420px, 100svh - 400px, 640px), 100svh - 32px);
+  margin-top: 32px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--window);
+  overflow: hidden;
+}
+#terminal.expanded { position: fixed; inset: 0; z-index: 1; height: auto; margin: 0; border: 0; border-radius: 0; }
+.bar {
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--line);
+  color: var(--dim);
+}
+.dots { display: flex; gap: 8px; }
+.dots i { width: 11px; height: 11px; border-radius: 50%; background: var(--line); }
+#expand { justify-self: end; }
+#screen {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 20px 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--line) transparent;
+}
+#log > * { margin-top: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.user { padding-left: 12px; border-left: 2px solid var(--accent); }
+.thinking, .note { color: var(--dim); }
+.thinking summary { cursor: pointer; }
+.thinking div { font-style: italic; }
+.error, .failed summary::after { color: var(--bad); }
+
+.tool summary { cursor: pointer; list-style: none; }
+.tool summary::-webkit-details-marker { display: none; }
+.tool summary::before { content: "•"; margin-right: 1ch; color: var(--dim); }
+.tool.done summary::before { color: var(--good); }
+.tool.failed summary::before { color: var(--bad); }
+.tool.running summary::before { animation: blink 1s steps(2) infinite; }
+.tool b { font-weight: 600; }
+.tool span { color: var(--dim); }
+.tool pre, .diff {
+  margin: 4px 0 0 2ch;
+  color: var(--dim);
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.add { color: var(--good); }
+.remove { color: var(--bad); }
+.path { color: var(--text); }
+
+#suggestions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+#suggestions:empty { display: none; }
+#suggestions button { padding: 3px 10px; border: 1px solid var(--line); border-radius: 4px; }
+#suggestions button:hover { border-color: var(--accent); }
+
+#form { display: flex; gap: 1ch; margin-top: 18px; }
+.mark { color: var(--accent); font-weight: 700; }
+textarea {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  resize: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  caret-color: var(--accent);
+  field-sizing: content;
+  max-height: 160px;
+}
+#hints, #status { color: var(--dim); white-space: pre-wrap; }
+#hints:empty { display: none; }
+#status { margin-top: 10px; }
+
+dialog {
+  width: min(520px, 100% - 32px);
+  margin: auto;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--back);
+  color: var(--dim);
+}
+dialog::backdrop { background: rgb(0 0 0 / 60%); }
+dialog h2 { margin-bottom: 10px; color: var(--text); font-size: 16px; }
+dialog button { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; }
+dialog .primary { margin: 18px 0; border-color: var(--accent); color: var(--text); }
+dialog form div { display: flex; gap: 8px; margin: 4px 0; }
+dialog input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+}
+dialog footer { display: flex; justify-content: space-between; margin-top: 18px; }
+#key-error { min-height: 1.65em; color: var(--bad); }
+
+@keyframes blink { 50% { opacity: 0.2; } }
+@media (max-width: 600px) {
+  header, main, #credit { width: calc(100% - 32px); }
+  header { padding: 20px 0; column-gap: 10px; }
+  header nav { order: 1; width: 100%; justify-content: space-between; gap: 12px; }
+  .actions { gap: 8px; }
+  .actions > * { padding: 9px 8px; font-size: 13px; }
+  header nav a, #expand { padding-block: 8px; }
+  .bar { padding: 4px 16px; }
+  #screen { padding: 4px 16px 16px; }
+  #suggestions button { padding: 8px 12px; }
+  #facts { grid-template-columns: 1fr 1fr; }
+  #credit { flex-direction: column; }
+  textarea { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }

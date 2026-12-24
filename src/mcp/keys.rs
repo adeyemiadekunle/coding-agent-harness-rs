@@ -7,6 +7,7 @@ use crate::credentials;
 use crate::llm::get_env_var;
 use crate::llm::transport::DefaultHttpTransport;
 use anyhow::{bail, Context, Result};
+use std::io::IsTerminal;
 use std::sync::Arc;
 
 /// The name that keys of MCP servers are saved under. Each is tied to the address of its server.
@@ -204,7 +205,9 @@ pub fn login(config: &HarnessConfig, name: &str, opts: LoginOptions) -> Result<(
     }
 
     let transport = DefaultHttpTransport;
-    let discovery = if opts.force_token {
+    // Something piped in is a key: signing in needs a person.
+    let piped = !opts.force_oauth && !std::io::stdin().is_terminal();
+    let discovery = if opts.force_token || piped {
         None
     } else if opts.force_oauth {
         println!("Discovering OAuth metadata for {url} ...");
@@ -214,7 +217,17 @@ pub fn login(config: &HarnessConfig, name: &str, opts: LoginOptions) -> Result<(
             None => oauth::discover_oauth(&transport, url, None)?,
         })
     } else {
-        oauth::probe_server_oauth(&transport, url).ok().flatten()
+        match oauth::probe_server_oauth(&transport, url) {
+            Ok(Some(found)) if !oauth::can_sign_in(server, &found) => {
+                println!("Signing in to `{name}` in a browser needs a `client_id` in its `oauth` settings. You can use a key instead.");
+                None
+            }
+            Ok(found) => found,
+            Err(e) => {
+                println!("Signing in to `{name}` in a browser is not possible: {e:#}.");
+                None
+            }
+        }
     };
 
     if let Some(discovery) = discovery {
@@ -222,7 +235,7 @@ pub fn login(config: &HarnessConfig, name: &str, opts: LoginOptions) -> Result<(
             no_browser: opts.no_browser,
             ..Default::default()
         };
-        let bundle = oauth::run_oauth_login_with_handler(
+        let mut bundle = oauth::run_oauth_login_with_handler(
             &transport,
             server,
             url,
@@ -243,12 +256,13 @@ pub fn login(config: &HarnessConfig, name: &str, opts: LoginOptions) -> Result<(
         )?;
         if !opts.no_verify {
             println!("Verifying OAuth session with {url} ...");
-            server
+            let client = server
                 .connect_with_oauth(url, bundle.clone())
-                .and_then(|client| client.list_tools())
+                .and_then(|client| client.list_tools().map(|_| client))
                 .context(
                     "the OAuth token did not work, so it was not saved. Use --no-verify to save it anyway",
                 )?;
+            bundle = client.oauth_bundle().unwrap_or(bundle);
             println!("The server answered.");
         }
         let saved = oauth::save_bundle(url, &bundle)?;
@@ -324,16 +338,27 @@ pub fn list(config: &HarnessConfig) -> Vec<String> {
         lines.push(server.name.clone());
         lines.push(format!("  {}", target.map_or("nothing", |t| t)));
         lines.push(format!("  key: {}", server.key_source()));
+        let mut problems = found.problems;
         if found.connected {
+            let mut resources = 0;
+            for client in &found.clients {
+                match client.list_resources() {
+                    Ok(list) => resources += list.len(),
+                    Err(e) => problems.push(format!("no resources: {e:#}")),
+                }
+                resources += client
+                    .list_resource_templates()
+                    .map_or(0, |list| list.len());
+            }
             lines.push(format!(
                 "  connected: {} tools, {} skills, {} resources, {} prompts",
                 found.tools.len(),
                 found.skills.len(),
-                found.resource_count,
-                found.prompt_count
+                resources,
+                found.prompts.len()
             ));
         }
-        lines.extend(found.problems.iter().map(|p| format!("  {p}")));
+        lines.extend(problems.iter().map(|p| format!("  {p}")));
     }
     lines
 }

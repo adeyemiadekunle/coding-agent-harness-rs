@@ -652,17 +652,25 @@ impl HeadlessHarness {
 
     /// Expands a `/command [args]`, `/mcp:<server>:<prompt> [args]`, or `/skill [args]` input
     /// into its rendered prompt.
+    ///
+    /// Images and errors of MCP servers are left out: use [`Self::try_expand_command`] for them.
     pub fn expand_command(&self, input: &str) -> Option<(String, String)> {
-        self.inner
-            .commands
-            .expand_slash_input_with_parts(
-                input,
-                &self.inner.skills,
-                Some(&self.inner.policy.canonical_root),
-            )
-            .ok()
-            .flatten()
-            .map(|(name, text, _)| (name, text))
+        let expanded = self.try_expand_command(input).ok().flatten();
+        expanded.map(|(name, text, _)| (name, text))
+    }
+
+    /// Like [`Self::expand_command`], with the images of the prompt, and with the reason if an MCP
+    /// server did not give it.
+    #[allow(clippy::type_complexity)]
+    pub fn try_expand_command(
+        &self,
+        input: &str,
+    ) -> Result<Option<(String, String, Vec<ContentPart>)>> {
+        self.inner.commands.expand_slash_input_with_parts(
+            input,
+            &self.inner.skills,
+            Some(&self.inner.policy.canonical_root),
+        )
     }
 }
 

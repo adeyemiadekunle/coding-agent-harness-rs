@@ -389,6 +389,7 @@ fn session_persistence_roundtrip_and_corrupted_json_resilience() {
         output_tokens: 340,
         reasoning_tokens: 50,
         cached_tokens: 200,
+        cost_usd: None,
     };
     sess.total_cost_usd = 0.0123;
     sess.turns_completed = 2;

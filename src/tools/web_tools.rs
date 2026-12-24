@@ -57,7 +57,7 @@ impl Tool for WebFetchTool {
 }
 
 /// Asks for permission, and refuses to send out anything that is a known credential.
-fn approve(ctx: &ToolContext, tool: &str, what: &str) -> Result<(), String> {
+pub(crate) fn approve(ctx: &ToolContext, tool: &str, what: &str) -> Result<(), String> {
     if crate::secrets::redact(what, &ctx.policy.canonical_root).is_some() {
         return Err("this request contains a credential from the workspace".into());
     }

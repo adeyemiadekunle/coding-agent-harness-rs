@@ -1,3 +1,4 @@
+mod images;
 pub mod keys;
 pub mod oauth;
 mod skills;
@@ -24,10 +25,11 @@ const STATELESS_VERSION: &str = "2026-07-28";
 const SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
 
 const MAX_MCP_TEXT_BYTES: usize = 256 * 1024;
-const MAX_MCP_IMAGE_BASE64_BYTES: usize = 7 * 1024 * 1024;
 const MAX_MCP_IMAGES_PER_RESULT: usize = 4;
 const MAX_MCP_PAGES: usize = 10;
 const MAX_MCP_LIST_ITEMS: usize = 500;
+/// How long a server may take for a list, a resource or a prompt.
+const MCP_ANSWER_LIMIT: Duration = Duration::from_secs(60);
 
 /// Optional behavioral hints advertised by an MCP server on a tool (`annotations`).
 /// These are surfaced in descriptions and approval prompts, but NEVER trusted to bypass local
@@ -152,6 +154,16 @@ struct OAuthRuntime {
     bundle: oauth::OAuthTokenBundle,
     server_url: String,
     persist: bool,
+}
+
+impl OAuthRuntime {
+    fn refresh(&mut self, transport: &dyn HttpTransport) -> Result<()> {
+        if self.persist {
+            oauth::refresh_saved_bundle(transport, &self.server_url, &mut self.bundle)
+        } else {
+            oauth::refresh_access_token(transport, &mut self.bundle)
+        }
+    }
 }
 
 enum McpTransport {
@@ -371,6 +383,16 @@ impl McpClient {
         }
     }
 
+    /// The sign-in as it is now: the server may have renewed it since.
+    pub(crate) fn oauth_bundle(&self) -> Option<oauth::OAuthTokenBundle> {
+        match &self.transport {
+            McpTransport::Http { oauth, .. } => {
+                Some(oauth.as_ref()?.lock().unwrap().bundle.clone())
+            }
+            McpTransport::Stdio(_) => None,
+        }
+    }
+
     fn has_skills(&self) -> bool {
         self.skills.load(Ordering::Relaxed)
     }
@@ -409,12 +431,13 @@ impl McpClient {
         // Proactively refresh an expiring OAuth token before sending the request.
         let mut oauth_auth_header: Option<String> = if let Some(rt_lock) = oauth {
             let mut rt = rt_lock.lock().unwrap();
-            if rt.bundle.needs_refresh()
-                && rt.bundle.refresh_token.is_some()
-                && oauth::refresh_access_token(transport.as_ref(), &mut rt.bundle).is_ok()
-                && rt.persist
-            {
-                let _ = oauth::save_bundle(&rt.server_url, &rt.bundle);
+            if rt.bundle.needs_refresh() && rt.bundle.refresh_token.is_some() {
+                // Without a new one, the old token may still work. If not, the answer below says so.
+                if let Err(e) = rt.refresh(transport.as_ref()) {
+                    if !rt.bundle.needs_refresh() {
+                        return Err(e);
+                    }
+                }
             }
             Some(format!("Bearer {}", rt.bundle.access_token))
         } else {
@@ -451,11 +474,8 @@ impl McpClient {
                 if let Some(rt_lock) = oauth {
                     let mut rt = rt_lock.lock().unwrap();
                     if rt.bundle.refresh_token.is_some() {
-                        match oauth::refresh_access_token(transport.as_ref(), &mut rt.bundle) {
+                        match rt.refresh(transport.as_ref()) {
                             Ok(()) => {
-                                if rt.persist {
-                                    let _ = oauth::save_bundle(&rt.server_url, &rt.bundle);
-                                }
                                 oauth_auth_header =
                                     Some(format!("Bearer {}", rt.bundle.access_token));
                                 retried_refresh = true;
@@ -463,7 +483,7 @@ impl McpClient {
                             }
                             Err(e) => {
                                 bail!(
-                                    "OAuth session for '{}' expired and refresh failed ({e}). \
+                                    "OAuth session for '{}' expired and refresh failed ({e:#}). \
                                      Run `kestrel mcp login {}` to sign in again",
                                     self.server_name,
                                     self.server_name
@@ -615,60 +635,61 @@ impl McpClient {
     /// Lists tools with cursor pagination and optional MCP tool annotations (`readOnlyHint`,
     /// `destructiveHint`, etc.).
     pub fn list_tools_with_annotations(&self) -> Result<Vec<McpToolSpec>> {
-        let mut specs = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_MCP_PAGES {
-            let params = match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let res = self.rpc_call("tools/list", params)?;
-            if let Some(arr) = res.get("tools").and_then(|t| t.as_array()) {
-                for t in arr {
-                    if specs.len() >= MAX_MCP_LIST_ITEMS {
-                        return Ok(specs);
-                    }
-                    let name = t
-                        .get("name")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let description = t
-                        .get("description")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let parameters = t
+        let text = |tool: &Value, key: &str| tool[key].as_str().unwrap_or_default().to_string();
+        let specs = self.list_all("tools/list", "tools")?.into_iter();
+        Ok(specs
+            .filter(|t| t["name"].as_str().is_some_and(|name| !name.is_empty()))
+            .map(|t| McpToolSpec {
+                definition: ToolDefinition {
+                    name: text(&t, "name"),
+                    description: text(&t, "description"),
+                    parameters: t
                         .get("inputSchema")
                         .cloned()
-                        .unwrap_or_else(|| json!({"type": "object"}));
-                    let annotations = t
-                        .get("annotations")
-                        .and_then(|a| serde_json::from_value::<McpToolAnnotations>(a.clone()).ok())
-                        .unwrap_or_default();
-                    specs.push(McpToolSpec {
-                        definition: ToolDefinition {
-                            name,
-                            description,
-                            parameters,
-                        },
-                        annotations,
-                    });
-                }
+                        .unwrap_or_else(|| json!({"type": "object"})),
+                },
+                annotations: serde_json::from_value(t["annotations"].clone()).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// Every item of a list that a server may give in pages.
+    fn list_all(&self, method: &str, key: &str) -> Result<Vec<Value>> {
+        let end = Instant::now() + MCP_ANSWER_LIMIT;
+        let mut items = Vec::new();
+        let mut params = json!({});
+        for _ in 0..MAX_MCP_PAGES {
+            let left = end.saturating_duration_since(Instant::now());
+            let limit = left.max(Duration::from_secs(1));
+            let mut page = self.rpc(method, params, Some(limit))?;
+            if let Some(Value::Array(found)) = page.get_mut(key).map(Value::take) {
+                items.extend(found);
             }
-            cursor = res
-                .get("nextCursor")
-                .and_then(|c| c.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            if cursor.is_none() {
-                break;
+            match page["nextCursor"].as_str().filter(|c| !c.is_empty()) {
+                Some(cursor) if items.len() < MAX_MCP_LIST_ITEMS => {
+                    params = json!({ "cursor": cursor });
+                }
+                _ => break,
             }
         }
-        Ok(specs)
+        items.truncate(MAX_MCP_LIST_ITEMS);
+        Ok(items)
+    }
+
+    /// Like [`Self::list_all`], for a list that a server may not have.
+    fn list_optional<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        key: &str,
+    ) -> Result<Vec<T>> {
+        let items = match self.list_all(method, key) {
+            Err(e) if is_method_not_found(&e) => Vec::new(),
+            listed => listed?,
+        };
+        let items = items.into_iter();
+        Ok(items
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect())
     }
 
     pub fn call_tool(&self, remote_name: &str, arguments: Value) -> Result<ToolOutput> {
@@ -703,39 +724,8 @@ impl McpClient {
         if !self.supports_resources() {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_MCP_PAGES {
-            let params = match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let res = match self.rpc_call("resources/list", params) {
-                Ok(v) => v,
-                Err(e) if is_method_not_found(&e) => return Ok(out),
-                Err(e) => return Err(e),
-            };
-            if let Some(arr) = res.get("resources").and_then(|r| r.as_array()) {
-                for item in arr {
-                    if out.len() >= MAX_MCP_LIST_ITEMS {
-                        return Ok(out);
-                    }
-                    if let Ok(r) = serde_json::from_value::<McpResource>(item.clone()) {
-                        if !r.uri.is_empty() {
-                            out.push(r);
-                        }
-                    }
-                }
-            }
-            cursor = res
-                .get("nextCursor")
-                .and_then(|c| c.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            if cursor.is_none() {
-                break;
-            }
-        }
+        let mut out: Vec<McpResource> = self.list_optional("resources/list", "resources")?;
+        out.retain(|resource| !resource.uri.is_empty());
         Ok(out)
     }
 
@@ -744,45 +734,19 @@ impl McpClient {
         if !self.supports_resources() {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_MCP_PAGES {
-            let params = match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let res = match self.rpc_call("resources/templates/list", params) {
-                Ok(v) => v,
-                Err(e) if is_method_not_found(&e) => return Ok(out),
-                Err(e) => return Err(e),
-            };
-            if let Some(arr) = res.get("resourceTemplates").and_then(|r| r.as_array()) {
-                for item in arr {
-                    if out.len() >= MAX_MCP_LIST_ITEMS {
-                        return Ok(out);
-                    }
-                    if let Ok(t) = serde_json::from_value::<McpResourceTemplate>(item.clone()) {
-                        if !t.uri_template.is_empty() {
-                            out.push(t);
-                        }
-                    }
-                }
-            }
-            cursor = res
-                .get("nextCursor")
-                .and_then(|c| c.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            if cursor.is_none() {
-                break;
-            }
-        }
+        let mut out: Vec<McpResourceTemplate> =
+            self.list_optional("resources/templates/list", "resourceTemplates")?;
+        out.retain(|template| !template.uri_template.is_empty());
         Ok(out)
     }
 
     /// Reads an MCP resource by URI via `resources/read`, returning text and any image attachments.
     pub fn read_resource(&self, uri: &str) -> Result<ToolOutput> {
-        let res = self.rpc_call("resources/read", json!({ "uri": uri }))?;
+        let res = self.rpc(
+            "resources/read",
+            json!({ "uri": uri }),
+            Some(MCP_ANSWER_LIMIT),
+        )?;
         let Some(contents) = res.get("contents").and_then(|c| c.as_array()) else {
             return Ok(ToolOutput::ok(truncate_utf8(
                 &res.to_string(),
@@ -802,39 +766,8 @@ impl McpClient {
         if !self.supports_prompts() {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_MCP_PAGES {
-            let params = match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let res = match self.rpc_call("prompts/list", params) {
-                Ok(v) => v,
-                Err(e) if is_method_not_found(&e) => return Ok(out),
-                Err(e) => return Err(e),
-            };
-            if let Some(arr) = res.get("prompts").and_then(|p| p.as_array()) {
-                for item in arr {
-                    if out.len() >= MAX_MCP_LIST_ITEMS {
-                        return Ok(out);
-                    }
-                    if let Ok(p) = serde_json::from_value::<McpPromptSpec>(item.clone()) {
-                        if !p.name.is_empty() {
-                            out.push(p);
-                        }
-                    }
-                }
-            }
-            cursor = res
-                .get("nextCursor")
-                .and_then(|c| c.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            if cursor.is_none() {
-                break;
-            }
-        }
+        let mut out: Vec<McpPromptSpec> = self.list_optional("prompts/list", "prompts")?;
+        out.retain(|prompt| !prompt.name.is_empty());
         Ok(out)
     }
 
@@ -849,7 +782,7 @@ impl McpClient {
         if !arguments.is_empty() {
             params["arguments"] = serde_json::to_value(&arguments)?;
         }
-        let res = self.rpc_call("prompts/get", params)?;
+        let res = self.rpc("prompts/get", params, Some(MCP_ANSWER_LIMIT))?;
         let mut parts_text = Vec::new();
         let mut images = Vec::new();
 
@@ -922,22 +855,6 @@ fn is_method_not_found(err: &anyhow::Error) -> bool {
     msg.contains("-32601") || msg.to_ascii_lowercase().contains("method not found")
 }
 
-fn is_supported_image_mime(mime: &str) -> bool {
-    matches!(
-        mime.trim().to_ascii_lowercase().as_str(),
-        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
-    )
-}
-
-fn normalize_image_mime(mime: &str) -> String {
-    let lower = mime.trim().to_ascii_lowercase();
-    if lower == "image/jpg" {
-        "image/jpeg".to_string()
-    } else {
-        lower
-    }
-}
-
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
@@ -954,39 +871,23 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     )
 }
 
-fn push_image_if_valid(
-    mime: &str,
-    data_base64: &str,
-    images: &mut Vec<ContentPart>,
-    lines: &mut Vec<String>,
-) {
-    if !is_supported_image_mime(mime) {
-        lines.push(format!("[unsupported image mimeType: {mime}]"));
-        return;
-    }
-    let trimmed = data_base64.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if trimmed.len() > MAX_MCP_IMAGE_BASE64_BYTES {
-        lines.push(format!(
-            "[image omitted: {mime} exceeds {} byte limit]",
-            MAX_MCP_IMAGE_BASE64_BYTES
-        ));
-        return;
-    }
+fn push_image(data: &str, images: &mut Vec<ContentPart>, lines: &mut Vec<String>) {
     if images.len() >= MAX_MCP_IMAGES_PER_RESULT {
         lines.push(format!(
-            "[image omitted: at most {MAX_MCP_IMAGES_PER_RESULT} images per result]"
+            "[image left out: at most {MAX_MCP_IMAGES_PER_RESULT} images per result]"
         ));
         return;
     }
-    let normalized = normalize_image_mime(mime);
-    images.push(ContentPart::Image {
-        media_type: normalized.clone(),
-        data_base64: trimmed.to_string(),
-    });
-    lines.push(format!("[image attached: {normalized}]"));
+    match images::check(data) {
+        Ok((media_type, data_base64)) => {
+            lines.push(format!("[image attached: {media_type}]"));
+            images.push(ContentPart::Image {
+                media_type: media_type.into(),
+                data_base64,
+            });
+        }
+        Err(why) => lines.push(format!("[image left out: {why}]")),
+    }
 }
 
 fn extract_embedded_resource(res: &Value, lines: &mut Vec<String>, images: &mut Vec<ContentPart>) {
@@ -999,11 +900,11 @@ fn extract_embedded_resource(res: &Value, lines: &mut Vec<String>, images: &mut 
             lines.push(format!("[resource {uri}]\n{text}"));
         }
     } else if let Some(blob) = res.get("blob").and_then(|b| b.as_str()) {
-        if is_supported_image_mime(mime) {
+        if mime.trim().to_ascii_lowercase().starts_with("image/") {
             if !uri.is_empty() {
                 lines.push(format!("[resource {uri}]"));
             }
-            push_image_if_valid(mime, blob, images, lines);
+            push_image(blob, images, lines);
         } else {
             let approx_bytes = blob.len().saturating_mul(3) / 4;
             lines.push(format!(
@@ -1031,12 +932,8 @@ fn extract_mcp_content_blocks(items: &[Value]) -> (String, Vec<ContentPart>) {
                 }
             }
             "image" => {
-                let mime = item
-                    .get("mimeType")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("image/png");
-                let data = item.get("data").and_then(|d| d.as_str()).unwrap_or("");
-                push_image_if_valid(mime, data, &mut images, &mut lines);
+                let data = item["data"].as_str().unwrap_or_default();
+                push_image(data, &mut images, &mut lines);
             }
             "resource" => {
                 if let Some(res) = item.get("resource") {
