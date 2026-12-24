@@ -103,6 +103,7 @@ impl ToolGate {
         ctx: &ToolContext,
     ) -> GatedOutput {
         let start = Instant::now();
+        let root = &ctx.policy.canonical_root;
         if crate::turn::stopped() {
             return GatedOutput {
                 output: ToolOutput::err("not run: the user stopped the turn"),
@@ -115,7 +116,7 @@ impl ToolGate {
                 "arguments for '{name}' were not valid JSON, so the tool was not run. They may have \
                  been cut off by the output limit: retry with smaller arguments. Received: {shown}"
             );
-            self.record("tool_call", name, &args, false, true, start, &msg);
+            self.record("tool_call", name, &args, false, true, start, &msg, root);
             return GatedOutput {
                 output: ToolOutput::err(msg),
                 hook_context: Vec::new(),
@@ -129,14 +130,13 @@ impl ToolGate {
             fix_types(&schema, &mut args);
             if !args.is_object() {
                 let msg = takes_an_object(name, &schema);
-                self.record("tool_call", name, &args, false, true, start, &msg);
+                self.record("tool_call", name, &args, false, true, start, &msg, root);
                 return GatedOutput {
                     output: ToolOutput::err(msg),
                     hook_context: Vec::new(),
                 };
             }
         }
-        let root = &ctx.policy.canonical_root;
         let pre = self.hooks.run_event(
             HookEvent::PreToolUse,
             root,
@@ -151,7 +151,7 @@ impl ToolGate {
             let reason = pre
                 .block_reason
                 .unwrap_or_else(|| "blocked by PreToolUse hook".into());
-            self.record("hook_block", name, &args, false, true, start, &reason);
+            self.record("hook_block", name, &args, false, true, start, &reason, root);
             return GatedOutput {
                 output: ToolOutput::err(format!("Blocked by PreToolUse hook: {reason}")),
                 hook_context: Vec::new(),
@@ -212,6 +212,7 @@ impl ToolGate {
             output.is_error,
             start,
             &output.content,
+            root,
         );
         GatedOutput {
             output,
@@ -229,17 +230,20 @@ impl ToolGate {
         is_error: bool,
         start: Instant,
         detail: &str,
+        root: &std::path::Path,
     ) {
         if let Some(audit) = &self.audit {
+            // The model may have been given a key by the user, or found it in some other way.
+            let safe = |text: String| crate::secrets::redact(&text, root).unwrap_or(text);
             audit.log(
                 &self.session_id,
                 kind,
                 Some(name),
-                Some(args.to_string()),
+                Some(safe(args.to_string())),
                 allowed,
                 is_error,
                 Some(start.elapsed().as_millis() as u64),
-                Some(detail.chars().take(180).collect()),
+                Some(safe(detail.to_string()).chars().take(180).collect()),
             );
         }
     }
