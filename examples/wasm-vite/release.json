@@ -1,6 +1,6 @@
 {
-  "version": "0.9.0",
-  "sizeMiB": 6.6,
-  "startMs": 6,
+  "version": "0.9.1",
+  "sizeMiB": 6.8,
+  "startMs": 8,
   "measuredOn": "macOS arm64, Apple M6"
 }
