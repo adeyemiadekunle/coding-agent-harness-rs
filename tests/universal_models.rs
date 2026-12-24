@@ -951,6 +951,12 @@ fn anthropic_prompt_caching_and_custom_headers() {
     let body = &tr.bodies.lock().unwrap()[0];
     assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+    // The conversation is cached up to its end, so that the next step does not pay for it again.
+    let last = body["messages"].as_array().unwrap().last().unwrap();
+    let block = last["content"].as_array().unwrap().last().unwrap();
+    assert_eq!(block["cache_control"]["type"], "ephemeral");
+    let marks = body.to_string().matches("cache_control").count();
+    assert!(marks <= 4, "Anthropic allows four, not {marks}");
     let hdrs = &tr.headers.lock().unwrap()[0];
     assert!(hdrs.iter().any(|(k, v)| k == "X-Tenant" && v == "acme"));
 }

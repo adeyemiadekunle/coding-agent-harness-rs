@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- For Rust programs: `TokenUsage` has a new field, `cache_write_tokens`, and `FileSnapshot` and `TurnCheckpoint` have new fields too, and so has `ToolGate`.
+
+### Security
+- Undoing, or rolling back a script that failed, no longer writes outside of the project when a command has put a link in place of a file or folder.
+
+### Fixed
+- A `kestrel run` that fails saves its conversation, and prints the command to go on with. It used to be lost.
+- Kestrel waits as long as a provider asks, up to five minutes, and longer than before when it is overloaded. A limit of one minute used to end a long task. If the fallback models fail too, you see why your own model failed, and subagents use the fallback models as well.
+- `/undo` takes back what shell commands and custom tools changed. It used to skip such changes, and could undo an older turn instead. It says what it cannot take back: large files, files that Git ignores, and files that a command moved into the project. Background tasks are not covered.
+- File search understands patterns such as `*.{ts,tsx}`, finds files in dot folders when the pattern names one, and says when only dotfiles match.
+- When the context fills up, results that the model has not seen yet are kept. They could be cut to a few lines before the model had read them.
+- Edited Rust code is checked together with its tests, and TypeScript projects that are split into several configs are really checked. A command only counts as a check for the code it looked at.
+- Changing a setting with a command keeps the comments and order of `kestrel.toml`.
+- Keys saved at the same moment are all kept.
+- With an Anthropic key, the conversation is cached between steps, which makes long tasks cheaper. The cost shown counts what caching costs.
+
 ## [0.9.1] - 2026-12-24
 
 **Please update.** This version closes ways in which a project you open, or a command of the model, could reach further than it should. Sign-in, resources and prompts of MCP servers are new too.

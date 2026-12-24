@@ -4,7 +4,7 @@ use crate::process::run_captured;
 use crate::sandbox::build_sandboxed_command;
 use crate::tools::search_tools::walk_files;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
-use crate::verify::checks_for;
+use crate::verify::{checks_for, CARGO_CHECK};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Serialize;
@@ -105,6 +105,16 @@ impl DiagnosticsReport {
 
 /// Runs one check command in `dir`.
 pub fn run_check(policy: &WorkspacePolicy, cmd: &str, dir: &Path) -> Result<DiagnosticsReport> {
+    let report = run_once(policy, cmd, dir)?;
+    // Without a network, dependencies that only the tests need may be missing. The code itself can
+    // still be checked.
+    if cmd == CARGO_CHECK && !report.clean && report.diagnostics.is_empty() {
+        return run_once(policy, cmd.trim_end_matches(" --all-targets"), dir);
+    }
+    Ok(report)
+}
+
+fn run_once(policy: &WorkspacePolicy, cmd: &str, dir: &Path) -> Result<DiagnosticsReport> {
     let root = &policy.canonical_root;
     // Checks run compilers and build scripts, so they need the same approval as `bash`.
     policy.check_action(&ActionKind::ShellCommand(cmd.to_string()))?;

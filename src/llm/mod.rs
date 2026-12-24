@@ -286,7 +286,9 @@ impl LlmClient {
                 ProviderKind::Anthropic => usage.cached_tokens.min(usage.input_tokens),
                 _ => 0,
             };
-            let billed_input = (usage.input_tokens - cached) as f64 + cached as f64 * 0.1;
+            let billed_input = (usage.input_tokens - cached) as f64
+                + cached as f64 * 0.1
+                + usage.cache_write_tokens as f64 * 0.25;
             (billed_input / 1_000_000.0) * in_per_m
                 + (usage.output_tokens as f64 / 1_000_000.0) * out_per_m
         } else {

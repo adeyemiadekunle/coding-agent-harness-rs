@@ -156,6 +156,7 @@ impl AnthropicProvider {
             }
         }
 
+        mark_for_cache(&mut messages_json);
         let mut max_tokens = req.max_tokens.unwrap_or(caps.default_max_tokens);
         let mut body = serde_json::Map::new();
         body.insert("model".into(), json!(req.model));
@@ -335,6 +336,19 @@ impl AnthropicProvider {
     }
 }
 
+/// Each step sends the whole conversation again. Marking its end lets the next step read it from the
+/// cache. The message before that is marked too, as the cache is only looked for a limited number of
+/// blocks back. With the instructions and tools, that makes the four marks that are allowed.
+fn mark_for_cache(messages: &mut [Value]) {
+    let from_user = messages.iter_mut().rev().filter(|m| m["role"] == "user");
+    for message in from_user.take(2) {
+        let blocks = message["content"].as_array_mut();
+        if let Some(block) = blocks.and_then(|b| b.last_mut()?.as_object_mut()) {
+            block.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+        }
+    }
+}
+
 fn push_or_coalesce_anthropic(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
     if let Some(last) = messages.last_mut() {
         if last.get("role").and_then(|r| r.as_str()) == Some(role) {
@@ -370,6 +384,7 @@ fn parse_anthropic_usage(u_opt: Option<&Value>) -> TokenUsage {
         output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
         reasoning_tokens: 0,
         cached_tokens: cache_read,
+        cache_write_tokens: cache_create,
         cost_usd: None,
     }
 }

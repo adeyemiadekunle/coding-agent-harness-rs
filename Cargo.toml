@@ -32,7 +32,7 @@ base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 dirs = "7"
-glob = "0.3"
+globset = "0.4"
 ignore = "0.4"
 kestrel-core = { package = "kestrel-code-core", version = "0.9.1", path = "crates/kestrel-core" }
 ratatui = "0.29"
@@ -41,6 +41,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 toml = "1"
+toml_edit = { version = "0.25", features = ["serde"] }
 walkdir = "2"
 
 [dev-dependencies]

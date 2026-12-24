@@ -123,6 +123,7 @@ pub fn save(provider: ProviderKind, base_url: &str, key: &str) -> Result<SavedKe
 /// Like [`save`], for something that is not a model provider.
 pub(crate) fn save_for(account: &str, base_url: &str, key: &str) -> Result<SavedKey> {
     let path = index_path().context("no user config directory on this system")?;
+    let _lock = lock_file(INDEX_LOCK)?;
     let mut index = read_index(&path)?;
     let entry = entry_name(account, base_url);
     // Only the real environment: a workspace `.env` must not decide where keys are written.
@@ -158,6 +159,7 @@ pub fn remove(provider: ProviderKind, base_url: Option<&str>) -> Result<Vec<Save
 
 pub(crate) fn remove_for(account: &str, base_url: Option<&str>) -> Result<Vec<SavedKey>> {
     let path = index_path().context("no user config directory on this system")?;
+    let _lock = lock_file(INDEX_LOCK)?;
     let mut index = read_index(&path)?;
     let doomed: Vec<String> = index
         .keys
@@ -256,11 +258,19 @@ pub(crate) fn reload_for(account: &str, base_url: &str) -> Result<Option<String>
 
 /// Keeps other Kestrels from renewing the same saved key until the returned file is dropped.
 pub(crate) fn lock_for(account: &str, base_url: &str) -> Result<std::fs::File> {
+    let name = crate::plugins::sha256_hex(entry_name(account, base_url).as_bytes());
+    lock_file(&name[..16])
+}
+
+/// Held while `credentials.json` is read and written again, or two that save at the same time
+/// would lose one of the keys.
+const INDEX_LOCK: &str = "index";
+
+fn lock_file(name: &str) -> Result<std::fs::File> {
     let dir = index_path().context("no user config directory on this system")?;
     let dir = dir.with_file_name("locks");
     std::fs::create_dir_all(&dir)?;
-    let name = crate::plugins::sha256_hex(entry_name(account, base_url).as_bytes());
-    let file = std::fs::File::create(dir.join(&name[..16]))?;
+    let file = std::fs::File::create(dir.join(name))?;
     file.lock()?;
     Ok(file)
 }

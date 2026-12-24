@@ -3,7 +3,7 @@ use crate::codemode::render_tool_guide;
 use crate::codemode::tool_search::ToolCatalog;
 use crate::context::{
     build_system_prompt, compact_conversation, estimate_request_tokens, prune_old_tool_outputs,
-    workspace_state,
+    shorten_unread, workspace_state,
 };
 use crate::llm::capabilities::{compaction_threshold, ModelCapabilities, ModelSpec, ProviderKind};
 use crate::llm::transport::LlmError;
@@ -1683,6 +1683,12 @@ impl AgentHarness {
                 self.skill_index_sent = false;
             }
         }
+        let limit = compaction_threshold(self.client.capabilities.context_window, Some(usize::MAX));
+        let excess = self.context_tokens().saturating_sub(limit);
+        if excess > 0 {
+            let bytes = excess as f64 / self.token_ratio.unwrap_or(1.0) * 4.0;
+            shorten_unread(&mut self.session.messages, bytes as usize);
+        }
         Ok((before, self.context_tokens()))
     }
 
@@ -1841,23 +1847,8 @@ impl AgentHarness {
                 }
                 Err(err) if crate::turn::stopped() => return Err(err.into()),
                 Err(err) => {
-                    let retry_ms = match &err {
-                        LlmError::RateLimited { retry_after_ms, .. } => {
-                            Some(retry_after_ms.unwrap_or(500 * (1u64 << attempt.min(6))))
-                        }
-                        LlmError::HttpStatus { status, .. }
-                            if matches!(*status, 408 | 500 | 502 | 503 | 504 | 529) =>
-                        {
-                            Some(400 * (1u64 << attempt.min(6)))
-                        }
-                        // A local command is not retried: it may have done part of its work.
-                        LlmError::Transport(_)
-                            if self.client.spec.provider != ProviderKind::Command =>
-                        {
-                            Some(400 * (1u64 << attempt.min(6)))
-                        }
-                        _ => None,
-                    };
+                    let is_command = self.client.spec.provider == ProviderKind::Command;
+                    let retry_ms = retry_wait(&err, attempt, is_command);
 
                     if let Some(wait_ms) = retry_ms {
                         if attempt < self.config.max_retries {
@@ -1867,7 +1858,7 @@ impl AgentHarness {
                                 wait_ms,
                                 reason: err.to_string(),
                             });
-                            crate::turn::sleep(Duration::from_millis(wait_ms.min(10_000)));
+                            crate::turn::sleep(Duration::from_millis(wait_ms));
                             if crate::turn::stopped() {
                                 return Err(err.into());
                             }
@@ -1890,6 +1881,7 @@ impl AgentHarness {
             Some(Arc::new(HarnessSubagentSpawner {
                 client: self.client.clone(),
                 fast_client: self.router.fast_client().clone(),
+                fallbacks: self.router.fallbacks.clone(),
                 policy: self.policy.clone(),
                 checkpoints: self.checkpoints.clone(),
                 memory: self.memory.clone(),
@@ -1926,6 +1918,7 @@ impl AgentHarness {
                 hooks: self.hooks.clone(),
                 audit: Some(self.audit.clone()),
                 session_id: self.session.id.clone(),
+                verify_command: self.config.verify_command.clone(),
             },
         }
     }
@@ -2160,9 +2153,44 @@ fn refuse_repeat(call: &ToolCall, sink: &dyn EventSink) -> ToolOutput {
     out
 }
 
+/// How long to wait before asking the provider again, in milliseconds. `None` if that is no use.
+fn retry_wait(err: &LlmError, attempt: usize, is_command: bool) -> Option<u64> {
+    /// Someone may be waiting, so not for a limit that ends tomorrow.
+    const LONGEST: u64 = 5 * 60 * 1000;
+    // Limits often count what was used in the last minute, so three tries reach past that.
+    let patient = || (2_000 * 5u64.pow(attempt.min(3) as u32)).min(60_000);
+    let quick = || 400 * (1u64 << attempt.min(6));
+    match err {
+        LlmError::RateLimited {
+            message,
+            retry_after_ms,
+        } => {
+            let message = message.to_ascii_lowercase();
+            // Waiting does not add money to the account.
+            if message.contains("insufficient_quota") || message.contains("credit balance") {
+                return None;
+            }
+            match retry_after_ms {
+                Some(wait) if *wait > LONGEST => None,
+                // A little later, as limits are counted in whole seconds.
+                Some(wait) => Some(wait + 250),
+                None => Some(patient()),
+            }
+        }
+        LlmError::HttpStatus { status, .. } if matches!(*status, 503 | 529) => Some(patient()),
+        LlmError::HttpStatus { status, .. } if matches!(*status, 408 | 500 | 502 | 504) => {
+            Some(quick())
+        }
+        // A local command is not retried: it may have done part of its work.
+        LlmError::Transport(_) if !is_command => Some(quick()),
+        _ => None,
+    }
+}
+
 struct HarnessSubagentSpawner {
     client: Arc<LlmClient>,
     fast_client: Arc<LlmClient>,
+    fallbacks: Vec<Arc<LlmClient>>,
     policy: WorkspacePolicy,
     checkpoints: Arc<CheckpointManager>,
     memory: Arc<MemoryStore>,
@@ -2337,7 +2365,13 @@ impl SubagentRunner for HarnessSubagentSpawner {
             child_cfg.extra_instructions = Some(custom_instr.join("\n\n"));
         }
 
-        let mut child = AgentHarness::new(child_client, child_policy, child_cfg);
+        // A model that was asked for by name is not quietly replaced.
+        let fallbacks = match spec.model {
+            Some(_) => Vec::new(),
+            None => self.fallbacks.clone(),
+        };
+        let router = ModelRouter::new(child_client).with_fallbacks(fallbacks);
+        let mut child = AgentHarness::with_router(router, child_policy, child_cfg);
         if created_worktree.is_none() {
             child.checkpoints = self.checkpoints.clone();
             child.lsp = self.lsp.clone();
@@ -2511,5 +2545,41 @@ impl SubagentRunner for HarnessSubagentSpawner {
                 .map(|spec| self.run_subagent(spec, next_depth))
                 .collect()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_as_long_as_the_provider_asks() {
+        let limited = |message: &str, wait: Option<u64>| LlmError::RateLimited {
+            message: message.into(),
+            retry_after_ms: wait,
+        };
+        let status = |status| LlmError::HttpStatus {
+            status,
+            body: String::new(),
+        };
+        assert_eq!(
+            retry_wait(&limited("", Some(60_000)), 0, false),
+            Some(60_250)
+        );
+        assert_eq!(retry_wait(&limited("", Some(86_400_000)), 0, false), None);
+        assert_eq!(
+            retry_wait(&limited("insufficient_quota", None), 0, false),
+            None
+        );
+        // Without a hint, three tries outlast a limit per minute.
+        for err in [limited("", None), status(529)] {
+            let waits = (0..3).map(|i| retry_wait(&err, i, false).unwrap());
+            assert!(waits.sum::<u64>() > 60_000);
+        }
+        assert_eq!(retry_wait(&status(500), 0, false), Some(400));
+        assert_eq!(retry_wait(&status(401), 0, false), None);
+        let gone = LlmError::Transport("refused".into());
+        assert_eq!(retry_wait(&gone, 0, false), Some(400));
+        assert_eq!(retry_wait(&gone, 0, true), None);
     }
 }

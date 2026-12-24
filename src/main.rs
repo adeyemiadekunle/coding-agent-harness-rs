@@ -206,6 +206,7 @@ fn main() -> Result<()> {
                     )),
                     audit: Some(Arc::new(kestrel::hooks::AuditLogger::new(&workspace))),
                     session_id: "exec-code".into(),
+                    verify_command: config.verify_command.clone(),
                 },
             };
             let tool = kestrel::codemode::tool::CodeExecuteTool;
@@ -401,14 +402,24 @@ fn main() -> Result<()> {
             json_events,
         }) => {
             let img_parts = load_image_parts(&images)?;
-            if json_events {
-                let sink = JsonlEventSink;
-                let _ = harness.run_prompt(&prompt, img_parts, &sink)?;
+            let result = if json_events {
+                harness.run_prompt(&prompt, img_parts, &JsonlEventSink)
             } else {
                 let sink = TerminalEventSink::new(cli.show_thinking);
-                let _ = harness.run_prompt(&prompt, img_parts, &sink)?;
+                harness.run_prompt(&prompt, img_parts, &sink)
+            };
+            // Also after a failure, so that a long task can go on from where it was.
+            let saved = harness.session.save();
+            if let Err(e) = &saved {
+                eprintln!("warning: this session could not be saved: {e:#}");
             }
-            let _ = harness.session.save();
+            if result.is_err() && saved.is_ok() {
+                eprintln!(
+                    "The conversation so far is saved. To go on: kestrel --resume {} run \"continue\"",
+                    harness.session.id
+                );
+            }
+            result?;
         }
         Some(Commands::Serve {
             stdio: _,
