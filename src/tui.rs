@@ -4,6 +4,7 @@ use crate::credentials::{account, clean_key};
 use crate::llm::capabilities::{ModelSpec, ProviderKind};
 use crate::llm::{check_api_key, effective_base_url, is_key_missing, KeyCheck, LlmClient};
 use crate::policy::{ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode};
+use crate::session::{Said, Session};
 use crate::status::{self, Activity};
 use crate::turn::TurnControl;
 use anyhow::Result;
@@ -19,7 +20,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::collections::VecDeque;
 use std::io;
@@ -113,6 +114,10 @@ pub struct TuiApp {
     pub pending_approval: Option<ApprovalRequest>,
     /// The first line shown of what is to be approved.
     approval_scroll: std::cell::Cell<usize>,
+    /// The first row shown in the open list of models or commands.
+    list_offset: std::cell::Cell<usize>,
+    /// Where the running turn starts in the conversation.
+    turn_start: usize,
     pub key_prompt: Option<KeyPrompt>,
     pub should_quit: bool,
     /// Messages for the running turn that the model has not seen yet.
@@ -289,6 +294,8 @@ impl TuiApp {
             palette_entries: Self::build_palette_entries(harness),
             pending_approval: None,
             approval_scroll: Default::default(),
+            list_offset: Default::default(),
+            turn_start: 0,
             key_prompt: None,
             should_quit: false,
             steering: Vec::new(),
@@ -308,7 +315,68 @@ impl TuiApp {
         if let Some(note) = note.filter(|_| runs_unasked) {
             app.chat.push(ChatEntry::System(note.into()));
         }
+        // What was printed before is out of sight now.
+        for problem in &config.unknown_settings {
+            let note = format!("Unknown setting in {problem}");
+            app.chat.push(ChatEntry::System(note));
+        }
+        if !config.ignored_workspace_settings.is_empty() {
+            app.chat.push(ChatEntry::System(format!(
+                "{} setting(s) of this project are off until you have read them (`kestrel trust --list`) and run `kestrel trust`.",
+                config.ignored_workspace_settings.len()
+            )));
+        }
+        app.show_earlier(&harness.session);
         app
+    }
+
+    /// Shows the conversation of a session that goes on.
+    fn show_earlier(&mut self, session: &Session) {
+        let earlier = session.transcript();
+        if earlier.is_empty() {
+            return;
+        }
+        for said in earlier {
+            self.chat.push(match said {
+                Said::User(text) => {
+                    self.history.push(text.clone());
+                    ChatEntry::User(text)
+                }
+                Said::Assistant(text) => ChatEntry::Assistant(text),
+                Said::Summarized => {
+                    ChatEntry::System("Older messages were summarized for the model.".into())
+                }
+            });
+        }
+        self.chat.push(ChatEntry::System(
+            "This session goes on from here. PgUp shows more of it.".into(),
+        ));
+    }
+
+    /// Notes that a turn ended with this reply, which was usually shown already while it came in.
+    pub fn finish_turn(&mut self, reply: String) {
+        self.finish_streaming();
+        let letters = |text: &str| -> String { text.split_whitespace().collect() };
+        let this_turn = self.chat.get(self.turn_start..).unwrap_or(&self.chat);
+        let shown: String = this_turn
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Assistant(text) => Some(letters(text)),
+                _ => None,
+            })
+            .collect();
+        if !shown.contains(&letters(&reply)) {
+            self.chat.push(ChatEntry::Assistant(reply));
+        }
+    }
+
+    /// Draws a list so that the selected row is always in sight.
+    fn render_list(&self, f: &mut Frame, list: List, selected: usize, area: Rect) {
+        let mut state = ListState::default()
+            .with_offset(self.list_offset.get())
+            .with_selected(Some(selected));
+        f.render_stateful_widget(list, area, &mut state);
+        self.list_offset.set(state.offset());
     }
 
     pub fn build_palette_entries(harness: &AgentHarness) -> Vec<PaletteEntry> {
@@ -373,7 +441,13 @@ impl TuiApp {
                 max_steps,
                 model,
             } => {
+                // What the model said before its tool calls is not a part of its answer.
+                self.finish_streaming();
                 self.status_message = format!("step {step}/{max_steps} on {model}");
+            }
+            HarnessEvent::ReplyDiscarded => {
+                self.streaming_text.clear();
+                self.streaming_thinking.clear();
             }
             HarnessEvent::Status { activity, detail } => {
                 // It says "Answering" too, because the text may be out of sight.
@@ -467,6 +541,7 @@ impl TuiApp {
                 )));
             }
             HarnessEvent::EditsChecked { passed, report } => {
+                self.finish_streaming();
                 self.chat.push(ChatEntry::System(if passed {
                     "Edited code passes its checks.".into()
                 } else {
@@ -827,7 +902,7 @@ impl TuiApp {
                     .borders(Borders::ALL)
                     .title(format!(" {} model(s) ", filtered.len())),
             );
-            f.render_widget(list_widget, modal_chunks[1]);
+            self.render_list(f, list_widget, self.model_picker_idx, modal_chunks[1]);
         }
 
         if let Some(p) = &self.key_prompt {
@@ -891,7 +966,7 @@ impl TuiApp {
                     .borders(Borders::ALL)
                     .title(format!(" {} skill(s) & command(s) ", filtered.len())),
             );
-            f.render_widget(list_widget, modal_chunks[1]);
+            self.render_list(f, list_widget, self.command_picker_idx, modal_chunks[1]);
         }
 
         if let Some(ref req) = self.pending_approval {
@@ -960,6 +1035,17 @@ impl TuiApp {
             f.render_widget(popup, area);
         }
     }
+}
+
+/// The row of a list with `len` rows that a key leads to.
+fn moved(row: usize, key: KeyCode, len: usize) -> usize {
+    let to = match key {
+        KeyCode::Up => row.saturating_sub(1),
+        KeyCode::PageUp => row.saturating_sub(10),
+        KeyCode::Down => row + 1,
+        _ => row + 10,
+    };
+    to.min(len.saturating_sub(1))
 }
 
 /// Cuts a line into rows of at most `width` columns, without leaving anything out.
@@ -1148,14 +1234,7 @@ fn run_tui_loop(
             app.running_bg_tasks = h.tasks.running_count();
             match res {
                 Ok(reply) => {
-                    if !app.streaming_text.is_empty() {
-                        let txt = std::mem::take(&mut app.streaming_text);
-                        app.chat.push(ChatEntry::Assistant(txt));
-                    } else if !reply.trim().is_empty()
-                        && !matches!(app.chat.last(), Some(ChatEntry::Assistant(last)) if last == &reply)
-                    {
-                        app.chat.push(ChatEntry::Assistant(reply));
-                    }
+                    app.finish_turn(reply);
                 }
                 Err(err) => {
                     app.streaming_text.clear();
@@ -1222,7 +1301,9 @@ fn run_tui_loop(
         }
     }
     if let Some(h) = harness_slot {
-        let _ = h.session.save();
+        if h.session.has_messages() {
+            let _ = h.session.save();
+        }
     }
     Ok(())
 }
@@ -1410,14 +1491,9 @@ fn handle_key(
             KeyCode::Esc => {
                 app.show_model_picker = false;
             }
-            KeyCode::Up => {
-                app.model_picker_idx = app.model_picker_idx.saturating_sub(1);
-            }
-            KeyCode::Down => {
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
                 let len = app.filtered_models().len();
-                if len > 0 && app.model_picker_idx + 1 < len {
-                    app.model_picker_idx += 1;
-                }
+                app.model_picker_idx = moved(app.model_picker_idx, key.code, len);
             }
             KeyCode::Backspace => {
                 app.model_filter.pop();
@@ -1447,14 +1523,9 @@ fn handle_key(
             KeyCode::Esc => {
                 app.show_command_palette = false;
             }
-            KeyCode::Up => {
-                app.command_picker_idx = app.command_picker_idx.saturating_sub(1);
-            }
-            KeyCode::Down => {
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
                 let len = app.filtered_palette().len();
-                if len > 0 && app.command_picker_idx + 1 < len {
-                    app.command_picker_idx += 1;
-                }
+                app.command_picker_idx = moved(app.command_picker_idx, key.code, len);
             }
             KeyCode::Backspace => {
                 app.command_filter.pop();
@@ -1602,6 +1673,7 @@ fn submit(
     }
 
     if let Some(mut h) = harness_slot.take() {
+        app.turn_start = app.chat.len();
         app.chat.push(ChatEntry::User(line.clone()));
         app.busy = true;
         app.streaming_text.clear();
@@ -1645,7 +1717,13 @@ fn handle_tui_slash(
             app.chat.clear();
             app.tools_log.clear();
             if let Some(h) = harness_slot.as_mut() {
-                h.session.messages.clear();
+                if let Err(e) = h.clear_conversation() {
+                    let note = format!("The earlier conversation could not be saved: {e:#}");
+                    app.chat.push(ChatEntry::Error(note));
+                }
+                app.total_in_tokens = 0;
+                app.total_out_tokens = 0;
+                app.total_cost_usd = 0.0;
             }
             app.status_message = "Conversation cleared".into();
         }

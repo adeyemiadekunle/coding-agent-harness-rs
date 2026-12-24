@@ -7,14 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `kestrel --continue` (`-c`) goes on with the last session of the project.
+- A session that goes on shows the earlier conversation. The screen used to stay empty.
+- Kestrel names settings that it does not know, and what you probably meant: ``defualt_model (did you mean `default_model`?)``. They used to be ignored without a word.
+
 ### Changed
+- `kestrel repl` saves the conversation after each turn. Before, only `/save` did.
+- `/clear` starts a new session. The earlier conversation stays saved, and `--continue` does not bring it back.
+- `--json-events` has a new event, `reply_discarded`: the text of the current reply is void, as it starts again.
+- For Rust programs: `HarnessConfig` has a new field, `unknown_settings`, and `Session` has `after_clear` and `commands`. `HarnessEvent::ReplyDiscarded` and `StreamEvent::Restarted` are new.
 - For Rust programs: `TokenUsage` has a new field, `cache_write_tokens`, and `FileSnapshot` and `TurnCheckpoint` have new fields too, and so has `ToolGate`.
 
 ### Security
+- A session is always saved in its own project, whatever its file says. A file that came with a project could make Kestrel write elsewhere.
 - Undoing, or rolling back a script that failed, no longer writes outside of the project when a command has put a link in place of a file or folder.
 
 ### Fixed
 - Errors of compilers that print in color, as with `CARGO_TERM_COLOR=always`, are found when Kestrel checks its edits. The edits used to pass as fine.
+- The terminal app no longer shows an answer twice when the model said something before using a tool, when a reply broke off and started again, or when it reached the output limit. If a fallback model takes over in the middle of an answer, only its own answer is shown.
+- The lists of models and commands scroll with the selection. PgUp and PgDn move ten rows.
+- Messages and tool descriptions name `kestrel.toml` and `.kestrel` instead of the old `harness.toml` and `.harness`. The old files still work.
 - A `kestrel run` that fails saves its conversation, and prints the command to go on with. It used to be lost.
 - Kestrel waits as long as a provider asks, up to five minutes, and longer than before when it is overloaded. A limit of one minute used to end a long task. If the fallback models fail too, you see why your own model failed, and subagents use the fallback models as well.
 - `/undo` takes back what shell commands and custom tools changed. It used to skip such changes, and could undo an older turn instead. It says what it cannot take back: large files, files that Git ignores, and files that a command moved into the project. Background tasks are not covered.

@@ -9,7 +9,7 @@ impl Tool for MemorySaveTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "memory_save".into(),
-            description: "Save or update a durable cross-session memory entry (stored in .harness/memory.json or global config) so future sessions automatically recall it.".into(),
+            description: "Save or update a durable cross-session memory entry (stored in .kestrel/memory.json or global config) so future sessions automatically recall it.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

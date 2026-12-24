@@ -66,6 +66,8 @@ pub enum HarnessEvent {
         wait_ms: u64,
         reason: String,
     },
+    /// The part of a reply that has come in so far is void, as the reply starts again.
+    ReplyDiscarded,
     ModelFailover {
         from: String,
         to: String,
@@ -178,6 +180,7 @@ impl Serialize for HarnessEvent {
                 wait_ms: u64,
                 reason: &'a str,
             },
+            ReplyDiscarded,
             ModelFailover {
                 from: &'a str,
                 to: &'a str,
@@ -264,6 +267,7 @@ impl Serialize for HarnessEvent {
                 wait_ms: *wait_ms,
                 reason,
             },
+            Self::ReplyDiscarded => Wire::ReplyDiscarded,
             Self::ModelFailover { from, to, reason } => Wire::ModelFailover { from, to, reason },
             Self::ArchitectPlanGenerated {
                 model,
@@ -488,6 +492,9 @@ impl EventSink for TerminalEventSink {
             } => {
                 eprintln!("\x1b[33m[retry #{attempt}]\x1b[0m waiting {wait_ms}ms ({reason})");
             }
+            HarnessEvent::ReplyDiscarded => {
+                eprintln!("\n\x1b[33m[the reply broke off and starts again]\x1b[0m");
+            }
             HarnessEvent::ModelFailover { from, to, reason } => {
                 eprintln!("\x1b[33m[failover]\x1b[0m {from} -> {to} ({reason})");
             }
@@ -658,8 +665,10 @@ impl EventSink for RememberText<'_> {
     fn on_event(&self, event: &HarnessEvent) {
         match event {
             HarnessEvent::TextDelta(text) => self.1.lock().unwrap().push_str(text),
-            // The reply starts again.
-            HarnessEvent::RetryScheduled { .. } => self.1.lock().unwrap().clear(),
+            // It is void, or a message of its own.
+            HarnessEvent::RetryScheduled { .. } | HarnessEvent::ReplyDiscarded => {
+                self.1.lock().unwrap().clear()
+            }
             _ => {}
         }
         self.0.on_event(event);
@@ -802,6 +811,26 @@ impl AgentHarness {
         self.skills = Arc::new(all);
     }
 
+    /// Starts a new session. The conversation so far stays saved as the old one.
+    pub fn clear_conversation(&mut self) -> Result<()> {
+        if !self.session.has_messages() {
+            self.session.messages.clear();
+            return Ok(());
+        }
+        let mut new = Session::new(
+            self.session.model_spec.clone(),
+            self.session.workspace_root.clone(),
+        );
+        new.after_clear = true;
+        let old = std::mem::replace(&mut self.session, new);
+        self.plan.lock().unwrap().clear();
+        self.vm_state.lock().unwrap().clear();
+        // Saved after the old one, so that `--continue` finds it.
+        old.save()?;
+        self.session.save()?;
+        Ok(())
+    }
+
     /// Runs the command or skill that `line` starts. A prompt of an MCP server is fetched as part of
     /// the turn, so that it can be stopped.
     pub fn run_command(&mut self, line: &str, sink: &dyn EventSink) -> Result<String> {
@@ -822,7 +851,10 @@ impl AgentHarness {
             return Ok(String::new());
         };
         match expanded? {
-            Some((_, prompt, images)) => self.run_prompt(&prompt, images, sink),
+            Some((_, prompt, images)) => {
+                self.session.remember_command(line, &prompt);
+                self.run_prompt(&prompt, images, sink)
+            }
             None => self.run_prompt(line, Vec::new(), sink),
         }
     }
@@ -1277,6 +1309,9 @@ impl AgentHarness {
                     .filter(|e| e.is_unreadable_tool_call());
                 if let Some(error) = unreadable.filter(|_| may_try_again) {
                     broken_replies += 1;
+                    if !unsaved_text.lock().unwrap().is_empty() {
+                        sink.on_event(&HarnessEvent::ReplyDiscarded);
+                    }
                     sink.on_event(&HarnessEvent::RetryScheduled {
                         attempt: broken_replies,
                         wait_ms: 0,
@@ -1498,7 +1533,7 @@ impl AgentHarness {
             }
 
             if !extra_image_parts.is_empty() {
-                let mut parts = vec![ContentPart::text("Attached image(s) from tool output:")];
+                let mut parts = vec![ContentPart::text(crate::context::TOOL_IMAGES)];
                 parts.extend(extra_image_parts);
                 self.session.messages.push(Message {
                     role: Role::User,
@@ -1779,6 +1814,7 @@ impl AgentHarness {
         let mut attempt = 0usize;
         loop {
             let streamed_text = std::cell::Cell::new(false);
+            let streamed_thinking = std::cell::Cell::new(false);
             set_status(sink, Activity::Waiting, short_name(&self.client));
             let mut activity = Activity::Waiting;
             let mut now = |new: Activity, detail: &str| {
@@ -1794,8 +1830,14 @@ impl AgentHarness {
                     streamed_text.set(true);
                     sink.on_event(&HarnessEvent::TextDelta(t));
                 }
+                StreamEvent::Restarted => {
+                    if streamed_text.replace(false) | streamed_thinking.replace(false) {
+                        sink.on_event(&HarnessEvent::ReplyDiscarded);
+                    }
+                }
                 StreamEvent::ThinkingDelta(t) => {
                     now(Activity::Thinking, "");
+                    streamed_thinking.set(true);
                     sink.on_event(&HarnessEvent::ThinkingDelta(t));
                 }
                 StreamEvent::ToolCallStart { name, .. } => {
@@ -1853,6 +1895,9 @@ impl AgentHarness {
                     if let Some(wait_ms) = retry_ms {
                         if attempt < self.config.max_retries {
                             attempt += 1;
+                            if streamed_text.get() || streamed_thinking.get() {
+                                sink.on_event(&HarnessEvent::ReplyDiscarded);
+                            }
                             sink.on_event(&HarnessEvent::RetryScheduled {
                                 attempt,
                                 wait_ms,
@@ -2446,7 +2491,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
 
         if let Some(wt) = created_worktree {
             let commit_msg = format!(
-                "harness subagent ({})",
+                "kestrel subagent ({})",
                 spec.role
                     .as_deref()
                     .or(spec.preset.as_deref())

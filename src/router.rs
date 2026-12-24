@@ -121,6 +121,7 @@ impl ModelRouter {
                     }
                     fb_req.stream = stream && fb.capabilities.supports_streaming;
                     let fb_has_cb = fb_req.stream && cb_present;
+                    forward(StreamEvent::Restarted);
                     match fb.complete(&fb_req, if fb_has_cb { Some(&mut forward) } else { None }) {
                         Ok((resp, used_xml)) => {
                             return Ok((resp, used_xml, Some((from_id, fb.spec.canonical_id()))));
