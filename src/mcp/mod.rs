@@ -1,4 +1,8 @@
-use crate::llm::transport::{DefaultHttpTransport, HttpTransport};
+pub mod keys;
+mod skills;
+pub use skills::McpSkill;
+
+use crate::llm::transport::{DefaultHttpTransport, HttpTransport, LlmError};
 use crate::llm::types::ToolDefinition;
 use crate::policy::ActionKind;
 use crate::sandbox::is_secret_env_var;
@@ -8,9 +12,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The version that starts with a handshake, and the one that describes itself in each request.
+const HANDSHAKE_VERSION: &str = "2024-11-05";
+const STATELESS_VERSION: &str = "2026-07-28";
+const SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpServerConfig {
@@ -21,6 +31,13 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub url: Option<String>,
+    /// The variable that holds the key for `url`. Without one, Kestrel uses the key saved with
+    /// `kestrel mcp login`, if there is one.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// More headers for `url`. `${NAME}` stands for the value of a variable.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 enum McpTransport {
@@ -28,13 +45,15 @@ enum McpTransport {
     Http {
         url: String,
         transport: Arc<dyn HttpTransport>,
+        session: Mutex<Option<String>>,
+        headers: Vec<(String, String)>,
     },
 }
 
 struct StdioSession {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    messages: mpsc::Receiver<Result<(Value, bool)>>,
     use_content_length: bool,
     _group: crate::process::GroupRegistration,
 }
@@ -52,6 +71,8 @@ pub struct McpClient {
     pub server_name: String,
     transport: McpTransport,
     next_id: AtomicU64,
+    stateless: AtomicBool,
+    skills: AtomicBool,
 }
 
 impl McpClient {
@@ -84,7 +105,16 @@ impl McpClient {
             .spawn()
             .with_context(|| format!("failed spawning MCP server '{name}' ({command})"))?;
         let stdin = child.stdin.take().context("missing MCP stdin")?;
-        let stdout = BufReader::new(child.stdout.take().context("missing MCP stdout")?);
+        let mut stdout = BufReader::new(child.stdout.take().context("missing MCP stdout")?);
+        // Read on a thread, so that waiting for an answer can have an end.
+        let (sender, messages) = mpsc::channel();
+        std::thread::spawn(move || loop {
+            let message = read_jsonrpc_message(&mut stdout);
+            let last = message.is_err();
+            if sender.send(message).is_err() || last {
+                return;
+            }
+        });
 
         let client = Arc::new(Self {
             server_name: name.to_string(),
@@ -92,21 +122,15 @@ impl McpClient {
                 _group: crate::process::register_group(child.id()),
                 child,
                 stdin,
-                stdout,
+                messages,
                 use_content_length: false,
             })),
             next_id: AtomicU64::new(1),
+            stateless: Default::default(),
+            skills: Default::default(),
         });
 
-        let _init = client.rpc_call(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "kestrel", "version": env!("CARGO_PKG_VERSION") }
-            }),
-        )?;
-        client.rpc_notify("notifications/initialized", json!({}))?;
+        client.start()?;
         Ok(client)
     }
 
@@ -115,23 +139,130 @@ impl McpClient {
         url: &str,
         transport: Option<Arc<dyn HttpTransport>>,
     ) -> Result<Arc<Self>> {
+        Self::connect_http_with(name, url, Vec::new(), transport)
+    }
+
+    /// Connects with headers of its own, such as one with a key.
+    pub fn connect_http_with(
+        name: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        transport: Option<Arc<dyn HttpTransport>>,
+    ) -> Result<Arc<Self>> {
         let client = Arc::new(Self {
             server_name: name.to_string(),
             transport: McpTransport::Http {
                 url: url.to_string(),
                 transport: transport.unwrap_or_else(|| Arc::new(DefaultHttpTransport)),
+                session: Mutex::new(None),
+                headers,
             },
             next_id: AtomicU64::new(1),
+            stateless: Default::default(),
+            skills: Default::default(),
         });
-        let _init = client.rpc_call(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "kestrel", "version": env!("CARGO_PKG_VERSION") }
-            }),
-        )?;
+        client.start()?;
         Ok(client)
+    }
+
+    /// Agrees with the server on how to talk, and finds out whether it has skills.
+    fn start(&self) -> Result<()> {
+        let has_skills = |result: &Value| {
+            let extension = &result["capabilities"]["extensions"][SKILLS_EXTENSION];
+            extension.is_object()
+        };
+        let hello = json!({
+            "protocolVersion": HANDSHAKE_VERSION,
+            "capabilities": { "extensions": { SKILLS_EXTENSION: {} } },
+            "clientInfo": { "name": "kestrel", "version": env!("CARGO_PKG_VERSION") }
+        });
+        // The first start may download the server.
+        let started = self.rpc("initialize", hello, Some(Duration::from_secs(180)));
+        if let Ok(result) = &started {
+            self.rpc_notify("notifications/initialized", json!({}))?;
+            if has_skills(result) {
+                self.skills.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        // A newer server may know no handshake, or name its extensions only here. An older one
+        // may not answer at all.
+        self.stateless.store(true, Ordering::Relaxed);
+        let limit = Duration::from_secs(if started.is_ok() { 2 } else { 20 });
+        match self.rpc("server/discover", json!({}), Some(limit)) {
+            Ok(result) if started.is_err() || has_skills(&result) => {
+                self.skills.store(has_skills(&result), Ordering::Relaxed);
+                Ok(())
+            }
+            _ => {
+                self.stateless.store(false, Ordering::Relaxed);
+                started.map(|_| ())
+            }
+        }
+    }
+
+    fn has_skills(&self) -> bool {
+        self.skills.load(Ordering::Relaxed)
+    }
+
+    fn post(&self, msg: &Value, timeout_secs: u64) -> Result<crate::llm::transport::HttpResponse> {
+        let McpTransport::Http {
+            url,
+            transport,
+            session,
+            headers: own,
+        } = &self.transport
+        else {
+            bail!("not an HTTP server");
+        };
+        let session_id = session.lock().unwrap().clone();
+        let mut headers = vec![
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+        ];
+        headers.extend(own.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if let Some(id) = &session_id {
+            headers.push(("Mcp-Session-Id", id));
+        }
+        let params = &msg["params"];
+        let name = params["name"].as_str().or(params["uri"].as_str());
+        let name = name.map(header_value);
+        if self.stateless.load(Ordering::Relaxed) {
+            headers.push(("MCP-Protocol-Version", STATELESS_VERSION));
+            headers.push(("Mcp-Method", msg["method"].as_str().unwrap_or_default()));
+            if let Some(name) = &name {
+                headers.push(("Mcp-Name", name));
+            }
+        }
+        let body = serde_json::to_vec(msg)?;
+        let response = transport
+            .send("POST", url, &headers, Some(&body), timeout_secs)
+            .map_err(|e| match e {
+                LlmError::HttpStatus {
+                    status: status @ (401 | 403),
+                    ..
+                } => {
+                    let sent = own
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+                    anyhow::anyhow!(
+                        "it {} (HTTP {status}). `kestrel mcp login {}` saves a key for it. \
+                         Signing in through a browser is not supported",
+                        if sent {
+                            "refused the key"
+                        } else {
+                            "needs a key"
+                        },
+                        self.server_name
+                    )
+                }
+                e => anyhow::anyhow!("MCP HTTP error: {e}"),
+            })?;
+        let mut sent = response.headers.iter();
+        if let Some((_, id)) = sent.find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id")) {
+            *session.lock().unwrap() = Some(id.clone());
+        }
+        Ok(response)
     }
 
     fn rpc_notify(&self, method: &str, params: Value) -> Result<()> {
@@ -144,24 +275,28 @@ impl McpClient {
             McpTransport::Stdio(sess) => {
                 let mut g = sess.lock().unwrap();
                 let use_cl = g.use_content_length;
-                write_jsonrpc_message(&mut g.stdin, &msg, use_cl)?;
-                Ok(())
+                write_jsonrpc_message(&mut g.stdin, &msg, use_cl)
             }
-            McpTransport::Http { url, transport } => {
-                let body = serde_json::to_vec(&msg)?;
-                let _ = transport.send(
-                    "POST",
-                    url,
-                    &[("Content-Type", "application/json")],
-                    Some(&body),
-                    30,
-                );
+            McpTransport::Http { .. } => {
+                let _ = self.post(&msg, 30);
                 Ok(())
             }
         }
     }
 
-    fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
+    /// Sends a request and waits for its answer, for as long as it takes if there is no limit.
+    fn rpc(&self, method: &str, mut params: Value, limit: Option<Duration>) -> Result<Value> {
+        if self.stateless.load(Ordering::Relaxed) {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": STATELESS_VERSION,
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "kestrel", "version": env!("CARGO_PKG_VERSION")
+                },
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "extensions": { SKILLS_EXTENSION: {} }
+                },
+            });
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = json!({
             "jsonrpc": "2.0",
@@ -175,8 +310,21 @@ impl McpClient {
                 let mut g = sess.lock().unwrap();
                 let use_cl = g.use_content_length;
                 write_jsonrpc_message(&mut g.stdin, &req, use_cl)?;
+                let end = limit.map(|limit| Instant::now() + limit);
                 loop {
-                    let (v, saw_cl) = read_jsonrpc_message(&mut g.stdout)?;
+                    let message = match end {
+                        None => g.messages.recv().ok(),
+                        Some(end) => {
+                            let left = end.saturating_duration_since(Instant::now());
+                            match g.messages.recv_timeout(left) {
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    bail!("no answer to '{method}' from '{}'", self.server_name)
+                                }
+                                received => received.ok(),
+                            }
+                        }
+                    };
+                    let (v, saw_cl) = message.context("the MCP server has stopped")??;
                     if saw_cl {
                         g.use_content_length = true;
                     }
@@ -185,18 +333,12 @@ impl McpClient {
                     }
                 }
             }
-            McpTransport::Http { url, transport } => {
-                let body = serde_json::to_vec(&req)?;
-                let http_resp = transport
-                    .send(
-                        "POST",
-                        url,
-                        &[("Content-Type", "application/json")],
-                        Some(&body),
-                        60,
-                    )
-                    .map_err(|e| anyhow::anyhow!("MCP HTTP error: {e}"))?;
-                serde_json::from_slice(&http_resp.body)?
+            McpTransport::Http { .. } => {
+                let secs = limit.map_or(60, |limit| limit.as_secs());
+                let response = self.post(&req, secs)?;
+                read_http_answer(&response.body, id).with_context(|| {
+                    format!("the MCP server answered with HTTP {}", response.status)
+                })?
             }
         };
 
@@ -204,6 +346,10 @@ impl McpClient {
             bail!("MCP error from '{}': {err}", self.server_name);
         }
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
+        self.rpc(method, params, None)
     }
 
     pub fn list_tools(&self) -> Result<Vec<ToolDefinition>> {
@@ -293,7 +439,36 @@ impl McpClient {
     }
 }
 
-fn sanitize_ident(s: &str) -> String {
+/// A header can only hold plain text; anything else is sent as base64.
+fn header_value(raw: &str) -> String {
+    let plain = raw.chars().all(|c| c == ' ' || c.is_ascii_graphic());
+    if plain && raw.trim() == raw && !raw.starts_with("=?base64?") {
+        return raw.to_string();
+    }
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+    format!("=?base64?{encoded}?=")
+}
+
+/// The answer to request `id`: the whole body, or one event of a stream.
+fn read_http_answer(body: &[u8], id: u64) -> Result<Value> {
+    if let Ok(answer) = serde_json::from_slice(body) {
+        return Ok(answer);
+    }
+    let text = String::from_utf8_lossy(body).replace("\r\n", "\n");
+    text.split("\n\n")
+        .filter_map(|event| {
+            let data: Vec<&str> = event
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .collect();
+            serde_json::from_str::<Value>(&data.join("\n")).ok()
+        })
+        .find(|message| message["id"] == id)
+        .context("there is no answer in it")
+}
+
+pub fn sanitize_ident(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' {

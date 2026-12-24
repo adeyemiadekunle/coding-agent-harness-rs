@@ -5,10 +5,11 @@ use crate::llm::capabilities::{
     builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind, SystemRoleMode, ToolCallMode,
 };
 use crate::llm::ClientOptions;
-use crate::mcp::{McpClient, McpServerConfig};
+use crate::mcp::McpServerConfig;
 use crate::policy::PermissionMode;
 use crate::router::RouterConfig;
 use crate::sandbox::SandboxMode;
+use crate::skills::SkillRecord;
 use crate::tools::custom_tools::CustomToolConfig;
 use crate::tools::subagent_tool::SubagentPreset;
 use crate::tools::Tool;
@@ -70,6 +71,15 @@ impl std::fmt::Debug for MainConnection {
     }
 }
 
+/// What the MCP servers offer, and what went wrong.
+#[derive(Default)]
+pub struct McpConnections {
+    pub tools: Vec<std::sync::Arc<dyn Tool>>,
+    pub skills: Vec<SkillRecord>,
+    pub connected: bool,
+    pub problems: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessConfig {
     #[serde(default = "default_model_spec")]
@@ -92,6 +102,12 @@ pub struct HarnessConfig {
     /// Command to run instead of the built-in compile checks, such as `cargo test`.
     #[serde(default)]
     pub verify_command: Option<String>,
+    /// Offer the skills that come with Kestrel.
+    #[serde(default = "default_builtin_skills")]
+    pub builtin_skills: bool,
+    /// Skills not to use, by name.
+    #[serde(default)]
+    pub disabled_skills: Vec<String>,
     /// Offer `web_fetch`, and `web_search` when `BRAVE_SEARCH_API_KEY` is set.
     #[serde(default)]
     pub web: bool,
@@ -134,6 +150,10 @@ fn default_verify() -> bool {
     true
 }
 
+fn default_builtin_skills() -> bool {
+    true
+}
+
 fn default_stream() -> bool {
     true
 }
@@ -148,6 +168,8 @@ impl Default for HarnessConfig {
             max_steps: default_max_steps(),
             verify: true,
             verify_command: None,
+            builtin_skills: true,
+            disabled_skills: Vec::new(),
             web: false,
             compact_at_tokens: None,
             stream: default_stream(),
@@ -177,6 +199,9 @@ struct PartialHarnessConfig {
     compact_at_tokens: Option<usize>,
     verify: Option<bool>,
     verify_command: Option<String>,
+    builtin_skills: Option<bool>,
+    #[serde(default)]
+    disabled_skills: Vec<String>,
     web: Option<bool>,
     stream: Option<bool>,
     thinking_budget_tokens: Option<u32>,
@@ -456,6 +481,10 @@ impl HarnessConfig {
         if parsed.verify_command.is_some() {
             self.verify_command = parsed.verify_command;
         }
+        if let Some(builtin) = parsed.builtin_skills {
+            self.builtin_skills = builtin;
+        }
+        self.disabled_skills.extend(parsed.disabled_skills);
         if let Some(web) = parsed.web {
             self.web = web;
         }
@@ -578,29 +607,54 @@ impl HarnessConfig {
         Ok(removed)
     }
 
-    pub fn connect_configured_mcp_tools(&self) -> Vec<std::sync::Arc<dyn Tool>> {
-        let mut tools = Vec::new();
-        for cfg in &self.mcp_servers {
-            let client_res = if let Some(ref cmd) = cfg.command {
-                McpClient::connect_stdio(
-                    &cfg.name,
-                    cmd,
-                    &cfg.args,
-                    &cfg.env,
-                    &self.sandbox_passthrough_env,
-                )
-            } else if let Some(ref url) = cfg.url {
-                McpClient::connect_http(&cfg.name, url, None)
-            } else {
-                continue;
-            };
-            if let Ok(client) = client_res {
-                if let Ok(bridged) = client.bridge_all_tools() {
-                    tools.extend(bridged);
-                }
-            }
+    /// Starts or connects to the `[[mcp_servers]]`, all at the same time.
+    pub fn connect_mcp(&self) -> McpConnections {
+        let mut all = McpConnections::default();
+        for (cfg, found) in self.mcp_servers.iter().zip(self.connect_each_mcp()) {
+            all.tools.extend(found.tools);
+            all.skills.extend(found.skills);
+            all.connected |= found.connected;
+            let problems = found.problems.iter();
+            all.problems
+                .extend(problems.map(|p| format!("MCP server `{}`: {p}", cfg.name)));
         }
-        tools
+        all
+    }
+
+    /// What each of the `[[mcp_servers]]` has, in the same order.
+    pub(crate) fn connect_each_mcp(&self) -> Vec<McpConnections> {
+        let connect = |cfg: &McpServerConfig| {
+            let mut found = McpConnections::default();
+            let client = match cfg.connect(&self.sandbox_passthrough_env) {
+                Ok(client) => client,
+                Err(e) => {
+                    found.problems.push(format!("not connected: {e:#}"));
+                    return found;
+                }
+            };
+            found.connected = true;
+            match client.list_skills() {
+                Ok((skills, problems)) => {
+                    found.skills = skills.into_iter().map(SkillRecord::from).collect();
+                    found.problems.extend(problems);
+                }
+                Err(e) => found.problems.push(format!("no skills: {e:#}")),
+            }
+            match client.bridge_all_tools() {
+                Ok(tools) => found.tools = tools,
+                // A server may have only skills.
+                Err(_) if !found.skills.is_empty() => {}
+                Err(e) => found.problems.push(format!("no tools: {e:#}")),
+            }
+            found
+        };
+        std::thread::scope(|scope| {
+            let servers = self.mcp_servers.iter();
+            let running: Vec<_> = servers
+                .map(|cfg| scope.spawn(move || connect(cfg)))
+                .collect();
+            running.into_iter().map(|r| r.join().unwrap()).collect()
+        })
     }
 
     /// Resolves the main model, applying `KESTREL_API_KEY` and `KESTREL_BASE_URL` (or their

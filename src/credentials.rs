@@ -111,10 +111,17 @@ fn cache_name(path: &Path, entry: &str) -> String {
     format!("{}\0{entry}", path.display())
 }
 
+fn needs_account(provider: ProviderKind) -> Result<&'static str> {
+    account(provider).with_context(|| format!("provider '{provider}' does not use an API key"))
+}
+
 /// Saves a key for one provider endpoint and says where it went.
 pub fn save(provider: ProviderKind, base_url: &str, key: &str) -> Result<SavedKey> {
-    let account = account(provider)
-        .with_context(|| format!("provider '{provider}' does not use an API key"))?;
+    save_for(needs_account(provider)?, base_url, key)
+}
+
+/// Like [`save`], for something that is not a model provider.
+pub(crate) fn save_for(account: &str, base_url: &str, key: &str) -> Result<SavedKey> {
     let path = index_path().context("no user config directory on this system")?;
     let mut index = read_index(&path)?;
     let entry = entry_name(account, base_url);
@@ -146,8 +153,10 @@ pub fn save(provider: ProviderKind, base_url: &str, key: &str) -> Result<SavedKe
 
 /// Removes every key saved for a provider, or only the one for `base_url`.
 pub fn remove(provider: ProviderKind, base_url: Option<&str>) -> Result<Vec<SavedKey>> {
-    let account = account(provider)
-        .with_context(|| format!("provider '{provider}' does not use an API key"))?;
+    remove_for(needs_account(provider)?, base_url)
+}
+
+pub(crate) fn remove_for(account: &str, base_url: Option<&str>) -> Result<Vec<SavedKey>> {
     let path = index_path().context("no user config directory on this system")?;
     let mut index = read_index(&path)?;
     let doomed: Vec<String> = index
@@ -198,7 +207,10 @@ pub fn list() -> Result<Vec<SavedKey>> {
 
 /// Says where the key for this endpoint is saved, without opening the credential store.
 pub fn find(provider: ProviderKind, base_url: &str) -> Option<SavedKey> {
-    let account = account(provider)?;
+    find_for(account(provider)?, base_url)
+}
+
+pub(crate) fn find_for(account: &str, base_url: &str) -> Option<SavedKey> {
     let base_url = base_url.trim_end_matches('/');
     list()
         .ok()?
@@ -208,7 +220,11 @@ pub fn find(provider: ProviderKind, base_url: &str) -> Option<SavedKey> {
 
 /// Reads the key saved for this endpoint. `Ok(None)` means none was saved.
 pub fn load(provider: ProviderKind, base_url: &str) -> Result<Option<String>> {
-    let (Some(account), Some(path)) = (account(provider), index_path()) else {
+    account(provider).map_or(Ok(None), |account| load_for(account, base_url))
+}
+
+pub(crate) fn load_for(account: &str, base_url: &str) -> Result<Option<String>> {
+    let Some(path) = index_path() else {
         return Ok(None);
     };
     let entry = entry_name(account, base_url);

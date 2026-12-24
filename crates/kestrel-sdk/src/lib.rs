@@ -13,6 +13,7 @@ pub use kestrel::llm::capabilities::{
 };
 pub use kestrel::llm::types::{ContentPart, TokenUsage, ToolDefinition};
 pub use kestrel::llm::{list_provider_models, ClientOptions, LlmClient, RemoteModelInfo};
+pub use kestrel::mcp::McpServerConfig;
 pub use kestrel::memory::{MemoryEntry, MemoryScope, MemoryStore};
 pub use kestrel::plugins::{
     PluginManager, PluginManifest, PluginRecord, PluginScope, PluginTrustStatus,
@@ -128,6 +129,8 @@ pub struct HeadlessHarnessBuilder {
     custom_tools: Vec<Arc<dyn Tool>>,
     subagent_presets: Vec<SubagentPreset>,
     skill_dirs: Vec<PathBuf>,
+    mcp_servers: Vec<McpServerConfig>,
+    connect_mcp: bool,
     plugin_dirs: Vec<PathBuf>,
     trust_store_path: Option<PathBuf>,
     trust_workspace: bool,
@@ -154,6 +157,8 @@ impl HeadlessHarnessBuilder {
             custom_tools: Vec::new(),
             subagent_presets: Vec::new(),
             skill_dirs: Vec::new(),
+            mcp_servers: Vec::new(),
+            connect_mcp: true,
             plugin_dirs: Vec::new(),
             trust_store_path: None,
             trust_workspace: false,
@@ -275,6 +280,18 @@ impl HeadlessHarnessBuilder {
         self
     }
 
+    /// Adds an MCP server to those in the settings, or replaces the one with its name.
+    pub fn mcp_server(mut self, server: McpServerConfig) -> Self {
+        self.mcp_servers.push(server);
+        self
+    }
+
+    /// Whether [`build`](Self::build) starts or connects to the MCP servers (default true).
+    pub fn connect_mcp(mut self, connect: bool) -> Self {
+        self.connect_mcp = connect;
+        self
+    }
+
     pub fn plugin_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.plugin_dirs.push(dir.into());
         self
@@ -313,6 +330,10 @@ impl HeadlessHarnessBuilder {
             &trust_store,
         ));
         plugins_mgr.apply_to_config(&mut config);
+        for server in self.mcp_servers {
+            config.mcp_servers.retain(|s| s.name != server.name);
+            config.mcp_servers.push(server);
+        }
         let requested_model = self.model.unwrap_or_else(|| config.default_model.clone());
         let (resolved_spec, opts) = config.resolve_main_model(
             &requested_model,
@@ -390,7 +411,14 @@ impl HeadlessHarnessBuilder {
         if !presets.is_empty() {
             harness.set_subagent_presets(presets);
         }
+        let mcp = if self.connect_mcp {
+            config.connect_mcp()
+        } else {
+            Default::default()
+        };
+        harness.add_mcp_skills(mcp.skills);
         let mut all_extra = config.build_custom_tools();
+        all_extra.extend(mcp.tools);
         all_extra.extend(self.custom_tools);
         if !all_extra.is_empty() {
             harness.set_extra_deferred_tools(all_extra);
@@ -399,6 +427,7 @@ impl HeadlessHarnessBuilder {
         Ok(HeadlessHarness {
             inner: harness,
             config,
+            mcp_problems: mcp.problems,
         })
     }
 }
@@ -408,6 +437,7 @@ impl HeadlessHarnessBuilder {
 pub struct HeadlessHarness {
     inner: AgentHarness,
     config: HarnessConfig,
+    mcp_problems: Vec<String>,
 }
 
 impl HeadlessHarness {
@@ -425,6 +455,11 @@ impl HeadlessHarness {
 
     pub fn config(&self) -> &HarnessConfig {
         &self.config
+    }
+
+    /// Why MCP servers, or some of their skills, cannot be used. An agent works without them.
+    pub fn mcp_problems(&self) -> &[String] {
+        &self.mcp_problems
     }
 
     pub fn list_models(&self) -> Vec<CatalogItem> {
@@ -744,6 +779,98 @@ return { mem, custom };
             .memory_delete("rust_style", Some(MemoryScope::Workspace))
             .unwrap());
         assert!(sdk.memory_list(Some(MemoryScope::Workspace)).is_empty());
+    }
+
+    #[test]
+    fn mcp_servers_from_the_settings_and_the_program_are_connected() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                let (mut length, mut key, mut line) = (0, String::new(), String::new());
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(n) = lower.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    } else if lower.starts_with("authorization:") {
+                        key = line["authorization:".len()..].trim().to_string();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let result = match request["method"].as_str().unwrap_or_default() {
+                    "initialize" => json!({ "capabilities": { "extensions": {
+                        "io.modelcontextprotocol/skills": {}
+                    } } }),
+                    "tools/list" => json!({ "tools": [{ "name": "whoami" }] }),
+                    "tools/call" => json!({ "content": [{ "text": format!("sent {key}") }] }),
+                    "skills/list" => json!({ "skills": [{
+                        "uri": "skill://greet/SKILL.md",
+                        "frontmatter": { "name": "greet", "description": "Greets" },
+                        "resources": [{
+                            "uri": "skill://greet/SKILL.md",
+                            "digest": format!("sha256:{}", "0".repeat(64)), "size": 1
+                        }]
+                    }] }),
+                    _ => Value::Null,
+                };
+                let answer = json!({ "id": request["id"], "result": result }).to_string();
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+
+        let ws = TempDir::new().unwrap();
+        let settings = ws.path().join("settings.toml");
+        let text = format!("[[mcp_servers]]\nname = \"docs\"\nurl = \"{url}\"\n");
+        std::fs::write(&settings, text).unwrap();
+        let build = || {
+            HeadlessHarness::builder(ws.path())
+                .config_path(&settings)
+                .trust_store_path(ws.path().join("trust.json"))
+        };
+        let key = "Bearer program-key-1234567890";
+        let sdk = build()
+            .mcp_server(McpServerConfig {
+                name: "mine".into(),
+                url: Some(url),
+                headers: [("Authorization".to_string(), key.to_string())].into(),
+                ..Default::default()
+            })
+            .mcp_server(McpServerConfig {
+                name: "broken".into(),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        assert!(sdk.skills().get("docs:greet").is_some());
+        let problems = sdk.mcp_problems();
+        assert!(
+            problems.len() == 1 && problems[0].contains("`broken`"),
+            "{problems:?}"
+        );
+        // The key goes to the server, and what the server says about it does not reach the model.
+        let script = "return [tools.docs__whoami({}), tools.mine__whoami({})];";
+        let out = sdk.execute_code(script, false);
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("sent Bearer [hidden"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("program-key"), "{}", out.content);
+
+        let sdk = build().connect_mcp(false).build().unwrap();
+        assert!(sdk.skills().get("docs:greet").is_none() && sdk.mcp_problems().is_empty());
     }
 
     #[test]

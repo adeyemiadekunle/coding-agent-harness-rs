@@ -140,6 +140,8 @@ sequenceDiagram
 | [src/codemode/](src/codemode/mod.rs) | Tool guide for the model, `ToolCatalog` Okapi BM25/Regex search, `CodeExecuteTool`, and TypeScript-tolerant `CodeModeVm` |
 | [src/intel/](src/intel/mod.rs) | Multi-language reference-ranked `repo_map` and compiler `diagnostics` primitive |
 | [src/mcp/mod.rs](src/mcp/mod.rs) | `McpClient` (`stdio` and `HTTP`) bridging external MCP servers into `ToolCatalog` |
+| [src/mcp/skills.rs](src/mcp/skills.rs) | Skills of MCP servers, checked against their listed digests |
+| [skills/](skills) | The skills that come with Kestrel |
 | [src/server.rs](src/server.rs) | `kestrel serve` implementations (`serve_mcp_stdio`, `serve_jsonrpc_stdio`, `handle_http_daemon_request` / `serve_http`) |
 | [src/sandbox.rs](src/sandbox.rs) | Secret env scrubbing + OS kernel sandboxing (`sandbox-exec` / `bwrap`) with nested-sandbox detection |
 | [src/policy.rs](src/policy.rs) | Workspace path confinement and `read-only` / `workspace-write` / `interactive` permission enforcement |
@@ -278,7 +280,7 @@ There are no execution modes to choose from. Every model starts with the same fe
 
 - **More tools on demand**: all others, such as subagents, background tasks, worktrees, language servers, your custom tools and MCP tools, are listed by name. The model loads them with `tool_search`, which keeps requests small.
 - **Scripts for bulk work**: `code_execute` runs a script that calls tools for many items or filters large results. Code is changed with `edit_file`.
-- **Skills**: when there are skills, the model sees their names and descriptions and loads one with `skill_load`. That also gives it the skill's folder and files, and loads the tools the skill asks for. Skills written for Claude Code work too.
+- **Skills**: the model sees the names and descriptions of all skills and loads one with `skill_load` when a task matches. Eight come with Kestrel; add your own, or get more from plugins and MCP servers ([details](#8b-skills-skillmd-unified-plugins--custom-commands)). That also gives it the skill's folder and files, and loads the tools the skill asks for. Skills written for Claude Code work too.
 
 #### Running scripts yourself (`kestrel exec-code`)
 
@@ -337,6 +339,28 @@ name = "filesystem"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 ```
+
+For a server on the web, give its address, and its key if it needs one:
+
+```toml
+[[mcp_servers]]
+name = "github"
+url = "https://api.githubcopilot.com/mcp/"
+# The key comes from `kestrel mcp login github`, or from a variable:
+# api_key_env = "GITHUB_TOKEN"
+# For servers that want the key in another header:
+# headers = { X-Api-Key = "${ACME_KEY}" }
+```
+
+```bash
+kestrel mcp login github    # asks for the key, tries it, and saves it
+kestrel mcp list            # shows each server, where its key comes from, and what it offers
+kestrel mcp logout github
+```
+
+Saved keys go where `kestrel auth login` puts them (the macOS Keychain, Windows Credential Manager or Linux Secret Service). Each is sent only to the address it was saved for, never unencrypted to another computer, and is hidden from the model. Servers that only let you sign in through a browser (OAuth) are not supported yet.
+
+Programs that use the Rust SDK connect to the same servers. `.mcp_server(...)` adds one, `.connect_mcp(false)` connects to none, and `mcp_problems()` says what did not work.
 
 Expose `kestrel` itself as a daemon:
 
@@ -498,7 +522,31 @@ with KestrelClient(workspace=".", model="gemini/gemini-4-neon") as client:
 
 ### 8b. Skills (`SKILL.md`), Unified Plugins & Custom `/commands`
 
-- **Open `SKILL.md` Skills (`kestrel skill list|show|new`)**: Discovers workspace `.kestrel/skills/`, user `~/.config/kestrel/skills/`, enabled plugin skills, and read-only `.agents/skills/` & `.claude/skills/`. Uses progressive disclosure (an `<available_skills>` list with your first message) plus on-demand `skill_load`, also for the files of a skill (symlink-confined), and frontmatter `globs`/`triggers` auto-activation.
+**Built-in skills**, ready in every project:
+
+| Skill | For |
+|---|---|
+| `debugging` | Finding the cause of a bug, and proving that it is fixed |
+| `code-review` | Reviewing a change or pull request without editing it |
+| `testing` | Writing tests that fit the project |
+| `large-changes` | Renames, migrations and refactors across many files |
+| `security-review` | Injection, missing permission checks, leaked secrets |
+| `commit-and-pr` | Clean commits and pull requests, when you ask for them |
+| `skill-creator` | Writing a skill of your own |
+| `kestrel-setup` | Settings, models, MCP servers, plugins, tools and hooks |
+
+**Adding tools and skills:**
+
+| From | Tools | Skills |
+|---|---|---|
+| You | `kestrel tools add` or `[[custom_tools]]` | `kestrel skill new <name>`, with `--global` for all projects |
+| A plugin | `[[custom_tools]]` in `kestrel-plugin.toml` | Its `skills/` folder |
+| An MCP server | All its tools, as `<server>__<tool>` | All its skills, as `<server>:<skill>` |
+
+- **Where skills are found**, first match wins: `.kestrel/skills/`, `.agents/skills/` and `.claude/skills/` in the project, plugins, the same folders of the user (`kestrel skill new --global` prints Kestrel's), and then the built-in ones. A skill of yours with the name of a built-in one replaces it.
+- **Loading**: the model sees names and descriptions with your first message, and loads the rest when needed. `globs` and `triggers` in a skill load it by themselves, and `/<skill>` starts one yourself.
+- **Skills of MCP servers** follow the [MCP Skills extension](https://modelcontextprotocol.io/seps/2640-skills-extension). Somebody else wrote them, so Kestrel asks before the first use in a session, or `kestrel skill trust <server>:<skill>` shows one and allows it until it changes. They never replace another skill, cannot give themselves tools, and are refused if they are not what the server listed.
+- **Commands**: `kestrel skill list` shows every skill and where it comes from, `show` prints one, and `disable` and `enable` turn one off and on. In `kestrel.toml`, use `disabled_skills = ["testing"]`, or `builtin_skills = false` for none of the built-in ones.
 - **Unified Plugins & Tiered SHA-256 Trust (`kestrel plugin list|search|install|remove|enable|disable|trust|new`)**: `kestrel-plugin.toml` bundles `skills/`, `commands/`, `[[custom_tools]]`, `[[hooks]]`, `[[subagents]]`, `[[mcp_servers]]`, and `[[lsp_servers]]` with `<plugin>:<name>` namespacing. Executable capabilities require explicit SHA-256 manifest trust (`trusted-plugins.json`, auto-invalidated on tamper). Supports local dirs, Git URLs (`@ref` + `#subdir` pinned in `plugins-lock.json`), and static JSON/TOML catalogs.
 - **Custom `/commands` & TUI `F3` Palette**: Discover Markdown slash commands from `.kestrel/commands/`, plugins, and `~/.config/kestrel/commands/` (`$ARGUMENTS` / `$1..$N` expansion), plus 4 overridable built-in starters (`/review`, `/fix`, `/test`, `/refactor`) and the searchable `F3` / `Ctrl+K` TUI Skills & Commands Palette.
 

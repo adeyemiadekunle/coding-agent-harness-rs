@@ -700,10 +700,18 @@ impl AgentHarness {
     pub fn set_plugins(&mut self, plugins: Arc<crate::plugins::PluginManager>) {
         let skill_dirs = plugins.enabled_skill_dirs();
         let cmd_dirs = plugins.enabled_command_dirs();
-        self.skills = Arc::new(crate::skills::SkillManager::discover(
-            &self.policy.canonical_root,
-            &skill_dirs,
-        ));
+        let remote = self
+            .skills
+            .list()
+            .into_iter()
+            .filter(|s| s.remote.is_some());
+        let mut skills =
+            crate::skills::SkillManager::discover(&self.policy.canonical_root, &skill_dirs)
+                .with_remote(remote.cloned());
+        if let Some(cfg) = &self.harness_config {
+            skills = skills.chosen(cfg);
+        }
+        self.skills = Arc::new(skills);
         self.commands = Arc::new(crate::commands::CommandRegistry::discover(
             &self.policy.canonical_root,
             &cmd_dirs,
@@ -729,7 +737,17 @@ impl AgentHarness {
         if !cfg.hooks.is_empty() {
             self.set_hooks(cfg.hooks.clone());
         }
+        self.skills = Arc::new((*self.skills).clone().chosen(&cfg));
         self.harness_config = Some(Arc::new(cfg));
+    }
+
+    /// Adds skills of MCP servers, except those the user turned off.
+    pub fn add_mcp_skills(&mut self, skills: Vec<crate::skills::SkillRecord>) {
+        let mut all = (*self.skills).clone().with_remote(skills);
+        if let Some(cfg) = &self.harness_config {
+            all = all.chosen(cfg);
+        }
+        self.skills = Arc::new(all);
     }
 
     pub fn set_subagent_presets(&mut self, presets: Vec<SubagentPreset>) {

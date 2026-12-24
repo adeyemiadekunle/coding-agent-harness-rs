@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Steer, queue and stop**: while the model works, you can send it a message for its next step, queue one for afterwards, stop the turn, or choose the model to use next. This works in the TUI, the REPL (macOS and Linux), JSON-RPC and both SDKs. In the REPL, `Ctrl+C` now stops the turn, and a second one quits.
 
+- **Built-in skills**: Kestrel comes with eight, for debugging, code review, tests, large changes, security, commits, writing skills and setting up Kestrel. A skill of yours with the same name replaces one. `builtin_skills = false` or `disabled_skills` in `kestrel.toml`, or `kestrel skill disable`, turns them off.
+- **Skills from MCP servers**, as in the MCP Skills extension (SEP-2640). Kestrel asks before it uses one; after `kestrel skill trust` it does not ask again until the skill changes. They cannot replace other skills or give themselves tools, and changed files are refused.
+- **Keys for MCP servers on the web**: `kestrel mcp login <server>` saves one in the system's credential store, or `api_key_env` or `headers` in `kestrel.toml` take it from a variable. A key goes only to the address it is for, and never unencrypted to another computer. `kestrel mcp list` shows whether each server works, and why not.
+- **The Rust SDK connects to MCP servers** in the settings, which it ignored before. `.mcp_server(...)` adds one, and `.connect_mcp(false)` turns this off.
+- MCP servers that only speak the newest protocol (2026-07-28), or answer over HTTP with a stream, work. Servers start at the same time, and Kestrel says why one could not be used.
+
 ### Security
 - A subagent with a mistyped `mode` or `isolation`, such as `exploer`, is refused. Before, it got write access to the workspace.
 - `KESTREL_API_KEY` and `KESTREL_BASE_URL` now apply only to the main model and to other models from the same provider. Before, planner, fast, fallback and subagent models from other providers received that key too. Switching models over JSON-RPC no longer carries a key to a different provider.
