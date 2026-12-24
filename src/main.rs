@@ -98,9 +98,22 @@ fn main() -> Result<()> {
                     }
                     Ok(())
                 }
-                McpAction::Login { name, no_verify } => {
-                    kestrel::mcp::keys::login(&config, name, *no_verify)
-                }
+                McpAction::Login {
+                    name,
+                    no_verify,
+                    oauth,
+                    token,
+                    no_browser,
+                } => kestrel::mcp::keys::login(
+                    &config,
+                    name,
+                    kestrel::mcp::keys::LoginOptions {
+                        no_verify: *no_verify,
+                        force_oauth: *oauth,
+                        force_token: *token,
+                        no_browser: *no_browser,
+                    },
+                ),
                 McpAction::Logout { name } => kestrel::mcp::keys::logout(&config, name),
             };
         }

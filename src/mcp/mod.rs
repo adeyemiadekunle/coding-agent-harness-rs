@@ -1,8 +1,9 @@
 pub mod keys;
+pub mod oauth;
 mod skills;
 pub use skills::McpSkill;
 
-use crate::llm::transport::{DefaultHttpTransport, HttpTransport, LlmError};
+use crate::llm::transport::{DefaultHttpTransport, HttpTransport};
 use crate::llm::types::ToolDefinition;
 use crate::policy::ActionKind;
 use crate::sandbox::is_secret_env_var;
@@ -22,6 +23,24 @@ const HANDSHAKE_VERSION: &str = "2024-11-05";
 const STATELESS_VERSION: &str = "2026-07-28";
 const SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
 
+/// Optional OAuth 2.1 settings for an HTTP MCP server (for servers without Dynamic Client
+/// Registration or needing explicit scopes / fixed loopback callback port).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpOAuthConfig {
+    /// Pre-registered OAuth 2.1 `client_id`.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Environment variable holding an optional `client_secret` for confidential clients.
+    #[serde(default)]
+    pub client_secret_env: Option<String>,
+    /// Explicit OAuth scopes to request (overrides server defaults when non-empty).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Fixed loopback port for `http://127.0.0.1:<port>/callback`. Omit for an ephemeral port.
+    #[serde(default)]
+    pub redirect_port: Option<u16>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
@@ -31,13 +50,22 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub url: Option<String>,
-    /// The variable that holds the key for `url`. Without one, Kestrel uses the key saved with
-    /// `kestrel mcp login`, if there is one.
+    /// The variable that holds the key for `url`. Without one, Kestrel uses the key or OAuth
+    /// session saved with `kestrel mcp login`, if there is one.
     #[serde(default)]
     pub api_key_env: Option<String>,
     /// More headers for `url`. `${NAME}` stands for the value of a variable.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Optional OAuth 2.1 settings for `url`.
+    #[serde(default)]
+    pub oauth: Option<McpOAuthConfig>,
+}
+
+struct OAuthRuntime {
+    bundle: oauth::OAuthTokenBundle,
+    server_url: String,
+    persist: bool,
 }
 
 enum McpTransport {
@@ -47,6 +75,7 @@ enum McpTransport {
         transport: Arc<dyn HttpTransport>,
         session: Mutex<Option<String>>,
         headers: Vec<(String, String)>,
+        oauth: Option<Box<Mutex<OAuthRuntime>>>,
     },
 }
 
@@ -156,6 +185,40 @@ impl McpClient {
                 transport: transport.unwrap_or_else(|| Arc::new(DefaultHttpTransport)),
                 session: Mutex::new(None),
                 headers,
+                oauth: None,
+            },
+            next_id: AtomicU64::new(1),
+            stateless: Default::default(),
+            skills: Default::default(),
+        });
+        client.start()?;
+        Ok(client)
+    }
+
+    /// Connects to an HTTP MCP server using an OAuth 2.1 token bundle with automatic silent
+    /// refresh on expiry or HTTP 401.
+    pub fn connect_http_oauth(
+        name: &str,
+        url: &str,
+        mut headers: Vec<(String, String)>,
+        bundle: oauth::OAuthTokenBundle,
+        persist: bool,
+        transport: Option<Arc<dyn HttpTransport>>,
+    ) -> Result<Arc<Self>> {
+        bundle.register_secrets();
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+        let client = Arc::new(Self {
+            server_name: name.to_string(),
+            transport: McpTransport::Http {
+                url: url.to_string(),
+                transport: transport.unwrap_or_else(|| Arc::new(DefaultHttpTransport)),
+                session: Mutex::new(None),
+                headers,
+                oauth: Some(Box::new(Mutex::new(OAuthRuntime {
+                    bundle,
+                    server_url: url.to_string(),
+                    persist,
+                }))),
             },
             next_id: AtomicU64::new(1),
             stateless: Default::default(),
@@ -211,53 +274,125 @@ impl McpClient {
             transport,
             session,
             headers: own,
+            oauth,
         } = &self.transport
         else {
             bail!("not an HTTP server");
         };
-        let session_id = session.lock().unwrap().clone();
-        let mut headers = vec![
-            ("Content-Type", "application/json"),
-            ("Accept", "application/json, text/event-stream"),
-        ];
-        headers.extend(own.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        if let Some(id) = &session_id {
-            headers.push(("Mcp-Session-Id", id));
-        }
-        let params = &msg["params"];
-        let name = params["name"].as_str().or(params["uri"].as_str());
-        let name = name.map(header_value);
-        if self.stateless.load(Ordering::Relaxed) {
-            headers.push(("MCP-Protocol-Version", STATELESS_VERSION));
-            headers.push(("Mcp-Method", msg["method"].as_str().unwrap_or_default()));
-            if let Some(name) = &name {
-                headers.push(("Mcp-Name", name));
-            }
-        }
+
         let body = serde_json::to_vec(msg)?;
-        let response = transport
-            .send("POST", url, &headers, Some(&body), timeout_secs)
-            .map_err(|e| match e {
-                LlmError::HttpStatus {
-                    status: status @ (401 | 403),
-                    ..
-                } => {
-                    let sent = own
-                        .iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
-                    anyhow::anyhow!(
-                        "it {} (HTTP {status}). `kestrel mcp login {}` saves a key for it. \
-                         Signing in through a browser is not supported",
-                        if sent {
-                            "refused the key"
-                        } else {
-                            "needs a key"
-                        },
-                        self.server_name
-                    )
+        let params = &msg["params"];
+        let name = params["name"]
+            .as_str()
+            .or(params["uri"].as_str())
+            .map(header_value);
+        let stateless = self.stateless.load(Ordering::Relaxed);
+        let method_hdr = msg["method"].as_str().unwrap_or_default();
+
+        // Proactively refresh an expiring OAuth token before sending the request.
+        let mut oauth_auth_header: Option<String> = if let Some(rt_lock) = oauth {
+            let mut rt = rt_lock.lock().unwrap();
+            if rt.bundle.needs_refresh()
+                && rt.bundle.refresh_token.is_some()
+                && oauth::refresh_access_token(transport.as_ref(), &mut rt.bundle).is_ok()
+                && rt.persist
+            {
+                let _ = oauth::save_bundle(&rt.server_url, &rt.bundle);
+            }
+            Some(format!("Bearer {}", rt.bundle.access_token))
+        } else {
+            None
+        };
+
+        let mut retried_refresh = false;
+        let response = loop {
+            let session_id = session.lock().unwrap().clone();
+            let mut headers = vec![
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+            ];
+            headers.extend(own.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            if let Some(ref auth) = oauth_auth_header {
+                headers.push(("Authorization", auth.as_str()));
+            }
+            if let Some(id) = &session_id {
+                headers.push(("Mcp-Session-Id", id));
+            }
+            if stateless {
+                headers.push(("MCP-Protocol-Version", STATELESS_VERSION));
+                headers.push(("Mcp-Method", method_hdr));
+                if let Some(name) = &name {
+                    headers.push(("Mcp-Name", name));
                 }
-                e => anyhow::anyhow!("MCP HTTP error: {e}"),
-            })?;
+            }
+
+            let resp = transport
+                .send_raw("POST", url, &headers, Some(&body), timeout_secs)
+                .map_err(|e| anyhow::anyhow!("MCP HTTP error: {e}"))?;
+
+            if resp.status == 401 && !retried_refresh {
+                if let Some(rt_lock) = oauth {
+                    let mut rt = rt_lock.lock().unwrap();
+                    if rt.bundle.refresh_token.is_some() {
+                        match oauth::refresh_access_token(transport.as_ref(), &mut rt.bundle) {
+                            Ok(()) => {
+                                if rt.persist {
+                                    let _ = oauth::save_bundle(&rt.server_url, &rt.bundle);
+                                }
+                                oauth_auth_header =
+                                    Some(format!("Bearer {}", rt.bundle.access_token));
+                                retried_refresh = true;
+                                continue;
+                            }
+                            Err(e) => {
+                                bail!(
+                                    "OAuth session for '{}' expired and refresh failed ({e}). \
+                                     Run `kestrel mcp login {}` to sign in again",
+                                    self.server_name,
+                                    self.server_name
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            if matches!(resp.status, 401 | 403) {
+                if oauth.is_some() {
+                    bail!(
+                        "OAuth session for '{}' was refused or expired (HTTP {}). \
+                         Run `kestrel mcp login {}` to sign in again",
+                        self.server_name,
+                        resp.status,
+                        self.server_name
+                    );
+                }
+                let sent = own
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+                bail!(
+                    "it {} (HTTP {}). Run `kestrel mcp login {}` to save a key or sign in with OAuth",
+                    if sent {
+                        "refused the key"
+                    } else {
+                        "needs authentication"
+                    },
+                    resp.status,
+                    self.server_name
+                );
+            }
+
+            if !(200..300).contains(&resp.status) {
+                let text = String::from_utf8_lossy(&resp.body);
+                bail!(
+                    "MCP HTTP error: {}",
+                    crate::llm::transport::classify_http_error(resp.status, &resp.headers, &text)
+                );
+            }
+
+            break resp;
+        };
+
         let mut sent = response.headers.iter();
         if let Some((_, id)) = sent.find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id")) {
             *session.lock().unwrap() = Some(id.clone());
