@@ -1,5 +1,5 @@
-use crate::policy::{ActionKind, WorkspacePolicy};
-use crate::sandbox::build_sandboxed_command;
+use crate::policy::WorkspacePolicy;
+use crate::sandbox::build_command;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -183,23 +183,36 @@ impl BackgroundTaskManager {
         label: Option<&str>,
         working_dir: Option<&str>,
     ) -> Result<TaskSummary> {
+        self.start_with(policy, command, label, working_dir, false)
+    }
+
+    /// The same, for a command that may need the network.
+    pub fn start_with(
+        &self,
+        policy: &WorkspacePolicy,
+        command: &str,
+        label: Option<&str>,
+        working_dir: Option<&str>,
+        network: bool,
+    ) -> Result<TaskSummary> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             bail!("background task command cannot be empty");
         }
-        policy.check_action(&ActionKind::ShellCommand(trimmed.to_string()))?;
+        policy.check_command(trimmed, network)?;
 
         let cwd = match working_dir {
             Some(wd) => policy.resolve_workspace_path(wd)?,
             None => policy.canonical_root.clone(),
         };
 
-        let mut cmd = build_sandboxed_command(
+        let mut cmd = build_command(
             trimmed,
             &cwd,
             &policy.canonical_root,
             policy.sandbox_mode,
             &policy.sandbox_passthrough_env,
+            network,
         )?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())

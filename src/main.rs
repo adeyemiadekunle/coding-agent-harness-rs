@@ -1,10 +1,9 @@
 use anyhow::{Context, Result};
-use base64::Engine;
 use clap::Parser;
 use kestrel::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
 use kestrel::cli::{
-    AuthAction, Cli, Commands, McpAction, MemoryAction, ModelAction, PluginAction, SkillAction,
-    ToolAction, WorktreeAction,
+    AuthAction, Cli, Commands, McpAction, MemoryAction, ModelAction, PluginAction, RulesAction,
+    SkillAction, ToolAction, WorktreeAction,
 };
 use kestrel::config::{HarnessConfig, ModelProfile, NO_MODEL};
 use kestrel::llm::capabilities::{compaction_threshold, ModelSpec, ProviderKind};
@@ -12,9 +11,11 @@ use kestrel::llm::types::ContentPart;
 use kestrel::llm::{
     has_provider_credentials, is_key_missing, list_provider_models, ClientOptions, LlmClient,
 };
+use kestrel::mcp::McpServerConfig;
 use kestrel::memory::{MemoryScope, MemoryStore};
-use kestrel::policy::{PermissionMode, WorkspacePolicy};
+use kestrel::policy::{ApprovalHandler, PermissionMode, WorkspacePolicy};
 use kestrel::repl::run_repl;
+use kestrel::rules::{CommandRule, RuleAction};
 use kestrel::session::Session;
 use kestrel::tools::custom_tools::CustomToolConfig;
 use kestrel::tools::ToolRegistry;
@@ -37,19 +38,16 @@ fn main() -> Result<()> {
     if let Some(Commands::Trust { revoke, list }) = &cli.command {
         return cmd_trust(&workspace, *revoke, *list);
     }
-    let mut config = HarnessConfig::load(cli.config.as_deref(), &workspace)?;
-    for problem in &config.unknown_settings {
-        eprintln!("warning: unknown setting in {problem}");
-    }
-    if !config.ignored_workspace_settings.is_empty() {
-        eprintln!(
-            "warning: ignored {} setting(s) from this workspace's config because it is not trusted.\n         Review them with `kestrel trust --list`, then enable with `kestrel trust`.",
-            config.ignored_workspace_settings.len()
+    if matches!(cli.command, Some(Commands::Acp)) {
+        let input = std::io::stdin().lock();
+        return kestrel::acp::serve(
+            input,
+            std::io::stdout(),
+            Box::new(move |w, servers, asks| open_for_editor(&cli, w, servers, asks)),
         );
     }
-    let trust_store = kestrel::plugins::TrustedPluginsStore::new(
-        kestrel::plugins::TrustedPluginsStore::default_path(),
-    );
+    let mut config = load_config(&cli, &workspace)?;
+    let trust_store = trust_store();
     let plugins_mgr = kestrel::plugins::PluginManager::discover(&workspace, &[], &trust_store);
     plugins_mgr.apply_to_config(&mut config);
 
@@ -170,7 +168,7 @@ fn main() -> Result<()> {
             let mode = cli.mode.unwrap_or(PermissionMode::WorkspaceWrite);
             let mut policy = WorkspacePolicy::new(workspace.clone(), mode)?;
             policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
-            policy.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
+            policy.use_config(&config);
             let checkpoints = Arc::new(kestrel::checkpoint::CheckpointManager::new());
             let plan = Arc::new(std::sync::Mutex::new(Vec::new()));
             let (_, catalog) = ToolRegistry::with_catalog(
@@ -231,6 +229,8 @@ fn main() -> Result<()> {
             suite,
             attempts,
             modes: _,
+            repeat,
+            compare,
             report_md,
             json,
             assert_pass,
@@ -244,7 +244,30 @@ fn main() -> Result<()> {
             if let Some(first) = model_list.first() {
                 config.resolve_main_model(first, cli.base_url.clone(), cli.api_key.clone(), None);
             }
-            let report = kestrel::eval::run_eval_suite_k(&model_list, &tasks, &config, *attempts);
+            // Before the runs, which can take long.
+            let base: Option<kestrel::eval::EvalSuiteReport> = match compare {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("cannot read {}", path.display()))?;
+                    Some(serde_json::from_str(&text).with_context(|| {
+                        format!(
+                            "{} is not a report of `kestrel eval --json`",
+                            path.display()
+                        )
+                    })?)
+                }
+                None => None,
+            };
+            let report = match repeat {
+                Some(runs) => kestrel::eval::run_eval_suite_with(
+                    &model_list,
+                    &tasks,
+                    &config,
+                    kestrel::eval::EvalRuns::Always(*runs),
+                    &|line| eprintln!("{line}"),
+                ),
+                None => kestrel::eval::run_eval_suite_k(&model_list, &tasks, &config, *attempts),
+            };
             if let Some(md_path) = report_md {
                 let md = kestrel::eval::format_eval_markdown(&report);
                 std::fs::write(md_path, md)?;
@@ -254,9 +277,24 @@ fn main() -> Result<()> {
             } else {
                 println!("{}", kestrel::eval::format_eval_report(&report));
             }
+            if let Some(base) = base {
+                for comparison in kestrel::eval_compare::compare(&base, &report)? {
+                    let text = kestrel::eval_compare::format(&comparison);
+                    // With --json, the output stays valid JSON.
+                    if *json {
+                        eprint!("{text}");
+                    } else {
+                        print!("{text}");
+                    }
+                }
+            }
             if *assert_pass {
                 kestrel::eval::assert_eval_passed(&report)?;
             }
+            return Ok(());
+        }
+        Some(Commands::Rules { action }) => {
+            cmd_rules(action.as_ref(), &workspace, &config)?;
             return Ok(());
         }
         Some(Commands::Memory { action }) => {
@@ -312,85 +350,24 @@ fn main() -> Result<()> {
         kestrel::auth::prompt_for_key(provider, client_opts.base_url.as_deref())?;
     }
 
-    let client = Arc::new(LlmClient::from_spec(&resolved_spec, client_opts));
-    let mut router = kestrel::router::ModelRouter::new(client);
-    if let Some(pm) = cli
-        .planner_model
-        .as_deref()
-        .or(config.router.planner_model.as_deref())
-    {
-        let (p_spec, p_opts) = config.resolve_model_and_options(pm, None, None, None);
-        router = router.with_planner(Some(Arc::new(LlmClient::from_spec(&p_spec, p_opts))));
-    }
-    if let Some(fm) = cli
-        .fast_model
-        .as_deref()
-        .or(config.router.fast_model.as_deref())
-    {
-        let (f_spec, f_opts) = config.resolve_model_and_options(fm, None, None, None);
-        router = router.with_fast(Some(Arc::new(LlmClient::from_spec(&f_spec, f_opts))));
-    }
-    let fb_list = if !cli.fallback_models.is_empty() {
-        cli.fallback_models.clone()
-    } else {
-        config.router.fallback_models.clone()
-    };
-    if !fb_list.is_empty() {
-        let fbs = fb_list
-            .iter()
-            .map(|m| {
-                let (fb_spec, fb_opts) = config.resolve_model_and_options(m, None, None, None);
-                Arc::new(LlmClient::from_spec(&fb_spec, fb_opts))
-            })
-            .collect();
-        router = router.with_fallbacks(fbs);
-    }
-
     let mode = cli.mode.unwrap_or(config.default_mode);
-    let mut policy = WorkspacePolicy::new(workspace.clone(), mode)?;
-    policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
-    policy.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
-    for name in kestrel::context::skipped_instructions(&workspace) {
-        eprintln!("note: {name} is not used: it is a link to a file outside of this project");
-    }
     let watched = std::io::stderr().is_terminal() && mode == PermissionMode::WorkspaceWrite;
-    if let Some(note) = kestrel::sandbox::missing_note(policy.sandbox_mode).filter(|_| watched) {
+    let sandbox = cli.sandbox.unwrap_or(config.sandbox_mode);
+    if let Some(note) = kestrel::sandbox::missing_note(sandbox).filter(|_| watched) {
         eprintln!("note: {note}");
     }
+    let mut approval: Option<Arc<dyn ApprovalHandler>> = None;
     if matches!(cli.command, Some(Commands::Serve { .. })) {
         // stdin carries the protocol (or nobody is watching), so an approval prompt would hang.
-        policy.approval = Arc::new(kestrel::policy::AutoApprovalHandler { allow: false });
+        approval = Some(Arc::new(kestrel::policy::AutoApprovalHandler {
+            allow: false,
+        }));
         if mode == PermissionMode::Interactive {
             eprintln!("note: `serve` cannot ask for approval; actions that need it will be denied in interactive mode");
         }
     }
-
-    let agent_cfg = AgentConfig {
-        max_steps: cli.max_steps.unwrap_or(config.max_steps),
-        compact_at_tokens: cli.compact_at.or(config.compact_at_tokens),
-        verify: config.verify,
-        verify_command: config.verify_command.clone(),
-        stream: !cli.no_stream && config.stream,
-        thinking_budget_tokens: cli.thinking_budget.or(config.thinking_budget_tokens),
-        ..Default::default()
-    };
-
-    let mut harness = AgentHarness::with_router(router, policy, agent_cfg);
-    harness.set_harness_config(config.clone());
-    if !config.subagents.is_empty() {
-        harness.set_subagent_presets(config.subagents.clone());
-    }
-    let mut extra_tools = config.build_custom_tools();
-    let mcp = config.connect_mcp();
-    for problem in &mcp.problems {
-        eprintln!("note: {}", sanitize_terminal_inline(problem));
-    }
-    harness.add_mcp_skills(mcp.skills);
-    harness.add_mcp_prompts(mcp.prompts);
-    extra_tools.extend(mcp.tools);
-    if !extra_tools.is_empty() {
-        harness.set_extra_deferred_tools(extra_tools);
-    }
+    let client = LlmClient::from_spec(&resolved_spec, client_opts);
+    let mut harness = build_harness(&cli, &config, client, &workspace, approval)?;
     let earlier = match &cli.resume {
         Some(id) => Some(Session::load(&workspace, id)?),
         None if cli.continue_last => Some(
@@ -400,9 +377,7 @@ fn main() -> Result<()> {
         None => None,
     };
     if let Some(loaded) = earlier {
-        *harness.plan.lock().unwrap() = loaded.plan.clone();
-        *harness.vm_state.lock().unwrap() = loaded.vm_state.clone();
-        harness.session = loaded;
+        harness.resume(loaded);
     }
 
     match cli.command {
@@ -464,28 +439,11 @@ fn main() -> Result<()> {
 }
 
 fn load_image_parts(paths: &[PathBuf]) -> Result<Vec<ContentPart>> {
-    let mut parts = Vec::new();
-    for p in paths {
-        let bytes =
-            std::fs::read(p).with_context(|| format!("failed reading image {}", p.display()))?;
-        let ext = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("png")
-            .to_ascii_lowercase();
-        let media_type = match ext.as_str() {
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            _ => "image/png",
-        };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        parts.push(ContentPart::Image {
-            media_type: media_type.to_string(),
-            data_base64: b64,
-        });
-    }
-    Ok(parts)
+    let load = |path: &PathBuf| {
+        kestrel::images::from_file(path)
+            .map_err(|why| anyhow::anyhow!("cannot send the image {}: {why}", path.display()))
+    };
+    paths.iter().map(load).collect()
 }
 
 fn cmd_models_action(action: &ModelAction, workspace: &Path) -> Result<()> {
@@ -1441,4 +1399,184 @@ fn cmd_plugin(
         }
     }
     Ok(())
+}
+
+fn cmd_rules(action: Option<&RulesAction>, workspace: &Path, config: &HarnessConfig) -> Result<()> {
+    let project =
+        WorkspacePolicy::new(workspace.to_path_buf(), PermissionMode::ReadOnly)?.canonical_root;
+    let file = HarnessConfig::default_user_config_path(workspace, false);
+    match action {
+        None | Some(RulesAction::List) => {
+            let here =
+                |rule: &&CommandRule| rule.project.as_ref().is_none_or(|p| project.starts_with(p));
+            let rules: Vec<_> = config.command_rules.iter().filter(here).collect();
+            if rules.is_empty() {
+                println!("No rules for commands here. Add one: kestrel rules add \"npm install *\" --network");
+            }
+            for rule in rules {
+                println!("{}", sanitize_terminal_inline(&rule.describe()));
+            }
+        }
+        Some(RulesAction::Add {
+            command,
+            network,
+            ask,
+            deny,
+            everywhere,
+        }) => {
+            let rule = CommandRule {
+                command: command.trim().into(),
+                action: match (ask, deny) {
+                    (true, _) => RuleAction::Ask,
+                    (_, true) => RuleAction::Deny,
+                    _ => RuleAction::Allow,
+                },
+                network: *network,
+                project: (!everywhere).then_some(project),
+            };
+            if rule.command.is_empty() {
+                anyhow::bail!("the command is empty");
+            }
+            HarnessConfig::add_command_rule(&file, &rule)?;
+            println!("Saved in {}:\n{}", file.display(), rule.describe());
+        }
+        Some(RulesAction::Remove { command }) => {
+            if !HarnessConfig::remove_command_rule(&file, command, &project)? {
+                anyhow::bail!("there is no rule for `{command}` in {}", file.display());
+            }
+            println!("Removed the rule for `{command}`.");
+        }
+    }
+    Ok(())
+}
+
+fn trust_store() -> kestrel::plugins::TrustedPluginsStore {
+    use kestrel::plugins::TrustedPluginsStore;
+    TrustedPluginsStore::new(TrustedPluginsStore::default_path())
+}
+
+/// Loads the settings, and says on stderr what is wrong with them.
+fn load_config(cli: &Cli, workspace: &Path) -> Result<HarnessConfig> {
+    let config = HarnessConfig::load(cli.config.as_deref(), workspace)?;
+    for problem in &config.unknown_settings {
+        eprintln!("warning: unknown setting in {problem}");
+    }
+    if !config.ignored_workspace_settings.is_empty() {
+        eprintln!(
+            "warning: ignored {} setting(s) from this workspace's config because it is not trusted.\n         Review them with `kestrel trust --list`, then enable with `kestrel trust`.",
+            config.ignored_workspace_settings.len()
+        );
+    }
+    Ok(config)
+}
+
+/// Sets up the agent for a project, with everything that the flags and settings ask for.
+fn build_harness(
+    cli: &Cli,
+    config: &HarnessConfig,
+    client: LlmClient,
+    workspace: &Path,
+    approval: Option<Arc<dyn ApprovalHandler>>,
+) -> Result<AgentHarness> {
+    let mut router = kestrel::router::ModelRouter::new(Arc::new(client));
+    if let Some(pm) = cli
+        .planner_model
+        .as_deref()
+        .or(config.router.planner_model.as_deref())
+    {
+        let (p_spec, p_opts) = config.resolve_model_and_options(pm, None, None, None);
+        router = router.with_planner(Some(Arc::new(LlmClient::from_spec(&p_spec, p_opts))));
+    }
+    if let Some(fm) = cli
+        .fast_model
+        .as_deref()
+        .or(config.router.fast_model.as_deref())
+    {
+        let (f_spec, f_opts) = config.resolve_model_and_options(fm, None, None, None);
+        router = router.with_fast(Some(Arc::new(LlmClient::from_spec(&f_spec, f_opts))));
+    }
+    let fb_list = if !cli.fallback_models.is_empty() {
+        cli.fallback_models.clone()
+    } else {
+        config.router.fallback_models.clone()
+    };
+    if !fb_list.is_empty() {
+        let fbs = fb_list
+            .iter()
+            .map(|m| {
+                let (fb_spec, fb_opts) = config.resolve_model_and_options(m, None, None, None);
+                Arc::new(LlmClient::from_spec(&fb_spec, fb_opts))
+            })
+            .collect();
+        router = router.with_fallbacks(fbs);
+    }
+
+    let mode = cli.mode.unwrap_or(config.default_mode);
+    let mut policy = WorkspacePolicy::new(workspace.to_path_buf(), mode)?;
+    policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
+    policy.use_config(config);
+    if let Some(approval) = approval {
+        policy.approval = approval;
+    }
+    for name in kestrel::context::skipped_instructions(workspace) {
+        eprintln!("note: {name} is not used: it is a link to a file outside of this project");
+    }
+
+    let agent_cfg = AgentConfig {
+        max_steps: cli.max_steps.unwrap_or(config.max_steps),
+        compact_at_tokens: cli.compact_at.or(config.compact_at_tokens),
+        verify: config.verify,
+        verify_command: config.verify_command.clone(),
+        stream: !cli.no_stream && config.stream,
+        thinking_budget_tokens: cli.thinking_budget.or(config.thinking_budget_tokens),
+        ..Default::default()
+    };
+
+    let mut harness = AgentHarness::with_router(router, policy, agent_cfg);
+    harness.set_harness_config(config.clone());
+    if !config.subagents.is_empty() {
+        harness.set_subagent_presets(config.subagents.clone());
+    }
+    let mut extra_tools = config.build_custom_tools();
+    let mcp = config.connect_mcp();
+    for problem in &mcp.problems {
+        eprintln!("note: {}", sanitize_terminal_inline(problem));
+    }
+    harness.add_mcp_skills(mcp.skills);
+    harness.add_mcp_prompts(mcp.prompts);
+    extra_tools.extend(mcp.tools);
+    if !extra_tools.is_empty() {
+        harness.set_extra_deferred_tools(extra_tools);
+    }
+    Ok(harness)
+}
+
+/// A session of an editor. Flags given to `kestrel acp` count for all of them.
+fn open_for_editor(
+    cli: &Cli,
+    workspace: &Path,
+    servers: Vec<McpServerConfig>,
+    approval: Arc<dyn ApprovalHandler>,
+) -> Result<(AgentHarness, HarnessConfig)> {
+    let mut config = load_config(cli, workspace)?;
+    kestrel::plugins::PluginManager::discover(workspace, &[], &trust_store())
+        .apply_to_config(&mut config);
+    // The user's own server comes before one of the editor with the same name.
+    let own = config.mcp_servers.len();
+    for server in servers {
+        if config.mcp_servers[..own]
+            .iter()
+            .all(|s| s.name != server.name)
+        {
+            config.mcp_servers.push(server);
+        }
+    }
+    let model = cli.model.as_ref().unwrap_or(&config.default_model).clone();
+    kestrel::acp::check_model(&model)?;
+    let tool_mode = cli.tool_mode.map(Into::into);
+    let (spec, options) =
+        config.resolve_main_model(&model, cli.base_url.clone(), cli.api_key.clone(), tool_mode);
+    let client = LlmClient::from_spec(&spec, options);
+    let harness = build_harness(cli, &config, client, workspace, Some(approval))?;
+    Ok((harness, config))
 }

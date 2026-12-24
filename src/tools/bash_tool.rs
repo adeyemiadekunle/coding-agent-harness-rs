@@ -1,8 +1,7 @@
 use crate::llm::types::ToolDefinition;
-use crate::policy::{ActionKind, PermissionMode};
 use crate::process::run_captured;
 use crate::project_changes::Change;
-use crate::sandbox::build_sandboxed_command;
+use crate::sandbox::{build_command, is_enforced};
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -28,6 +27,18 @@ fn claims_edits(command: &str, output: &str) -> bool {
     });
     edits.is_match(&harmless.replace_all(command, ""))
         || program.is_match(command) && says_so.is_match(output)
+}
+
+/// Whether a command seems to have failed because it had no network.
+fn lacked_network(output: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)could not resolve|couldn't resolve|name resolution|ENOTFOUND|EAI_AGAIN|getaddrinfo|nodename nor servname|network is unreachable|failed to lookup address|no such host|(connect|listen|bind|socket)\S* E(PERM|ACCES)|(connect|bind|listen|socket)[^\n]*operation not permitted|error sending request|failed to establish a new connection",
+        )
+        .expect("valid")
+    })
+    .is_match(output)
 }
 
 fn describe_changes(changes: &[(PathBuf, Change)], root: &Path) -> String {
@@ -64,26 +75,26 @@ impl Tool for BashTool {
                 "properties": {
                     "command": { "type": "string", "description": "Shell command to run via sh -c" },
                     "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60)" },
-                    "working_dir": { "type": "string", "description": "Optional subdirectory inside workspace" }
+                    "working_dir": { "type": "string", "description": "Optional subdirectory inside workspace" },
+                    "network": { "type": "boolean", "description": "Set to true for a command that needs the network, such as installing packages, or that opens a port. The user may be asked. Without it there is no network." }
                 },
                 "required": ["command"]
             }),
         }
     }
 
-    fn runs_alongside(&self, _args: &Value, ctx: &ToolContext) -> bool {
+    fn runs_alongside(&self, args: &Value, ctx: &ToolContext) -> bool {
         // Questions for approval have to come one at a time.
-        ctx.policy.mode == PermissionMode::WorkspaceWrite
+        let command = args["command"].as_str().unwrap_or_default();
+        !ctx.policy.may_ask_about(command, args["network"] == true)
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
             return ToolOutput::err("missing required argument: command");
         };
-        if let Err(e) = ctx
-            .policy
-            .check_action(&ActionKind::ShellCommand(cmd.to_string()))
-        {
+        let network = args["network"] == true;
+        if let Err(e) = ctx.policy.check_command(cmd, network) {
             return ToolOutput::err(e.to_string());
         }
 
@@ -100,12 +111,13 @@ impl Tool for BashTool {
             .unwrap_or(60)
             .clamp(1, 600);
 
-        let command = match build_sandboxed_command(
+        let command = match build_command(
             cmd,
             &cwd,
             &ctx.policy.canonical_root,
             ctx.policy.sandbox_mode,
             &ctx.policy.sandbox_passthrough_env,
+            network,
         ) {
             Ok(c) => c,
             Err(e) => return ToolOutput::err(e.to_string()),
@@ -152,6 +164,17 @@ impl Tool for BashTool {
         if changes.is_none() {
             ctx.checkpoints.mark_unwatched_command();
         }
+        if !network
+            && !run.success()
+            && is_enforced(ctx.policy.sandbox_mode)
+            // Some programs, such as npm, wait for a network without a word.
+            && (run.timed_out || lacked_network(&combined))
+        {
+            content.push_str(
+                "\n[this command had no network, which may be why it failed. If it needs one, call the tool again with \
+                 `network: true`; the user may be asked.]",
+            );
+        }
         match changes {
             Some(changes) if !changes.is_empty() => {
                 content.push_str(&format!("\n{}", describe_changes(&changes, root)));
@@ -174,7 +197,20 @@ impl Tool for BashTool {
 
 #[cfg(test)]
 mod tests {
-    use super::claims_edits;
+    use super::{claims_edits, lacked_network};
+
+    #[test]
+    fn a_missing_network_is_recognised() {
+        for output in [
+            "curl: (6) Could not resolve host: example.com",
+            "npm error code ENOTFOUND",
+            "Error: listen EPERM: operation not permitted 127.0.0.1:3000",
+            "[Errno 1] bind: Operation not permitted",
+        ] {
+            assert!(lacked_network(output), "{output}");
+        }
+        assert!(!lacked_network("error[E0425]: cannot find value `connect`"));
+    }
 
     #[test]
     fn commands_meant_to_edit_are_recognised() {

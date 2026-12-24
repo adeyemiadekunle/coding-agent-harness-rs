@@ -1,0 +1,702 @@
+//! Network access and rules for commands, images in the terminal app, and editors.
+
+use kestrel::agent::{AgentConfig, AgentHarness};
+use kestrel::config::HarnessConfig;
+use kestrel::llm::capabilities::{ModelCapabilities, ModelSpec};
+use kestrel::llm::normalize::PreparedRequest;
+use kestrel::llm::transport::LlmError;
+use kestrel::llm::types::*;
+use kestrel::llm::{LlmClient, LlmProvider};
+use kestrel::policy::{ApprovalDecision, ApprovalHandler, PermissionMode, WorkspacePolicy};
+use kestrel::rules::{CommandRule, RuleAction};
+use serde_json::{json, Value};
+use std::io::{BufReader, Read, Write};
+use std::path::Path;
+use std::sync::{mpsc, Arc, Mutex};
+use tempfile::TempDir;
+
+// ---- Commands ----
+
+/// Answers all questions in the same way, and remembers them.
+struct Answers(ApprovalDecision, Mutex<Vec<String>>);
+
+impl Answers {
+    fn new(decision: ApprovalDecision) -> Arc<Self> {
+        Arc::new(Self(decision, Mutex::default()))
+    }
+
+    fn asked(&self) -> usize {
+        self.1.lock().unwrap().len()
+    }
+}
+
+impl ApprovalHandler for Answers {
+    fn confirm(&self, summary: &str) -> bool {
+        self.decide(summary) != ApprovalDecision::Deny
+    }
+
+    fn decide(&self, summary: &str) -> ApprovalDecision {
+        self.1.lock().unwrap().push(summary.into());
+        self.0
+    }
+}
+
+fn harness(dir: &Path, mode: PermissionMode, approval: Arc<dyn ApprovalHandler>) -> AgentHarness {
+    let client = Arc::new(LlmClient::from_spec("mock://echo", Default::default()));
+    let mut policy = WorkspacePolicy::new(dir.into(), mode).unwrap();
+    policy.approval = approval;
+    AgentHarness::new(client, policy, AgentConfig::default())
+}
+
+fn sandboxed() -> bool {
+    kestrel::sandbox::os_sandbox_available()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_gets_the_network_only_if_the_user_allows_it() {
+    if !sandboxed() {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = (&stream).write_all(b"hello\n");
+        }
+    });
+    let command = format!("bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port} && head -1 <&3'");
+    let run = |h: &AgentHarness, network: bool| {
+        h.execute_tool("bash", json!({ "command": command, "network": network }))
+    };
+    let dir = TempDir::new().unwrap();
+
+    let yes = Answers::new(ApprovalDecision::AllowOnce);
+    let h = harness(dir.path(), PermissionMode::WorkspaceWrite, yes.clone());
+    let out = run(&h, false);
+    assert!(
+        out.is_error && !out.content.contains("hello"),
+        "{}",
+        out.content
+    );
+    assert_eq!(yes.asked(), 0, "a usual command runs without a question");
+    let out = run(&h, true);
+    assert!(out.content.contains("hello"), "{}", out.content);
+    assert!(yes.1.lock().unwrap()[0].contains("with network access"));
+
+    let no = Answers::new(ApprovalDecision::Deny);
+    let h = harness(dir.path(), PermissionMode::WorkspaceWrite, no.clone());
+    assert!(!run(&h, true).content.contains("hello"));
+    assert_eq!(no.asked(), 1);
+
+    // Nobody to ask.
+    // A program that waits for the network without a word.
+    let slow = json!({ "command": "sleep 5", "timeout_secs": 1 });
+    let out = h.execute_tool("bash", slow).content;
+    assert!(out.contains("had no network"), "{out}");
+
+    let nobody = Arc::new(kestrel::policy::AutoApprovalHandler { allow: false });
+    let h = harness(dir.path(), PermissionMode::WorkspaceWrite, nobody);
+    let out = run(&h, true).content;
+    assert!(out.contains("kestrel rules add"), "{out}");
+    // Read-only stays read-only, whatever the rules say.
+    let h = harness(dir.path(), PermissionMode::ReadOnly, yes);
+    h.policy.rules.write().unwrap().push(CommandRule {
+        command: "*".into(),
+        network: true,
+        ..Default::default()
+    });
+    assert!(h.policy.check_command(&command, true).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_network_does_not_open_the_rest_of_the_sandbox() {
+    if !sandboxed() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let home = dirs::home_dir().unwrap();
+    let name = format!(".kestrel-sandbox-test-{}", std::process::id());
+    let yes = Answers::new(ApprovalDecision::AllowOnce);
+    let h = harness(dir.path(), PermissionMode::WorkspaceWrite, yes);
+    let command = format!("echo x > '{}'", home.join(&name).display());
+    h.execute_tool("bash", json!({ "command": command, "network": true }));
+    let written = home.join(&name).exists();
+    let _ = std::fs::remove_file(home.join(&name));
+    assert!(!written);
+    #[cfg(target_os = "macos")]
+    {
+        // A local socket, as the one of Docker.
+        let place = home.join(format!("{name}.sock"));
+        let _ = std::fs::remove_file(&place);
+        let listener = std::os::unix::net::UnixListener::bind(&place).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let command = format!("nc -U '{}' < /dev/null", place.display());
+        h.execute_tool("bash", json!({ "command": command, "network": true }));
+        let reached = listener.accept().is_ok();
+        let _ = std::fs::remove_file(&place);
+        assert!(!reached);
+    }
+}
+
+#[test]
+fn an_answer_can_be_saved_as_a_rule() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("settings/kestrel.toml");
+    let always = Answers::new(ApprovalDecision::AlwaysSave);
+    let mut h = harness(dir.path(), PermissionMode::Interactive, always.clone());
+    h.policy.rules_file = Some(file.clone());
+    h.policy.check_command("make all", false).unwrap();
+    h.policy.check_command("make all", false).unwrap();
+    assert_eq!(always.asked(), 1);
+    h.policy.check_command("make other", false).unwrap();
+    assert_eq!(always.asked(), 2, "it is for that exact command");
+
+    // In the next session, but not in another project.
+    let config = HarnessConfig::load(Some(&file), dir.path()).unwrap();
+    assert!(config.unknown_settings.is_empty());
+    assert_eq!(config.command_rules.len(), 2);
+    let no = Answers::new(ApprovalDecision::Deny);
+    let next = |place: &Path| {
+        let h = harness(place, PermissionMode::Interactive, no.clone());
+        *h.policy.rules.write().unwrap() = config.command_rules.clone();
+        h.policy.check_command("make all", false).is_ok()
+    };
+    assert!(next(dir.path()));
+    assert!(!next(TempDir::new().unwrap().path()));
+
+    // It can be taken back.
+    let root = h.policy.canonical_root.clone();
+    assert!(HarnessConfig::remove_command_rule(&file, "make all", &root).unwrap());
+    assert!(!HarnessConfig::remove_command_rule(&file, "make all", &root).unwrap());
+}
+
+#[test]
+fn rules_also_restrict() {
+    let dir = TempDir::new().unwrap();
+    let yes = Answers::new(ApprovalDecision::AllowOnce);
+    let h = harness(dir.path(), PermissionMode::WorkspaceWrite, yes.clone());
+    let rule = |command: &str, action| CommandRule {
+        command: command.into(),
+        action,
+        ..Default::default()
+    };
+    *h.policy.rules.write().unwrap() = vec![
+        rule("git push *", RuleAction::Deny),
+        rule("make deploy", RuleAction::Ask),
+    ];
+    let out = h.execute_tool("bash", json!({ "command": "true && git push origin main" }));
+    assert!(
+        out.is_error && out.content.contains("git push *"),
+        "{}",
+        out.content
+    );
+    assert_eq!(yes.asked(), 0);
+    h.policy.check_command("make deploy", false).unwrap();
+    assert_eq!(yes.asked(), 1);
+    assert!(h.policy.may_ask_about("make deploy", false));
+    assert!(!h.policy.may_ask_about("make", false));
+}
+
+#[test]
+fn a_project_cannot_allow_commands_by_itself() {
+    let dir = TempDir::new().unwrap();
+    let text = "[[command_rules]]\ncommand = \"*\"\nnetwork = true\n\
+                [[command_rules]]\ncommand = \"git push *\"\naction = \"deny\"\n";
+    std::fs::write(dir.path().join("kestrel.toml"), text).unwrap();
+    let config = HarnessConfig::load(None, dir.path()).unwrap();
+    let here = config.command_rules.iter().filter(|r| r.project.is_none());
+    let rules: Vec<_> = here.collect();
+    assert!(!rules.iter().any(|r| r.command == "*"));
+    assert!(rules.iter().any(|r| r.action == RuleAction::Deny));
+    let ignored = config.ignored_workspace_settings.join("\n");
+    assert!(ignored.contains("command_rule: *"), "{ignored}");
+}
+
+// ---- Editors ----
+
+/// Answers each request with what the function makes of it.
+struct Answer<F>(F, Mutex<usize>);
+
+impl<F: Fn(usize, &CompletionRequest) -> Message + Send + Sync> LlmProvider for Answer<F> {
+    fn complete(
+        &self,
+        prep: &PreparedRequest,
+        _caps: &ModelCapabilities,
+        _on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<CompletionResponse, LlmError> {
+        let mut count = self.1.lock().unwrap();
+        *count += 1;
+        let message = (self.0)(*count, &prep.request);
+        Ok(CompletionResponse {
+            stop_reason: match message.has_tool_calls() {
+                true => StopReason::ToolUse,
+                false => StopReason::EndTurn,
+            },
+            message,
+            model: "test".into(),
+            raw_provider: "test".into(),
+            usage: TokenUsage::default(),
+        })
+    }
+}
+
+fn call(name: &str, arguments: Value) -> Message {
+    let mut message = Message::assistant_text("");
+    message.parts = vec![ContentPart::ToolCall(ToolCall {
+        id: "same".into(),
+        name: name.into(),
+        arguments,
+        thought_signature: None,
+    })];
+    message
+}
+
+struct Lines(mpsc::Receiver<String>, Vec<u8>);
+
+impl Read for Lines {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.1.is_empty() {
+            match self.0.recv() {
+                Ok(line) => self.1 = format!("{line}\n").into_bytes(),
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.1.len());
+        buf[..n].copy_from_slice(&self.1[..n]);
+        self.1.drain(..n);
+        Ok(n)
+    }
+}
+
+struct Out(mpsc::Sender<Value>, Vec<u8>);
+
+impl Write for Out {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.1.extend(buf);
+        while let Some(end) = self.1.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.1.drain(..=end).collect();
+            let _ = self.0.send(serde_json::from_slice(&line).unwrap());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Plays the editor.
+struct Editor {
+    input: Option<mpsc::Sender<String>>,
+    out: mpsc::Receiver<Value>,
+    server: Option<std::thread::JoinHandle<()>>,
+    next: u64,
+}
+
+impl Editor {
+    fn new(
+        answer: impl Fn(usize, &CompletionRequest) -> Message + Clone + Send + Sync + 'static,
+    ) -> Self {
+        let (input, lines) = mpsc::channel();
+        let (sender, out) = mpsc::channel();
+        let open = move |dir: &Path, _servers: Vec<_>, asks: Arc<dyn ApprovalHandler>| {
+            let spec = ModelSpec::parse("anthropic/claude-opus-5-6");
+            let caps = ModelCapabilities::infer(&spec);
+            let provider = Arc::new(Answer(answer.clone(), Mutex::new(0)));
+            let client = LlmClient::with_custom_provider(spec, caps, provider);
+            let mut policy = WorkspacePolicy::new(dir.into(), PermissionMode::Interactive)?;
+            policy.approval = asks;
+            policy.rules_file = Some(dir.join("rules.toml"));
+            let config = AgentConfig {
+                verify: false,
+                ..Default::default()
+            };
+            let harness = AgentHarness::new(Arc::new(client), policy, config);
+            Ok((harness, HarnessConfig::default()))
+        };
+        let server = std::thread::spawn(move || {
+            let lines = BufReader::new(Lines(lines, Vec::new()));
+            kestrel::acp::serve(lines, Out(sender, Vec::new()), Box::new(open)).unwrap();
+        });
+        Self {
+            input: Some(input),
+            out,
+            server: Some(server),
+            next: 0,
+        }
+    }
+
+    fn send(&self, message: Value) {
+        self.input
+            .as_ref()
+            .unwrap()
+            .send(message.to_string())
+            .unwrap();
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> u64 {
+        self.next += 1;
+        self.send(json!({ "jsonrpc": "2.0", "id": self.next, "method": method, "params": params }));
+        self.next
+    }
+
+    /// The messages up to the first that fits, which is the last one.
+    fn until(&self, fits: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let limit = std::time::Duration::from_secs(20);
+            let Ok(message) = self.out.recv_timeout(limit) else {
+                panic!("nothing more came after {seen:#?}");
+            };
+            let found = fits(&message);
+            seen.push(message);
+            if found {
+                return seen;
+            }
+        }
+    }
+
+    fn reply(&mut self, method: &str, params: Value) -> (Vec<Value>, Value) {
+        let id = self.ask(method, params);
+        let mut seen = self.until(|m| m["id"] == id && m["method"].is_null());
+        let last = seen.pop().unwrap();
+        (seen, last)
+    }
+
+    fn open(&mut self, dir: &Path) -> String {
+        let (_, reply) = self.reply("session/new", json!({ "cwd": dir, "mcpServers": [] }));
+        let id = reply["result"]["sessionId"].as_str();
+        id.unwrap_or_else(|| panic!("{reply}")).to_string()
+    }
+
+    fn prompt(&mut self, session: &str, text: &str) -> u64 {
+        let prompt = json!([{ "type": "text", "text": text }]);
+        self.ask(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": prompt }),
+        )
+    }
+
+    fn choose(&self, question: &Value, option: &str) {
+        let outcome = json!({ "outcome": "selected", "optionId": option });
+        let result = json!({ "outcome": outcome });
+        self.send(json!({ "jsonrpc": "2.0", "id": question["id"], "result": result }));
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        self.input.take();
+        let ended = self.server.take().unwrap().join();
+        assert!(ended.is_ok() || std::thread::panicking());
+    }
+}
+
+fn is_question(message: &Value) -> bool {
+    message["method"] == "session/request_permission"
+}
+
+fn updates<'a>(seen: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    let updates = seen.iter().map(|m| &m["params"]["update"]);
+    updates.filter(|u| u["sessionUpdate"] == kind).collect()
+}
+
+fn said(seen: &[Value], kind: &str) -> String {
+    let texts = updates(seen, kind).into_iter();
+    texts
+        .map(|u| u["content"]["text"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn an_editor_shows_the_work_and_answers_questions() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    let mut editor = Editor::new(|n, _| match n {
+        1 => call("write_file", json!({ "path": "a.txt", "content": "new\n" })),
+        2 | 3 => call(
+            "write_file",
+            json!({ "path": "b.txt", "content": "more\n" }),
+        ),
+        _ => Message::assistant_text("All done."),
+    });
+    let (_, hello) = editor.reply("initialize", json!({ "protocolVersion": 1 }));
+    assert_eq!(hello["result"]["protocolVersion"], 1);
+    assert_eq!(hello["result"]["agentCapabilities"]["loadSession"], true);
+    let session = editor.open(dir.path());
+    let commands =
+        editor.until(|m| !updates(std::slice::from_ref(m), "available_commands_update").is_empty());
+    assert!(commands[0].to_string().contains("\"review\""));
+
+    let turn = editor.prompt(&session, "change it");
+    let mut seen = editor.until(is_question);
+    let question = seen.last().unwrap().clone();
+    let shown = updates(&seen, "tool_call")[0].clone();
+    assert_eq!(shown["kind"], "edit");
+    assert_eq!(shown["content"][0]["oldText"], "old\n");
+    assert_eq!(shown["content"][0]["newText"], "new\n");
+    assert_eq!(
+        question["params"]["toolCall"]["toolCallId"],
+        shown["toolCallId"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "old\n"
+    );
+    // One turn at a time.
+    let second = editor.prompt(&session, "and this");
+    let refused = editor.until(|m| m["id"] == second).pop().unwrap();
+    assert!(refused["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("running"));
+
+    editor.choose(&question, "session");
+    seen = editor.until(|m| m["id"] == turn);
+    assert_eq!(seen.last().unwrap()["result"]["stopReason"], "end_turn");
+    assert!(
+        !seen.iter().any(is_question),
+        "it was allowed for the session"
+    );
+    assert_eq!(said(&seen, "agent_message_chunk"), "All done.");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "more\n"
+    );
+    // The model repeats its ids; the editor must not mix the calls up.
+    let next = updates(&seen, "tool_call")[0];
+    assert_ne!(next["toolCallId"], shown["toolCallId"]);
+
+    let undo = editor.prompt(&session, "/undo");
+    let seen = editor.until(|m| m["id"] == undo);
+    assert!(said(&seen, "agent_message_chunk").contains("Took back"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "old\n"
+    );
+}
+
+#[test]
+fn only_a_clear_yes_from_the_editor_counts() {
+    let dir = TempDir::new().unwrap();
+    let mut editor = Editor::new(|n, _| match n % 2 {
+        1 => call("bash", json!({ "command": "touch made" })),
+        _ => Message::assistant_text("ok"),
+    });
+    let session = editor.open(dir.path());
+    let answers = [
+        json!({ "result": { "outcome": { "outcome": "cancelled" } } }),
+        json!({ "result": { "outcome": { "outcome": "selected", "optionId": "surprise" } } }),
+        json!({ "result": { "outcome": { "outcome": "other", "optionId": "once" } } }),
+        json!({ "result": {} }),
+        json!({ "error": { "code": -32601, "message": "unknown" } }),
+    ];
+    for mut answer in answers {
+        let turn = editor.prompt(&session, "go");
+        let question = editor.until(is_question).pop().unwrap();
+        let text = question["params"]["toolCall"]["content"][0]["content"]["text"].as_str();
+        assert!(text.unwrap().contains("touch made"));
+        answer["jsonrpc"] = json!("2.0");
+        answer["id"] = question["id"].clone();
+        editor.send(answer.clone());
+        editor.until(|m| m["id"] == turn);
+        assert!(!dir.path().join("made").exists(), "{answer}");
+    }
+    let turn = editor.prompt(&session, "go");
+    let question = editor.until(is_question).pop().unwrap();
+    editor.choose(&question, "project");
+    editor.until(|m| m["id"] == turn);
+    let rules = std::fs::read_to_string(dir.path().join("rules.toml")).unwrap();
+    assert!(rules.contains("touch made"), "{rules}");
+    #[cfg(unix)]
+    assert!(dir.path().join("made").exists());
+}
+
+#[test]
+fn a_stop_ends_the_turn_even_while_a_question_is_open() {
+    let dir = TempDir::new().unwrap();
+    let mut editor = Editor::new(|n, _| match n {
+        1 => call("write_file", json!({ "path": "a", "content": "x" })),
+        _ => Message::assistant_text("I am back."),
+    });
+    let session = editor.open(dir.path());
+    let turn = editor.prompt(&session, "go");
+    editor.until(is_question);
+    // It does not answer the question.
+    let cancel = json!({ "sessionId": session });
+    editor.send(json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": cancel }));
+    let seen = editor.until(|m| m["id"] == turn);
+    assert_eq!(seen.last().unwrap()["result"]["stopReason"], "cancelled");
+    assert!(!dir.path().join("a").exists());
+    let turn = editor.prompt(&session, "again");
+    let seen = editor.until(|m| m["id"] == turn);
+    assert_eq!(seen.last().unwrap()["result"]["stopReason"], "end_turn");
+    assert_eq!(said(&seen, "agent_message_chunk"), "I am back.");
+}
+
+#[test]
+fn an_editor_can_go_on_with_an_earlier_session() {
+    let dir = TempDir::new().unwrap();
+    let answer = |_: usize, request: &CompletionRequest| {
+        let known = format!("{:?}", request.messages).contains("the first question");
+        Message::assistant_text(if known { "I know it." } else { "No idea." })
+    };
+    let session = {
+        let mut editor = Editor::new(answer);
+        let session = editor.open(dir.path());
+        let turn = editor.prompt(&session, "the first question");
+        editor.until(|m| m["id"] == turn);
+        session
+    };
+    let mut editor = Editor::new(answer);
+    let (_, list) = editor.reply("session/list", json!({ "cwd": dir.path() }));
+    let entry = &list["result"]["sessions"][0];
+    assert_eq!(entry["sessionId"], session);
+    assert_eq!(entry["title"], "the first question");
+    let place = json!({ "sessionId": session, "cwd": dir.path(), "mcpServers": [] });
+    let (seen, _) = editor.reply("session/load", place.clone());
+    assert_eq!(said(&seen, "user_message_chunk"), "the first question");
+    assert_eq!(said(&seen, "agent_message_chunk"), "I know it.");
+    let turn = editor.prompt(&session, "and now?");
+    let seen = editor.until(|m| m["id"] == turn);
+    assert_eq!(said(&seen, "agent_message_chunk"), "I know it.");
+    let (seen, reply) = editor.reply("session/resume", place);
+    assert!(reply["error"].is_null() && said(&seen, "user_message_chunk").is_empty());
+
+    for (method, params) in [
+        (
+            "session/load",
+            json!({ "sessionId": "../../x", "cwd": dir.path(), "mcpServers": [] }),
+        ),
+        (
+            "session/new",
+            json!({ "cwd": "relative", "mcpServers": [] }),
+        ),
+        (
+            "session/prompt",
+            json!({ "sessionId": "none", "prompt": [] }),
+        ),
+        (
+            "session/set_mode",
+            json!({ "sessionId": session, "modeId": "everything" }),
+        ),
+        ("session/other", json!({})),
+    ] {
+        let (_, reply) = editor.reply(method, params);
+        assert!(reply["error"]["message"].is_string(), "{method}: {reply}");
+    }
+    let mode = json!({ "sessionId": session, "configId": "mode", "value": "read-only" });
+    let (_, reply) = editor.reply("session/set_config_option", mode);
+    assert_eq!(
+        reply["result"]["configOptions"][0]["currentValue"],
+        "read-only"
+    );
+}
+
+#[test]
+fn files_and_images_of_the_editor_reach_the_model() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut editor = Editor::new(|_, request| {
+        let last = request.messages.last().unwrap();
+        let images = last
+            .parts
+            .iter()
+            .filter(|p| matches!(p, ContentPart::Image { .. }));
+        Message::assistant_text(format!(
+            "{} images; {}",
+            images.count(),
+            last.text_content()
+        ))
+    });
+    let session = editor.open(&root);
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let uri = |name: &str| format!("file://{}/{name}", root.display());
+    let prompt = json!([
+        { "type": "text", "text": "Compare " },
+        { "type": "resource_link", "uri": uri("my%20file.rs"), "name": "my file.rs" },
+        { "type": "text", "text": " with " },
+        { "type": "resource", "resource": { "uri": uri("b.rs"), "text": "fn b() {}" } },
+        { "type": "image", "data": png, "mimeType": "image/png" },
+        { "type": "image", "data": "broken", "mimeType": "image/png" },
+    ]);
+    let (seen, _) = editor.reply(
+        "session/prompt",
+        json!({ "sessionId": session, "prompt": prompt }),
+    );
+    let answer = said(&seen, "agent_message_chunk");
+    assert!(answer.starts_with("1 images"), "{answer}");
+    assert!(answer.contains("an image was left out"));
+    #[cfg(unix)]
+    assert!(
+        answer.contains("Compare `my file.rs` with `b.rs`"),
+        "{answer}"
+    );
+    assert!(answer.contains("fn b() {}"));
+}
+
+// ---- Evaluations ----
+
+#[test]
+fn evaluations_are_compared_by_all_their_runs() {
+    use kestrel::eval::{run_eval_suite_with, EvalRuns, EvalSuiteReport, EvalTask};
+    use kestrel::eval_compare::{compare, format, Verdict};
+
+    // One task that always passes, one that never does, and one that cannot run here.
+    let task = |id: &str, verify: &str| -> EvalTask {
+        serde_json::from_value(json!({
+            "id": id, "title": id, "files": {}, "prompt": "do nothing", "verify_cmd": verify,
+        }))
+        .unwrap()
+    };
+    let tasks = [task("yes", "exit 0"), task("no", "exit 1")];
+    let lines = Mutex::new(Vec::new());
+    let run = |tasks: &[EvalTask]| {
+        let models = ["mock://echo".to_string()];
+        let config = HarnessConfig::default();
+        run_eval_suite_with(&models, tasks, &config, EvalRuns::Always(4), &|line| {
+            lines.lock().unwrap().push(line.to_string());
+        })
+    };
+    let report = run(&tasks);
+    assert_eq!(lines.lock().unwrap().len(), 8);
+    let row = &report.rows[0];
+    assert_eq!((row.tasks_passed, row.pass_rate_pct), (1, 50.0));
+    assert!(row.task_outcomes.iter().all(|t| t.tries.len() == 4));
+
+    // As it comes back from a file.
+    let text = serde_json::to_string(&report).unwrap();
+    let read = || serde_json::from_str::<EvalSuiteReport>(&text).unwrap();
+    let same = &compare(&read(), &report).unwrap()[0];
+    assert_eq!(same.verdict, Verdict::NoClearDifference);
+    assert!(same.enough_runs);
+
+    let mut better = read();
+    for one in &mut better.rows[0].task_outcomes[1].tries {
+        one.passed = true;
+    }
+    let found = &compare(&report, &better).unwrap()[0];
+    assert_eq!(found.verdict, Verdict::Better);
+    assert!(
+        format(found).contains("Passed: 50% -> 100%"),
+        "{}",
+        format(found)
+    );
+    assert_eq!(
+        compare(&better, &report).unwrap()[0].verdict,
+        Verdict::Worse
+    );
+
+    // Runs for which the provider was down do not count.
+    for one in &mut better.rows[0].task_outcomes[1].tries[1..] {
+        one.unavailable = true;
+    }
+    let found = &compare(&report, &better).unwrap()[0];
+    assert_eq!(found.tasks[1].new, (1, 1));
+    // A task that was changed is another task.
+    let changed = run(&[task("yes", "true"), task("no", "exit 1")]);
+    let found = &compare(&report, &changed).unwrap()[0];
+    assert_eq!(found.left_out, ["yes"]);
+}

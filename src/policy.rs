@@ -1,4 +1,5 @@
 use crate::paths::PathExt;
+use crate::rules::{CommandRule, RuleAction};
 use crate::sandbox::SandboxMode;
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
@@ -6,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -43,6 +44,15 @@ pub enum ActionKind {
 pub trait ApprovalHandler: Send + Sync {
     fn confirm(&self, action_summary: &str) -> bool;
 
+    /// The same, for those who can also answer that a command is always allowed.
+    fn decide(&self, action_summary: &str) -> ApprovalDecision {
+        if self.confirm(action_summary) {
+            ApprovalDecision::AllowOnce
+        } else {
+            ApprovalDecision::Deny
+        }
+    }
+
     /// Whether there is somebody to ask.
     fn can_ask(&self) -> bool {
         true
@@ -58,6 +68,10 @@ impl ApprovalHandler for AutoApprovalHandler {
     fn confirm(&self, _action_summary: &str) -> bool {
         self.allow
     }
+
+    fn can_ask(&self) -> bool {
+        self.allow
+    }
 }
 
 #[derive(Debug, Default)]
@@ -69,26 +83,39 @@ impl ApprovalHandler for StdinApprovalHandler {
     }
 
     fn confirm(&self, action_summary: &str) -> bool {
+        self.decide(action_summary) != ApprovalDecision::Deny
+    }
+
+    fn decide(&self, action_summary: &str) -> ApprovalDecision {
+        let can_save = action_summary.starts_with(COMMAND);
         let _hold = crate::status::hold();
         // Later lines are indented, so that they cannot pass for a prompt of their own.
         let shown = visible(action_summary).replace('\n', "\n    ");
-        eprint!("[approval] Allow {shown}? [y/N]: ");
+        let choices = if can_save {
+            "[y]es, [a]lways in this project, [N]o"
+        } else {
+            "y/N"
+        };
+        eprint!("[approval] Allow {shown}? ({choices}): ");
         let _ = io::stderr().flush();
         let _reading = crate::process::TERMINAL_INPUT.lock().unwrap();
         #[cfg(unix)]
         if io::IsTerminal::is_terminal(&io::stdin()) {
             while !crate::process::line_ready(std::time::Duration::from_millis(100)) {
                 if crate::turn::stopped() {
-                    return false;
+                    return ApprovalDecision::Deny;
                 }
             }
         }
         let mut line = String::new();
         if io::stdin().lock().read_line(&mut line).is_ok() {
-            let trimmed = line.trim().to_ascii_lowercase();
-            return trimmed == "y" || trimmed == "yes";
+            return match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => ApprovalDecision::AllowOnce,
+                "a" | "always" if can_save => ApprovalDecision::AlwaysSave,
+                _ => ApprovalDecision::Deny,
+            };
         }
-        false
+        ApprovalDecision::Deny
     }
 }
 
@@ -96,6 +123,8 @@ impl ApprovalHandler for StdinApprovalHandler {
 pub enum ApprovalDecision {
     AllowOnce,
     AlwaysAllowCategory,
+    /// For a command: allow it in this project from now on, also in later sessions.
+    AlwaysSave,
     Deny,
 }
 
@@ -103,6 +132,16 @@ pub struct ApprovalRequest {
     pub action_summary: String,
     pub reply_tx: mpsc::Sender<ApprovalDecision>,
 }
+
+impl ApprovalRequest {
+    /// Whether the user can answer that it is always allowed in this project.
+    pub fn can_be_saved(&self) -> bool {
+        self.action_summary.starts_with(COMMAND)
+    }
+}
+
+/// How the question about a command starts.
+pub(crate) const COMMAND: &str = "run command ";
 
 /// Comes between the name of a tool from elsewhere and what it is called with.
 pub(crate) const TOOL_ARGUMENTS: &str = "\nwith ";
@@ -132,7 +171,7 @@ impl ChannelApprovalHandler {
                 .unwrap_or(summary)
                 .to_string();
         }
-        if summary.starts_with("run command ") || summary.starts_with("load skill ") {
+        if summary.starts_with(COMMAND) || summary.starts_with("load skill ") {
             return summary.to_string();
         }
         summary
@@ -144,7 +183,7 @@ impl ChannelApprovalHandler {
 
     /// What "always allow" would allow, for the user.
     pub fn always_label(summary: &str) -> &'static str {
-        if summary.starts_with("run command ") {
+        if summary.starts_with(COMMAND) {
             "this exact command"
         } else if summary.starts_with("use external tool ") {
             "this tool"
@@ -160,9 +199,13 @@ impl ChannelApprovalHandler {
 
 impl ApprovalHandler for ChannelApprovalHandler {
     fn confirm(&self, action_summary: &str) -> bool {
+        self.decide(action_summary) != ApprovalDecision::Deny
+    }
+
+    fn decide(&self, action_summary: &str) -> ApprovalDecision {
         let cat = Self::category_for_summary(action_summary);
         if self.always_allowed.lock().unwrap().contains(&cat) {
-            return true;
+            return ApprovalDecision::AllowOnce;
         }
         let (reply_tx, reply_rx) = mpsc::channel();
         let req = ApprovalRequest {
@@ -170,15 +213,15 @@ impl ApprovalHandler for ChannelApprovalHandler {
             reply_tx,
         };
         if self.req_tx.lock().unwrap().send(req).is_err() {
-            return false;
+            return ApprovalDecision::Deny;
         }
         match crate::turn::receive(&reply_rx, None) {
-            Some(ApprovalDecision::AllowOnce) => true,
             Some(ApprovalDecision::AlwaysAllowCategory) => {
                 self.always_allowed.lock().unwrap().insert(cat);
-                true
+                ApprovalDecision::AllowOnce
             }
-            Some(ApprovalDecision::Deny) | None => false,
+            Some(decision) => decision,
+            None => ApprovalDecision::Deny,
         }
     }
 }
@@ -191,6 +234,9 @@ pub struct WorkspacePolicy {
     pub sandbox_mode: SandboxMode,
     pub sandbox_passthrough_env: Vec<String>,
     pub approval: Arc<dyn ApprovalHandler>,
+    pub rules: Arc<RwLock<Vec<CommandRule>>>,
+    /// The settings file that new rules are saved in.
+    pub rules_file: Option<PathBuf>,
 }
 
 impl WorkspacePolicy {
@@ -208,7 +254,91 @@ impl WorkspacePolicy {
             sandbox_mode: SandboxMode::Auto,
             sandbox_passthrough_env: Vec::new(),
             approval: Arc::new(StdinApprovalHandler),
+            rules: Default::default(),
+            rules_file: None,
         })
+    }
+
+    /// Takes over what the settings say about commands.
+    pub fn use_config(&mut self, config: &crate::config::HarnessConfig) {
+        self.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
+        self.rules = Arc::new(RwLock::new(config.command_rules.clone()));
+        self.rules_file = Some(crate::config::HarnessConfig::default_user_config_path(
+            &self.workspace_root,
+            false,
+        ));
+    }
+
+    /// Whether running this command may put a question to the user.
+    pub fn may_ask_about(&self, command: &str, network: bool) -> bool {
+        let rules = self.rules.read().unwrap();
+        let rule = crate::rules::find(&rules, command, network, &self.canonical_root);
+        match rule.map(|rule| rule.action) {
+            Some(RuleAction::Ask) => true,
+            Some(_) => false,
+            None => network || self.mode == PermissionMode::Interactive,
+        }
+    }
+
+    /// Whether a command may run now. `network` is for one that needs the network, which the
+    /// sandbox denies otherwise.
+    pub fn check_command(&self, command: &str, network: bool) -> Result<()> {
+        if is_catastrophic_shell_command(command) {
+            bail!("blocked catastrophic shell command: {command}");
+        }
+        if self.mode == PermissionMode::ReadOnly {
+            bail!("shell command blocked in read-only mode: {command}");
+        }
+        // Without a sandbox, every command has it.
+        let network = network && crate::sandbox::is_enforced(self.sandbox_mode);
+        let rule = {
+            let rules = self.rules.read().unwrap();
+            crate::rules::find(&rules, command, network, &self.canonical_root).cloned()
+        };
+        match rule {
+            Some(rule) if rule.action == RuleAction::Deny => {
+                bail!("the user's rule `{}` forbids this command", rule.command)
+            }
+            Some(rule) if rule.action == RuleAction::Allow => return Ok(()),
+            None if !network && self.mode == PermissionMode::WorkspaceWrite => return Ok(()),
+            _ => {}
+        }
+        let with = if network { " with network access" } else { "" };
+        if self.mode == PermissionMode::WorkspaceWrite && !self.approval.can_ask() {
+            bail!(
+                "running this command{with} needs the user's approval, and nobody can be asked here. \
+                 The user can allow it beforehand with `kestrel rules add`"
+            );
+        }
+        let warning = if network {
+            "\nIt can then send anywhere what it can read, and load and run programs."
+        } else {
+            ""
+        };
+        match self
+            .approval
+            .decide(&format!("{COMMAND}`{command}`{with}{warning}"))
+        {
+            ApprovalDecision::AllowOnce | ApprovalDecision::AlwaysAllowCategory => Ok(()),
+            ApprovalDecision::AlwaysSave => self.save_rule(command, network),
+            ApprovalDecision::Deny => bail!("user denied shell command: {command}"),
+        }
+    }
+
+    /// Allows this exact command in this project from now on.
+    fn save_rule(&self, command: &str, network: bool) -> Result<()> {
+        let rule = CommandRule {
+            command: command.trim().into(),
+            action: RuleAction::Allow,
+            network,
+            project: Some(self.canonical_root.clone()),
+        };
+        if let Some(file) = &self.rules_file {
+            crate::config::HarnessConfig::add_command_rule(file, &rule)
+                .context("the rule could not be saved, so the command was not run")?;
+        }
+        self.rules.write().unwrap().push(rule);
+        Ok(())
     }
 
     pub fn with_approval(mut self, approval: Arc<dyn ApprovalHandler>) -> Self {
@@ -303,24 +433,7 @@ impl WorkspacePolicy {
                     }
                 }
             },
-            ActionKind::ShellCommand(cmd) => {
-                if is_catastrophic_shell_command(cmd) {
-                    bail!("blocked catastrophic shell command: {cmd}");
-                }
-                match self.mode {
-                    PermissionMode::ReadOnly => {
-                        bail!("shell command blocked in read-only mode: {cmd}")
-                    }
-                    PermissionMode::WorkspaceWrite => Ok(()),
-                    PermissionMode::Interactive => {
-                        if self.approval.confirm(&format!("run command `{cmd}`")) {
-                            Ok(())
-                        } else {
-                            bail!("user denied shell command: {cmd}")
-                        }
-                    }
-                }
-            }
+            ActionKind::ShellCommand(cmd) => self.check_command(cmd, false),
         }
     }
 }

@@ -59,6 +59,18 @@ impl LlmError {
         .any(|t| body.contains(t))
     }
 
+    /// True when the provider was not reachable, down, or refused to serve more for now.
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::RateLimited { .. } | Self::Transport(_) => !self.is_context_overflow(),
+            Self::HttpStatus { status, .. } => {
+                matches!(*status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+                    && !self.is_unreadable_tool_call()
+            }
+            _ => false,
+        }
+    }
+
     /// True when the provider refused the request for being larger than the model's window.
     pub fn is_context_overflow(&self) -> bool {
         let text = match self {

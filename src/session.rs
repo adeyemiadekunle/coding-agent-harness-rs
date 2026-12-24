@@ -204,7 +204,7 @@ impl Session {
         Ok(())
     }
 
-    fn path_of(workspace_root: &Path, id: &str) -> Result<PathBuf> {
+    pub(crate) fn path_of(workspace_root: &Path, id: &str) -> Result<PathBuf> {
         Self::check_id(id)?;
         let primary = workspace_root
             .join(".kestrel")

@@ -36,8 +36,14 @@ jobs:
             os: macos-15
             archive: tar.gz
             bin: kestrel
+          # A program built on a newer Linux does not start on an older one. This also fits a
+          # Raspberry Pi with Debian 12.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
+            archive: tar.gz
+            bin: kestrel
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
             archive: tar.gz
             bin: kestrel
           - target: x86_64-pc-windows-msvc

@@ -23,6 +23,18 @@ fallback_models = ["openai/gpt-6.2-sol", "ollama/qwen4:35b-a3b"]
 # disabled_skills = ["testing"]
 # builtin_skills = false
 
+# What to do with individual commands. `kestrel rules` manages these. A command is the whole one, or
+# its start and a star. `action` is "allow", "ask" or "deny"; "deny" wins over "ask", and "ask" over
+# "allow". A project that you do not trust cannot allow anything.
+# [[command_rules]]
+# command = "npm install *"
+# network = true              # let it use the network too
+# project = "/path/to/project" # leave it out for all projects
+#
+# [[command_rules]]
+# command = "git push *"
+# action = "ask"
+
 # Optional MCP servers. Their tools are found with tool_search; Kestrel asks before using their skills
 # [[mcp_servers]]
 # name = "filesystem"

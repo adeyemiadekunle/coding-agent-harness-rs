@@ -2,6 +2,7 @@ use crate::agent::{AgentHarness, EventSink, HarnessEvent};
 use crate::config::{CatalogItem, HarnessConfig, ModelProfile};
 use crate::credentials::{account, clean_key};
 use crate::llm::capabilities::{ModelSpec, ProviderKind};
+use crate::llm::types::ContentPart;
 use crate::llm::{check_api_key, effective_base_url, is_key_missing, KeyCheck, LlmClient};
 use crate::policy::{ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode};
 use crate::session::{Said, Session};
@@ -24,6 +25,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::{Frame, Terminal};
 use std::collections::VecDeque;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -129,6 +131,9 @@ pub struct TuiApp {
     pub stopping: bool,
     control: TurnControl,
     last_typed: Option<Instant>,
+    /// Images by the mark that stands for them in the text, such as `[image 1: shot.png]`.
+    images: Vec<(String, ContentPart)>,
+    workspace: PathBuf,
 }
 
 impl TuiApp {
@@ -248,7 +253,40 @@ impl TuiApp {
         }
     }
 
+    /// Puts a mark for an image into the text. It is sent with the text, if the mark is still there.
+    pub fn attach(&mut self, name: &str, image: Result<ContentPart, String>) {
+        match image {
+            Ok(image) => {
+                let mark = format!("[image {}: {name}]", self.images.len() + 1);
+                self.insert_text(&format!("{mark} "));
+                self.images.push((mark, image));
+                self.status_message = "The image goes with your next message".into();
+            }
+            Err(why) => self.status_message = format!("{name} cannot be sent: {why}"),
+        }
+    }
+
+    pub fn attach_file(&mut self, path: &Path) {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        let name = name.to_string_lossy().replace([']', '\n'], "_");
+        let path = self.workspace.join(path);
+        self.attach(&name, crate::images::from_file(&path));
+    }
+
+    /// The images whose marks are in a text.
+    fn images_in(&self, line: &str) -> Vec<ContentPart> {
+        let named = self.images.iter().filter(|(mark, _)| line.contains(mark));
+        named.map(|(_, image)| image.clone()).collect()
+    }
+
     pub fn backspace(&mut self) {
+        let before = &self.input[..self.cursor];
+        let mark = self.images.iter().find(|(m, _)| before.ends_with(m));
+        if let Some(start) = mark.map(|(mark, _)| self.cursor - mark.len()) {
+            self.input.replace_range(start..self.cursor, "");
+            self.cursor = start;
+            return;
+        }
         let end = self.cursor;
         self.cursor_left();
         self.input.replace_range(self.cursor..end, "");
@@ -304,6 +342,8 @@ impl TuiApp {
             stopping: false,
             control: harness.control.clone(),
             last_typed: None,
+            images: Vec::new(),
+            workspace: harness.policy.canonical_root.clone(),
         };
         app.chat.push(ChatEntry::System(format!(
             "Kestrel TUI — model={} mode={}. Type a prompt, /commands, or press F3 for Skills & Commands.",
@@ -814,7 +854,7 @@ impl TuiApp {
             )),
             Line::from("F2 / Ctrl+P : Model Picker"),
             Line::from("F3 / Ctrl+K : Skills & Commands"),
-            Line::from("/models add : Register custom model"),
+            Line::from("Ctrl+V / /image : Attach an image"),
             Line::from("/undo /quit : Undo / Exit"),
         ];
         let info_widget = Paragraph::new(info_lines)
@@ -979,7 +1019,7 @@ impl TuiApp {
                 .split('\n')
                 .flat_map(|line| wrap_exactly(line, inner))
                 .collect();
-            let choices = [
+            let mut choices = vec![
                 ("[y] Allow once".to_string(), Color::Green),
                 (
                     format!(
@@ -990,6 +1030,10 @@ impl TuiApp {
                 ),
                 ("[n / Esc] Deny".to_string(), Color::Red),
             ];
+            if req.can_be_saved() {
+                let label = "[s] Allow this exact command in this project from now on";
+                choices.insert(2, (label.into(), Color::Cyan));
+            }
             // The choices always show. The text scrolls if there is no room for all of it.
             let others = choices.len() as u16 + 4;
             let room = usize::from(screen.height.saturating_sub(others)).max(1);
@@ -1022,7 +1066,7 @@ impl TuiApp {
             } else {
                 Line::from("")
             });
-            lines.extend(choices.map(|(label, color)| {
+            lines.extend(choices.into_iter().map(|(label, color)| {
                 let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
                 Line::styled(label, style)
             }));
@@ -1282,6 +1326,10 @@ fn run_tui_loop(
                     }
                 }
                 Event::Paste(text) if app.accepts_text() => {
+                    if let Some(path) = crate::images::dropped_file(&text) {
+                        app.attach_file(&path);
+                        continue;
+                    }
                     app.insert_text(&text.replace("\r\n", "\n").replace('\r', "\n"));
                 }
                 _ => {}
@@ -1464,12 +1512,21 @@ fn handle_key(
             // Not Enter: it is easily pressed for something else as the question appears.
             KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalDecision::AllowOnce),
             KeyCode::Char('a') | KeyCode::Char('A') => Some(ApprovalDecision::AlwaysAllowCategory),
+            KeyCode::Char('s') | KeyCode::Char('S')
+                if app
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(ApprovalRequest::can_be_saved) =>
+            {
+                Some(ApprovalDecision::AlwaysSave)
+            }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(ApprovalDecision::Deny),
             _ => None,
         };
         if let Some(dec) = decision {
             if let Some(req) = app.pending_approval.take() {
                 let label = match dec {
+                    ApprovalDecision::AlwaysSave => "Allowed from now on",
                     ApprovalDecision::AllowOnce => "Allowed once",
                     ApprovalDecision::AlwaysAllowCategory => "Always allowed for session",
                     ApprovalDecision::Deny => "Denied",
@@ -1566,6 +1623,9 @@ fn handle_key(
             app.model_picker_idx = 0;
             app.show_model_picker = true;
         }
+        KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.attach("clipboard", crate::images::from_clipboard());
+        }
         KeyCode::F(3) => {
             if !app.busy {
                 if let Some(h) = harness_slot.as_ref() {
@@ -1648,10 +1708,12 @@ fn handle_key(
             match line.split_whitespace().next().unwrap_or("") {
                 "/quit" | "/exit" => app.should_quit = true,
                 "/stop" => app.stop_turn(),
-                "/model" | "/help" => {
+                "/model" | "/help" | "/image" => {
                     handle_tui_slash(app, &line, harness_slot, config);
                 }
                 command if command.starts_with('/') => app.queue(line),
+                // The running turn only takes text.
+                _ if !app.images_in(&line).is_empty() => app.queue(line),
                 _ => app.steer(line),
             }
         }
@@ -1673,6 +1735,13 @@ fn submit(
     }
 
     if let Some(mut h) = harness_slot.take() {
+        let images = app.images_in(&line);
+        if !images.is_empty() && !h.client.capabilities.supports_vision {
+            app.chat.push(ChatEntry::System(format!(
+                "{} cannot see images, so it only gets your text. Choose another model with /model.",
+                h.client.spec.canonical_id()
+            )));
+        }
         app.turn_start = app.chat.len();
         app.chat.push(ChatEntry::User(line.clone()));
         app.busy = true;
@@ -1686,9 +1755,9 @@ fn submit(
             let sink = ChannelEventSink(tx.clone());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let result = if is_command {
-                    h.run_command(&line, &sink)
+                    h.run_command_with(&line, images, &sink)
                 } else {
-                    h.run_prompt(&line, Vec::new(), &sink)
+                    h.run_prompt(&line, images, &sink)
                 };
                 result.map_err(|e| format!("{e:#}"))
             }))
@@ -1729,8 +1798,20 @@ fn handle_tui_slash(
         }
         "/help" => {
             app.chat.push(ChatEntry::System(
-                "Commands: /model <spec>, /models, /login [provider], /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking). While the model works: Enter (steer), Tab (queue), Esc (stop).".into(),
+                "Commands: /model <spec>, /models, /login [provider], /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /image [file], /undo, /clear, /quit. Keys: Ctrl+V (image from the clipboard), F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking). While the model works: Enter (steer), Tab (queue), Esc (stop).".into(),
             ));
+        }
+        "/image" => {
+            // Quotes or escapes are fine here too.
+            let whole = app.workspace.join(arg).to_string_lossy().into_owned();
+            let path = crate::images::dropped_file(arg)
+                .or_else(|| crate::images::dropped_file(&whole))
+                .unwrap_or_else(|| PathBuf::from(arg));
+            if arg.is_empty() {
+                app.attach("clipboard", crate::images::from_clipboard());
+            } else {
+                app.attach_file(&path);
+            }
         }
         "/skills" => {
             if let Some(h) = harness_slot.as_ref() {
@@ -2067,6 +2148,55 @@ mod tests {
         // Nothing is lost: it is all in the input box again.
         app.return_unsent(harness.control.take_unsent());
         assert_eq!(app.input, "no tests\nthen the docs\n/undo\nhalf typed");
+    }
+
+    #[test]
+    fn images_go_with_the_text_that_names_them() {
+        let tmp = TempDir::new().unwrap();
+        // The smallest PNG: one pixel.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, png).unwrap();
+        let file = tmp.path().join("my shot.png");
+        std::fs::write(&file, &png).unwrap();
+        std::fs::write(tmp.path().join("bad.png"), "no image").unwrap();
+        let (mut app, _harness, mut config) = working_app(&tmp);
+        app.workspace = tmp.path().into();
+
+        app.insert_text("/image my shot.png");
+        press(&mut app, &mut config, &[KeyCode::Enter]);
+        assert_eq!(app.input, "[image 1: my shot.png] ");
+        app.insert_text("what is this");
+        let line = app.input.clone();
+        assert_eq!(app.images_in(&line).len(), 1);
+        // The model works, so it waits instead of losing the image.
+        press(&mut app, &mut config, &[KeyCode::Enter]);
+        assert_eq!(app.queued, ["[image 1: my shot.png] what is this"]);
+        assert!(app.steering.is_empty());
+
+        app.attach_file(std::path::Path::new("bad.png"));
+        assert!(app.input.is_empty() && app.status_message.contains("cannot be sent"));
+        app.attach_file(&file);
+        app.backspace();
+        app.backspace();
+        assert!(app.input.is_empty(), "the mark goes as a whole");
+
+        // What terminals paste for a dropped file.
+        let place = file.display().to_string();
+        let url = crate::paths::to_file_url(&file);
+        let mut pasted = vec![format!("'{place}'"), format!("\"{place}\" "), url];
+        if cfg!(unix) {
+            pasted.push(place.replace(' ', "\\ "));
+        }
+        for text in pasted {
+            assert_eq!(
+                crate::images::dropped_file(&text),
+                Some(file.clone()),
+                "{text}"
+            );
+        }
+        for text in ["see my shot.png", "/etc/hosts", "", "shot.png"] {
+            assert_eq!(crate::images::dropped_file(text), None, "{text}");
+        }
     }
 
     #[test]

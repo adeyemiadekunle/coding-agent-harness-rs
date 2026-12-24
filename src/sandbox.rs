@@ -103,6 +103,7 @@ pub fn os_sandbox_available() -> bool {
                 writable: false,
                 also_writable: Vec::new(),
                 protect_git: false,
+                network: false,
             };
             Command::new("bwrap")
                 .args(bwrap_args(Path::new("/tmp"), &access, &hidden_files()))
@@ -117,6 +118,76 @@ pub fn os_sandbox_available() -> bool {
     })
 }
 
+/// Whether commands run in the OS sandbox with this setting, or not at all.
+pub fn is_enforced(mode: SandboxMode) -> bool {
+    match mode {
+        SandboxMode::Auto => os_sandbox_available(),
+        SandboxMode::OsEnforced => true,
+        SandboxMode::EnvScrub | SandboxMode::None => false,
+    }
+}
+
+/// Where the package managers in a command keep what they download. A command that may use the
+/// network may write there too, or it could not install anything.
+fn package_caches(command: &str) -> Vec<PathBuf> {
+    let (Some(home), Some(cache)) = (dirs::home_dir(), dirs::cache_dir()) else {
+        return Vec::new();
+    };
+    let own =
+        |variable: &str, usual: PathBuf| std::env::var_os(variable).map_or(usual, PathBuf::from);
+    let mentions = |names: &[&str]| {
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+        let mut words = command.split(|c| !word(c));
+        words.any(|w| names.contains(&w))
+    };
+    let mut found = Vec::new();
+    if mentions(&["npm", "npx"]) {
+        found.push(own("npm_config_cache", home.join(".npm")));
+    }
+    if mentions(&["pnpm"]) {
+        found.extend([home.join("Library/pnpm/store"), cache.join("pnpm")]);
+        found.push(home.join(".local/share/pnpm/store"));
+    }
+    if mentions(&["yarn"]) {
+        found.extend([
+            cache.join("Yarn"),
+            cache.join("yarn"),
+            home.join(".yarn/berry"),
+        ]);
+    }
+    if mentions(&["bun", "bunx"]) {
+        found.push(home.join(".bun/install/cache"));
+    }
+    if mentions(&["cargo"]) {
+        // Not the whole folder, which also holds programs and settings.
+        let cargo = own("CARGO_HOME", home.join(".cargo"));
+        found.extend([cargo.join("registry"), cargo.join("git")]);
+    }
+    if mentions(&["pip", "pip3", "python", "python3"]) {
+        found.push(cache.join("pip"));
+    }
+    if mentions(&["uv", "uvx"]) {
+        found.extend([cache.join("uv"), home.join(".cache/uv")]);
+    }
+    if mentions(&["go"]) {
+        found.push(own("GOPATH", home.join("go")).join("pkg"));
+        found.push(cache.join("go-build"));
+    }
+    // One that is a link could lead anywhere.
+    found.retain(|dir| {
+        let parent = dir.parent().is_some_and(Path::is_dir);
+        dir.is_absolute() && (dir.is_dir() || parent && std::fs::create_dir(dir).is_ok())
+    });
+    found
+        .iter()
+        .filter_map(|dir| dir.canonical().ok())
+        .filter(|dir| {
+            home.canonical()
+                .is_ok_and(|h| dir.starts_with(&h) && *dir != h)
+        })
+        .collect()
+}
+
 /// What the user should know about how commands are run with this setting.
 pub fn describe(mode: SandboxMode) -> &'static str {
     match mode {
@@ -125,7 +196,7 @@ pub fn describe(mode: SandboxMode) -> &'static str {
             "keys only (commands can change any of your files and use the network)"
         }
         _ if os_sandbox_available() => {
-            "on (commands can only change files in the project, and have no network)"
+            "on (commands can only change files in the project, and have a network only if you allow it)"
         }
         SandboxMode::OsEnforced => "not available here, so commands are refused",
         SandboxMode::Auto => {
@@ -162,7 +233,7 @@ fn key_files() -> Vec<PathBuf> {
     .collect()
 }
 
-/// What a confined program may write to. It can read almost everything and has no network.
+/// What a confined program may write to and reach. It can read almost everything.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) struct Access {
     /// Whether it may change the workspace. Temporary folders are always writable.
@@ -171,6 +242,7 @@ pub(crate) struct Access {
     /// Keep the settings and hooks of the workspace's Git repository as they are. They can name
     /// programs, which the user's next Git command would start outside of the sandbox.
     pub protect_git: bool,
+    pub network: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -205,6 +277,15 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
     } else {
         String::new()
     };
+    // Only network addresses and looking up names, not the sockets of local programs such as Docker.
+    let network = if access.network {
+        "(allow system-socket)\n\
+         (allow network-outbound (remote ip) (literal \"/private/var/run/mDNSResponder\"))\n\
+         (allow network-bind (local ip))\n\
+         (allow network-inbound (local ip))"
+    } else {
+        "(deny network*)"
+    };
     format!(
         "(version 1)\n\
          (deny default)\n\
@@ -214,7 +295,7 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
          (allow file-read*)\n\
          {hidden}\
          (allow file-write* {writable}(subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/var/folders\") (subpath \"/dev\"))\n\
-         (deny network*){protected}"
+         {network}{protected}"
     )
 }
 
@@ -286,8 +367,10 @@ fn bwrap_args(root: &Path, access: &Access, hidden: &[PathBuf]) -> Vec<std::ffi:
         add("--ro-bind", &[Path::new("/dev/null"), file]);
     }
     // Without a view of other processes, whose environment may hold keys.
+    if !access.network {
+        add("--unshare-net", &[]);
+    }
     for flag in [
-        "--unshare-net",
         "--unshare-pid",
         "--unshare-ipc",
         "--die-with-parent",
@@ -339,17 +422,30 @@ pub fn build_sandboxed_command(
     mode: SandboxMode,
     passthrough_env: &[String],
 ) -> Result<Command> {
-    let enforced = match mode {
-        SandboxMode::Auto => os_sandbox_available(),
-        SandboxMode::OsEnforced => true,
-        SandboxMode::EnvScrub | SandboxMode::None => false,
-    };
+    build_command(shell_cmd, cwd, workspace_root, mode, passthrough_env, false)
+}
+
+/// The same for a command that may use the network, if the user allowed that.
+pub(crate) fn build_command(
+    shell_cmd: &str,
+    cwd: &Path,
+    workspace_root: &Path,
+    mode: SandboxMode,
+    passthrough_env: &[String],
+    network: bool,
+) -> Result<Command> {
+    let enforced = is_enforced(mode);
     let args = ["-c", shell_cmd];
     let mut cmd = if enforced {
         let access = Access {
             writable: true,
-            also_writable: Vec::new(),
+            also_writable: if network {
+                package_caches(shell_cmd)
+            } else {
+                Vec::new()
+            },
             protect_git: true,
+            network,
         };
         confined("sh", &args, workspace_root, &access)?
     } else {
@@ -410,6 +506,7 @@ mod tests {
             writable: true,
             also_writable: Vec::new(),
             protect_git: true,
+            network: false,
         };
         let secret = PathBuf::from("/home/me/key");
         let args = bwrap_args(ws.path(), &access, &[secret]);
