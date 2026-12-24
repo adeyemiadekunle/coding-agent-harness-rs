@@ -1,11 +1,10 @@
-use kestrel_sdk::{ExecutionMode, HeadlessHarness, PermissionMode, ToolOutput};
+use kestrel_sdk::{HeadlessHarness, PermissionMode, ToolOutput};
 use serde_json::json;
 
 fn main() -> anyhow::Result<()> {
     let cwd = std::env::current_dir()?;
     let mut sdk = HeadlessHarness::builder(&cwd)
         .model("mock://echo")
-        .execution_mode(ExecutionMode::Code)
         .permission_mode(PermissionMode::ReadOnly)
         .register_fn_tool(
             "env_info",

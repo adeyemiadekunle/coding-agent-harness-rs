@@ -1,6 +1,5 @@
 use kestrel::checkpoint::CheckpointManager;
 use kestrel::codemode::tool::CodeExecuteTool;
-use kestrel::codemode::ExecutionMode;
 use kestrel::intel::lsp::LspManager;
 use kestrel::memory::MemoryStore;
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
@@ -19,7 +18,7 @@ fn background_task_lifecycle_logs_tail_and_stop() {
     let mut policy =
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     policy.sandbox_mode = SandboxMode::EnvScrub;
-    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, Vec::new());
+    let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     let tasks = Arc::new(BackgroundTaskManager::new(tmp.path().to_path_buf()));
     let ctx = ToolContext {
         policy,
@@ -127,7 +126,7 @@ fn background_task_manager_cleans_up_children_on_drop_and_respects_readonly() {
     }
 
     // Verify ReadOnly catalog excludes task_start and task_stop
-    let (_, ro_cat) = ToolRegistry::for_mode(ExecutionMode::Code, true, false, Vec::new());
+    let (_, ro_cat) = ToolRegistry::with_catalog(true, false, Vec::new());
     assert!(ro_cat.get("task_list").is_some());
     assert!(ro_cat.get("task_status").is_some());
     assert!(ro_cat.get("task_output").is_some());

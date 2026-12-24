@@ -1,4 +1,3 @@
-export type ExecutionMode = "code" | "hybrid" | "classic";
 export type PermissionMode = "read-only" | "workspace-write" | "interactive";
 export type SandboxMode = "auto" | "env-only" | "os-strict" | "none";
 
@@ -6,7 +5,6 @@ export interface KestrelConnectOptions {
   workspace?: string;
   model?: string;
   mode?: PermissionMode;
-  executionMode?: ExecutionMode;
   sandbox?: SandboxMode;
   baseUrl?: string;
   apiKey?: string;
@@ -19,7 +17,6 @@ export interface HarnessInfo {
   version: string;
   session_id: string;
   model: string;
-  execution_mode: ExecutionMode;
   permission_mode: PermissionMode;
   workspace: string;
 }
@@ -37,6 +34,10 @@ export interface PromptResult {
   estimated_cost_usd: number;
   turns_completed: number;
   session_id: string;
+  /** Whether `stop()` ended the turn early. Not set over HTTP. */
+  stopped?: boolean;
+  /** Messages given to `steer()` that the model never saw, because the turn was stopped. */
+  unsent?: string[];
 }
 
 export interface CodeExecResult {
@@ -162,8 +163,20 @@ export class KestrelClient {
   info(): Promise<HarnessInfo>;
   prompt(
     promptText: string,
-    opts?: { onEvent?: (event: Record<string, unknown>) => void; expandCommands?: boolean }
+    opts?: {
+      onEvent?: (event: Record<string, unknown>) => void;
+      expandCommands?: boolean;
+      /**
+       * While another turn runs, wait for it instead of failing. The prompt is dropped if that
+       * turn is stopped. Never use this inside a host tool, which the running turn waits for.
+       */
+      queue?: boolean;
+    }
   ): Promise<PromptResult>;
+  /** Gives the running turn a message for its next step. `false` if no turn takes it any more. */
+  steer(message: string): Promise<boolean>;
+  /** Stops the running turn and drops queued prompts. `false` if no turn was running. */
+  stop(): Promise<boolean>;
   streamPrompt(
     promptText: string,
     opts?: { expandCommands?: boolean }
@@ -173,8 +186,8 @@ export class KestrelClient {
     definition: CustomToolDefinition,
     handler: ToolHandler
   ): Promise<{ registered: string; read_only: boolean }>;
-  switchModel(model: string): Promise<{ model: string; context_window: number }>;
-  setExecutionMode(mode: ExecutionMode): Promise<{ execution_mode: ExecutionMode }>;
+  /** With `queue`, waits for the running turn to end instead of failing. */
+  switchModel(model: string, opts?: { queue?: boolean }): Promise<{ model: string; context_window: number }>;
   repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;
   diagnostics(command?: string): Promise<Record<string, unknown>>;
   undo(): Promise<string[]>;

@@ -1,11 +1,12 @@
 use crate::agent::{AgentHarness, TerminalEventSink};
-use crate::codemode::ExecutionMode;
 use crate::config::{HarnessConfig, ModelProfile};
 use crate::llm::capabilities::{ModelSpec, ProviderKind, ToolCallMode};
 use crate::llm::{has_provider_credentials, is_key_missing, list_provider_models, ClientOptions};
 use crate::policy::PermissionMode;
 use crate::session::Session;
+use crate::turn::TurnControl;
 use anyhow::Result;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, IsTerminal, Write};
 
 pub fn run_repl(
@@ -14,60 +15,177 @@ pub fn run_repl(
     show_thinking: bool,
 ) -> Result<()> {
     println!(
-        "\x1b[1mkestrel\x1b[0m | model: \x1b[36m{}\x1b[0m | mode: \x1b[33m{}\x1b[0m | exec: \x1b[35m{}\x1b[0m | workspace: {}",
+        "\x1b[1mkestrel\x1b[0m | model: \x1b[36m{}\x1b[0m | mode: \x1b[33m{}\x1b[0m | workspace: {}",
         harness.client.spec.canonical_id(),
         harness.policy.mode.as_str(),
-        harness.config.execution_mode.as_str(),
         harness.policy.workspace_root.display()
     );
     println!("Type a coding prompt or `/help` for commands. `/quit` to exit.\n");
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
     let sink = TerminalEventSink::new(show_thinking);
+    // Lines typed during a turn that run after it.
+    let mut queued: VecDeque<String> = VecDeque::new();
 
     loop {
+        if let Some(line) = queued.pop_front() {
+            println!("\x1b[1;34m>\x1b[0m {line}");
+            if !handle_line(&line, harness, config, &sink, &mut queued) {
+                break;
+            }
+            continue;
+        }
         print!("\x1b[1;34m>\x1b[0m ");
         let _ = io::stdout().flush();
 
         // Bytes, because pasted text that is not valid UTF-8 should not end the session.
         let mut raw = Vec::new();
-        let n = reader.read_until(b'\n', &mut raw)?;
+        // Locked only while reading, because questions during a turn read answers too.
+        let n = io::stdin().lock().read_until(b'\n', &mut raw)?;
         let line = String::from_utf8_lossy(&raw);
         if n == 0 {
             println!();
             break;
         }
-        let input = line.trim();
-        if input.is_empty() {
-            continue;
-        }
-
-        if input.starts_with('/') {
-            let outcome = handle_slash_command(input, harness, config).unwrap_or_else(|e| {
-                eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
-                SlashOutcome::Continue
-            });
-            match outcome {
-                SlashOutcome::Continue => continue,
-                SlashOutcome::Quit => break,
-                SlashOutcome::RunPrompt(expanded) => {
-                    match harness.run_prompt(&expanded, Vec::new(), &sink) {
-                        Ok(_) => {}
-                        Err(e) => eprintln!("\x1b[31m[error]\x1b[0m {e:#}"),
-                    }
-                    continue;
-                }
-            }
-        }
-
-        match harness.run_prompt(input, Vec::new(), &sink) {
-            Ok(_) => {}
-            Err(e) => eprintln!("\x1b[31m[error]\x1b[0m {e:#}"),
+        if !handle_line(line.trim(), harness, config, &sink, &mut queued) {
+            break;
         }
     }
 
     Ok(())
+}
+
+/// Runs a command or prompt. Returns whether to go on.
+fn handle_line(
+    input: &str,
+    harness: &mut AgentHarness,
+    config: &mut HarnessConfig,
+    sink: &TerminalEventSink,
+    queued: &mut VecDeque<String>,
+) -> bool {
+    if input.is_empty() {
+        return true;
+    }
+    if !input.starts_with('/') {
+        run_turn(input, harness, sink, queued);
+        return true;
+    }
+    let outcome = handle_slash_command(input, harness, config).unwrap_or_else(|e| {
+        eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
+        SlashOutcome::Continue
+    });
+    match outcome {
+        SlashOutcome::Continue => true,
+        SlashOutcome::Quit => false,
+        SlashOutcome::RunPrompt(expanded) => {
+            run_turn(&expanded, harness, sink, queued);
+            true
+        }
+    }
+}
+
+/// Runs a turn. Meanwhile, lines that the user types go to the model, and Ctrl-C stops the turn.
+fn run_turn(
+    prompt: &str,
+    harness: &mut AgentHarness,
+    sink: &TerminalEventSink,
+    queued: &mut VecDeque<String>,
+) {
+    let control = harness.control.clone();
+    let result = with_typing(&control, queued, || {
+        harness.run_prompt(prompt, Vec::new(), sink)
+    });
+    if let Err(e) = &result {
+        eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
+    }
+    let mut unsent = control.take_unsent();
+    if harness.was_stopped || result.is_err() {
+        let (commands, prompts) = queued.drain(..).partition(|line| line.starts_with('/'));
+        *queued = commands;
+        unsent.extend::<VecDeque<String>>(prompts);
+        for message in unsent {
+            eprintln!("\x1b[33m[not sent]\x1b[0m {message}");
+        }
+    }
+}
+
+/// Without a terminal, input is a script whose lines run one after the other.
+#[cfg(unix)]
+fn with_typing<T>(
+    control: &TurnControl,
+    queued: &mut VecDeque<String>,
+    turn: impl FnOnce() -> T,
+) -> T {
+    use crate::process::{line_ready, CatchInterrupt, TERMINAL_INPUT};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    if !io::stdin().is_terminal() {
+        return turn();
+    }
+    /// Ends the thread below, even if the turn panics.
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    control.begin();
+    let interrupt = CatchInterrupt::new();
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !over.load(Ordering::Acquire) {
+                if interrupt.interrupted() {
+                    control.stop();
+                }
+                let line = TERMINAL_INPUT.try_lock().ok().and_then(|_reading| {
+                    let mut raw = Vec::new();
+                    let read = line_ready(Duration::ZERO)
+                        && io::stdin().lock().read_until(b'\n', &mut raw).is_ok();
+                    read.then(|| String::from_utf8_lossy(&raw).trim().to_string())
+                });
+                if let Some(line) = line {
+                    typed_during_turn(line, control, queued);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let _over = Over(&over);
+        turn()
+    })
+}
+
+#[cfg(not(unix))]
+fn with_typing<T>(
+    _control: &TurnControl,
+    _queued: &mut VecDeque<String>,
+    turn: impl FnOnce() -> T,
+) -> T {
+    turn()
+}
+
+#[cfg(unix)]
+fn typed_during_turn(line: String, control: &TurnControl, queued: &mut VecDeque<String>) {
+    let (command, rest) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
+    match command {
+        "" => return,
+        "/stop" => {
+            control.stop();
+            return;
+        }
+        "/quit" | "/exit" => {
+            queued.push_front(line);
+            control.stop();
+            return;
+        }
+        // Before the messages that wait, which are meant for the new model.
+        "/model" => queued.push_front(line.clone()),
+        "/queue" => queued.push_back(rest.trim().to_string()),
+        _ if command.starts_with('/') => queued.push_back(line.clone()),
+        _ if control.steer(&line) => return,
+        _ => queued.push_back(line.clone()),
+    }
+    eprintln!("\x1b[36m[queued]\x1b[0m runs after this turn");
 }
 
 enum SlashOutcome {
@@ -94,7 +212,6 @@ fn handle_slash_command(
                  /login [provider]     Save an API key\n\
                  /models               Show built-in supported model families\n\
                  /mode <mode>          Switch permission mode (read-only|workspace-write|interactive)\n\
-                 /exec-mode <mode>     Switch execution mode (code|hybrid|classic)\n\
                  /tool-mode <mode>     Switch tool mode (auto|native|xml|none)\n\
                  /bench                Run speed & token-efficiency benchmark suite\n\
                  /plan                 Show current task plan\n\
@@ -108,6 +225,11 @@ fn handle_slash_command(
                  /plugins              List discovered plugins & trust status\n\
                  /commands             List built-in & custom /commands (/review, /fix, /test, /refactor)\n\
                  /clear                Clear conversation messages\n\
+                 While the model works:\n\
+                 <text>                Reaches the model at its next step\n\
+                 /queue <text>         Sent when the turn ends\n\
+                 /model <spec>         Switches when the turn ends\n\
+                 /stop | Ctrl-C        Stop the turn\n\
                  /quit | /exit         Exit REPL"
             );
         }
@@ -275,21 +397,6 @@ fn handle_slash_command(
                     println!("Permission mode set to {}", m.as_str());
                 }
                 None => println!("Usage: /mode <read-only|workspace-write|interactive>"),
-            }
-        }
-        "/exec-mode" | "/codemode" => {
-            let em = match arg {
-                "code" => Some(ExecutionMode::Code),
-                "hybrid" => Some(ExecutionMode::Hybrid),
-                "classic" => Some(ExecutionMode::Classic),
-                _ => None,
-            };
-            match em {
-                Some(m) => {
-                    harness.set_execution_mode(m);
-                    println!("Execution mode set to {}", m.as_str());
-                }
-                None => println!("Usage: /exec-mode <code|hybrid|classic>"),
             }
         }
         "/bench" => {

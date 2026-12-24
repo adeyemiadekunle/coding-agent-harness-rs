@@ -1,4 +1,3 @@
-use crate::codemode::ExecutionMode;
 use crate::llm::capabilities::ToolCallMode;
 use crate::policy::PermissionMode;
 use crate::sandbox::SandboxMode;
@@ -51,14 +50,14 @@ pub struct Cli {
     #[arg(long, value_enum, global = true)]
     pub mode: Option<PermissionMode>,
 
-    /// Tool execution paradigm (code = Code Mode, hybrid, classic)
+    /// Has no effect any more; kept so that old scripts still run
     #[arg(
         long = "execution-mode",
         alias = "exec-mode",
-        value_enum,
+        hide = true,
         global = true
     )]
-    pub execution_mode: Option<ExecutionMode>,
+    pub execution_mode: Option<String>,
 
     /// Sandbox mode for child shell commands
     #[arg(long, value_enum, global = true)]
@@ -180,7 +179,7 @@ pub enum Commands {
     /// List saved sessions in .kestrel/sessions/
     Sessions,
 
-    /// Run Code Mode vs Hybrid vs Classic token & speed benchmarks
+    /// Run Code Mode vs Classic token & speed benchmarks
     Bench {
         /// Output machine-readable JSON report
         #[arg(long)]
@@ -234,9 +233,9 @@ pub enum Commands {
         #[arg(long, default_value = "mock://eval-solver")]
         models: String,
 
-        /// Comma-separated execution modes (default: code,classic)
-        #[arg(long, default_value = "code,classic")]
-        modes: String,
+        /// Has no effect any more; kept so that old scripts still run
+        #[arg(long, hide = true)]
+        modes: Option<String>,
 
         /// Built-in suite name (`default`, `real-repo`, `polyglot`, `all`) or path to a `.toml`/`.jsonl` eval suite
         #[arg(long)]

@@ -1,4 +1,3 @@
-use kestrel::codemode::ExecutionMode;
 use kestrel::config::HarnessConfig;
 use kestrel::eval::{
     assert_eval_passed, builtin_real_repo_eval_tasks, format_eval_markdown, load_eval_suite,
@@ -16,27 +15,11 @@ fn real_repo_eval_pack_runs_hidden_grading_tests_and_exports_markdown() {
         .all(|t| t.init_git && !t.hidden_files.is_empty()));
 
     let cfg = HarnessConfig::default();
-    let report = run_eval_suite_k(
-        &["mock://eval-solver".to_string()],
-        &[ExecutionMode::Code, ExecutionMode::Classic],
-        &tasks,
-        &cfg,
-        1,
-    );
+    let report = run_eval_suite_k(&["mock://eval-solver".to_string()], &tasks, &cfg, 1);
     assert_eval_passed(&report).unwrap();
-    assert_eq!(report.rows.len(), 2);
-
-    let code_row = &report.rows[0];
-    let classic_row = &report.rows[1];
-    assert_eq!(code_row.tasks_passed, 4);
-    assert_eq!(classic_row.tasks_passed, 4);
-    assert_eq!(code_row.task_outcomes.len(), 4);
-    assert!(
-        code_row.input_tokens < classic_row.input_tokens,
-        "Code Mode ({}) should use fewer tokens than Classic ({})",
-        code_row.input_tokens,
-        classic_row.input_tokens
-    );
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(report.rows[0].tasks_passed, 4);
+    assert_eq!(report.rows[0].task_outcomes.len(), 4);
 
     let md = format_eval_markdown(&report);
     assert!(md.contains("# Coding Agent Harness Eval Leaderboard"));

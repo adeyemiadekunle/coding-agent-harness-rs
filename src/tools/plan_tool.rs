@@ -9,7 +9,7 @@ impl Tool for TaskPlanTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "task_plan".into(),
-            description: "Update the structured task plan for the current coding session.".into(),
+            description: "Write or update your list of steps for a task with several parts, so that none is forgotten.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

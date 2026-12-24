@@ -170,7 +170,7 @@ impl Tool for WriteFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "write_file".into(),
-            description: "Create or overwrite a file in the workspace.".into(),
+            description: "Create a file, or replace all of its content. To change part of a file, use edit_file.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -208,6 +208,13 @@ impl Tool for WriteFileTool {
         if let Err(e) = check_overwrite(&path, content) {
             return ToolOutput::err(e);
         }
+        // Not an edit, so nothing is recorded; a model that repeats itself has to notice.
+        if std::fs::read(&path).is_ok_and(|now| now == content.as_bytes()) {
+            ctx.checkpoints.mark_unchanged(&path, content.as_bytes());
+            return ToolOutput::ok(format!(
+                "Nothing changed: {raw_path} already has exactly this content."
+            ));
+        }
         if let Err(e) = ctx.checkpoints.record_before_write(&path) {
             return ToolOutput::err(e.to_string());
         }
@@ -240,7 +247,7 @@ impl Tool for EditFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "edit_file".into(),
-            description: "Perform an exact search-and-replace edit on an existing file. Fails if old_string is not found or matches multiple times unless replace_all is true.".into(),
+            description: "Replace exact text in an existing file. old_string must appear in it once, unless replace_all is true; include enough lines around the change to make it unique, without line numbers.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -298,7 +305,8 @@ impl Tool for EditFileTool {
         let count = original.matches(old_str).count();
         if count == 0 {
             let first_line = old_str.lines().next().unwrap_or("").trim();
-            let hints: Vec<String> = visible_text(&path, original)
+            let visible = visible_text(&path, original);
+            let hints: Vec<String> = visible
                 .lines()
                 .enumerate()
                 .filter(|(_, l)| !first_line.is_empty() && l.contains(first_line))
@@ -310,6 +318,11 @@ impl Tool for EditFileTool {
             } else {
                 format!("\nNear matches for first line:\n{}", hints.join("\n"))
             };
+            let hint_msg = if new_str.trim().len() >= 8 && visible.contains(new_str) {
+                "\nThe file already contains new_string, so this edit seems to be done.".into()
+            } else {
+                hint_msg
+            };
             return ToolOutput::err(format!("old_string not found in {raw_path}.{hint_msg}"));
         }
         if count > 1 && !replace_all {
@@ -318,6 +331,11 @@ impl Tool for EditFileTool {
             ));
         }
 
+        if old_str == new_str {
+            return ToolOutput::err(format!(
+                "old_string and new_string are the same, so {raw_path} was not changed."
+            ));
+        }
         let was_current = !ctx.checkpoints.changed_since_seen(&path);
         if let Err(e) = check_overwrite(&path, new_str) {
             return ToolOutput::err(e);

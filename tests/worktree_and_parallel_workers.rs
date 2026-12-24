@@ -1,5 +1,4 @@
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
-use kestrel::codemode::ExecutionMode;
 use kestrel::llm::transport::{HttpTransport, LlmError};
 use kestrel::llm::{ClientOptions, LlmClient};
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
@@ -275,7 +274,6 @@ return tools.subagents_parallel({
         policy,
         AgentConfig {
             stream: false,
-            execution_mode: ExecutionMode::Code,
             ..Default::default()
         },
     );
@@ -308,7 +306,7 @@ return tools.subagents_parallel({
 
 #[test]
 fn worktree_mutating_tools_excluded_in_readonly_mode() {
-    let (_, ro_cat) = ToolRegistry::for_mode(ExecutionMode::Code, true, false, Vec::new());
+    let (_, ro_cat) = ToolRegistry::with_catalog(true, false, Vec::new());
     assert!(ro_cat.get("worktree_list").is_some());
     assert!(ro_cat.get("worktree_diff").is_some());
     assert!(ro_cat.get("worktree_create").is_none());

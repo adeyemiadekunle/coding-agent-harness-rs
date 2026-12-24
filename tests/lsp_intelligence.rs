@@ -1,6 +1,5 @@
 use kestrel::checkpoint::CheckpointManager;
 use kestrel::codemode::tool::CodeExecuteTool;
-use kestrel::codemode::ExecutionMode;
 use kestrel::intel::lsp::{LspManager, LspServerConfig};
 use kestrel::memory::MemoryStore;
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
@@ -107,7 +106,7 @@ fn lazy_lsp_bridge_handles_definition_references_hover_symbols_and_diagnostics()
     }];
 
     let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
-    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, true, false, Vec::new());
+    let (_, catalog) = ToolRegistry::with_catalog(true, false, Vec::new());
     let ctx = ToolContext {
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
@@ -163,7 +162,7 @@ fn missing_lsp_binary_degrades_gracefully_with_fallback() {
         extensions: vec!["rs".into()],
     }];
     let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
-    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, true, false, Vec::new());
+    let (_, catalog) = ToolRegistry::with_catalog(true, false, Vec::new());
     let ctx = ToolContext {
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),

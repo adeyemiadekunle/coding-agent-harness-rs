@@ -19,7 +19,6 @@ import { KestrelClient } from "@kestrel-code/sdk";
 const client = await KestrelClient.connect({
   workspace: ".",
   model: "gemini/gemini-3.5-flash",
-  executionMode: "code",
 });
 
 // Register a native JS/TS tool callable by the LLM & inside Code Mode!
@@ -48,6 +47,18 @@ console.log(out.content);
 
 await client.close();
 ```
+
+## Steer, stop and queue
+
+```ts
+const running = client.prompt("Refactor the parser");
+await client.steer("Leave the tests alone"); // the model sees it at its next step
+const switched = client.switchModel("openai/gpt-6.2-sol", { queue: true }); // waits for the turn to end
+await client.stop(); // ends the turn
+console.log((await running).stopped, (await switched).model);
+```
+
+`client.prompt(text, { queue: true })` also waits for the running turn, and is dropped if that turn is stopped. Do not queue from inside a host tool: the turn waits for the tool, so neither would end.
 
 ## HTTP daemon
 

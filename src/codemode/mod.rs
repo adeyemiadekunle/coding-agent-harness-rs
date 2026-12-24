@@ -2,79 +2,72 @@ pub mod tool;
 pub mod tool_search;
 pub mod vm;
 
-use clap::ValueEnum;
-use serde::{Deserialize, Serialize};
 use tool_search::ToolCatalog;
 
-/// Controls how tools are exposed to the LLM.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum ExecutionMode {
-    /// Latest Code Mode: exposes only `tool_search` and `code_execute` (~350 tokens).
-    #[default]
-    Code,
-    /// Hybrid Mode: exposes `tool_search`, `code_execute`, plus `read_file`, `edit_file`, `bash`.
-    Hybrid,
-    /// Classic Mode: exposes all individual tool JSON schemas upfront.
-    Classic,
-}
+/// The tools every model starts with, besides `code_execute` and `tool_search`. All others are
+/// named in the prompt and loaded with `tool_search`.
+pub(crate) const CORE_TOOLS: [&str; 6] = [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "glob_files",
+    "grep_search",
+    "bash",
+];
 
-impl ExecutionMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Code => "code",
-            Self::Hybrid => "hybrid",
-            Self::Classic => "classic",
+/// Tells the model how to use its tools: which to change code with, which others there are, and
+/// when a script is worth it.
+pub fn render_tool_guide(catalog: &ToolCatalog) -> String {
+    const NAMED: usize = 60;
+    let (others, loaded): (Vec<_>, Vec<_>) =
+        catalog.entries().iter().partition(|e| e.defer_loading);
+    let has = |name: &str| catalog.get(name).is_some();
+
+    let mut guide = String::new();
+    if has("edit_file") {
+        guide.push_str(
+            "Change code with `edit_file`, even in many files: send several calls in one reply. Do \
+             not write a script or shell command to rewrite code; quoting mistakes there cost more \
+             than the edits.\n",
+        );
+    }
+    // The list of skills says how to load them, and there is none without skills.
+    let mut names: Vec<&str> = others
+        .iter()
+        .map(|e| e.definition.name.as_str())
+        .filter(|name| !name.starts_with("skill_"))
+        .collect();
+    let more = names.len().saturating_sub(NAMED);
+    names.truncate(NAMED);
+    if !names.is_empty() {
+        let mut list = names.join(", ");
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
         }
+        guide.push_str(&format!(
+            "There are more tools: {list}. Load the ones you need by name with `tool_search`; then \
+             call them directly or from a script.\n"
+        ));
     }
-}
-
-/// Renders a compact TypeScript ambient SDK summary for the system prompt so the model
-/// knows how to call `tools.*`, `parallel(...)`, and `search_tools(...)` inside `code_execute`.
-pub fn render_codemode_system_section(catalog: &ToolCatalog, mode: ExecutionMode) -> String {
-    if mode == ExecutionMode::Classic {
-        return String::new();
-    }
-
-    let mut sigs = Vec::new();
-    let mut deferred_count = 0usize;
-    for entry in catalog.entries() {
-        if entry.defer_loading {
-            deferred_count += 1;
-        } else {
-            sigs.push(format!("  {}: ToolResult;", entry.ts_signature));
-        }
-    }
-
-    let deferred_note = if deferred_count > 0 {
-        format!(
-            "\n// + {deferred_count} deferred tools indexed via `tool_search(query)` / `search_tools(query)`."
-        )
-    } else {
-        String::new()
-    };
-
+    let signatures: Vec<String> = loaded
+        .iter()
+        .map(|e| format!("  {}: ToolResult;", e.ts_signature))
+        .collect();
     format!(
-        "\n<code_mode_sdk>\n\
-         You are running in `{}` execution mode. Prefer batching multi-step file discovery, filtering, and multi-file edits inside a single `code_execute` script instead of making sequential tool calls.\n\
-         Inside `code_execute`, you have a sandboxed JS/TS-subset runtime with:\n\
+        "\n<tool_guide>\n\
+         {guide}\
+         Use `code_execute` when one script replaces many calls, such as calling a tool for every \
+         item of a list, or when only a small part of large results matters. Its JavaScript has no \
+         imports, classes, timers or `fetch`, and only what it returns or logs reaches you:\n\
          ```ts\n\
-         // A failed call does not throw: check `ok`. `read_file` gives the exact text, without line numbers.\n\
-         interface ToolResult {{ ok: boolean; is_error: boolean; content: string; /* also supports .lines(), .split(), .trim(), .includes(), .match() */ }}\n\
+         interface ToolResult {{ ok: boolean; is_error: boolean; content: string }} // a failed call does not throw\n\
          declare const tools: {{\n\
          {}\n\
-         }};{}\n\
+         }}; // and the tools you loaded\n\
          declare function parallel(calls: Array<{{ tool: string; args: Record<string, any> }}>): ToolResult[];\n\
-         declare function search_tools(query: string, limit?: number): Array<{{ name: string; signature: string; description: string }}>;\n\
-         declare function assert(cond: any, msg?: string): void;\n\
          ```\n\
-         Calls finish before the script goes on, so `await` is optional; use `parallel` to run them at the same time. \
-         That works for reads, `bash` and read-only subagents; edits, and commands that need approval, still run one after another. \
-         There are no classes, imports, timers, `fetch` or Node.js modules: use `tools.*`.\n\
-         Scripts run atomically by default (`atomic: true`): any unhandled error or `assert()` failure automatically rolls back file writes.\n\
-         </code_mode_sdk>\n",
-        mode.as_str(),
-        sigs.join("\n"),
-        deferred_note
+         If a script fails, its file changes are undone.\n\
+         </tool_guide>\n",
+        signatures.join("\n")
     )
 }

@@ -1,4 +1,3 @@
-use crate::codemode::ExecutionMode;
 use crate::credentials::same_provider;
 use crate::hooks::HookConfig;
 use crate::intel::lsp::LspServerConfig;
@@ -78,8 +77,6 @@ pub struct HarnessConfig {
     #[serde(default)]
     pub default_mode: PermissionMode,
     #[serde(default)]
-    pub default_execution_mode: ExecutionMode,
-    #[serde(default)]
     pub sandbox_mode: SandboxMode,
     #[serde(default)]
     pub sandbox_passthrough_env: Vec<String>,
@@ -146,7 +143,6 @@ impl Default for HarnessConfig {
         Self {
             default_model: default_model_spec(),
             default_mode: PermissionMode::WorkspaceWrite,
-            default_execution_mode: ExecutionMode::Code,
             sandbox_mode: SandboxMode::Auto,
             sandbox_passthrough_env: Vec::new(),
             max_steps: default_max_steps(),
@@ -174,7 +170,6 @@ impl Default for HarnessConfig {
 struct PartialHarnessConfig {
     default_model: Option<String>,
     default_mode: Option<PermissionMode>,
-    default_execution_mode: Option<ExecutionMode>,
     sandbox_mode: Option<SandboxMode>,
     #[serde(default)]
     sandbox_passthrough_env: Vec<String>,
@@ -445,9 +440,6 @@ impl HarnessConfig {
         }
         if let Some(mode) = parsed.default_mode {
             self.default_mode = mode;
-        }
-        if let Some(em) = parsed.default_execution_mode {
-            self.default_execution_mode = em;
         }
         if let Some(sm) = parsed.sandbox_mode {
             self.sandbox_mode = sm;

@@ -1,7 +1,6 @@
 # Example configuration for Kestrel (`kestrel.toml` or `~/.config/kestrel/kestrel.toml`)
 default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "workspace-write"
-default_execution_mode = "code"
 sandbox_mode = "auto"
 max_steps = 50
 # Check that edited code compiles before finishing (default true). verify_command replaces the

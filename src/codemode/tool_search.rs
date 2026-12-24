@@ -175,7 +175,28 @@ impl ToolCatalog {
         self.entries.is_empty()
     }
 
-    /// Searches tools using Regex (`regex:<pat>` or `/<pat>/`) or Okapi BM25 (`k1=1.5, b=0.75`).
+    /// The tools a query lists by name, and nothing else.
+    fn named(&self, query: &str) -> Option<Vec<ToolSearchHit>> {
+        let names = query.strip_prefix("select:").unwrap_or(query);
+        names
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|name| name.trim_matches(['`', '"', '\'']))
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                let name = name.strip_prefix("tools.").unwrap_or(name);
+                let e = &self.entries[*self.by_name.get(name)?];
+                Some(ToolSearchHit {
+                    name: e.definition.name.clone(),
+                    score: 100.0,
+                    signature: e.ts_signature.clone(),
+                    description: e.definition.description.clone(),
+                    parameters: e.definition.parameters.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Searches tools by exact names, or using Regex (`regex:<pat>` or `/<pat>/`) or Okapi BM25 (`k1=1.5, b=0.75`).
     pub fn search(&self, query: &str, limit: usize) -> Vec<ToolSearchHit> {
         let trimmed = query.trim();
         let limit = limit.clamp(1, 50);
@@ -193,6 +214,10 @@ impl ToolCatalog {
                     parameters: e.definition.parameters.clone(),
                 })
                 .collect();
+        }
+
+        if let Some(hits) = self.named(trimmed) {
+            return hits;
         }
 
         let regex_pat = trimmed
@@ -299,12 +324,12 @@ impl Tool for ToolSearchTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "tool_search".into(),
-            description: "Discover available tools and their TypeScript signatures using BM25 keyword search or `regex:<pattern>`.".into(),
+            description: "Load more tools, so that you can call them. Give the names you know, such as `task_plan, subagent`, or keywords to search for.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Keyword query or regex:<pattern>" },
-                    "limit": { "type": "integer", "description": "Max tools to return (default 8)" },
+                    "query": { "type": "string", "description": "Tool names separated by commas, keywords, or regex:<pattern>" },
+                    "limit": { "type": "integer", "description": "Most tools to load in a keyword search (default 5)" },
                     "include_schema": { "type": "boolean", "description": "Include full JSON Schema parameters (default false)" }
                 },
                 "required": ["query"]
@@ -320,7 +345,7 @@ impl Tool for ToolSearchTool {
         let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
             return ToolOutput::err("missing required argument: query");
         };
-        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
         let include_schema = args
             .get("include_schema")
             .and_then(|v| v.as_bool())

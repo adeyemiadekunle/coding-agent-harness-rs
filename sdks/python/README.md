@@ -30,6 +30,18 @@ with KestrelClient(workspace=".", model="gemini/gemini-3.5-flash") as client:
 
 Prompts and Code Mode runs have no time limit unless you pass `timeout=<seconds>`; other calls use the client's `timeout` (120 s).
 
+## Steer, stop and queue
+
+While a prompt runs, call these from another thread, or use `AsyncKestrelClient`:
+
+```python
+client.steer("Leave the tests alone")           # the model sees it at its next step
+client.switch_model("openai/gpt-6.2-sol", queue=True)  # waits for the turn to end
+client.stop()                                   # ends the turn; its result has stopped=True
+```
+
+`client.prompt(..., queue=True)` also waits for the running turn, and is dropped if that turn is stopped. Do not queue from inside a host tool: the turn waits for the tool, so neither would end.
+
 ## HTTP daemon
 
 `kestrel serve --http` requires a bearer token. It prints one at startup unless `KESTREL_HTTP_TOKEN` is set, which this client also reads:

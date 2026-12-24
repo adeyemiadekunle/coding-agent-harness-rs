@@ -3,6 +3,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -47,6 +48,7 @@ impl LlmError {
             "xml syntax error",
             "error parsing tool call",
             "tool call parsing failed",
+            "invalid arguments in call to tool", // Ollama
             "failed to call a function",
             "tool_use_failed",
         ]
@@ -232,6 +234,9 @@ impl HttpTransport for DefaultHttpTransport {
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
     ) -> Result<(u16, Vec<(String, String)>), LlmError> {
         reject_control_chars(method, url, headers)?;
+        if crate::turn::stopped() {
+            return Err(LlmError::Transport("the user stopped the turn".into()));
+        }
         if url.starts_with("http://") {
             send_http_plain(method, url, headers, body, timeout_secs, on_chunk)
         } else if url.starts_with("https://") {
@@ -307,6 +312,12 @@ fn send_http_plain(
         }
     }
     let mut stream = connected.map_err(LlmError::Transport)?;
+    // Ends reads and writes that are waiting.
+    let _on_stop = stream.try_clone().ok().map(|stream| {
+        crate::turn::on_stop(move || {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        })
+    });
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -511,12 +522,13 @@ fn next_temp_id() -> u64 {
 }
 
 /// Stops curl if the caller gives up on the response early.
-struct ChildGuard(std::process::Child);
+struct ChildGuard(Arc<Mutex<std::process::Child>>);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let mut child = self.0.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -594,7 +606,7 @@ fn send_https_curl(
     } else {
         &["--max-time", &timeout_secs]
     };
-    let mut child = Command::new("curl")
+    let mut curl = Command::new("curl")
         .args([
             "--silent",
             "--show-error",
@@ -610,30 +622,28 @@ fn send_https_curl(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map(ChildGuard)
         .map_err(|e| LlmError::Transport(format!("failed spawning curl for HTTPS: {e}")))?;
-    let read_stderr = {
-        let stderr = child.0.stderr.take();
-        move || {
-            let mut msg = String::new();
-            if let Some(mut s) = stderr {
-                let _ = s.read_to_string(&mut msg);
-            }
-            msg.trim().to_string()
+    let (stdin, stdout, stderr) = (curl.stdin.take(), curl.stdout.take(), curl.stderr.take());
+    let child = ChildGuard(Arc::new(Mutex::new(curl)));
+    let running = child.0.clone();
+    let _on_stop = crate::turn::on_stop(move || {
+        let _ = running.lock().unwrap().kill();
+    });
+    let read_stderr = move || {
+        let mut msg = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut msg);
         }
+        msg.trim().to_string()
     };
 
-    if let Some(mut stdin) = child.0.stdin.take() {
+    if let Some(mut stdin) = stdin {
         stdin
             .write_all(config.as_bytes())
             .map_err(|e| LlmError::Transport(format!("failed writing curl config: {e}")))?;
     }
 
-    let stdout = child
-        .0
-        .stdout
-        .take()
-        .ok_or_else(|| LlmError::Transport("missing curl stdout".into()))?;
+    let stdout = stdout.ok_or_else(|| LlmError::Transport("missing curl stdout".into()))?;
     let mut reader = BufReader::new(stdout);
     let header_res = read_http_headers(&mut reader);
     let (status, resp_headers) = match header_res {
@@ -666,6 +676,8 @@ fn send_https_curl(
 
     let exit = child
         .0
+        .lock()
+        .unwrap()
         .wait()
         .map_err(|e| LlmError::Transport(format!("curl wait failed: {e}")))?;
     drop(temp_guard);

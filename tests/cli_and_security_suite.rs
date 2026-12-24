@@ -1,6 +1,5 @@
 use kestrel::checkpoint::CheckpointManager;
 use kestrel::codemode::tool::CodeExecuteTool;
-use kestrel::codemode::ExecutionMode;
 use kestrel::intel::lsp::LspManager;
 use kestrel::llm::types::{Message, TokenUsage};
 use kestrel::memory::{MemoryScope, MemoryStore};
@@ -20,7 +19,7 @@ use tempfile::TempDir;
 fn make_ctx(dir: &TempDir) -> ToolContext {
     let policy =
         WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
-    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, Vec::new());
+    let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     ToolContext {
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),

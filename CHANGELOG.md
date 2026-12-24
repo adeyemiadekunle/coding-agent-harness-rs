@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Subagents** show their steps while they run, in the terminal, the TUI and as `subagent` events in JSON output. Their tokens and cost count towards the session.
 
+- **Steer, queue and stop**: while the model works, you can send it a message for its next step, queue one for afterwards, stop the turn, or choose the model to use next. This works in the TUI, the REPL (macOS and Linux), JSON-RPC and both SDKs. In the REPL, `Ctrl+C` now stops the turn, and a second one quits.
+
 ### Security
 - A subagent with a mistyped `mode` or `isolation`, such as `exploer`, is refused. Before, it got write access to the workspace.
 - `KESTREL_API_KEY` and `KESTREL_BASE_URL` now apply only to the main model and to other models from the same provider. Before, planner, fast, fallback and subagent models from other providers received that key too. Switching models over JSON-RPC no longer carries a key to a different provider.
@@ -33,7 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Code Mode**: `read_file` gives scripts the exact text of a file, without line numbers. Tool calls that fail are listed in the result even if the script ignores them, and time spent in tools no longer counts towards a script's 30 seconds. A wrong field on a tool result, such as `.stdout`, is an error.
 - **The `yolo` permission mode is gone**, because it did the same as `workspace-write`. Config files that name it still load, as `workspace-write`; `--mode yolo` and `/mode yolo` do not work any more.
-- `/exec-mode` switches the execution mode in both the TUI and the REPL. `/codemode` still works.
+- **One way of working instead of execution modes**: `code`, `hybrid` and `classic` are gone. Every model starts with the same few tools to read, write, edit, search and run commands, plus scripts, and loads all others with `tool_search`. In our tests with a cloud model this got as much done as `classic` with about 40% fewer tokens, and slightly more than `code` with about as many. `/exec-mode`, `/codemode`, `F5`, and the mode options of the SDKs are gone too. Config files, `--execution-mode` and JSON-RPC calls that still set a mode work, but it has no effect.
+- **Instructions for the model** are new: they cover how to look, edit, check and finish, and tell it to change its approach after two failures.
+- **Skills** can be used right away. The model gets a skill's folder, its files, and the tools it asks for; skills written for Claude Code have their tool names translated. `skill_load` also reads the files of a skill.
+- `tool_search` loads tools by exact name, and loads 5 instead of 8 for a keyword search.
+- Several failed commands in a row get a hint, and an edit that is already in the file says so.
+- The model learns sooner that something went wrong: scripts report which lines they changed, writes that change nothing say so, broken Python is reported right after the edit, and a call that gives the same result three times gets a hint.
+- **Pointless repeats are refused**: after four identical calls with the same result and nothing changed in between, Kestrel does not run the call again and tells the model to try another way. Commands that wait for something are never refused.
+- **Shell commands** report which project files they changed, or that none did when they look meant to edit. Such changes count as edits, so they are checked like any other.
 - **Long tasks**: a turn can take 50 steps (was 24). The model is told when 5 are left, and reports what is done and what is left at the limit.
 - The system prompt no longer changes with the Git status and memories, which now come with your message. Providers can reuse more of their cached prompt, and signed reasoning stays valid between turns.
 - **Compaction** keeps your own messages word for word, shortening only very long ones, and loads up to five recently used files again. Summaries are written from more of each tool result, including its end, where errors usually are.
@@ -53,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ollama** is asked for the whole `context_window` you configure. It was silently limited to 131,072 tokens.
 
 ### Fixed
+- A tool call that Ollama cannot read no longer ends the turn. The model is asked to make it again.
+- Answering an approval question in the REPL no longer hangs Kestrel.
+- Quitting the TUI during a turn keeps the conversation of that turn.
 - A reply cut off at the output limit no longer ends the task. The model is asked to go on, up to three times in a row, and a long answer is put together from its parts.
 - A tool call that the provider cannot read, which Ollama reports as "XML syntax error", no longer ends the task. The model hears what was wrong and tries again.
 - **Code Mode**: `tools.write_file(path="a.txt", content="x")`, as written in Python, works. Other calls without an object say which fields to use, instead of calling them missing. A script in Python is told that scripts are JavaScript.

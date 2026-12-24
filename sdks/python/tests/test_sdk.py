@@ -2,7 +2,10 @@ import asyncio
 import os
 import pathlib
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import re
 import subprocess
@@ -41,13 +44,11 @@ class TestPythonKestrelSdk(unittest.TestCase):
                 workspace=str(ws),
                 model="mock://echo",
                 mode="workspace-write",
-                execution_mode="code",
                 binary_path=resolve_kestrel_binary(),
                 env={"KESTREL_TRUST_STORE": str(trust_file)},
             ) as client:
                 info = client.info()
                 self.assertEqual(info["model"], "mock://echo")
-                self.assertEqual(info["execution_mode"], "code")
                 self.assertTrue(len(client.models.list("gemini")) > 0)
 
                 # Register bidirectional Python host tool via @client.tool decorator
@@ -174,6 +175,45 @@ class TestPythonKestrelSdk(unittest.TestCase):
                 daemon.kill()
                 daemon.wait()
                 daemon.stderr.close()
+
+    def test_running_turn_can_be_steered_and_stopped(self) -> None:
+        arrived, release = threading.Event(), threading.Event()
+
+        class Held(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["content-length"]))
+                arrived.set()
+                release.wait(20)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Held)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as ws, KestrelClient(
+                workspace=ws,
+                model="openai/a",
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                api_key="test-key",
+                binary_path=resolve_kestrel_binary(),
+            ) as client, ThreadPoolExecutor() as pool:
+                running = pool.submit(client.prompt, "hi")
+                self.assertTrue(arrived.wait(20))
+                self.assertTrue(client.steer("be brief"))
+                with self.assertRaisesRegex(KestrelRpcError, "queue"):
+                    client.switch_model("openai/b")
+                switched = pool.submit(client.switch_model, "openai/b", queue=True)
+                self.assertTrue(client.stop())
+                result = running.result(20)
+                self.assertTrue(result.stopped)
+                self.assertEqual(result.unsent, ["be brief"])
+                self.assertEqual(switched.result(20)["model"], "openai/b")
+                self.assertFalse(client.stop())
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
 
     def test_tools_need_approval_unless_marked_read_only(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kestrel-py-ro-") as tmp:

@@ -2,7 +2,6 @@ use crate::agent::{AgentConfig, AgentHarness, CollectingEventSink};
 use crate::checkpoint::CheckpointManager;
 use crate::codemode::tool_search::ToolCatalog;
 use crate::codemode::vm::{CodeModeVm, VmLimits};
-use crate::codemode::ExecutionMode;
 use crate::context::estimate_messages_tokens;
 use crate::intel::repo_map::build_repo_map;
 use crate::llm::capabilities::{ModelCapabilities, ModelSpec};
@@ -233,12 +232,12 @@ fn compute_stats(name: &str, mut samples_us: Vec<u128>, notes: String) -> Latenc
 struct HarnessBenchSpec<'a> {
     workload: &'a str,
     mode_label: &'a str,
-    exec_mode: ExecutionMode,
     workspace: &'a Path,
     responses: Vec<CompletionResponse>,
     prompt: &'a str,
     extra_tools: Vec<Arc<dyn Tool>>,
-    expose_extra_in_classic: bool,
+    /// Sends every extra tool with each request, instead of leaving them to be searched for.
+    preload_extra: bool,
     sim_ttft_ms: u64,
     sim_tps: u64,
 }
@@ -252,15 +251,13 @@ fn run_harness_bench(spec: HarnessBenchSpec<'_>) -> ParadigmMetrics {
         WorkspacePolicy::new(spec.workspace.to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let cfg = AgentConfig {
         stream: false,
-        execution_mode: spec.exec_mode,
         ..Default::default()
     };
 
     let mut harness = AgentHarness::new(client, policy, cfg);
     if !spec.extra_tools.is_empty() {
-        let (mut reg, cat) =
-            ToolRegistry::for_mode(spec.exec_mode, false, true, spec.extra_tools.clone());
-        if spec.expose_extra_in_classic && spec.exec_mode == ExecutionMode::Classic {
+        let (mut reg, cat) = ToolRegistry::with_catalog(false, true, spec.extra_tools.clone());
+        if spec.preload_extra {
             for t in spec.extra_tools {
                 reg.register(t);
             }
@@ -332,9 +329,9 @@ fn bench_multi_file_audit(sim_ttft_ms: u64, sim_tps: u64) -> Vec<ParadigmMetrics
         dir
     };
 
-    // Classic: glob -> grep -> 5x edit -> grep verify -> final (8 round-trips)
-    let ws_classic = make_ws();
-    let mut classic_resps = vec![
+    // One call at a time: glob -> grep -> 5x edit -> grep verify -> final (8 round-trips)
+    let ws_calls = make_ws();
+    let mut calls_resps = vec![
         mk_resp(
             vec![ContentPart::ToolCall(ToolCall {
                 id: "1".into(),
@@ -356,7 +353,7 @@ fn bench_multi_file_audit(sim_ttft_ms: u64, sim_tps: u64) -> Vec<ParadigmMetrics
     ];
     for i in 0..5 {
         let sub = if i % 2 == 0 { "src/mod_a" } else { "src/mod_b" };
-        classic_resps.push(mk_resp(
+        calls_resps.push(mk_resp(
             vec![ContentPart::ToolCall(ToolCall {
                 id: format!("e{i}"),
                 name: "edit_file".into(),
@@ -370,7 +367,7 @@ fn bench_multi_file_audit(sim_ttft_ms: u64, sim_tps: u64) -> Vec<ParadigmMetrics
             28,
         ));
     }
-    classic_resps.push(mk_resp(
+    calls_resps.push(mk_resp(
         vec![ContentPart::ToolCall(ToolCall {
             id: "v".into(),
             name: "grep_search".into(),
@@ -379,22 +376,21 @@ fn bench_multi_file_audit(sim_ttft_ms: u64, sim_tps: u64) -> Vec<ParadigmMetrics
         })],
         18,
     ));
-    classic_resps.push(mk_resp(vec![ContentPart::text("Migrated 5 files.")], 14));
-    let m_classic = run_harness_bench(HarnessBenchSpec {
+    calls_resps.push(mk_resp(vec![ContentPart::text("Migrated 5 files.")], 14));
+    let m_calls = run_harness_bench(HarnessBenchSpec {
         workload: "multi_file_audit_20",
-        mode_label: "classic",
-        exec_mode: ExecutionMode::Classic,
-        workspace: ws_classic.path(),
-        responses: classic_resps,
+        mode_label: "calls",
+        workspace: ws_calls.path(),
+        responses: calls_resps,
         prompt: "Migrate legacy_connect( to connect_v2(",
         extra_tools: Vec::new(),
-        expose_extra_in_classic: false,
+        preload_extra: false,
         sim_ttft_ms,
         sim_tps,
     });
 
-    // Code Mode: 1 script + final confirmation (2 round-trips)
-    let ws_code = make_ws();
+    // One script: 1 script + final confirmation (2 round-trips)
+    let ws_script = make_ws();
     let code_script = r#"
 let files = tools.glob_files({ pattern: "**/*.rs" }).lines();
 let updated = 0;
@@ -410,11 +406,10 @@ let verify = tools.grep_search({ pattern: "legacy_connect\\(" });
 assert(verify.includes("No matches"), "remaining matches");
 return { scanned: files.length, updated: updated };
 "#;
-    let m_code = run_harness_bench(HarnessBenchSpec {
+    let m_script = run_harness_bench(HarnessBenchSpec {
         workload: "multi_file_audit_20",
-        mode_label: "code",
-        exec_mode: ExecutionMode::Code,
-        workspace: ws_code.path(),
+        mode_label: "script",
+        workspace: ws_script.path(),
         responses: vec![
             mk_resp(
                 vec![ContentPart::ToolCall(ToolCall {
@@ -432,67 +427,12 @@ return { scanned: files.length, updated: updated };
         ],
         prompt: "Migrate legacy_connect( to connect_v2(",
         extra_tools: Vec::new(),
-        expose_extra_in_classic: false,
+        preload_extra: false,
         sim_ttft_ms,
         sim_tps,
     });
 
-    // Hybrid Mode: 1 code_execute + 1 read_file verify + final (3 round-trips)
-    let ws_hybrid = make_ws();
-    let hybrid_script = r#"
-let files = tools.glob_files({ pattern: "**/*.rs" }).lines();
-for (let f of files) {
-  let content = tools.read_file({ path: f });
-  if (content.includes("legacy_connect(")) {
-    tools.edit_file({ path: f, old_string: "legacy_connect(", new_string: "connect_v2(" });
-  }
-}
-return { updated: 5 };
-"#;
-    let m_hybrid = run_harness_bench(HarnessBenchSpec {
-        workload: "multi_file_audit_20",
-        mode_label: "hybrid",
-        exec_mode: ExecutionMode::Hybrid,
-        workspace: ws_hybrid.path(),
-        responses: vec![
-            mk_resp(
-                vec![ContentPart::ToolCall(ToolCall {
-                    id: "hy1".into(),
-                    name: "code_execute".into(),
-                    arguments: json!({"code": hybrid_script}),
-                    thought_signature: None,
-                })],
-                65,
-            ),
-            mk_resp(
-                vec![ContentPart::ToolCall(ToolCall {
-                    id: "hy2".into(),
-                    name: "read_file".into(),
-                    arguments: json!({"path": "src/mod_a/f_0.rs"}),
-                    thought_signature: None,
-                })],
-                18,
-            ),
-            mk_resp(
-                vec![ContentPart::text("Migrated 5 files in Hybrid mode.")],
-                14,
-            ),
-        ],
-        prompt: "Migrate legacy_connect( to connect_v2(",
-        extra_tools: Vec::new(),
-        expose_extra_in_classic: false,
-        sim_ttft_ms,
-        sim_tps,
-    });
-
-    let hy_sample = std::fs::read_to_string(ws_hybrid.path().join("src/mod_a/f_0.rs"))
-        .expect("hybrid migrated file missing");
-    assert!(
-        hy_sample.contains("connect_v2(") && !hy_sample.contains("legacy_connect("),
-        "hybrid multi_file_audit_20 did not migrate src/mod_a/f_0.rs"
-    );
-
-    vec![m_classic, m_hybrid, m_code]
+    vec![m_calls, m_script]
 }
 
 fn bench_large_log_triage(sim_ttft_ms: u64, sim_tps: u64) -> Vec<ParadigmMetrics> {
@@ -514,11 +454,11 @@ fn bench_large_log_triage(sim_ttft_ms: u64, sim_tps: u64) -> Vec<ParadigmMetrics
         dir
     };
 
-    // Classic: reads 15 files sequentially into LLM context, then writes triage.json
-    let ws_classic = make_ws();
-    let mut classic_resps = Vec::new();
+    // One call at a time: reads 15 files sequentially into LLM context, then writes triage.json
+    let ws_calls = make_ws();
+    let mut calls_resps = Vec::new();
     for i in 0..15 {
-        classic_resps.push(mk_resp(
+        calls_resps.push(mk_resp(
             vec![ContentPart::ToolCall(ToolCall {
                 id: format!("r{i}"),
                 name: "read_file".into(),
@@ -528,7 +468,7 @@ fn bench_large_log_triage(sim_ttft_ms: u64, sim_tps: u64) -> Vec<ParadigmMetrics
             16,
         ));
     }
-    classic_resps.push(mk_resp(
+    calls_resps.push(mk_resp(
         vec![ContentPart::ToolCall(ToolCall {
             id: "w".into(),
             name: "write_file".into(),
@@ -537,22 +477,21 @@ fn bench_large_log_triage(sim_ttft_ms: u64, sim_tps: u64) -> Vec<ParadigmMetrics
         })],
         24,
     ));
-    classic_resps.push(mk_resp(vec![ContentPart::text("Triage complete.")], 14));
-    let m_classic = run_harness_bench(HarnessBenchSpec {
+    calls_resps.push(mk_resp(vec![ContentPart::text("Triage complete.")], 14));
+    let m_calls = run_harness_bench(HarnessBenchSpec {
         workload: "log_triage_120kb",
-        mode_label: "classic",
-        exec_mode: ExecutionMode::Classic,
-        workspace: ws_classic.path(),
-        responses: classic_resps,
+        mode_label: "calls",
+        workspace: ws_calls.path(),
+        responses: calls_resps,
         prompt: "Aggregate ERROR codes across logs/*.log into triage.json",
         extra_tools: Vec::new(),
-        expose_extra_in_classic: false,
+        preload_extra: false,
         sim_ttft_ms,
         sim_tps,
     });
 
-    // Code Mode: aggregates all 15 files inside CodeModeVm memory
-    let ws_code = make_ws();
+    // One script: aggregates all 15 files inside CodeModeVm memory
+    let ws_script = make_ws();
     let script = r#"
 let files = tools.glob_files({ pattern: "logs/*.log" }).lines();
 let counts = {};
@@ -569,11 +508,10 @@ for (let f of files) {
 tools.write_file({ path: "triage.json", content: JSON.stringify(counts, null, 2) });
 return counts;
 "#;
-    let m_code = run_harness_bench(HarnessBenchSpec {
+    let m_script = run_harness_bench(HarnessBenchSpec {
         workload: "log_triage_120kb",
-        mode_label: "code",
-        exec_mode: ExecutionMode::Code,
-        workspace: ws_code.path(),
+        mode_label: "script",
+        workspace: ws_script.path(),
         responses: vec![
             mk_resp(
                 vec![ContentPart::ToolCall(ToolCall {
@@ -591,70 +529,29 @@ return counts;
         ],
         prompt: "Aggregate ERROR codes across logs/*.log into triage.json",
         extra_tools: Vec::new(),
-        expose_extra_in_classic: false,
+        preload_extra: false,
         sim_ttft_ms,
         sim_tps,
     });
 
-    // Hybrid Mode: 1 code_execute + 1 read_file verify + final (3 round-trips)
-    let ws_hybrid = make_ws();
-    let m_hybrid = run_harness_bench(HarnessBenchSpec {
-        workload: "log_triage_120kb",
-        mode_label: "hybrid",
-        exec_mode: ExecutionMode::Hybrid,
-        workspace: ws_hybrid.path(),
-        responses: vec![
-            mk_resp(
-                vec![ContentPart::ToolCall(ToolCall {
-                    id: "hy_log1".into(),
-                    name: "code_execute".into(),
-                    arguments: json!({"code": script}),
-                    thought_signature: None,
-                })],
-                90,
-            ),
-            mk_resp(
-                vec![ContentPart::ToolCall(ToolCall {
-                    id: "hy_log2".into(),
-                    name: "read_file".into(),
-                    arguments: json!({"path": "triage.json"}),
-                    thought_signature: None,
-                })],
-                18,
-            ),
-            mk_resp(
-                vec![ContentPart::text("Aggregated and verified triage.json.")],
-                14,
-            ),
-        ],
-        prompt: "Aggregate ERROR codes across logs/*.log into triage.json",
-        extra_tools: Vec::new(),
-        expose_extra_in_classic: false,
-        sim_ttft_ms,
-        sim_tps,
-    });
+    let triage = std::fs::read_to_string(ws_script.path().join("triage.json"))
+        .expect("code triage.json missing");
+    assert!(
+        triage.contains("E-101") && triage.contains("E-102") && triage.contains("E-103"),
+        "code triage.json missing expected error codes: {triage}"
+    );
 
-    for (label, ws) in [("code", &ws_code), ("hybrid", &ws_hybrid)] {
-        let triage = std::fs::read_to_string(ws.path().join("triage.json"))
-            .unwrap_or_else(|_| panic!("{label} triage.json missing"));
-        assert!(
-            triage.contains("E-101") && triage.contains("E-102") && triage.contains("E-103"),
-            "{label} triage.json missing expected error codes: {triage}"
-        );
-    }
-
-    vec![m_classic, m_hybrid, m_code]
+    vec![m_calls, m_script]
 }
 
 fn bench_250_mcp_tools(sim_ttft_ms: u64, sim_tps: u64) -> Vec<ParadigmMetrics> {
     let dir = BenchTempDir::new();
     let extra = synthetic_mcp_tools(250);
 
-    // Classic: all 260 schemas sent on every turn
-    let m_classic = run_harness_bench(HarnessBenchSpec {
+    // One call at a time: all 260 schemas sent on every turn
+    let m_calls = run_harness_bench(HarnessBenchSpec {
         workload: "enterprise_250_mcp",
-        mode_label: "classic",
-        exec_mode: ExecutionMode::Classic,
+        mode_label: "calls",
         workspace: dir.path(),
         responses: vec![
             mk_resp(
@@ -670,22 +567,21 @@ fn bench_250_mcp_tools(sim_ttft_ms: u64, sim_tps: u64) -> Vec<ParadigmMetrics> {
         ],
         prompt: "Query postgres users count",
         extra_tools: extra.clone(),
-        expose_extra_in_classic: true,
+        preload_extra: true,
         sim_ttft_ms,
         sim_tps,
     });
 
-    // Code Mode: 250 deferred tools indexed in ToolCatalog, only tool_search + code_execute exposed
+    // One script: 250 deferred tools indexed in ToolCatalog, only tool_search + code_execute exposed
     let script = r#"
 let found = search_tools("postgres query", 3);
 assert(found.length > 0, "expected postgres tool");
 let res = call(found[0].name, { target: "users", query: "SELECT count(*)" });
 return { tool: found[0].name, result: res.content };
 "#;
-    let m_code = run_harness_bench(HarnessBenchSpec {
+    let m_script = run_harness_bench(HarnessBenchSpec {
         workload: "enterprise_250_mcp",
-        mode_label: "code",
-        exec_mode: ExecutionMode::Code,
+        mode_label: "script",
         workspace: dir.path(),
         responses: vec![
             mk_resp(
@@ -701,36 +597,12 @@ return { tool: found[0].name, result: res.content };
         ],
         prompt: "Query postgres users count",
         extra_tools: extra.clone(),
-        expose_extra_in_classic: false,
+        preload_extra: false,
         sim_ttft_ms,
         sim_tps,
     });
 
-    let m_hybrid = run_harness_bench(HarnessBenchSpec {
-        workload: "enterprise_250_mcp",
-        mode_label: "hybrid",
-        exec_mode: ExecutionMode::Hybrid,
-        workspace: dir.path(),
-        responses: vec![
-            mk_resp(
-                vec![ContentPart::ToolCall(ToolCall {
-                    id: "hy_mcp".into(),
-                    name: "code_execute".into(),
-                    arguments: json!({"code": script}),
-                    thought_signature: None,
-                })],
-                55,
-            ),
-            mk_resp(vec![ContentPart::text("Queried via Hybrid Mode.")], 12),
-        ],
-        prompt: "Query postgres users count",
-        extra_tools: extra,
-        expose_extra_in_classic: false,
-        sim_ttft_ms,
-        sim_tps,
-    });
-
-    vec![m_classic, m_hybrid, m_code]
+    vec![m_calls, m_script]
 }
 
 fn run_micro_benchmarks(iterations: usize) -> Vec<LatencyStats> {
@@ -741,7 +613,7 @@ fn run_micro_benchmarks(iterations: usize) -> Vec<LatencyStats> {
     let dir = BenchTempDir::new();
     let policy =
         WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
-    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, Vec::new());
+    let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     let ctx = ToolContext {
         policy: policy.clone(),
         checkpoints: Arc::new(CheckpointManager::new()),
@@ -854,7 +726,7 @@ return `sum=${sum}`;
     }
     let grep_policy =
         WorkspacePolicy::new(grep_dir.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
-    let (_, grep_cat) = ToolRegistry::for_mode(ExecutionMode::Code, true, false, Vec::new());
+    let (_, grep_cat) = ToolRegistry::with_catalog(true, false, Vec::new());
     let grep_ctx = ToolContext {
         policy: grep_policy,
         checkpoints: Arc::new(CheckpointManager::new()),
@@ -978,34 +850,34 @@ pub fn run_benchmark_suite(
     paradigm_results.extend(bench_large_log_triage(sim_ttft_ms, sim_tps));
     paradigm_results.extend(bench_250_mcp_tools(sim_ttft_ms, sim_tps));
 
-    let classic_input: usize = paradigm_results
+    let calls_input: usize = paradigm_results
         .iter()
-        .filter(|m| m.mode == "classic")
+        .filter(|m| m.mode == "calls")
         .map(|m| m.total_input_tokens)
         .sum();
-    let code_input: usize = paradigm_results
+    let script_input: usize = paradigm_results
         .iter()
-        .filter(|m| m.mode == "code")
+        .filter(|m| m.mode == "script")
         .map(|m| m.total_input_tokens)
         .sum();
-    let classic_ms: f64 = paradigm_results
+    let calls_ms: f64 = paradigm_results
         .iter()
-        .filter(|m| m.mode == "classic")
+        .filter(|m| m.mode == "calls")
         .map(|m| m.projected_e2e_ms)
         .sum();
-    let code_ms: f64 = paradigm_results
+    let script_ms: f64 = paradigm_results
         .iter()
-        .filter(|m| m.mode == "code")
+        .filter(|m| m.mode == "script")
         .map(|m| m.projected_e2e_ms)
         .sum();
 
-    let aggregate_input_token_reduction_pct = if classic_input > 0 {
-        (1.0 - (code_input as f64 / classic_input as f64)) * 100.0
+    let aggregate_input_token_reduction_pct = if calls_input > 0 {
+        (1.0 - (script_input as f64 / calls_input as f64)) * 100.0
     } else {
         0.0
     };
-    let aggregate_speedup_factor = if code_ms > 0.0 {
-        classic_ms / code_ms
+    let aggregate_speedup_factor = if script_ms > 0.0 {
+        calls_ms / script_ms
     } else {
         1.0
     };
@@ -1028,13 +900,13 @@ pub fn run_benchmark_suite(
 pub fn format_benchmark_report(report: &BenchmarkSuiteReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "Code Mode vs Classic Paradigm Benchmark (TTFT={}ms, TPS={}, ColdInit={}us, PeakRSS={:.2} MiB)\n",
+        "Scripts vs Single Calls Benchmark (TTFT={}ms, TPS={}, ColdInit={}us, PeakRSS={:.2} MiB)\n",
         report.sim_ttft_ms, report.sim_tps, report.cold_harness_init_us, report.peak_rss_mb
     ));
     out.push_str(&format!("{}\n", "=".repeat(108)));
     out.push_str(&format!(
         "{:<22} {:<8} {:>10} {:>11} {:>7} {:>7} {:>9} {:>11}\n",
-        "WORKLOAD", "MODE", "SCHEMA_TOK", "TOTAL_IN", "TRIPS", "TOOLS", "CPU_MS", "PROJ_E2E_MS"
+        "WORKLOAD", "WAY", "SCHEMA_TOK", "TOTAL_IN", "TRIPS", "TOOLS", "CPU_MS", "PROJ_E2E_MS"
     ));
     out.push_str(&format!("{}\n", "-".repeat(108)));
     for m in &report.paradigm_results {
@@ -1051,7 +923,7 @@ pub fn format_benchmark_report(report: &BenchmarkSuiteReport) -> String {
         ));
     }
     out.push_str(&format!(
-        "\nAggregate Code Mode vs Classic: {:.1}% input token reduction | {:.2}x projected E2E speedup\n\n",
+        "\nAggregate, scripts vs single calls: {:.1}% input token reduction | {:.2}x projected E2E speedup\n\n",
         report.aggregate_input_token_reduction_pct, report.aggregate_speedup_factor
     ));
 
@@ -1079,13 +951,13 @@ pub fn assert_slo_budgets(report: &BenchmarkSuiteReport) -> Result<()> {
     }
     if report.aggregate_input_token_reduction_pct < 65.0 {
         bail!(
-            "Code Mode input token reduction {:.1}% is below 65.0% SLO",
+            "input token reduction of scripts {:.1}% is below 65.0% SLO",
             report.aggregate_input_token_reduction_pct
         );
     }
     if report.aggregate_speedup_factor < 3.0 {
         bail!(
-            "Code Mode projected speedup {:.2}x is below 3.0x SLO",
+            "projected speedup of scripts {:.2}x is below 3.0x SLO",
             report.aggregate_speedup_factor
         );
     }

@@ -1,7 +1,6 @@
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
 use kestrel::checkpoint::CheckpointManager;
 use kestrel::codemode::tool::CodeExecuteTool;
-use kestrel::codemode::ExecutionMode;
 use kestrel::config::HarnessConfig;
 use kestrel::llm::transport::{HttpTransport, LlmError};
 use kestrel::llm::{ClientOptions, LlmClient};
@@ -113,7 +112,7 @@ fn durable_memory_auto_recalls_across_separate_agent_sessions() {
 
     // Session 1: save a durable workspace memory through Code Mode (`memory_save` + `memory_search`).
     let store1 = Arc::new(MemoryStore::with_paths(mem_path.clone(), None));
-    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, Vec::new());
+    let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     let ctx = ToolContext {
         policy: policy.clone(),
         checkpoints: Arc::new(CheckpointManager::new()),
@@ -157,7 +156,6 @@ return { saved, found };
     let (client, requests) = recording_client("Understood, I will follow your git workflow.");
     let cfg = AgentConfig {
         stream: false,
-        execution_mode: ExecutionMode::Code,
         ..Default::default()
     };
     let mut harness2 = AgentHarness::new(client, policy.clone(), cfg.clone());
@@ -219,9 +217,8 @@ fn dynamic_subagent_custom_role_preset_tool_filter_and_parallel_fanout() {
     let policy =
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
 
-    // 1. Verify ToolRegistry::for_mode_filtered enforces dynamic allowed_tools restriction.
-    let (_, filtered_cat) = ToolRegistry::for_mode_filtered(
-        ExecutionMode::Code,
+    // 1. Verify ToolRegistry::with_catalog_filtered enforces dynamic allowed_tools restriction.
+    let (_, filtered_cat) = ToolRegistry::with_catalog_filtered(
         true,
         false,
         Vec::new(),
@@ -238,7 +235,6 @@ fn dynamic_subagent_custom_role_preset_tool_filter_and_parallel_fanout() {
     let (client, requests) = recording_client("Audit report complete.");
     let cfg = AgentConfig {
         stream: false,
-        execution_mode: ExecutionMode::Code,
         ..Default::default()
     };
     let mut harness = AgentHarness::new(client, policy, cfg);
@@ -392,7 +388,6 @@ return { single, parallel };
         policy2,
         AgentConfig {
             stream: false,
-            execution_mode: ExecutionMode::Code,
             ..Default::default()
         },
     );
@@ -475,7 +470,7 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
     let mut policy =
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     policy.sandbox_mode = SandboxMode::EnvScrub;
-    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, custom_tools);
+    let (_, catalog) = ToolRegistry::with_catalog(false, false, custom_tools);
     let ctx = ToolContext {
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
@@ -575,7 +570,7 @@ return { tool: hits[0].name, safe: safe.content, hasReadme: readme.includes("bui
 }
 
 #[test]
-fn codex_review_regressions_readonly_classic_refresh_and_alias() {
+fn codex_review_regressions_readonly_refresh_and_alias() {
     let tmp = TempDir::new().unwrap();
 
     // 1. Write-capable custom tools are excluded from read-only catalogs AND blocked at execution,
@@ -611,12 +606,8 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
     .build_tool()
     .unwrap();
 
-    let (_, ro_catalog) = ToolRegistry::for_mode(
-        ExecutionMode::Code,
-        true,
-        false,
-        vec![ro_tool.clone(), rw_tool.clone()],
-    );
+    let (_, ro_catalog) =
+        ToolRegistry::with_catalog(true, false, vec![ro_tool.clone(), rw_tool.clone()]);
     assert!(ro_catalog.get("ro_check").is_some());
     assert!(
         ro_catalog.get("rw_deploy").is_none(),
@@ -654,11 +645,10 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         "non-read-only custom tool must be rejected at execution under ReadOnly policy"
     );
 
-    let (classic_visible, _) =
-        ToolRegistry::for_mode(ExecutionMode::Classic, false, false, vec![ro_tool, rw_tool]);
+    let (_, all) = ToolRegistry::with_catalog(false, false, vec![ro_tool, rw_tool]);
     assert!(
-        classic_visible.get("ro_check").is_some() && classic_visible.get("rw_deploy").is_some(),
-        "Classic mode must expose custom tools directly"
+        all.get("ro_check").is_some() && all.get("rw_deploy").is_some(),
+        "custom tools can be loaded when writing is allowed"
     );
 
     // 2. Durable-memory recall refreshes on later prompts within the same AgentHarness session.
@@ -670,7 +660,6 @@ fn codex_review_regressions_readonly_classic_refresh_and_alias() {
         policy.clone(),
         AgentConfig {
             stream: false,
-            execution_mode: ExecutionMode::Code,
             ..Default::default()
         },
     );

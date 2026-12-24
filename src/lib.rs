@@ -18,6 +18,8 @@ pub mod paths;
 pub mod plugins;
 pub mod policy;
 pub mod process;
+mod project_changes;
+mod repeats;
 pub mod repl;
 pub mod router;
 pub mod sandbox;
@@ -29,6 +31,7 @@ pub mod tasks;
 pub mod tools;
 pub mod trust;
 pub mod tui;
+pub mod turn;
 pub mod verify;
 pub mod worktree;
 

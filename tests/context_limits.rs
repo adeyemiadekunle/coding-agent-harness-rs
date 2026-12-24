@@ -139,7 +139,6 @@ fn scripted(
     let policy = WorkspacePolicy::new(dir.into(), PermissionMode::WorkspaceWrite).unwrap();
     let config = AgentConfig {
         stream: false,
-        execution_mode: kestrel::codemode::ExecutionMode::Classic,
         ..Default::default()
     };
     let harness = AgentHarness::new(Arc::new(client), policy, config);

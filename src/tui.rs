@@ -1,10 +1,10 @@
 use crate::agent::{AgentHarness, EventSink, HarnessEvent};
-use crate::codemode::ExecutionMode;
 use crate::config::{CatalogItem, HarnessConfig, ModelProfile};
 use crate::credentials::{account, clean_key};
 use crate::llm::capabilities::{ModelSpec, ProviderKind};
 use crate::llm::{check_api_key, effective_base_url, is_key_missing, KeyCheck, LlmClient};
 use crate::policy::{ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode};
+use crate::turn::TurnControl;
 use anyhow::Result;
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -20,10 +20,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use std::collections::VecDeque;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum ChatEntry {
@@ -78,7 +79,6 @@ pub struct PaletteEntry {
 /// Pure, backend-agnostic TUI application state (renderable to `CrosstermBackend` or `TestBackend`).
 pub struct TuiApp {
     pub active_model: String,
-    pub execution_mode: ExecutionMode,
     pub permission_mode: PermissionMode,
     pub workspace_display: String,
     pub session_id: String,
@@ -110,12 +110,20 @@ pub struct TuiApp {
     pub pending_approval: Option<ApprovalRequest>,
     pub key_prompt: Option<KeyPrompt>,
     pub should_quit: bool,
+    /// Messages for the running turn that the model has not seen yet.
+    pub steering: Vec<String>,
+    /// Messages and commands to run after this turn, oldest first.
+    pub queued: VecDeque<String>,
+    /// Model to use after this turn.
+    pub next_model: Option<String>,
+    pub stopping: bool,
+    control: TurnControl,
+    last_typed: Option<Instant>,
 }
 
 impl TuiApp {
     fn accepts_text(&self) -> bool {
-        !self.busy
-            && self.pending_approval.is_none()
+        self.pending_approval.is_none()
             && !self.show_model_picker
             && !self.show_command_palette
             && self.key_prompt.is_none()
@@ -131,6 +139,85 @@ impl TuiApp {
             unchecked: None,
             checking: None,
         });
+    }
+
+    /// Whether the user is in the middle of typing. An approval question that appears then must not
+    /// take the next letter for an answer.
+    fn is_typing(&self) -> bool {
+        let pause = Duration::from_secs(1);
+        !self.input.is_empty() && self.last_typed.is_some_and(|at| at.elapsed() < pause)
+    }
+
+    /// Gives a message to the running turn, or keeps it for the next one if this one is over.
+    fn steer(&mut self, message: String) {
+        if self.control.steer(&message) {
+            self.steering.push(message);
+            self.status_message = "The model gets your message at its next step".into();
+        } else {
+            self.queue(message);
+        }
+    }
+
+    fn queue(&mut self, line: String) {
+        self.queued.push_back(line);
+        self.status_message = "Queued for when this turn ends".into();
+    }
+
+    fn stop_turn(&mut self) {
+        if self.control.stop() {
+            self.stopping = true;
+            self.status_message = "Stopping...".into();
+        }
+    }
+
+    /// Puts everything that was not sent back into the input box, for the user to decide.
+    fn return_unsent(&mut self, steering: Vec<String>) {
+        let mut texts = steering;
+        texts.extend(self.queued.drain(..));
+        if texts.is_empty() {
+            return;
+        }
+        if !self.input.trim().is_empty() {
+            texts.push(std::mem::take(&mut self.input));
+        }
+        self.input = texts.join("\n");
+        self.cursor = self.input.len();
+        self.status_message = "Your unsent messages are back in the input box".into();
+    }
+
+    /// Empties the input box and returns what was in it, if anything.
+    fn take_input(&mut self) -> Option<String> {
+        let line = std::mem::take(&mut self.input).trim().to_string();
+        self.cursor = 0;
+        self.history_idx = None;
+        self.scroll_from_bottom = 0;
+        if line.is_empty() {
+            return None;
+        }
+        self.history.push(line.clone());
+        Some(line)
+    }
+
+    /// What the keys do now, and what waits.
+    fn input_hint(&self) -> String {
+        let mut waiting = Vec::new();
+        if !self.steering.is_empty() {
+            waiting.push(format!("{} for the next step", self.steering.len()));
+        }
+        if !self.queued.is_empty() {
+            waiting.push(format!("{} queued", self.queued.len()));
+        }
+        if let Some(model) = &self.next_model {
+            waiting.push(format!("then {model}"));
+        }
+        let mut hint = String::new();
+        if self.busy && !self.stopping {
+            hint.push_str(" Enter: steer | Tab: queue | Esc: stop ");
+        }
+        if !waiting.is_empty() {
+            hint.push_str(&format!("| {} ", waiting.join(", ")));
+        }
+        hint
     }
 
     /// Inserts at the cursor, which is a byte offset on a character boundary.
@@ -164,7 +251,6 @@ impl TuiApp {
     ) -> Self {
         let mut app = Self {
             active_model: harness.client.spec.canonical_id(),
-            execution_mode: harness.config.execution_mode,
             permission_mode: harness.policy.mode,
             workspace_display: harness.policy.canonical_root.display().to_string(),
             session_id: harness.session.id.clone(),
@@ -185,7 +271,7 @@ impl TuiApp {
             total_cost_usd: harness.session.total_cost_usd,
             running_bg_tasks: harness.tasks.running_count(),
             status_message:
-                "Ready — F2/Ctrl+P: Models | F3/Ctrl+K: Skills & Commands | F4: Thinking | F5: Exec Mode | Ctrl+C: Quit"
+                "Ready — F2/Ctrl+P: Models | F3/Ctrl+K: Skills & Commands | F4: Thinking | Ctrl+C: Quit"
                     .into(),
             show_model_picker: false,
             model_filter: String::new(),
@@ -198,12 +284,17 @@ impl TuiApp {
             pending_approval: None,
             key_prompt: None,
             should_quit: false,
+            steering: Vec::new(),
+            queued: VecDeque::new(),
+            next_model: None,
+            stopping: false,
+            control: harness.control.clone(),
+            last_typed: None,
         };
         app.chat.push(ChatEntry::System(format!(
-            "Kestrel TUI — model={} mode={} exec={}. Type a prompt, /commands, or press F3 for Skills & Commands.",
+            "Kestrel TUI — model={} mode={}. Type a prompt, /commands, or press F3 for Skills & Commands.",
             app.active_model,
-            app.permission_mode.as_str(),
-            app.execution_mode.as_str()
+            app.permission_mode.as_str()
         )));
         app
     }
@@ -362,15 +453,25 @@ impl TuiApp {
                     format!("Checks found problems in the edited code:\n{report}")
                 }));
             }
+            HarnessEvent::Steered { text } => {
+                if let Some(at) = self.steering.iter().position(|waiting| *waiting == text) {
+                    self.steering.remove(at);
+                }
+                self.finish_streaming();
+                self.chat.push(ChatEntry::User(text));
+            }
+            HarnessEvent::SteeringBlocked { reason } => {
+                self.steering.clear();
+                self.chat.push(ChatEntry::Error(format!(
+                    "Your message was blocked: {reason}"
+                )));
+            }
+            HarnessEvent::TurnStopped => {
+                self.finish_streaming();
+                self.chat.push(ChatEntry::System("Stopped.".into()));
+            }
             HarnessEvent::TurnFinished { steps, usage } => {
-                if !self.streaming_thinking.is_empty() {
-                    let th = std::mem::take(&mut self.streaming_thinking);
-                    self.chat.push(ChatEntry::Thinking(th));
-                }
-                if !self.streaming_text.is_empty() {
-                    let txt = std::mem::take(&mut self.streaming_text);
-                    self.chat.push(ChatEntry::Assistant(txt));
-                }
+                self.finish_streaming();
                 // The usage is that of the whole session.
                 let added_in = usage.input_tokens.saturating_sub(self.total_in_tokens);
                 let added_out = usage.output_tokens.saturating_sub(self.total_out_tokens);
@@ -395,6 +496,17 @@ impl TuiApp {
                 }
             },
             _ => {}
+        }
+    }
+
+    fn finish_streaming(&mut self) {
+        if !self.streaming_thinking.is_empty() {
+            let thinking = std::mem::take(&mut self.streaming_thinking);
+            self.chat.push(ChatEntry::Thinking(thinking));
+        }
+        if !self.streaming_text.is_empty() {
+            let text = std::mem::take(&mut self.streaming_text);
+            self.chat.push(ChatEntry::Assistant(text));
         }
     }
 
@@ -429,11 +541,6 @@ impl TuiApp {
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  |  exec:"),
-            Span::styled(
-                self.execution_mode.as_str(),
-                Style::default().fg(Color::Green),
             ),
             Span::raw("  |  perm:"),
             Span::styled(
@@ -605,7 +712,6 @@ impl TuiApp {
             )),
             Line::from("F2 / Ctrl+P : Model Picker"),
             Line::from("F3 / Ctrl+K : Skills & Commands"),
-            Line::from("F5          : Cycle Exec Mode"),
             Line::from("/models add : Register custom model"),
             Line::from("/undo /quit : Undo / Exit"),
         ];
@@ -625,16 +731,13 @@ impl TuiApp {
         let input_widget = Paragraph::new(format!("> {shown}")).block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(if self.busy {
-                    Color::DarkGray
-                } else {
-                    Color::Cyan
-                }))
-                .title(input_title),
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(input_title)
+                .title_bottom(self.input_hint()),
         );
         f.render_widget(input_widget, chunks[2]);
 
-        if !self.show_model_picker && !self.busy {
+        if !self.show_model_picker {
             let cx = chunks[2].x + 3 + (before_cursor - skip) as u16;
             let cy = chunks[2].y + 1;
             if cx < chunks[2].x + chunks[2].width.saturating_sub(1) {
@@ -824,14 +927,6 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(vert[1])[1]
 }
 
-fn cycle_exec_mode(cur: ExecutionMode) -> ExecutionMode {
-    match cur {
-        ExecutionMode::Code => ExecutionMode::Hybrid,
-        ExecutionMode::Hybrid => ExecutionMode::Classic,
-        ExecutionMode::Classic => ExecutionMode::Code,
-    }
-}
-
 /// Pasted text may contain newlines; the input bar has a single row.
 fn display_input(s: &str) -> String {
     s.replace('\n', "⏎").replace('\t', " ")
@@ -970,6 +1065,11 @@ fn run_tui_loop(
         }
         if let Some((h, res)) = finished {
             app.busy = false;
+            app.stopping = false;
+            app.steering.clear();
+            app.pending_approval = None;
+            let unsent = h.control.take_unsent();
+            let go_on = res.is_ok() && !h.was_stopped;
             app.active_model = h.client.spec.canonical_id();
             app.total_in_tokens = h.session.total_usage.input_tokens;
             app.total_out_tokens = h.session.total_usage.output_tokens;
@@ -997,6 +1097,18 @@ fn run_tui_loop(
             }
             harness_slot = Some(*h);
             worker_rx = None;
+            if let Some(model) = app.next_model.take() {
+                switch_model(&mut app, &model, &mut harness_slot, config);
+            }
+            if !go_on || app.key_prompt.is_some() {
+                app.return_unsent(unsent);
+            }
+        }
+        while !app.busy && app.accepts_text() {
+            let Some(line) = app.queued.pop_front() else {
+                break;
+            };
+            submit(&mut app, line, &mut harness_slot, &mut worker_rx, config);
         }
 
         poll_key_check(&mut app, &mut harness_slot);
@@ -1025,10 +1137,48 @@ fn run_tui_loop(
         }
     }
 
+    if let Some(rx) = worker_rx {
+        // Keeps the conversation of the unfinished turn, unless something does not let go.
+        app.control.stop();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while let Ok(msg) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            if let WorkerMsg::Finished(h, _) = msg {
+                harness_slot = Some(*h);
+                break;
+            }
+        }
+    }
     if let Some(h) = harness_slot {
         let _ = h.session.save();
     }
     Ok(())
+}
+
+/// Switches now, or after the running turn.
+fn switch_model(
+    app: &mut TuiApp,
+    target: &str,
+    harness_slot: &mut Option<AgentHarness>,
+    config: &HarnessConfig,
+) {
+    let Some(h) = harness_slot.as_mut() else {
+        app.status_message = format!("Switches to {target} after this turn");
+        app.next_model = Some(target.to_string());
+        return;
+    };
+    let (resolved, opts) = config.resolve_model_and_options(target, None, None, None);
+    match h.switch_model(&resolved, opts) {
+        Ok(caps) => {
+            app.active_model = h.client.spec.canonical_id();
+            app.chat.push(ChatEntry::System(format!(
+                "Switched model to {} (ctx={}, vision={})",
+                app.active_model, caps.context_window, caps.supports_vision
+            )));
+            app.status_message = format!("Active model: {}", app.active_model);
+            offer_key_prompt(app, &h.client);
+        }
+        Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
+    }
 }
 
 /// Opens the key box if the model in use has no key.
@@ -1144,7 +1294,9 @@ fn handle_key(
         return;
     }
 
-    if app.pending_approval.is_some() {
+    let typed =
+        matches!(key.code, KeyCode::Char(_)) && !key.modifiers.contains(KeyModifiers::CONTROL);
+    if app.pending_approval.is_some() && !(typed && app.is_typing()) {
         let decision = match key.code {
             // Not Enter: it is easily pressed for something else as the question appears.
             KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalDecision::AllowOnce),
@@ -1199,21 +1351,8 @@ fn handle_key(
                     .get(app.model_picker_idx)
                     .map(|m| m.alias.clone().unwrap_or_else(|| m.spec.clone()));
                 app.show_model_picker = false;
-                if let (Some(target), Some(h)) = (chosen, harness_slot.as_mut()) {
-                    let (resolved, opts) =
-                        config.resolve_model_and_options(&target, None, None, None);
-                    match h.switch_model(&resolved, opts) {
-                        Ok(caps) => {
-                            app.active_model = h.client.spec.canonical_id();
-                            app.chat.push(ChatEntry::System(format!(
-                                "Switched model to {} (ctx={}, vision={})",
-                                app.active_model, caps.context_window, caps.supports_vision
-                            )));
-                            app.status_message = format!("Active model: {}", app.active_model);
-                            offer_key_prompt(app, &h.client);
-                        }
-                        Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
-                    }
+                if let Some(target) = chosen {
+                    switch_model(app, &target, harness_slot, config);
                 }
             }
             _ => {}
@@ -1263,20 +1402,16 @@ fn handle_key(
 
     match key.code {
         KeyCode::F(2) => {
-            if !app.busy {
-                app.catalog = config.all_models();
-                app.model_filter.clear();
-                app.model_picker_idx = 0;
-                app.show_model_picker = true;
-            }
+            app.catalog = config.all_models();
+            app.model_filter.clear();
+            app.model_picker_idx = 0;
+            app.show_model_picker = true;
         }
         KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            if !app.busy {
-                app.catalog = config.all_models();
-                app.model_filter.clear();
-                app.model_picker_idx = 0;
-                app.show_model_picker = true;
-            }
+            app.catalog = config.all_models();
+            app.model_filter.clear();
+            app.model_picker_idx = 0;
+            app.show_model_picker = true;
         }
         KeyCode::F(3) => {
             if !app.busy {
@@ -1296,14 +1431,6 @@ fn handle_key(
                 app.command_filter.clear();
                 app.command_picker_idx = 0;
                 app.show_command_palette = true;
-            }
-        }
-        KeyCode::F(5) => {
-            if let Some(h) = harness_slot.as_mut() {
-                let next = cycle_exec_mode(app.execution_mode);
-                h.set_execution_mode(next);
-                app.execution_mode = next;
-                app.status_message = format!("Execution mode set to {}", next.as_str());
             }
         }
         KeyCode::F(4) => {
@@ -1347,49 +1474,73 @@ fn handle_key(
         KeyCode::Left => app.cursor_left(),
         KeyCode::Right => app.cursor_right(),
         KeyCode::Backspace => app.backspace(),
-        KeyCode::Char(c) if !app.busy && !key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.insert_text(c.encode_utf8(&mut [0; 4]));
+            app.last_typed = Some(Instant::now());
         }
-        KeyCode::Enter if !app.busy => {
-            let line = app.input.trim().to_string();
-            app.input.clear();
-            app.cursor = 0;
-            app.history_idx = None;
-            app.scroll_from_bottom = 0;
-            if line.is_empty() {
+        KeyCode::Esc if app.busy => app.stop_turn(),
+        KeyCode::Tab if app.busy => {
+            if let Some(line) = app.take_input() {
+                app.queue(line);
+            }
+        }
+        KeyCode::Enter => {
+            let Some(line) = app.take_input() else {
+                return;
+            };
+            if !app.busy {
+                submit(app, line, harness_slot, worker_rx, config);
                 return;
             }
-            app.history.push(line.clone());
-
-            let prompt_to_run = if line.starts_with('/') {
-                match handle_tui_slash(app, &line, harness_slot, config) {
-                    Some(expanded) => expanded,
-                    None => return,
+            match line.split_whitespace().next().unwrap_or("") {
+                "/quit" | "/exit" => app.should_quit = true,
+                "/stop" => app.stop_turn(),
+                "/model" | "/help" => {
+                    handle_tui_slash(app, &line, harness_slot, config);
                 }
-            } else {
-                line.clone()
-            };
-
-            if let Some(mut h) = harness_slot.take() {
-                app.chat.push(ChatEntry::User(line.clone()));
-                app.busy = true;
-                app.streaming_text.clear();
-                app.streaming_thinking.clear();
-                app.status_message = format!("Thinking with {}...", app.active_model);
-                let (tx, rx) = mpsc::channel();
-                *worker_rx = Some(rx);
-                std::thread::spawn(move || {
-                    let sink = ChannelEventSink(tx.clone());
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        h.run_prompt(&prompt_to_run, Vec::new(), &sink)
-                            .map_err(|e| format!("{e:#}"))
-                    }))
-                    .unwrap_or_else(|_| Err("internal error: the agent crashed".into()));
-                    let _ = tx.send(WorkerMsg::Finished(Box::new(h), res));
-                });
+                command if command.starts_with('/') => app.queue(line),
+                _ => app.steer(line),
             }
         }
         _ => {}
+    }
+}
+
+/// Runs a command, or starts a turn with a prompt.
+fn submit(
+    app: &mut TuiApp,
+    line: String,
+    harness_slot: &mut Option<AgentHarness>,
+    worker_rx: &mut Option<Receiver<WorkerMsg>>,
+    config: &mut HarnessConfig,
+) {
+    let prompt_to_run = if line.starts_with('/') {
+        match handle_tui_slash(app, &line, harness_slot, config) {
+            Some(expanded) => expanded,
+            None => return,
+        }
+    } else {
+        line.clone()
+    };
+
+    if let Some(mut h) = harness_slot.take() {
+        app.chat.push(ChatEntry::User(line.clone()));
+        app.busy = true;
+        app.streaming_text.clear();
+        app.streaming_thinking.clear();
+        app.status_message = format!("Thinking with {}...", app.active_model);
+        h.control.begin();
+        let (tx, rx) = mpsc::channel();
+        *worker_rx = Some(rx);
+        std::thread::spawn(move || {
+            let sink = ChannelEventSink(tx.clone());
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                h.run_prompt(&prompt_to_run, Vec::new(), &sink)
+                    .map_err(|e| format!("{e:#}"))
+            }))
+            .unwrap_or_else(|_| Err("internal error: the agent crashed".into()));
+            let _ = tx.send(WorkerMsg::Finished(Box::new(h), res));
+        });
     }
 }
 
@@ -1417,7 +1568,7 @@ fn handle_tui_slash(
         }
         "/help" => {
             app.chat.push(ChatEntry::System(
-                "Commands: /model <spec>, /models, /login [provider], /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /exec-mode <mode>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking), F5 (Exec Mode).".into(),
+                "Commands: /model <spec>, /models, /login [provider], /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking). While the model works: Enter (steer), Tab (queue), Esc (stop).".into(),
             ));
         }
         "/skills" => {
@@ -1542,19 +1693,8 @@ fn handle_tui_slash(
         "/model" => {
             if arg.is_empty() {
                 app.show_model_picker = true;
-            } else if let Some(h) = harness_slot.as_mut() {
-                let (resolved, opts) = config.resolve_model_and_options(arg, None, None, None);
-                match h.switch_model(&resolved, opts) {
-                    Ok(caps) => {
-                        app.active_model = h.client.spec.canonical_id();
-                        app.chat.push(ChatEntry::System(format!(
-                            "Switched model to {} (ctx={})",
-                            app.active_model, caps.context_window
-                        )));
-                        offer_key_prompt(app, &h.client);
-                    }
-                    Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
-                }
+            } else {
+                switch_model(app, arg, harness_slot, config);
             }
         }
         "/mode" => {
@@ -1571,23 +1711,6 @@ fn handle_tui_slash(
             } else {
                 app.chat.push(ChatEntry::System(
                     "Usage: /mode <read-only|workspace-write|interactive>".into(),
-                ));
-            }
-        }
-        "/exec-mode" | "/codemode" => {
-            let em = match arg {
-                "code" => Some(ExecutionMode::Code),
-                "hybrid" => Some(ExecutionMode::Hybrid),
-                "classic" => Some(ExecutionMode::Classic),
-                _ => None,
-            };
-            if let (Some(mode), Some(h)) = (em, harness_slot.as_mut()) {
-                h.set_execution_mode(mode);
-                app.execution_mode = mode;
-                app.status_message = format!("Execution mode: {}", mode.as_str());
-            } else {
-                app.chat.push(ChatEntry::System(
-                    "Usage: /exec-mode <code|hybrid|classic>".into(),
                 ));
             }
         }
@@ -1716,5 +1839,83 @@ mod tests {
         assert_eq!(skip_columns("héllo", 2), "llo");
         assert_eq!(skip_columns("狐狸x", 2), "狸x");
         assert_eq!(skip_columns("ab", 5), "");
+    }
+
+    /// A screen whose turn is running: the harness is away, as it is on the worker thread.
+    fn working_app(tmp: &TempDir) -> (TuiApp, AgentHarness, HarnessConfig) {
+        let options = ClientOptions::default();
+        let client = Arc::new(LlmClient::from_spec("mock://echo", options));
+        let mode = PermissionMode::WorkspaceWrite;
+        let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), mode).unwrap();
+        let harness = AgentHarness::new(client, policy, AgentConfig::default());
+        let config = HarnessConfig::default();
+        let mut app = TuiApp::from_harness(&harness, &config, false);
+        harness.control.begin();
+        app.busy = true;
+        (app, harness, config)
+    }
+
+    fn press(app: &mut TuiApp, config: &mut HarnessConfig, codes: &[KeyCode]) {
+        for code in codes {
+            let key = KeyEvent::new(*code, KeyModifiers::NONE);
+            handle_key(app, key, &mut None, &mut None, config);
+        }
+    }
+
+    #[test]
+    fn keys_steer_queue_switch_and_stop_while_the_model_works() {
+        let tmp = TempDir::new().unwrap();
+        let (mut app, harness, mut config) = working_app(&tmp);
+        app.insert_text("no tests");
+        press(&mut app, &mut config, &[KeyCode::Enter]);
+        assert_eq!(app.steering, ["no tests"]);
+        app.insert_text("then the docs");
+        press(&mut app, &mut config, &[KeyCode::Tab]);
+        app.insert_text("/undo");
+        press(&mut app, &mut config, &[KeyCode::Enter]);
+        assert_eq!(app.queued, ["then the docs", "/undo"]);
+        app.insert_text("/model openai/other");
+        press(&mut app, &mut config, &[KeyCode::Enter]);
+        assert_eq!(app.next_model.as_deref(), Some("openai/other"));
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let shown = format!("{:?}", terminal.backend().buffer());
+        for hint in [
+            "Esc: stop",
+            "1 for the next step",
+            "2 queued",
+            "then openai/other",
+        ] {
+            assert!(shown.contains(hint), "{hint}");
+        }
+
+        app.insert_text("half typed");
+        press(&mut app, &mut config, &[KeyCode::Esc]);
+        assert!(app.stopping && !harness.control.steer("late"));
+        // Nothing is lost: it is all in the input box again.
+        app.return_unsent(harness.control.take_unsent());
+        assert_eq!(app.input, "no tests\nthen the docs\n/undo\nhalf typed");
+    }
+
+    #[test]
+    fn typing_does_not_answer_an_approval_that_just_appeared() {
+        let tmp = TempDir::new().unwrap();
+        let (mut app, _harness, mut config) = working_app(&tmp);
+        press(&mut app, &mut config, &[KeyCode::Char('m')]);
+        let (reply_tx, reply) = mpsc::channel();
+        app.pending_approval = Some(ApprovalRequest {
+            action_summary: "run command".into(),
+            reply_tx,
+        });
+        press(
+            &mut app,
+            &mut config,
+            &[KeyCode::Char('a'), KeyCode::Char('y')],
+        );
+        assert!(app.input == "may" && reply.try_recv().is_err());
+        app.last_typed = Instant::now().checked_sub(Duration::from_secs(2));
+        press(&mut app, &mut config, &[KeyCode::Char('y')]);
+        assert_eq!(reply.try_recv().unwrap(), ApprovalDecision::AllowOnce);
     }
 }

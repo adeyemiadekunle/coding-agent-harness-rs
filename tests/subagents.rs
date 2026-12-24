@@ -1,7 +1,6 @@
 //! How subagents start, what they may do, and what the user sees of them.
 
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
-use kestrel::codemode::ExecutionMode;
 use kestrel::llm::capabilities::{ModelCapabilities, ModelSpec};
 use kestrel::llm::normalize::PreparedRequest;
 use kestrel::llm::types::{
@@ -79,7 +78,6 @@ fn harness_with(dir: &Path, mode: PermissionMode) -> AgentHarness {
     let config = AgentConfig {
         stream: false,
         verify: false,
-        execution_mode: ExecutionMode::Classic,
         ..Default::default()
     };
     let policy = WorkspacePolicy::new(dir.into(), mode).unwrap();

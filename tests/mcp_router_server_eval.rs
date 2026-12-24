@@ -1,7 +1,6 @@
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
 use kestrel::checkpoint::CheckpointManager;
 use kestrel::codemode::tool::CodeExecuteTool;
-use kestrel::codemode::ExecutionMode;
 use kestrel::config::HarnessConfig;
 use kestrel::eval::{assert_eval_passed, builtin_eval_tasks, run_eval_suite};
 use kestrel::llm::transport::{classify_http_error, HttpTransport, LlmError};
@@ -58,7 +57,7 @@ impl HttpTransport for MockSeqTransport {
 fn make_ctx(dir: &TempDir) -> ToolContext {
     let policy =
         WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
-    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, Vec::new());
+    let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     ToolContext {
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
@@ -254,7 +253,7 @@ fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
         .iter()
         .any(|t| t.definition().name == "local__repo_map"));
 
-    let (reg, cat) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, bridged);
+    let (reg, cat) = ToolRegistry::with_catalog(false, false, bridged);
     assert!(reg.get("code_execute").is_some());
     assert!(reg.get("local__repo_map").is_none()); // deferred in Code Mode!
 
@@ -336,21 +335,13 @@ fn http_daemon_handler_json_and_sse_modes() {
 }
 
 #[test]
-fn eval_suite_runs_real_rustc_verification_across_modes() {
+fn eval_suite_runs_real_rustc_verification() {
     let tasks = builtin_eval_tasks();
     let cfg = HarnessConfig::default();
-    let report = run_eval_suite(
-        &["mock://eval-solver".to_string()],
-        &[ExecutionMode::Code, ExecutionMode::Classic],
-        &tasks,
-        &cfg,
-    );
+    let report = run_eval_suite(&["mock://eval-solver".to_string()], &tasks, &cfg);
     assert_eval_passed(&report).unwrap();
-    let code_row = &report.rows[0];
-    let classic_row = &report.rows[1];
-    assert_eq!(code_row.tasks_passed, 6);
-    assert_eq!(classic_row.tasks_passed, 6);
-    assert!(code_row.input_tokens < classic_row.input_tokens);
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(report.rows[0].tasks_passed, 6);
 }
 
 #[test]
@@ -382,9 +373,7 @@ fn agent_preserves_extra_deferred_tools_across_mode_switches() {
     let mut harness = AgentHarness::new(client, policy, AgentConfig::default());
     harness.set_extra_deferred_tools(vec![Arc::new(ProbeTool)]);
 
-    harness.set_execution_mode(ExecutionMode::Hybrid);
     harness.set_permission_mode(PermissionMode::ReadOnly);
-    harness.set_execution_mode(ExecutionMode::Code);
 
     let hits = harness.catalog.search("custom_mcp_probe", 5);
     assert!(!hits.is_empty());

@@ -1,11 +1,11 @@
 # Kestrel (`kestrel`)
 
-A fast, zero-bloat coding agent harness written from scratch in Rust that supports **all types of LLM models**, **TypeScript-tolerant Code Mode** (`tool_search` + `code_execute` + persistent `state` + atomic rollback), **Durable Cross-Session Memory**, **Dynamic & Parallel Subagents**, **User Declarative Custom Tools**, **Isolated Git Worktrees**, **Lazy On-Demand LSP Intelligence**, **Lifecycle Hooks & Audit Trail**, **Managed Background Tasks**, **MCP Client & Server**, **Role-Based Multi-Model Routing & Failover**, **Secret-Scrubbing OS Sandboxing**, **Full-Screen TUI + Headless Daemon + Rust SDK (`kestrel-sdk`) + WebAssembly (`kestrel-wasm`)**, and **Speed/Eval Benchmarking (`kestrel bench` & `kestrel eval`)**.
+A fast, zero-bloat coding agent harness written from scratch in Rust that supports **all types of LLM models** with **one way of working** (a few core tools, the rest loaded on demand), **`SKILL.md` Skills**, **TypeScript-tolerant Code Mode** (`tool_search` + `code_execute` + persistent `state` + atomic rollback), **Durable Cross-Session Memory**, **Dynamic & Parallel Subagents**, **User Declarative Custom Tools**, **Isolated Git Worktrees**, **Lazy On-Demand LSP Intelligence**, **Lifecycle Hooks & Audit Trail**, **Managed Background Tasks**, **MCP Client & Server**, **Role-Based Multi-Model Routing & Failover**, **Secret-Scrubbing OS Sandboxing**, **Full-Screen TUI + Headless Daemon + Rust SDK (`kestrel-sdk`) + WebAssembly (`kestrel-wasm`)**, and **Speed/Eval Benchmarking (`kestrel bench` & `kestrel eval`)**.
 
-- **Cold Engine Init**: `237 µs` (`--release`)
-- **Peak RSS Footprint**: `16.95 MiB` (benchmark suite) / `6.38 MiB` (`eval`)
-- **Code Mode Efficiency**: **98.6% input token reduction** and **15.70x projected E2E speedup** vs. Classic JSON tool-calling
-- **Tests**: 78+ offline workspace unit, integration, security, CLI & doc-tests passing with zero external network dependencies
+- **Cold Engine Init**: `308 µs` (`--release`)
+- **Peak RSS Footprint**: `20.28 MiB` (benchmark suite) / `13.00 MiB` (`eval`)
+- **Code Mode Efficiency**: **97.4% fewer input tokens** and **13.70x projected speedup** compared with single tool calls in the scripted benchmark, whose tasks suit scripts (real tasks vary)
+- **Tests**: 240+ offline workspace unit, integration, security, CLI & doc-tests passing with zero external network dependencies
 
 ---
 
@@ -58,7 +58,7 @@ Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_6
 +---------------------------------------------------+   +-------------------------------------------+
 |      UNIVERSAL LLM NORMALIZATION & WIRE LAYER     |   |      CODE MODE & TOOL EXECUTION LAYER     |
 |                                                   |   |                                           |
-|  ModelSpec & ModelCapabilities Inference          |   |  ExecutionMode: Code | Hybrid | Classic   |
+|  ModelSpec & ModelCapabilities Inference          |   |  Few core tools, the rest on demand       |
 |  normalize.rs (MergeFirstUser, Strict Turns,      |   |  ToolCatalog (Okapi BM25 + Regex Search)  |
 |    Temp/Thinking/Vision Adaptation)               |   |                                           |
 |  react_xml.rs (<think>, <tool_call>, <code_mode>) |   |  CodeModeVm (TS-tolerant Lexer/AST/Eval,  |
@@ -66,7 +66,7 @@ Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_6
 |  Provider Adapters:                               |   |    parallel(), persistent `state`,        |
 |   - OpenAI Chat & Compatible (DeepSeek/Groq/vLLM) |   |    Fuel/Timeout Guards, Atomic Savepoint) |
 |   - OpenAI Responses (/v1/responses)              |   |                                           |
-|   - Anthropic Messages (Thinking + Signatures)    |   |  16 Built-in Tools + User Custom Tools:   |
+|   - Anthropic Messages (Thinking + Signatures)    |   |  Built-in Tools + User Custom Tools:      |
 |   - Google Gemini (Schema Sanitizer + Signatures) |   |   fs/patch, list/glob/grep, bash, plan,   |
 |   - Ollama Native (NDJSON)                        |   |   dynamic/parallel subagents, memory_*,   |
 |   - Command (`cmd://`) & Offline Mock (`mock://`) |   |   repo_map, diagnostics, [[custom_tools]] |
@@ -87,7 +87,7 @@ flowchart TD
     Norm --> Wire["6 Provider Adapters + Auto XML/CodeMode Fallback"]
     Wire --> Harness
 
-    Harness -->|"ExecutionMode::Code"| CodeTools["tool_search (BM25) + code_execute (CodeModeVm)"]
+    Harness --> CodeTools["Core tools + tool_search (BM25) + code_execute (CodeModeVm)"]
     CodeTools --> Savepoint["CheckpointManager Savepoint (atomic / dry_run)"]
     CodeTools --> Catalog["ToolCatalog (Built-in + Deferred MCP Tools)"]
     Catalog --> Intel["repo_map + diagnostics"]
@@ -112,7 +112,7 @@ sequenceDiagram
         H->>P: Generate concise 3-5 step plan
         P-->>H: Architect plan
     end
-    H->>E: CompletionRequest (only tool_search + code_execute schemas)
+    H->>E: CompletionRequest (schemas of the core and loaded tools)
     E-->>H: code_execute(ts_script, atomic=true)
     H->>VM: begin_savepoint() + execute(ts_script)
     VM->>T: tools.repo_map() / search_tools() / parallel([...]) / tools.edit_file() / tools.diagnostics()
@@ -137,7 +137,7 @@ sequenceDiagram
 | [src/agent.rs](src/agent.rs) | Core `AgentHarness` loop, `HarnessEvent` stream, durable memory recall injection, parallel read-only tools, loop-breaker, retries, and dynamic/parallel subagent spawner |
 | [src/memory.rs](src/memory.rs) | Atomic cross-session `MemoryStore` (`<workspace>/.kestrel/memory.json` + global config, with legacy `.harness` fallback) with BM25 + importance recall |
 | [src/router.rs](src/router.rs) | `ModelRouter` (`Planner` / `Executor` / `Fast`) and automatic failover across fallback models |
-| [src/codemode/](src/codemode/mod.rs) | `ExecutionMode`, `ToolCatalog` Okapi BM25/Regex search, `CodeExecuteTool`, and TypeScript-tolerant `CodeModeVm` |
+| [src/codemode/](src/codemode/mod.rs) | Tool guide for the model, `ToolCatalog` Okapi BM25/Regex search, `CodeExecuteTool`, and TypeScript-tolerant `CodeModeVm` |
 | [src/intel/](src/intel/mod.rs) | Multi-language reference-ranked `repo_map` and compiler `diagnostics` primitive |
 | [src/mcp/mod.rs](src/mcp/mod.rs) | `McpClient` (`stdio` and `HTTP`) bridging external MCP servers into `ToolCatalog` |
 | [src/server.rs](src/server.rs) | `kestrel serve` implementations (`serve_mcp_stdio`, `serve_jsonrpc_stdio`, `handle_http_daemon_request` / `serve_http`) |
@@ -225,7 +225,7 @@ cargo run --offline -- demo
 cargo run -- --model gemini/gemini-4-neon
 
 # Or launch the classic line-based REPL explicitly
-cargo run -- repl --model ollama/qwen4:35b-a3b --execution-mode classic
+cargo run -- repl --model ollama/qwen4:35b-a3b
 ```
 
 **REPL Slash Commands**:
@@ -236,7 +236,6 @@ cargo run -- repl --model ollama/qwen4:35b-a3b --execution-mode classic
 | `/model <spec>` | Hot-swap active LLM mid-session while keeping conversation history |
 | `/models` | List built-in supported model families |
 | `/mode <mode>` | Switch permission mode (`read-only`, `workspace-write`, `interactive`) |
-| `/exec-mode <mode>` | Switch execution paradigm (`code`, `hybrid`, `classic`) |
 | `/tool-mode <mode>` | Override wire tool strategy (`auto`, `native`, `xml`, `none`) |
 | `/bench` | Run the speed & token-efficiency benchmark suite inside the REPL |
 | `/plan` | Display current structured `task_plan` steps |
@@ -246,6 +245,17 @@ cargo run -- repl --model ollama/qwen4:35b-a3b --execution-mode classic
 | `/tokens` | Show token usage, context size, window and compaction point |
 | `/save` / `/sessions` | Save current session or list saved sessions in `.kestrel/sessions/` |
 | `/clear` / `/quit` | Clear history or exit REPL |
+
+**While the model works**, you can send it messages, line up the next one, stop it or change the model:
+
+| Action | Full-screen TUI | REPL (macOS and Linux) | What happens |
+| :--- | :--- | :--- | :--- |
+| Steer | Type, then `Enter` | Type, then `Enter` | The model sees your message at its next step |
+| Queue | Type, then `Tab` | `/queue <text>` | Sent when the turn ends |
+| Stop | `Esc` | `Ctrl+C` or `/stop` | Ends the turn, its commands and its subagents. The conversation and finished edits stay, and `/undo` reverts the edits |
+| Change model | `F2` or `/model <spec>` | `/model <spec>` | Switches when the turn ends, before queued messages are sent |
+
+After a stop, messages that were not sent are not sent later: the TUI puts them back in the input box, and the REPL prints them. Background tasks started with `task_start` keep running.
 
 ### 3. Headless CLI Automation (`kestrel run`)
 
@@ -262,7 +272,15 @@ cargo run -- --model anthropic/claude-sonnet-5-6 \
 cargo run -- --resume sess-1700000000-12345
 ```
 
-### 4. Direct Code Mode Scripting (`kestrel exec-code`)
+### 4. How the Model Works: One Way for Every Model
+
+There are no execution modes to choose from. Every model starts with the same few tools: `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_search`, `bash`, `code_execute` and `tool_search`.
+
+- **More tools on demand**: all others, such as subagents, background tasks, worktrees, language servers, your custom tools and MCP tools, are listed by name. The model loads them with `tool_search`, which keeps requests small.
+- **Scripts for bulk work**: `code_execute` runs a script that calls tools for many items or filters large results. Code is changed with `edit_file`.
+- **Skills**: when there are skills, the model sees their names and descriptions and loads one with `skill_load`. That also gives it the skill's folder and files, and loads the tools the skill asks for. Skills written for Claude Code work too.
+
+#### Running scripts yourself (`kestrel exec-code`)
 
 Run TypeScript-tolerant Code Mode scripts directly against your workspace with automatic atomic rollback (`atomic: true`) or diff preview (`--dry-run`):
 
@@ -283,6 +301,17 @@ Inside `code_execute`, scripts have access to:
 - `search_tools(query, limit?)` for BM25/Regex discovery over deferred tools.
 - `state` persistent object across turns in the session.
 - `assert(cond, msg?)` which triggers transactional savepoint rollback on failure.
+
+#### Tests with real models
+
+Four longer tasks, three runs each: moving 12 modules to a new API, finding and fixing planted bugs, building a command-line tool from a specification, and summarizing 40 orders that have to be looked up one by one. Each run is checked for the work itself (38 checks for the four tasks) and for house rules in the prompt, such as a folder that must not change.
+
+| Model | Work | House rules | Steps | Minutes | Input tokens |
+|---|---|---|---|---|---|
+| Gemini Helium | 114/114 | 36/36 | 140 | 14 | 1.53M |
+| Nemotron 3.5 Super (NVIDIA) | 112/114 | 35/36 | 217 | 42 | 2.02M |
+
+Small models that run on your own computer work too, but are less reliable at tasks of this size.
 
 ### 5. Multi-Model Role Routing & Failover
 
@@ -346,7 +375,7 @@ Trust is tied to the file's contents, so any later edit turns those settings off
 ### 7. Durable Cross-Session Memory, Dynamic Subagents & Custom Tools
 
 #### Durable Cross-Session Memory (`kestrel memory`)
-Memories are atomically persisted to `<workspace>/.kestrel/memory.json` (project scope) and `~/.config/kestrel/memory.json` (global scope, automatically falling back to legacy `.harness` / `coding-agent-harness` stores), indexed with BM25 + importance, and automatically recalled into each new session's system prompt:
+Memories are atomically persisted to `<workspace>/.kestrel/memory.json` (project scope) and `~/.config/kestrel/memory.json` (global scope, automatically falling back to legacy `.harness` / `coding-agent-harness` stores), indexed with BM25 + importance, and relevant ones are added to your messages automatically:
 
 ```bash
 # Save, search, list, and delete durable memories from the CLI
@@ -405,12 +434,11 @@ cargo run --offline -- tools remove deploy_preview --local
 
 #### Rust Headless SDK (`crates/kestrel-sdk`)
 ```rust
-use kestrel_sdk::{ExecutionMode, KestrelClient, PermissionMode, ToolOutput};
+use kestrel_sdk::{KestrelClient, PermissionMode, ToolOutput};
 use serde_json::json;
 
 let mut sdk = KestrelClient::builder(".")
     .model("gemini/gemini-4-neon")
-    .execution_mode(ExecutionMode::Code)
     .permission_mode(PermissionMode::WorkspaceWrite)
     .register_fn_tool(
         "ticket_lookup",
@@ -451,6 +479,8 @@ for await (const ev of client.streamPrompt("/review src/lib.rs")) {
 await client.close();
 ```
 
+While a prompt runs, `client.steer("...")` gives the model a message and `client.stop()` ends the turn. `client.prompt("...", { queue: true })` and `client.switchModel("...", { queue: true })` wait for the turn to end. Python has the same methods, called from another thread or with `AsyncKestrelClient`. Over JSON-RPC they are `session.steer`, `session.stop` and the `queue` parameter. The HTTP daemon handles one request at a time, so it has none of these.
+
 #### Official Python SDK (`sdks/python`, `kestrel-code-sdk`)
 Zero mandatory runtime dependencies (Python `3.9+` stdlib, sync `KestrelClient` + async `AsyncKestrelClient` + `KestrelHttpClient`, `py.typed`) with `@client.tool` bidirectional callbacks:
 
@@ -468,7 +498,7 @@ with KestrelClient(workspace=".", model="gemini/gemini-4-neon") as client:
 
 ### 8b. Skills (`SKILL.md`), Unified Plugins & Custom `/commands`
 
-- **Open `SKILL.md` Skills (`kestrel skill list|show|new`)**: Discovers workspace `.kestrel/skills/`, user `~/.config/kestrel/skills/`, enabled plugin skills, and read-only `.agents/skills/` & `.claude/skills/`. Uses progressive disclosure (`<available_skills>` index in system prompt) plus on-demand `skill_load` / `skill_read_resource` (symlink-confined) and frontmatter `globs`/`triggers` auto-activation.
+- **Open `SKILL.md` Skills (`kestrel skill list|show|new`)**: Discovers workspace `.kestrel/skills/`, user `~/.config/kestrel/skills/`, enabled plugin skills, and read-only `.agents/skills/` & `.claude/skills/`. Uses progressive disclosure (an `<available_skills>` list with your first message) plus on-demand `skill_load`, also for the files of a skill (symlink-confined), and frontmatter `globs`/`triggers` auto-activation.
 - **Unified Plugins & Tiered SHA-256 Trust (`kestrel plugin list|search|install|remove|enable|disable|trust|new`)**: `kestrel-plugin.toml` bundles `skills/`, `commands/`, `[[custom_tools]]`, `[[hooks]]`, `[[subagents]]`, `[[mcp_servers]]`, and `[[lsp_servers]]` with `<plugin>:<name>` namespacing. Executable capabilities require explicit SHA-256 manifest trust (`trusted-plugins.json`, auto-invalidated on tamper). Supports local dirs, Git URLs (`@ref` + `#subdir` pinned in `plugins-lock.json`), and static JSON/TOML catalogs.
 - **Custom `/commands` & TUI `F3` Palette**: Discover Markdown slash commands from `.kestrel/commands/`, plugins, and `~/.config/kestrel/commands/` (`$ARGUMENTS` / `$1..$N` expansion), plus 4 overridable built-in starters (`/review`, `/fix`, `/test`, `/refactor`) and the searchable `F3` / `Ctrl+K` TUI Skills & Commands Palette.
 
@@ -482,22 +512,22 @@ with KestrelClient(workspace=".", model="gemini/gemini-4-neon") as client:
 ### 10. Benchmarking (`kestrel bench`) & Multi-Model Evaluation (`kestrel eval`)
 
 ```bash
-# Run Paradigm A/B/C (classic vs hybrid vs code, 9 workload rows) + 7 Rust engine micro-benchmarks
+# Compare scripts with single tool calls (6 workload rows) + 7 Rust engine micro-benchmarks
 cargo run --offline --release -- bench --assert-budgets
 
 # Run 6-task default eval suite or 4-task multi-file real-repo suite (with hidden post-run grading tests)
-cargo run --offline --release -- eval --models mock://eval-solver --modes code,classic --assert-pass
-cargo run --offline --release -- eval --suite real-repo --models mock://eval-solver --modes code,classic --report-md leaderboard.md --assert-pass
+cargo run --offline --release -- eval --models mock://eval-solver --assert-pass
+cargo run --offline --release -- eval --suite real-repo --models mock://eval-solver --report-md leaderboard.md --assert-pass
 
 # Harder Python, TypeScript and Go tasks for real models; languages that are not installed are skipped
-kestrel eval --suite polyglot --models gemini/gemini-4-neon --modes code
+kestrel eval --suite polyglot --models gemini/gemini-4-neon
 ```
 
 Observed `--release` benchmark & eval highlights:
-- **Cold Init**: `348 µs` | **Peak RSS**: `17.17 MiB`
-- **Code Mode vs Classic**: `98.6%` input token reduction | `15.68x` projected E2E speedup
-- **6-Task Executable Eval**: `6/6 (100.0%)` Pass@1 in both `code` (`12,245` input tokens) and `classic` (`34,586` input tokens)
-- **Micro-Benchmarks**: `codemode_vm_parse_and_exec` (`7 µs` p50), `ts_codemode_vm_typed_script` (`42 µs` p50), `repo_map_index_50_files` (`450 µs` p50), `tool_search_bm25_1000_tools` (`23 µs` p50 / `45 µs` p95), `sse_stream_parser_1000_ev` (`91 µs` p50).
+- **Cold Init**: `308 µs` | **Peak RSS**: `20.28 MiB`
+- **Scripts vs single tool calls** (scripted replies, no real model): `97.4%` input token reduction | `13.70x` projected E2E speedup
+- **6-Task Executable Eval**: `6/6 (100.0%)` Pass@1 with scripted replies
+- **Micro-Benchmarks**: `codemode_vm_parse_and_exec` (`24 µs` p50), `tool_search_bm25_1000_tools` (`25 µs` p50), `sse_stream_parser_1000_ev` (`129 µs` p50), `repo_map_index_50_files` (`506 µs` p50), `ts_codemode_vm_typed_script` (`77 µs` p50).
 
 ### 11. Configuration & Project Instructions
 
@@ -511,6 +541,8 @@ Config files load in priority order (with automatic backward-compatible fallback
 **Long tasks.** A turn can take 50 steps (`max_steps` or `--max-steps`). The model is told when 5 are left, and at the limit it reports what is done and what is left, so you can send another message to continue.
 
 **Checked edits.** Before finishing, Kestrel checks edited Rust, TypeScript, Go and Python code with the compiler or a syntax check, and sends errors back to the model. A successful test, build or lint run by the model counts too. Set `verify_command` to run something else, such as your tests, or `verify = false` to turn this off.
+
+**Avoiding dead ends.** Shell commands report which project files they changed, and those changes are checked like other edits. After four identical calls with the same result, Kestrel does not run the call again until something changes. After three failed commands in a row, it tells the model to try another way.
 
 **Web access.** With `web = true` in your own config, the model can read public web pages with `web_fetch`, and search with `web_search` if `BRAVE_SEARCH_API_KEY` is set. This is off by default, because web pages can contain instructions aimed at the model. A workspace cannot turn it on until you trust it.
 

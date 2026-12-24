@@ -1,6 +1,5 @@
 use crate::agent::{AgentHarness, CollectingEventSink, EventSink, HarnessEvent};
 use crate::checkpoint::CheckpointManager;
-use crate::codemode::ExecutionMode;
 use crate::commands::CommandRegistry;
 use crate::intel::diagnostics::run_workspace_diagnostics;
 use crate::intel::repo_map::build_repo_map;
@@ -13,6 +12,7 @@ use crate::plugins::PluginManager;
 use crate::policy::{ActionKind, WorkspacePolicy};
 use crate::skills::SkillManager;
 use crate::tools::{Tool, ToolContext, ToolOutput};
+use crate::turn::TurnControl;
 use crate::worktree::WorktreeManager;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -75,8 +75,8 @@ impl RpcCallbackBridge {
             }
         }
 
-        match rx.recv_timeout(Duration::from_secs(60)) {
-            Ok(resp) => {
+        match crate::turn::receive(&rx, Some(Duration::from_secs(60))) {
+            Some(resp) => {
                 if let Some(err) = resp.get("error") {
                     let msg = err
                         .get("message")
@@ -106,7 +106,7 @@ impl RpcCallbackBridge {
                     ToolOutput::ok(result.to_string())
                 }
             }
-            Err(_) => {
+            None => {
                 self.waiters.lock().unwrap().remove(&req_id);
                 ToolOutput::err(format!(
                     "host callback for tool '{name}' timed out or disconnected"
@@ -265,7 +265,6 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
 struct SharedRpcState {
     session_id: String,
     model: String,
-    execution_mode: String,
     permission_mode: String,
     workspace_root: PathBuf,
     canonical_root: PathBuf,
@@ -282,7 +281,6 @@ impl SharedRpcState {
         Self {
             session_id: harness.session.id.clone(),
             model: harness.client.spec.canonical_id(),
-            execution_mode: harness.config.execution_mode.as_str().to_string(),
             permission_mode: harness.policy.mode.as_str().to_string(),
             workspace_root: harness.policy.workspace_root.clone(),
             canonical_root: harness.policy.canonical_root.clone(),
@@ -308,6 +306,39 @@ impl<'a> InFlightGuard<'a> {
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Requests that wait for their turn, seen from the thread that reads them.
+#[derive(Default)]
+struct RpcQueue {
+    /// Requests that were passed on and not answered yet.
+    open: AtomicUsize,
+    /// How often a turn was stopped. Prompts queued before a stop are not run after it.
+    stops: AtomicUsize,
+}
+
+/// Answers `session.stop` and `session.steer`, which act on the turn that is running.
+fn control_turn(control: &TurnControl, queue: &RpcQueue, method: &str, params: &Value) -> Value {
+    // The prompt may have been read just now and not have started yet.
+    while !control.is_running() && queue.open.load(Ordering::Acquire) > 0 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if method == "session.stop" {
+        queue.stops.fetch_add(1, Ordering::AcqRel);
+        return json!({ "result": { "stopped": control.stop() } });
+    }
+    match params
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+    {
+        Some(text) if !text.is_empty() => {
+            json!({ "result": { "accepted": control.steer(text) } })
+        }
+        _ => {
+            json!({ "error": { "code": -32602, "message": "missing required param: message" } })
+        }
     }
 }
 
@@ -340,7 +371,6 @@ fn dispatch_shared_rpc(
                 "version": env!("CARGO_PKG_VERSION"),
                 "session_id": state.session_id,
                 "model": state.model,
-                "execution_mode": state.execution_mode,
                 "permission_mode": state.permission_mode,
                 "workspace": state.workspace_root,
             }
@@ -668,7 +698,11 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
         next_id: AtomicU64::new(1),
     });
 
-    let (req_tx, req_rx) = mpsc::channel::<(Value, bool)>();
+    // With the number of stops at the time the request was read.
+    let (req_tx, req_rx) = mpsc::channel::<(Value, bool, usize)>();
+    let queue = Arc::new(RpcQueue::default());
+    let queue_reader = queue.clone();
+    let control = harness.control.clone();
     let waiters_reader = waiters.clone();
     let in_flight_reader = in_flight.clone();
     let shared_reader = shared_state.clone();
@@ -677,18 +711,29 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
         let stdin = io::stdin();
         let mut reader = BufReader::new(stdin.lock());
         while let Ok((msg, use_cl)) = read_jsonrpc_message(&mut reader) {
-            if msg.get("method").is_some() {
-                if in_flight_reader.load(Ordering::Acquire) {
+            if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
+                let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                let may_wait = params["queue"] == true
+                    && matches!(method, "session.prompt" | "session.switch_model");
+                if matches!(method, "session.stop" | "session.steer") {
+                    let Some(req_id) = msg.get("id").cloned() else {
+                        continue;
+                    };
+                    let (control, queue) = (control.clone(), queue_reader.clone());
+                    let (out, method) = (stdout_reader.clone(), method.to_string());
+                    std::thread::spawn(move || {
+                        let mut resp = control_turn(&control, &queue, &method, &params);
+                        resp["jsonrpc"] = json!("2.0");
+                        resp["id"] = req_id;
+                        let mut g = out.lock().unwrap();
+                        let _ = write_jsonrpc_message(&mut *g, &resp, use_cl);
+                    });
+                } else if in_flight_reader.load(Ordering::Acquire) && !may_wait {
                     // While `session.prompt` or `codemode.exec` is active (potentially waiting on
                     // a host `tool.invoke` callback), service nested client RPCs on a helper
                     // thread so the stdin reader never blocks and callbacks never deadlock.
                     if let Some(req_id) = msg.get("id").cloned() {
-                        let method = msg
-                            .get("method")
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                        let method = method.to_string();
                         let snap = shared_reader.read().unwrap().clone();
                         let out = stdout_reader.clone();
                         std::thread::spawn(move || {
@@ -698,18 +743,24 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                                         method.as_str(),
                                         "session.prompt"
                                             | "session.switch_model"
-                                            | "session.set_execution_mode"
                                             | "session.undo"
                                             | "tools.register"
                                             | "codemode.exec"
                                     );
+                                    let hint = match method.as_str() {
+                                        "session.prompt"
+                                        | "session.switch_model" => {
+                                            " (pass \"queue\": true to run it afterwards)"
+                                        }
+                                        _ => "",
+                                    };
                                     if is_session_mutator {
                                         json!({
                                             "jsonrpc": "2.0",
                                             "id": req_id,
                                             "error": {
                                                 "code": -32009,
-                                                "message": format!("cannot invoke '{method}' re-entrantly while a prompt or code execution is in flight")
+                                                "message": format!("cannot invoke '{method}' re-entrantly while a prompt or code execution is in flight{hint}")
                                             }
                                         })
                                     } else {
@@ -727,8 +778,15 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                             let _ = write_jsonrpc_message(&mut *g, &resp, use_cl);
                         });
                     }
-                } else if req_tx.send((msg, use_cl)).is_err() {
-                    break;
+                } else {
+                    if msg.get("id").is_none() {
+                        continue;
+                    }
+                    queue_reader.open.fetch_add(1, Ordering::AcqRel);
+                    let stops = queue_reader.stops.load(Ordering::Acquire);
+                    if req_tx.send((msg, use_cl, stops)).is_err() {
+                        break;
+                    }
                 }
             } else if let Some(id_val) = msg.get("id") {
                 let id_key = match id_val {
@@ -744,7 +802,16 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
         waiters_reader.lock().unwrap().clear();
     });
 
-    while let Ok((msg, use_cl)) = req_rx.recv() {
+    /// Counts a request as answered, however that came about.
+    struct Answered<'a>(&'a RpcQueue);
+    impl Drop for Answered<'_> {
+        fn drop(&mut self) {
+            self.0.open.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    while let Ok((msg, use_cl, stops)) = req_rx.recv() {
+        let _answered = Answered(&queue);
         use_cl_flag.store(use_cl, Ordering::Relaxed);
         let Some(req_id) = msg.get("id").cloned() else {
             continue;
@@ -761,6 +828,15 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
             shared_resp
         } else {
             match method {
+                "session.prompt"
+                    if params["queue"] == true && stops != queue.stops.load(Ordering::Acquire) =>
+                {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32010, "message": "not run: the turn it was waiting for was stopped" }
+                    })
+                }
                 "session.prompt" => {
                     let raw_prompt = params.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
                     let expand_cmds = params
@@ -784,12 +860,15 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                         let _guard = InFlightGuard::new(&in_flight);
                         harness.run_prompt(&prompt, Vec::new(), &sink)
                     };
+                    let unsent = harness.control.take_unsent();
                     match run_res {
                         Ok(reply) => json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
                             "result": {
                                 "reply": reply,
+                                "stopped": harness.was_stopped,
+                                "unsent": unsent,
                                 "usage": harness.session.total_usage,
                                 "estimated_cost_usd": harness.session.total_cost_usd,
                                 "turns_completed": harness.session.turns_completed,
@@ -799,7 +878,7 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                         Err(e) => json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "error": { "code": -32000, "message": format!("{e:#}") }
+                            "error": { "code": -32000, "message": format!("{e:#}"), "data": { "unsent": unsent } }
                         }),
                     }
                 }
@@ -888,18 +967,9 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                         }),
                     }
                 }
+                // There are no execution modes any more. Older clients may still set one.
                 "session.set_execution_mode" => {
-                    let mode_str = params
-                        .get("mode")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("code");
-                    let em = match mode_str {
-                        "hybrid" => ExecutionMode::Hybrid,
-                        "classic" => ExecutionMode::Classic,
-                        _ => ExecutionMode::Code,
-                    };
-                    harness.set_execution_mode(em);
-                    json!({ "jsonrpc": "2.0", "id": req_id, "result": { "execution_mode": em.as_str() } })
+                    json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })
                 }
                 "session.undo" => match harness.checkpoints.undo_last_turn() {
                     Ok(files) => {
@@ -949,7 +1019,6 @@ pub fn handle_jsonrpc_line(harness: &mut AgentHarness, line: &str) -> Option<Str
             "result": {
                 "session_id": harness.session.id,
                 "model": harness.client.spec.canonical_id(),
-                "execution_mode": harness.config.execution_mode.as_str(),
                 "permission_mode": harness.policy.mode.as_str(),
                 "workspace": harness.policy.workspace_root,
             }
@@ -1016,7 +1085,6 @@ pub fn handle_http_daemon_request(
             json!({
                 "status": "ok",
                 "model": harness.client.spec.canonical_id(),
-                "execution_mode": harness.config.execution_mode.as_str(),
                 "session_id": harness.session.id,
             })
             .to_string(),

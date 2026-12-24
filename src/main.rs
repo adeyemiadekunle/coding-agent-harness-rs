@@ -142,8 +142,7 @@ fn main() -> Result<()> {
             policy.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
             let checkpoints = Arc::new(kestrel::checkpoint::CheckpointManager::new());
             let plan = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let (_, catalog) = ToolRegistry::for_mode(
-                kestrel::codemode::ExecutionMode::Code,
+            let (_, catalog) = ToolRegistry::with_catalog(
                 mode == PermissionMode::ReadOnly,
                 false,
                 config.build_custom_tools(),
@@ -194,9 +193,9 @@ fn main() -> Result<()> {
         }
         Some(Commands::Eval {
             models,
-            modes,
             suite,
             attempts,
+            modes: _,
             report_md,
             json,
             assert_pass,
@@ -206,26 +205,11 @@ fn main() -> Result<()> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let mode_list: Vec<kestrel::codemode::ExecutionMode> = modes
-                .split(',')
-                .filter_map(|s| match s.trim().to_ascii_lowercase().as_str() {
-                    "code" => Some(kestrel::codemode::ExecutionMode::Code),
-                    "hybrid" => Some(kestrel::codemode::ExecutionMode::Hybrid),
-                    "classic" => Some(kestrel::codemode::ExecutionMode::Classic),
-                    _ => None,
-                })
-                .collect();
             let tasks = kestrel::eval::load_eval_suite(suite.as_deref())?;
             if let Some(first) = model_list.first() {
                 config.resolve_main_model(first, cli.base_url.clone(), cli.api_key.clone(), None);
             }
-            let report = kestrel::eval::run_eval_suite_k(
-                &model_list,
-                &mode_list,
-                &tasks,
-                &config,
-                *attempts,
-            );
+            let report = kestrel::eval::run_eval_suite_k(&model_list, &tasks, &config, *attempts);
             if let Some(md_path) = report_md {
                 let md = kestrel::eval::format_eval_markdown(&report);
                 std::fs::write(md_path, md)?;
@@ -341,7 +325,6 @@ fn main() -> Result<()> {
         verify_command: config.verify_command.clone(),
         stream: !cli.no_stream && config.stream,
         thinking_budget_tokens: cli.thinking_budget.or(config.thinking_budget_tokens),
-        execution_mode: cli.execution_mode.unwrap_or(config.default_execution_mode),
         ..Default::default()
     };
 
@@ -922,8 +905,7 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
                 .iter()
                 .map(|c| (c.name.as_str(), c.kind_label()))
                 .collect();
-            let (_, catalog) =
-                ToolRegistry::for_mode(kestrel::codemode::ExecutionMode::Code, false, true, custom);
+            let (_, catalog) = ToolRegistry::with_catalog(false, true, custom);
             println!("{:<24} {:<14} {:<6} DESCRIPTION", "TOOL", "SOURCE", "RO");
             println!("{}", "-".repeat(96));
             for entry in catalog.entries() {

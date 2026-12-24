@@ -200,22 +200,21 @@ impl CommandRegistry {
             return Some((cmd.name.clone(), expand_template(&cmd.template, args)));
         }
         if let Some(skill) = skills.get(name) {
-            let prompt = if args.is_empty() {
+            let request = if args.is_empty() {
                 format!(
-                    "<active_skill name=\"{}\" source=\"{}\">\n{}\n</active_skill>\n\nApply the `{}` skill to the current workspace.",
-                    skill.meta.name,
-                    skill.source.label(),
-                    skill.body,
+                    "Apply the `{}` skill to the current workspace.",
                     skill.meta.name
                 )
             } else {
-                format!(
-                    "<active_skill name=\"{}\" source=\"{}\">\n{}\n</active_skill>\n\nUser request: {args}",
-                    skill.meta.name,
-                    skill.source.label(),
-                    skill.body
-                )
+                format!("User request: {args}")
             };
+            let prompt = format!(
+                "<active_skill name=\"{}\" source=\"{}\">\n{}{}\n</active_skill>\n\n{request}",
+                skill.meta.name,
+                skill.source.label(),
+                skills.details(skill),
+                skill.body
+            );
             return Some((skill.meta.name.clone(), prompt));
         }
         None
