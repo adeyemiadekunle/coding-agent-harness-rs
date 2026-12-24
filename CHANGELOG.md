@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-24
+
 ### Added
 - **Checked edits**: before finishing, Kestrel checks edited Rust, TypeScript, Go and Python code and sends errors back to the model. Set `verify_command` to use your own command, or `verify = false` to turn it off.
 - **Web access**: `web = true` lets the model read public web pages, and search with a Brave Search key. It is off by default.
@@ -14,13 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kestrel auth login|list|logout` saves API keys in the macOS Keychain, Windows Credential Manager or Linux Secret Service, with an owner-only file as fallback. Keys are typed at a hidden prompt and checked with the provider first.
 - Kestrel asks for a provider and key on first run, and for a missing key at startup, with `/login`, and in the TUI when you switch to a model without one. `kestrel doctor` shows where each key comes from.
 - `compact_at_tokens` in `kestrel.toml`, `--compact-at` and the Rust SDK's `compact_at_tokens()` set the context size at which a conversation is compacted.
-
 - **Code Mode** runs much more everyday JavaScript: `async` functions, `Promise.all`, `new Error`, `Set`, `Map`, `switch`, default, rest and destructured parameters, and more array and `Math` methods.
-
 - **Subagents** show their steps while they run, in the terminal, the TUI and as `subagent` events in JSON output. Their tokens and cost count towards the session.
-
 - **Steer, queue and stop**: while the model works, you can send it a message for its next step, queue one for afterwards, stop the turn, or choose the model to use next. This works in the TUI, the REPL (macOS and Linux), JSON-RPC and both SDKs. In the REPL, `Ctrl+C` now stops the turn, and a second one quits.
-
 - **Built-in skills**: Kestrel comes with eight, for debugging, code review, tests, large changes, security, commits, writing skills and setting up Kestrel. A skill of yours with the same name replaces one. `builtin_skills = false` or `disabled_skills` in `kestrel.toml`, or `kestrel skill disable`, turns them off.
 - **Skills from MCP servers**, as in the MCP Skills extension (SEP-2640). Kestrel asks before it uses one; after `kestrel skill trust` it does not ask again until the skill changes. They cannot replace other skills or give themselves tools, and changed files are refused.
 - **Keys for MCP servers on the web**: `kestrel mcp login <server>` saves one in the system's credential store, or `api_key_env` or `headers` in `kestrel.toml` take it from a variable. A key goes only to the address it is for, and never unencrypted to another computer. `kestrel mcp list` shows whether each server works, and why not.
