@@ -278,20 +278,22 @@ const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
 /** The released program's numbers were measured with measure.ts. The page's own are from this visit. */
 function showFacts(wasmBytes: number, loadMs: number) {
-  const link = document.createElement("a");
-  link.href = `https://github.com/adeyemiadekunle/kestrel/releases/tag/v${release.version}`;
-  link.textContent = "notes";
-  const strong = (text: string) => {
-    const element = document.createElement("b");
-    element.textContent = text;
-    return element;
+  const notes = document.createElement("a");
+  notes.href = `https://github.com/adeyemiadekunle/kestrel/releases/tag/v${release.version}`;
+  notes.textContent = "release notes";
+  const fact = (name: string, value: string, detail: string | Node) => {
+    const [group, term, number, about] = ["div", "dt", "dd", "dd"].map((tag) => document.createElement(tag));
+    term.textContent = name;
+    number.textContent = value;
+    about.append(detail);
+    group.append(term, number, about);
+    return group;
   };
-  const facts = $("facts");
-  facts.title = `The program was measured on ${release.measuredOn}.`;
-  facts.replaceChildren(
-    strong(`v${release.version}`), " (", link, ") · ",
-    strong(`${release.sizeMiB} MiB`), " program, starts in ", strong(`${release.startMs} ms`), " · ",
-    strong(`${(wasmBytes / 1024 ** 2).toFixed(1)} MiB`), " in this page, loaded in ", strong(`${Math.ceil(loadMs)} ms`),
+  $("facts").replaceChildren(
+    fact("Version", release.version ?? "", notes),
+    fact("Program", `${release.sizeMiB} MiB`, "one file"),
+    fact("Starts in", `${release.startMs} ms`, `on ${release.measuredOn.split(", ").pop()}`),
+    fact("In this page", `${(wasmBytes / 1024 ** 2).toFixed(1)} MiB`, `loaded in ${Math.ceil(loadMs)} ms`),
   );
 }
 
@@ -307,7 +309,15 @@ function hint() {
 function scroll() {
   if (following) screen.scrollTop = screen.scrollHeight;
 }
+const screenSize = () => `${screen.clientWidth}x${screen.clientHeight}`;
+let size = screenSize();
+new ResizeObserver(() => {
+  size = screenSize();
+  scroll();
+}).observe(screen);
 screen.addEventListener("scroll", () => {
+  // A new size, as when a phone is turned, also moves the text. That is not you scrolling.
+  if (size !== screenSize()) return;
   following = screen.scrollHeight - screen.scrollTop - screen.clientHeight < 40;
 });
 $("expand").addEventListener("click", () => {
@@ -315,7 +325,7 @@ $("expand").addEventListener("click", () => {
   $("expand").textContent = expanded ? "shrink" : "expand";
   $("expand").setAttribute("aria-pressed", String(expanded));
   scroll();
-  input.focus();
+  input.focus({ preventScroll: true });
 });
 
 // ---- Keys ----

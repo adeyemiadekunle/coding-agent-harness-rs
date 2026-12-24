@@ -39,7 +39,7 @@ With `@kestrel-code/wasm` 0.8.0, text the model writes around its tool calls app
 
 ## Version, size and speed
 
-The line at the top of the page comes from [release.json](release.json). After a release, measure the new program, on an Apple silicon Mac to keep the numbers comparable:
+The numbers at the top of the page come from [release.json](release.json). After a release, measure the new program, on an Apple silicon Mac to keep the numbers comparable:
 
 ```bash
 npm run measure -- /path/to/kestrel

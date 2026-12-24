@@ -1,4 +1,4 @@
-// Measures a released kestrel program for the line at the top of the page, and writes release.json.
+// Measures a released kestrel program for the numbers at the top of the page, and writes release.json.
 //   npm run measure -- /path/to/kestrel
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";

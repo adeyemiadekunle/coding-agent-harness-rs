@@ -21,15 +21,17 @@
         <a href="https://github.com/adeyemiadekunle/kestrel">source</a>
         <a href="https://www.npmjs.com/package/@kestrel-code/wasm">npm</a>
       </nav>
-      <button id="open-key" type="button">use your key</button>
-      <button id="install" type="button" title="Copy the install command">copy install</button>
+      <div class="actions">
+        <button id="open-key" type="button">use your key</button>
+        <button id="install" type="button" title="Copy the install command">copy install</button>
+      </div>
     </header>
     <main>
       <p class="about">
         Kestrel's core runs here as WebAssembly. Files and shell are in this page's memory, so nothing
         touches your computer.
       </p>
-      <p class="about" id="facts"></p>
+      <dl id="facts"></dl>
       <section id="terminal" aria-label="Terminal">
         <div class="bar">
           <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -49,7 +51,8 @@
       </section>
     </main>
     <footer id="credit">
-      Developed by Kunemi Technology Limited, <a href="https://kunemi.com">kunemi.com</a>
+      <span>Developed by Kunemi Technology Limited</span>
+      <a href="https://kunemi.com">kunemi.com</a>
     </footer>
     <dialog id="key-dialog" aria-labelledby="key-title">
       <h2 id="key-title">Use a real model</h2>
