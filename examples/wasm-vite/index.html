@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <!-- Scripts only from this page, and connections only to it and OpenRouter: a key is in here. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self' https://openrouter.ai; base-uri 'none'; form-action 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://openrouter.ai; base-uri 'none'; form-action 'none'" />
     <meta name="color-scheme" content="dark light" />
     <title>Kestrel: a coding agent for your terminal</title>
     <meta name="description" content="Kestrel is a fast, open-source coding agent for your terminal. It edits code, runs commands and checks its work, with the AI model you choose. Try it in your browser." />
@@ -44,7 +44,9 @@
         ]
       }
     </script>
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <!-- In the page itself, because some browsers do not load it from a file. -->
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0.5 1.5 15 15'%3E%3Cpath fill='%23e07a42' d='M1 4l7 3 7-3-5 6-2 4-2-4z'/%3E%3C/svg%3E" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.ico" sizes="96x96" />
     <link rel="icon" href="/favicon.png" type="image/png" sizes="96x96" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="stylesheet" href="/src/style.css" />

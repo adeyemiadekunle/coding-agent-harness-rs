@@ -12,7 +12,7 @@ const pages: Record<string, string> = {
 test("every link between the pages goes somewhere", () => {
   for (const [path, page] of Object.entries(pages)) {
     for (const [, link] of page.matchAll(/ (?:href|src)="([^"]*)"/g)) {
-      if (/^https?:/.test(link)) continue;
+      if (/^(https?|data):/.test(link)) continue;
       const target = new URL(link, `http://site/${path}`);
       const to = target.pathname.slice(1);
       if (to in pages) {
