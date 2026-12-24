@@ -1,5 +1,6 @@
 import init, { WasmHarness } from "@kestrel-code/wasm";
 import wasmUrl from "@kestrel-code/wasm/kestrel_wasm_bg.wasm?url";
+import release from "../release.json";
 import { Agent, type Listener } from "./agent.ts";
 import { demoModel } from "./demo-model.ts";
 import { providerModel, readyProviders, type Model } from "./models.ts";
@@ -40,6 +41,8 @@ let spec = "demo";
 let kestrelSpec = "demo";
 let model: Model = demoModel;
 let running: AbortController | undefined;
+/** How long to wait for a model before saying that it is slow. */
+const SLOW_MS = 10_000;
 const history: string[] = [];
 let recalled = 0;
 let following = true;
@@ -137,7 +140,24 @@ async function submit(line: string) {
     } else if (line.startsWith("/")) {
       problem(`There is no command ${name}. /help lists them.`);
     } else {
-      await agent.run(line, kestrelSpec, model, listener(), running.signal);
+      const start = performance.now();
+      let first = 0;
+      const slow = setTimeout(() => {
+        note("No answer yet. The model may be busy: wait, or press Esc and choose another with /models.");
+      }, SLOW_MS);
+      const onOutput = () => {
+        first ||= performance.now();
+        clearTimeout(slow);
+      };
+      try {
+        await agent.run(line, kestrelSpec, model, listener(onOutput), running.signal);
+      } finally {
+        clearTimeout(slow);
+      }
+      // The demo model has a set speed, which would say nothing.
+      if (spec !== "demo" && first) {
+        note(`${seconds(performance.now() - start)}, first output after ${seconds(first - start)}`);
+      }
     }
   } catch (error) {
     if (running.signal.aborted) note("Stopped. Finished changes stay; /undo takes them back.");
@@ -150,10 +170,11 @@ async function submit(line: string) {
   }
 }
 
-function listener(): Listener {
+function listener(onOutput: () => void): Listener {
   let block: HTMLElement | undefined;
   let card: ReturnType<typeof toolCard> | undefined;
   const append = (kind: string, delta: string) => {
+    onOutput();
     if (block?.className !== kind) {
       delta = delta.trimStart();
       if (!delta) return;
@@ -166,6 +187,7 @@ function listener(): Listener {
     text: (delta) => append("reply", delta),
     thinking: (delta) => append("thinking", delta),
     toolStart: ({ name, arguments: args }) => {
+      onOutput();
       block = undefined;
       card = toolCard(name, String(args.command ?? args.code ?? args.path ?? args.pattern ?? ""));
     },
@@ -250,6 +272,27 @@ function showStatus() {
   const parts = [running ? "working, Esc stops" : "ready", spec === "demo" ? "demo model" : spec];
   if (sent + received) parts.push(`${sent.toLocaleString("en")} tokens in, ${received.toLocaleString("en")} out`);
   $("status").textContent = parts.join(" · ");
+}
+
+const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+
+/** The released program's numbers were measured with measure.ts. The page's own are from this visit. */
+function showFacts(wasmBytes: number, loadMs: number) {
+  const link = document.createElement("a");
+  link.href = `https://github.com/adeyemiadekunle/kestrel/releases/tag/v${release.version}`;
+  link.textContent = "notes";
+  const strong = (text: string) => {
+    const element = document.createElement("b");
+    element.textContent = text;
+    return element;
+  };
+  const facts = $("facts");
+  facts.title = `The program was measured on ${release.measuredOn}.`;
+  facts.replaceChildren(
+    strong(`v${release.version}`), " (", link, ") · ",
+    strong(`${release.sizeMiB} MiB`), " program, starts in ", strong(`${release.startMs} ms`), " · ",
+    strong(`${(wasmBytes / 1024 ** 2).toFixed(1)} MiB`), " in this page, loaded in ", strong(`${Math.ceil(loadMs)} ms`),
+  );
 }
 
 const matching = () =>
@@ -360,8 +403,11 @@ $("key-form").addEventListener("submit", async (event) => {
 // ---- Start ----
 
 try {
-  await init({ module_or_path: wasmUrl });
+  const start = performance.now();
+  const wasm = await (await fetch(wasmUrl)).arrayBuffer();
+  await init({ module_or_path: wasm });
   kestrel = new WasmHarness();
+  showFacts(wasm.byteLength, performance.now() - start);
   ready = await readyProviders();
   let signInError = "";
   const signedIn = await openRouter.finishSignIn().catch((error) => {

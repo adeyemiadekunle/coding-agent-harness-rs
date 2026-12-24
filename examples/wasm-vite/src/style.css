@@ -47,9 +47,12 @@ nav { display: flex; gap: 20px; }
 nav a { text-decoration: none; }
 #open-key { margin-left: auto; }
 
-header, main { width: min(880px, 100% - 48px); margin-inline: auto; }
-main { padding-bottom: 32px; }
+header, main, #credit { width: min(880px, 100% - 48px); margin-inline: auto; }
+main { padding-bottom: 20px; }
+#credit { color: var(--dim); padding-bottom: 28px; }
 .about { color: var(--dim); }
+#facts { min-height: 1.65em; margin-top: 8px; }
+#facts b { color: var(--text); font-weight: 600; }
 
 /* The window keeps its size. Output scrolls inside it. */
 #terminal {
@@ -161,7 +164,7 @@ dialog footer { display: flex; justify-content: space-between; margin-top: 18px;
 
 @keyframes blink { 50% { opacity: 0.2; } }
 @media (max-width: 600px) {
-  header, main { width: calc(100% - 32px); }
+  header, main, #credit { width: calc(100% - 32px); }
   textarea { font-size: 16px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }

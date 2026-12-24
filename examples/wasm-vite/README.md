@@ -37,6 +37,14 @@ The agent's loop, the tools and the page are part of this example. The shell is 
 
 With `@kestrel-code/wasm` 0.8.0, text the model writes around its tool calls appears when the reply is finished, not word by word. Later versions show it as it arrives. To use the version in this checkout, run `./scripts/build-wasm-npm.sh` in the main folder (it needs `wasm-pack`) and restart Vite.
 
+## Version, size and speed
+
+The line at the top of the page comes from [release.json](release.json). After a release, measure the new program, on an Apple silicon Mac to keep the numbers comparable:
+
+```bash
+npm run measure -- /path/to/kestrel
+```
+
 ## Test
 
 ```bash
