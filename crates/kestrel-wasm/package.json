@@ -1,6 +1,6 @@
 {
   "name": "@kestrel-code/wasm",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "WebAssembly bindings for Kestrel — portable Code Mode VM, Okapi BM25 tool search, and universal LLM normalizer for browsers and Edge runtimes",
   "license": "MIT",
   "type": "module",

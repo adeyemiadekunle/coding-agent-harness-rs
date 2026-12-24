@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-24
+
+**Please update.** This version closes ways in which a project you open, or a command of the model, could reach further than it should. Sign-in, resources and prompts of MCP servers are new too.
+
 ### Added
 - **Sign in to MCP servers in your browser**: `kestrel mcp login <server>` now does this for servers with OAuth, and Kestrel renews the sign-in by itself. `--no-browser` only prints the link, and `--token` asks for a key instead. A server that gives sign-in details of another server is refused.
 - **Resources and prompts of MCP servers**: the model can list and read a server's resources (`mcp_list_resources`, `mcp_read_resource`), with your approval like any other tool of a server. A server's prompts are commands, `/mcp:<server>:<prompt>`. `kestrel mcp list` counts both.

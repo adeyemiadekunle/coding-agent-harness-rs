@@ -8,7 +8,7 @@ With MCP, Kestrel can use other services while it works: find a page in Notion, 
 | Prompts * | They become commands: `/mcp:<server>:<prompt>` |
 | Images * | The model sees the images in a server's answers |
 
-\* Needs a version newer than 0.9.0, and so does [signing in with your browser](#sign-in). Until it is released, you can [build it from the source](https://github.com/adeyemiadekunle/kestrel).
+\* Needs version 0.9.1 or newer, and so does [signing in with your browser](#sign-in).
 
 The [demo on this site](../) runs in your browser and does not connect to MCP servers. [Install Kestrel](../docs/#install) to use them.
 
@@ -53,7 +53,7 @@ This shows whether each server is connected, how you are signed in, and what it 
 kestrel mcp login notion
 ```
 
-Kestrel opens the service in your browser, where you choose what it may use. It renews the sign-in by itself. If a service has no such sign-in for Kestrel, as with GitHub, it asks for a key instead. Version 0.9.0 can only save a key: `kestrel mcp login github`.
+Kestrel opens the service in your browser, where you choose what it may use. It renews the sign-in by itself. If a service has no such sign-in for Kestrel, as with GitHub, it asks for a key instead. Before version 0.9.1, Kestrel can only save a key.
 
 | | |
 |---|---|
