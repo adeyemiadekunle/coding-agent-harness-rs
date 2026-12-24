@@ -1,14 +1,26 @@
 //! Keys for MCP servers over HTTP, and the `kestrel mcp` commands.
 
+use super::oauth::{self, OAuthLoginOptions};
 use super::{McpClient, McpServerConfig};
 use crate::config::HarnessConfig;
 use crate::credentials;
 use crate::llm::get_env_var;
+use crate::llm::transport::DefaultHttpTransport;
 use anyhow::{bail, Context, Result};
+use std::io::IsTerminal;
 use std::sync::Arc;
 
 /// The name that keys of MCP servers are saved under. Each is tied to the address of its server.
 const ACCOUNT: &str = "mcp";
+
+/// Options for `kestrel mcp login`.
+#[derive(Debug, Clone, Default)]
+pub struct LoginOptions {
+    pub no_verify: bool,
+    pub force_oauth: bool,
+    pub force_token: bool,
+    pub no_browser: bool,
+}
 
 /// Replaces each `${NAME}` with the value of that variable, and says whether there was one.
 fn fill_in(text: &str) -> Result<(String, bool)> {
@@ -29,7 +41,7 @@ fn fill_in(text: &str) -> Result<(String, bool)> {
 }
 
 /// Whether nobody on the way to this address can read what is sent.
-fn is_private(url: &str) -> bool {
+pub(crate) fn is_private(url: &str) -> bool {
     if url.starts_with("https://") {
         return true;
     }
@@ -38,10 +50,15 @@ fn is_private(url: &str) -> bool {
     !authority.contains('@') && crate::server::is_loopback_authority(authority)
 }
 
+struct ResolvedHttpAuth {
+    headers: Vec<(String, String)>,
+    oauth: Option<oauth::OAuthTokenBundle>,
+}
+
 impl McpServerConfig {
-    /// The headers that go with each request: `headers`, and the key, which is the one given
-    /// here, the one in `api_key_env`, or the one saved with `kestrel mcp login`.
-    fn http_headers(&self, url: &str, key: Option<&str>) -> Result<Vec<(String, String)>> {
+    /// Resolves configured headers and whether an explicit static key or saved OAuth session
+    /// should be used for `url`.
+    fn resolve_http_auth(&self, url: &str, explicit_key: Option<&str>) -> Result<ResolvedHttpAuth> {
         let mut headers = Vec::new();
         let mut secret = false;
         let mut has_key = false;
@@ -56,7 +73,8 @@ impl McpServerConfig {
             secret |= is_key || from_variable;
             headers.push((name.clone(), value));
         }
-        let key = match (key, &self.api_key_env) {
+
+        let static_key = match (explicit_key, &self.api_key_env) {
             (Some(key), _) => Some(key.to_string()),
             _ if has_key => None,
             (None, variable) => match variable.as_deref().and_then(get_env_var) {
@@ -64,16 +82,29 @@ impl McpServerConfig {
                 None => credentials::load_for(ACCOUNT, url)?,
             },
         };
-        if let Some(key) = key {
+
+        let oauth_bundle = if static_key.is_none() && !has_key {
+            oauth::load_saved_bundle(url)?
+        } else {
+            None
+        };
+
+        if let Some(key) = static_key {
             crate::secrets::register(&key);
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
             headers.push(("Authorization".into(), format!("Bearer {key}")));
             secret = true;
         }
+        if oauth_bundle.is_some() {
+            secret = true;
+        }
         if secret && !is_private(url) {
             bail!("a key would be sent unencrypted to {url}: use an https:// address");
         }
-        Ok(headers)
+        Ok(ResolvedHttpAuth {
+            headers,
+            oauth: oauth_bundle,
+        })
     }
 
     /// Starts the server, or connects to it.
@@ -88,11 +119,35 @@ impl McpServerConfig {
     }
 
     fn connect_with_key(&self, url: &str, key: Option<&str>) -> Result<Arc<McpClient>> {
-        let headers = self.http_headers(url, key)?;
-        McpClient::connect_http_with(&self.name, url, headers, None)
+        let auth = self.resolve_http_auth(url, key)?;
+        if let Some(bundle) = auth.oauth {
+            McpClient::connect_http_oauth(&self.name, url, auth.headers, bundle, true, None)
+        } else {
+            McpClient::connect_http_with(&self.name, url, auth.headers, None)
+        }
     }
 
-    /// Where the key comes from, without showing it or opening the credential store.
+    fn connect_with_oauth(
+        &self,
+        url: &str,
+        bundle: oauth::OAuthTokenBundle,
+    ) -> Result<Arc<McpClient>> {
+        let mut headers = Vec::new();
+        for (name, value) in &self.headers {
+            if name.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
+            let (value, _) =
+                fill_in(value).with_context(|| format!("the header {name} cannot be sent"))?;
+            headers.push((name.clone(), value));
+        }
+        if !is_private(url) {
+            bail!("a key would be sent unencrypted to {url}: use an https:// address");
+        }
+        McpClient::connect_http_oauth(&self.name, url, headers, bundle, false, None)
+    }
+
+    /// Where the key or OAuth session comes from, without showing it or opening the credential store.
     fn key_source(&self) -> String {
         let Some(url) = &self.url else {
             return "not needed".into();
@@ -109,8 +164,13 @@ impl McpServerConfig {
                 return format!("{name} in the environment");
             }
         }
-        let saved = credentials::find_for(ACCOUNT, url);
-        saved.map_or("none".into(), |saved| saved.location)
+        if let Some(saved) = credentials::find_for(ACCOUNT, url) {
+            return saved.location;
+        }
+        if let Some(saved) = oauth::find_saved_bundle(url) {
+            return format!("OAuth ({})", saved.location);
+        }
+        "none".into()
     }
 }
 
@@ -138,18 +198,93 @@ fn http_server<'a>(
 }
 
 /// `kestrel mcp login`.
-pub fn login(config: &HarnessConfig, name: &str, no_verify: bool) -> Result<()> {
+pub fn login(config: &HarnessConfig, name: &str, opts: LoginOptions) -> Result<()> {
     let (server, url) = http_server(config, name)?;
     if !is_private(url) {
         bail!("a key would be sent unencrypted to {url}: use an https:// address");
     }
+
+    let transport = DefaultHttpTransport;
+    // Something piped in is a key: signing in needs a person.
+    let piped = !opts.force_oauth && !std::io::stdin().is_terminal();
+    let discovery = if opts.force_token || piped {
+        None
+    } else if opts.force_oauth {
+        println!("Discovering OAuth metadata for {url} ...");
+        let probed = oauth::probe_server_oauth(&transport, url)?;
+        Some(match probed {
+            Some(d) => d,
+            None => oauth::discover_oauth(&transport, url, None)?,
+        })
+    } else {
+        match oauth::probe_server_oauth(&transport, url) {
+            Ok(Some(found)) if !oauth::can_sign_in(server, &found) => {
+                println!("Signing in to `{name}` in a browser needs a `client_id` in its `oauth` settings. You can use a key instead.");
+                None
+            }
+            Ok(found) => found,
+            Err(e) => {
+                println!("Signing in to `{name}` in a browser is not possible: {e:#}.");
+                None
+            }
+        }
+    };
+
+    if let Some(discovery) = discovery {
+        let oauth_opts = OAuthLoginOptions {
+            no_browser: opts.no_browser,
+            ..Default::default()
+        };
+        let mut bundle = oauth::run_oauth_login_with_handler(
+            &transport,
+            server,
+            url,
+            &discovery,
+            &oauth_opts,
+            |auth_url| {
+                if opts.no_browser {
+                    println!("Open this URL in your browser to sign in to `{name}`:");
+                    println!("  {auth_url}");
+                } else {
+                    println!("Opening your browser to sign in to `{name}` ...");
+                    println!("If it does not open, visit:\n  {auth_url}");
+                    let _ = oauth::open_browser(auth_url);
+                }
+                println!("Waiting for callback on 127.0.0.1 ...");
+                Ok(())
+            },
+        )?;
+        if !opts.no_verify {
+            println!("Verifying OAuth session with {url} ...");
+            let client = server
+                .connect_with_oauth(url, bundle.clone())
+                .and_then(|client| client.list_tools().map(|_| client))
+                .context(
+                    "the OAuth token did not work, so it was not saved. Use --no-verify to save it anyway",
+                )?;
+            bundle = client.oauth_bundle().unwrap_or(bundle);
+            println!("The server answered.");
+        }
+        let saved = oauth::save_bundle(url, &bundle)?;
+        let _ = credentials::remove_for(ACCOUNT, Some(url));
+        println!("Saved OAuth session for `{name}` in {}.", saved.location);
+        if saved.location.ends_with("credentials.json") {
+            println!("No system credential store was used; only your user account can read this file, but it is not encrypted.");
+        }
+        let used = server.key_source();
+        if used != format!("OAuth ({})", saved.location) {
+            println!("Kestrel uses another key first: {used}.");
+        }
+        return Ok(());
+    }
+
     let prompt = format!("Paste the key for {url} (hidden): ");
     let Some(raw) = crate::auth::read_key(&prompt)? else {
         println!("Cancelled.");
         return Ok(());
     };
     let key = credentials::clean_key(&raw)?;
-    if !no_verify {
+    if !opts.no_verify {
         println!("Trying the key with {url} ...");
         server
             .connect_with_key(url, Some(&key))
@@ -160,6 +295,7 @@ pub fn login(config: &HarnessConfig, name: &str, no_verify: bool) -> Result<()> 
         println!("The server answered.");
     }
     let saved = credentials::save_for(ACCOUNT, url, &key)?;
+    let _ = oauth::remove_saved_bundle(url);
     println!("Saved the key for `{name}` in {}.", saved.location);
     if saved.location.ends_with("credentials.json") {
         println!("No system credential store was used; only your user account can read this file, but it is not encrypted.");
@@ -174,10 +310,19 @@ pub fn login(config: &HarnessConfig, name: &str, no_verify: bool) -> Result<()> 
 /// `kestrel mcp logout`.
 pub fn logout(config: &HarnessConfig, name: &str) -> Result<()> {
     let (_, url) = http_server(config, name)?;
-    let removed = credentials::remove_for(ACCOUNT, Some(url))?;
-    match removed.first() {
-        Some(saved) => println!("Removed the key for {url} from {}.", saved.location),
-        None => println!("No saved key for {url}."),
+    let mut removed = credentials::remove_for(ACCOUNT, Some(url))?;
+    removed.extend(oauth::remove_saved_bundle(url)?);
+    if removed.is_empty() {
+        println!("No saved key or OAuth session for {url}.");
+    } else {
+        for saved in removed {
+            let kind = if saved.provider == oauth::OAUTH_ACCOUNT {
+                "OAuth session"
+            } else {
+                "key"
+            };
+            println!("Removed the {kind} for {url} from {}.", saved.location);
+        }
     }
     Ok(())
 }

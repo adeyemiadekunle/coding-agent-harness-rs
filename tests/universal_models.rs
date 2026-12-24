@@ -1,9 +1,10 @@
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
+use kestrel::llm::capabilities::{ModelSpec, ProviderKind, ToolCallMode};
 use kestrel::llm::transport::{classify_http_error, HttpTransport, LlmError};
 use kestrel::llm::types::{
     CompletionRequest, ContentPart, Message, Role, StopReason, ToolDefinition,
 };
-use kestrel::llm::{ClientOptions, LlmClient};
+use kestrel::llm::{ClientOptions, KeyCheck, LlmClient};
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -1010,6 +1011,10 @@ fn streamlined_seven_core_providers_and_custom_models_work_cleanly() {
         ("meta/muse-spark-1.3", ProviderKind::Meta),
         ("deepseek/deepseek-flash", ProviderKind::DeepSeek),
         ("openseek/deepseek-v4-pro", ProviderKind::DeepSeek),
+        (
+            "openrouter/anthropic/claude-opus-5.6",
+            ProviderKind::OpenRouter,
+        ),
     ];
     for (spec, expected_provider) in cases {
         let parsed = ModelSpec::parse(spec);
@@ -1017,7 +1022,7 @@ fn streamlined_seven_core_providers_and_custom_models_work_cleanly() {
         assert_eq!(caps.provider, expected_provider, "spec={spec}");
     }
 
-    // Verify curated catalog covers all 7 core providers
+    // Verify curated catalog covers every hosted provider
     let catalog = builtin_model_catalog();
     for prov in [
         ProviderKind::Gemini,
@@ -1027,6 +1032,7 @@ fn streamlined_seven_core_providers_and_custom_models_work_cleanly() {
         ProviderKind::Nvidia,
         ProviderKind::Meta,
         ProviderKind::DeepSeek,
+        ProviderKind::OpenRouter,
     ] {
         assert!(
             catalog.iter().any(|e| e.provider == prov),
@@ -1067,8 +1073,6 @@ fn streamlined_seven_core_providers_and_custom_models_work_cleanly() {
 
 #[test]
 fn nvidia_nim_prefix_preserves_org_slash_model_and_uses_nvidia_api_key() {
-    use kestrel::llm::capabilities::{ModelSpec, ProviderKind};
-
     let s1 = ModelSpec::parse("nvidia/llama-3.1-nemotron-ultra-253b-v1");
     assert_eq!(s1.provider, ProviderKind::Nvidia);
     assert_eq!(s1.model, "nvidia/llama-3.1-nemotron-ultra-253b-v1");
@@ -1087,7 +1091,6 @@ fn nvidia_nim_prefix_preserves_org_slash_model_and_uses_nvidia_api_key() {
 
 #[test]
 fn live_model_discovery_parses_openai_nvidia_gemini_anthropic_and_ollama_endpoints() {
-    use kestrel::llm::capabilities::ProviderKind;
     use kestrel::llm::list_provider_models;
 
     struct DiscoveryTransport {
@@ -1372,7 +1375,7 @@ fn coding_suitability_filter_excludes_non_coding_modalities() {
 
 #[test]
 fn text_only_compatible_model_omits_image_parts_safely() {
-    use kestrel::llm::capabilities::{ModelCapabilities, ModelSpec};
+    use kestrel::llm::capabilities::ModelCapabilities;
     use kestrel::llm::normalize::prepare_request;
 
     let spec = ModelSpec::parse("compatible/gemma-2-9b-it");
@@ -1440,4 +1443,238 @@ fn gpt_6_uses_the_responses_api_on_openai_itself() {
         let sent = urls.0.lock().unwrap();
         assert_eq!(sent[0], format!("{base_url}{expected}"));
     }
+}
+
+const OPENROUTER_MODELS: &str = r#"{"data":[
+  {"id":"anthropic/claude-opus-5.6","name":"Claude Opus 5.6","context_length":1000000,
+   "architecture":{"input_modalities":["text","image"]},
+   "top_provider":{"context_length":1000000,"max_completion_tokens":128000},
+   "supported_parameters":["max_tokens","reasoning","tools"]},
+  {"id":"small/coder:free","name":"Small Coder","context_length":65536,
+   "architecture":{"input_modalities":["text"]},
+   "top_provider":{"context_length":40000,"max_completion_tokens":8000},
+   "supported_parameters":["max_tokens","temperature"]},
+  {"id":"anthropic/claude-opus-5.6:batch","context_length":1000000,"supported_parameters":["tools"]},
+  {"id":"openrouter/free","context_length":200000,"supported_parameters":["tools"]}
+]}"#;
+
+fn json_reply(body: impl ToString) -> MockResponse {
+    MockResponse {
+        status: 200,
+        content_type: "application/json",
+        body: body.to_string(),
+    }
+}
+
+fn openrouter(model: &str, tr: &Arc<MockHttpTransport>, opts: ClientOptions) -> LlmClient {
+    LlmClient::from_spec(
+        model,
+        ClientOptions {
+            base_url: Some("http://mock.local".into()),
+            api_key: Some("sk-or-test".into()),
+            transport: Some(tr.clone()),
+            ..opts
+        },
+    )
+}
+
+#[test]
+fn openrouter_sends_reasoning_back_unchanged_and_uses_the_reported_cost() {
+    let sse = concat!(
+        ": OPENROUTER PROCESSING\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Look \",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0,\"text\":\"Look \",\"format\":\"anthropic-claude-v1\"}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"first.\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0,\"text\":\"first.\"}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0,\"signature\":\"c2ln\"}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":10,\"cost\":0.0123,\"cost_details\":{\"upstream_inference_cost\":5}}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let tr = MockHttpTransport::new(vec![
+        json_reply(OPENROUTER_MODELS),
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: sse.into(),
+        },
+        json_reply(json!({
+            "choices": [{"message": {"content": "Done."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1, "cost": 0.001,
+                      "is_byok": true, "cost_details": {"upstream_inference_cost": 0.02}}
+        })),
+    ]);
+    let client = openrouter(
+        "openrouter/anthropic/claude-opus-5.6",
+        &tr,
+        ClientOptions::default(),
+    );
+    assert_eq!(client.capabilities.context_window, 1_000_000);
+
+    let mut req = CompletionRequest::new(&client.spec.model, vec![Message::user("Hi")]);
+    req.tools = sample_tools();
+    req.temperature = Some(0.2);
+    req.thinking_budget_tokens = Some(4_000);
+    let (resp, fallback) = client.complete(&req, None).unwrap();
+    assert!(!fallback);
+    assert_eq!(resp.message.thinking_content(), "Look first.");
+    assert_eq!(client.estimate_cost_usd(&resp.usage), 0.0123);
+
+    let mut history = vec![Message::user("Hi"), resp.message];
+    history.push(Message {
+        role: Role::Tool,
+        parts: vec![ContentPart::ToolResult(
+            kestrel::llm::types::ToolResultData {
+                tool_call_id: "c1".into(),
+                name: "read_file".into(),
+                content: "text".into(),
+                is_error: false,
+            },
+        )],
+    });
+    let mut second = CompletionRequest::new(&client.spec.model, history);
+    second.stream = false;
+    let (resp, _) = client.complete(&second, None).unwrap();
+    // With the user's own key, the company's bill comes on top of OpenRouter's fee.
+    assert!((client.estimate_cost_usd(&resp.usage) - 0.021).abs() < 1e-9);
+
+    let sent = tr.requests();
+    assert_eq!(sent[1].path, "/chat/completions");
+    assert_eq!(sent[1].body["model"], "anthropic/claude-opus-5.6");
+    assert_eq!(sent[1].body["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(sent[1].body["reasoning"], json!({"effort": "medium"}));
+    assert!(sent[1].body.get("temperature").is_none());
+    assert_eq!(
+        sent[2].body["messages"][1]["reasoning_details"],
+        json!([{"type": "reasoning.text", "index": 0, "text": "Look first.",
+                "format": "anthropic-claude-v1", "signature": "c2ln"}])
+    );
+}
+
+#[test]
+fn openrouter_models_get_their_real_limits() {
+    let list = || MockHttpTransport::new(vec![json_reply(OPENROUTER_MODELS)]);
+    let small = openrouter(
+        "openrouter/small/coder:free",
+        &list(),
+        ClientOptions::default(),
+    )
+    .capabilities;
+    assert_eq!(small.context_window, 40_000);
+    assert_eq!(small.default_max_tokens, 8_000);
+    assert_eq!(small.tool_call_mode, ToolCallMode::PromptXml);
+    assert!(small.supports_temperature && !small.supports_vision);
+
+    // What the user configured wins, and without the list the name has to do.
+    let chosen = ClientOptions {
+        context_window_override: Some(9_000),
+        ..Default::default()
+    };
+    let caps = openrouter("openrouter/small/coder:free", &list(), chosen).capabilities;
+    assert_eq!(caps.context_window, 9_000);
+    let offline = MockHttpTransport::new(vec![]);
+    let caps = openrouter(
+        "openrouter/anthropic/claude-opus-5.6",
+        &offline,
+        ClientOptions::default(),
+    )
+    .capabilities;
+    assert_eq!(caps.context_window, 1_000_000);
+
+    // Its own models are named after it.
+    for spec in ["openrouter/free", "openrouter/openrouter/free"] {
+        assert_eq!(ModelSpec::parse(spec).model, "openrouter/free");
+    }
+}
+
+#[test]
+fn openrouter_keys_are_checked_although_its_model_list_is_public() {
+    let check = |replies| {
+        let tr = MockHttpTransport::new(replies);
+        let outcome = kestrel::llm::check_api_key(
+            ProviderKind::OpenRouter,
+            "http://mock.local",
+            "sk-or-test",
+            Some(tr.clone()),
+        );
+        (outcome, tr.requests())
+    };
+    let (outcome, sent) = check(vec![
+        json_reply(r#"{"data":{"label":"x"}}"#),
+        json_reply(OPENROUTER_MODELS),
+    ]);
+    assert_eq!(sent[0].path, "/key");
+    let KeyCheck::Accepted(models) = outcome else {
+        panic!("{outcome:?}")
+    };
+    let listed: Vec<_> = models
+        .iter()
+        .map(|m| (m.spec.as_str(), m.coding_suitable))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("openrouter/anthropic/claude-opus-5.6", true),
+            ("openrouter/small/coder:free", false),
+            ("openrouter/anthropic/claude-opus-5.6:batch", false),
+            ("openrouter/free", true),
+        ]
+    );
+    let (outcome, _) = check(vec![MockResponse {
+        status: 401,
+        content_type: "application/json",
+        body: r#"{"error":{"message":"User not found.","code":401}}"#.into(),
+    }]);
+    assert!(matches!(outcome, KeyCheck::Rejected(why) if why == "User not found."));
+}
+
+#[test]
+fn the_status_follows_what_the_agent_does_and_ends_when_it_fails() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Hm\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"m.\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let tr = MockHttpTransport::new(vec![
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: sse.into(),
+        },
+        MockResponse {
+            status: 400,
+            content_type: "application/json",
+            body: "{}".into(),
+        },
+    ]);
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let client = openrouter("compatible/acme/coder", &tr, ClientOptions::default());
+    let policy = WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
+    let mut harness = AgentHarness::new(Arc::new(client), policy, AgentConfig::default());
+    let sink = CollectingEventSink::default();
+    harness.run_prompt("Hi", Vec::new(), &sink).unwrap_err();
+
+    let events = sink.events.lock().unwrap();
+    let seen: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            HarnessEvent::Status { activity, detail } => Some(
+                activity
+                    .label(detail)
+                    .unwrap_or_else(|| format!("{activity:?}")),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "Waiting for coder",
+            "Thinking",
+            "Choosing the next step",
+            "Reading a.txt",
+            "Waiting for coder",
+            "Idle"
+        ]
+    );
 }

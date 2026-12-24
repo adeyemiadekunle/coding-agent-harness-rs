@@ -5,17 +5,17 @@ Zero-dependency Python 3.9+ SDK (sync & async) for [Kestrel](https://github.com/
 ## Install
 
 ```bash
-pip install "git+https://github.com/adeyemiadekunle/kestrel#subdirectory=sdks/python"
+pip install kestrel-code-sdk
 ```
 
-Requires the `kestrel` CLI binary on your `PATH` (or pass `binary_path=...`).
+Requires the [`kestrel` program](https://github.com/adeyemiadekunle/kestrel#install) on your `PATH` (or pass `binary_path=...`).
 
 ## Quick Start
 
 ```python
 from kestrel_sdk import KestrelClient
 
-with KestrelClient(workspace=".", model="gemini/gemini-3.5-flash") as client:
+with KestrelClient(workspace=".", model="gemini/gemini-4-neon") as client:
     # read_only=True: changes nothing, so it runs without approval (the default is False).
     @client.tool(description="Look up internal ticket status by ID", read_only=True)
     def ticket_lookup(args: dict) -> str:

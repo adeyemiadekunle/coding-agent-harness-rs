@@ -172,6 +172,9 @@ fn reject_control_chars(method: &str, url: &str, headers: &[(&str, &str)]) -> Re
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The largest answer `send_raw` accepts. A larger one is an error: half of it would be useless.
+const MAX_RAW_BODY: usize = 64 << 20;
+
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
@@ -201,6 +204,27 @@ pub trait HttpTransport: Send + Sync {
         })
     }
 
+    /// Sends an HTTP request and returns the raw status, headers, and body for any HTTP status
+    /// code (including 4xx/5xx such as `401 Unauthorized` with `WWW-Authenticate` headers).
+    fn send_raw(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_secs: u64,
+    ) -> Result<HttpResponse, LlmError> {
+        match self.send(method, url, headers, body, timeout_secs) {
+            Ok(resp) => Ok(resp),
+            Err(LlmError::HttpStatus { status, body }) => Ok(HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: body.into_bytes(),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
     fn send_stream(
         &self,
         method: &str,
@@ -224,6 +248,45 @@ fn is_redirect(method: &str, status: u16) -> bool {
 pub struct DefaultHttpTransport;
 
 impl HttpTransport for DefaultHttpTransport {
+    fn send_raw(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_secs: u64,
+    ) -> Result<HttpResponse, LlmError> {
+        reject_control_chars(method, url, headers)?;
+        if crate::turn::stopped() {
+            return Err(LlmError::Transport("the user stopped the turn".into()));
+        }
+        let mut collected = Vec::new();
+        let mut collect = |chunk: &[u8]| {
+            if collected.len() + chunk.len() > MAX_RAW_BODY {
+                return Err(LlmError::Transport(format!(
+                    "the answer is larger than {} MiB",
+                    MAX_RAW_BODY >> 20
+                )));
+            }
+            collected.extend_from_slice(chunk);
+            Ok(())
+        };
+        let (status, resp_headers) = if url.starts_with("http://") {
+            send_http_plain_inner(method, url, headers, body, timeout_secs, true, &mut collect)?
+        } else if url.starts_with("https://") {
+            send_https_curl_inner(method, url, headers, body, timeout_secs, true, &mut collect)?
+        } else {
+            return Err(LlmError::Transport(format!(
+                "unsupported URL scheme: {url}"
+            )));
+        };
+        Ok(HttpResponse {
+            status,
+            headers: resp_headers,
+            body: collected,
+        })
+    }
+
     fn send_stream(
         &self,
         method: &str,
@@ -238,9 +301,9 @@ impl HttpTransport for DefaultHttpTransport {
             return Err(LlmError::Transport("the user stopped the turn".into()));
         }
         if url.starts_with("http://") {
-            send_http_plain(method, url, headers, body, timeout_secs, on_chunk)
+            send_http_plain_inner(method, url, headers, body, timeout_secs, false, on_chunk)
         } else if url.starts_with("https://") {
-            send_https_curl(method, url, headers, body, timeout_secs, on_chunk)
+            send_https_curl_inner(method, url, headers, body, timeout_secs, false, on_chunk)
         } else {
             Err(LlmError::Transport(format!(
                 "unsupported URL scheme: {url}"
@@ -288,12 +351,13 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, LlmError> {
     })
 }
 
-fn send_http_plain(
+fn send_http_plain_inner(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     timeout_secs: u64,
+    allow_error_status: bool,
     on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
 ) -> Result<(u16, Vec<(String, String)>), LlmError> {
     let parsed = parse_http_url(url)?;
@@ -366,6 +430,10 @@ fn send_http_plain(
         return Ok((status, resp_headers));
     }
     if !(200..300).contains(&status) {
+        if allow_error_status {
+            let _ = stream_http_body(&mut reader, is_chunked, content_length, on_chunk);
+            return Ok((status, resp_headers));
+        }
         let mut err_body = Vec::new();
         // The status matters more than a truncated error page.
         let _ = stream_http_body(&mut reader, is_chunked, content_length, &mut |c| {
@@ -536,12 +604,13 @@ fn escape_curl_config_value(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn send_https_curl(
+fn send_https_curl_inner(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     timeout_secs: u64,
+    allow_error_status: bool,
     on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
 ) -> Result<(u16, Vec<(String, String)>), LlmError> {
     let mut temp_guard: Option<TempFileGuard> = None;
@@ -657,6 +726,18 @@ fn send_https_curl(
         return Ok((status, resp_headers));
     }
     if !(200..300).contains(&status) {
+        if allow_error_status {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                on_chunk(&buf[..n])?;
+            }
+            let _ = child.0.lock().unwrap().wait();
+            drop(temp_guard);
+            return Ok((status, resp_headers));
+        }
         let mut err_body = Vec::new();
         let _ = reader.read_to_end(&mut err_body);
         let text = String::from_utf8_lossy(&err_body).to_string();

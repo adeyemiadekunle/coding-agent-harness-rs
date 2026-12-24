@@ -141,7 +141,7 @@ pub enum Commands {
         /// Optional model spec/alias to inspect, or provider name when used with --live
         spec: Option<String>,
 
-        /// Filter catalog by provider (gemini, openai, anthropic, grok, nvidia, meta, deepseek)
+        /// Filter catalog by provider (gemini, openai, anthropic, grok, nvidia, meta, deepseek, openrouter)
         #[arg(long)]
         provider: Option<String>,
 
@@ -149,7 +149,7 @@ pub enum Commands {
         #[arg(long)]
         live: bool,
 
-        /// Include non-coding modality models (TTS, image, music, embeddings, guards) when used with --live
+        /// Include models that do not suit coding (speech, image, music, embeddings, guards) when used with --live
         #[arg(long)]
         all: bool,
     },
@@ -300,7 +300,7 @@ pub enum AuthAction {
     /// Save an API key in the system's credential store. Reads it from a hidden prompt, or from
     /// stdin when piped. Use --base-url for a key that belongs to another endpoint
     Login {
-        /// Provider: anthropic, openai, gemini, grok, nvidia, meta, deepseek or compatible
+        /// Provider: anthropic, openai, gemini, grok, nvidia, meta, deepseek, openrouter or compatible
         provider: String,
 
         /// Save without asking the provider whether the key works
@@ -319,16 +319,24 @@ pub enum AuthAction {
 pub enum McpAction {
     /// Show each MCP server in kestrel.toml, where its key comes from, and what it offers
     List,
-    /// Save the key of an MCP server with a `url`. Reads it from a hidden prompt, or from stdin
-    /// when piped
+    /// Authenticate with an HTTP MCP server (auto-detects OAuth 2.1 browser sign-in or static key)
     Login {
         /// Server name in kestrel.toml
         name: String,
-        /// Save without trying the key
+        /// Save without trying the token or key against the server
         #[arg(long)]
         no_verify: bool,
+        /// Force OAuth 2.1 browser sign-in instead of auto-detecting
+        #[arg(long, conflicts_with = "token")]
+        oauth: bool,
+        /// Force static Bearer token prompt instead of auto-detecting OAuth
+        #[arg(long, conflicts_with = "oauth")]
+        token: bool,
+        /// Print the OAuth authorization URL without opening a browser (for SSH / headless)
+        #[arg(long)]
+        no_browser: bool,
     },
-    /// Remove the saved key of an MCP server
+    /// Remove the saved key or OAuth session of an MCP server
     Logout {
         /// Server name in kestrel.toml
         name: String,

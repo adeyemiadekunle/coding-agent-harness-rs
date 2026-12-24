@@ -1,4 +1,4 @@
-# Example configuration for Kestrel (`kestrel.toml` or `~/.config/kestrel/kestrel.toml`)
+# Example settings for Kestrel. `kestrel doctor` shows where your `kestrel.toml` files belong.
 default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "workspace-write"
 sandbox_mode = "auto"
@@ -29,11 +29,18 @@ fallback_models = ["openai/gpt-6.2-sol", "ollama/qwen4:35b-a3b"]
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 #
-# On the web. Save its key with `kestrel mcp login github`, or name a variable
+# On the web. Run `kestrel mcp login github` (auto-detects OAuth 2.1 browser sign-in or API key),
+# or name a variable with `api_key_env`. For OAuth servers without Dynamic Client Registration,
+# add an optional `oauth` table:
 # [[mcp_servers]]
 # name = "github"
 # url = "https://api.githubcopilot.com/mcp/"
 # api_key_env = "GITHUB_TOKEN"
+# # [mcp_servers.oauth]
+# # client_id = "your-client-id"
+# # client_secret_env = "GITHUB_OAUTH_CLIENT_SECRET"
+# # scopes = ["read:user"]
+# # redirect_port = 8765
 
 # Custom profile for a local vLLM / llama.cpp / LM Studio server
 [profiles.local-qwen]

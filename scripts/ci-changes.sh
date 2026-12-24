@@ -19,11 +19,13 @@ else
       src/*) lint=true unit=true integration=true bench=true sdk=true ;;
       tests/*) lint=true integration=true ;;
       crates/kestrel-sdk/*) lint=true unit=true integration=true ;;
+      examples/wasm-vite/*.md) ;;
+      examples/wasm-vite/*) wasm=true ;;
       crates/kestrel-wasm/*) lint=true unit=true integration=true wasm=true ;;
       # No CI job reads these.
-      README.md | CHANGELOG.md | LICENSE | kestrel.example.toml | Formula/*) ;;
+      README.md | CONTRIBUTING.md | CHANGELOG.md | LICENSE | kestrel.example.toml | Formula/*) ;;
       scripts/install.sh | scripts/update-formula.sh | scripts/build-wasm-npm.sh) ;;
-      .github/workflows/release.yml | .github/workflows/cross-platform.yml) ;;
+      .github/workflows/release.yml | .github/workflows/cross-platform.yml | .github/workflows/pages.yml) ;;
       # The core crate, Cargo files, ci.yml, this script, and anything new.
       *) everything ;;
     esac

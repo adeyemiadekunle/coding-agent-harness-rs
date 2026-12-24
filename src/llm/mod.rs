@@ -1,5 +1,6 @@
 pub use kestrel_core::capabilities;
 pub use kestrel_core::normalize;
+mod openrouter;
 pub mod providers;
 pub use kestrel_core::react_xml;
 pub mod transport;
@@ -147,7 +148,14 @@ impl LlmClient {
     pub fn from_spec(spec_str: &str, opts: ClientOptions) -> Self {
         let options = opts.clone();
         let spec = ModelSpec::parse(spec_str);
+        let base_url = effective_base_url(spec.provider, opts.base_url.as_deref());
         let mut capabilities = ModelCapabilities::infer(&spec);
+        if spec.provider == ProviderKind::OpenRouter {
+            if let Some(facts) = openrouter::lookup(&spec.model, &base_url, opts.transport.as_ref())
+            {
+                openrouter::apply(&facts, &mut capabilities);
+            }
+        }
         if let Some(tm) = opts.tool_mode_override {
             capabilities.tool_call_mode = tm;
         }
@@ -172,7 +180,6 @@ impl LlmClient {
             .unwrap_or_else(|| Arc::new(DefaultHttpTransport));
         let base_url_override = opts.base_url.clone();
         let api_key_override = opts.api_key.clone();
-        let base_url = effective_base_url(spec.provider, opts.base_url.as_deref());
         let api_key = opts
             .api_key
             .or_else(|| resolve_api_key(spec.provider, &base_url));
@@ -204,6 +211,7 @@ impl LlmClient {
             | ProviderKind::Xai
             | ProviderKind::Nvidia
             | ProviderKind::Meta
+            | ProviderKind::OpenRouter
             | ProviderKind::OpenAiCompatible => Arc::new(OpenAiChatProvider::new(
                 spec.provider,
                 base_url,
@@ -268,6 +276,9 @@ impl LlmClient {
     }
 
     pub fn estimate_cost_usd(&self, usage: &TokenUsage) -> f64 {
+        if let Some(cost) = usage.cost_usd {
+            return cost;
+        }
         if let Some((in_per_m, out_per_m)) = self.cost_per_m {
             // Configured prices have no cache rate. Claude charges at most a tenth for cache reads,
             // which are often most of an agent's input.
@@ -450,6 +461,7 @@ fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
             get_env_var("META_BASE_URL").or_else(|| get_env_var("LLAMA_BASE_URL"))
         }
         ProviderKind::DeepSeek => get_env_var("DEEPSEEK_BASE_URL"),
+        ProviderKind::OpenRouter => get_env_var("OPENROUTER_BASE_URL"),
         _ => None,
     }
 }
@@ -559,7 +571,14 @@ pub fn check_api_key(
             .take(300)
             .collect()
     };
-    match list(key) {
+    // OpenRouter lists its models for anyone, so ask it about the key itself first.
+    let checked = if provider == ProviderKind::OpenRouter {
+        describe_openrouter_key(base_url, key, transport.as_ref()).and_then(|()| list(key))
+    } else {
+        list(key)
+    };
+    match checked {
+        Ok(models) if provider == ProviderKind::OpenRouter => KeyCheck::Accepted(models),
         Ok(models) => match list("kestrel-key-check") {
             Ok(_) => KeyCheck::NotChecked,
             Err(_) => KeyCheck::Accepted(models),
@@ -578,6 +597,25 @@ pub fn check_api_key(
         }
         Err(e) => KeyCheck::Failed(explain(&e.to_string())),
     }
+}
+
+fn describe_openrouter_key(
+    base_url: &str,
+    key: &str,
+    transport: Option<&Arc<dyn HttpTransport>>,
+) -> Result<(), LlmError> {
+    let url = format!("{}/key", base_url.trim_end_matches('/'));
+    let auth = format!("Bearer {key}");
+    let headers = [("Authorization", auth.as_str())];
+    let resp = match transport {
+        Some(t) => t.send("GET", &url, &headers, None, 30)?,
+        None => DefaultHttpTransport.send("GET", &url, &headers, None, 30)?,
+    };
+    if resp.status >= 400 {
+        let body = String::from_utf8_lossy(&resp.body);
+        return Err(classify_http_error(resp.status, &resp.headers, &body));
+    }
+    Ok(())
 }
 
 /// Queries a provider's live `/models` (or `/api/tags`) endpoint so callers
@@ -646,7 +684,10 @@ pub fn list_provider_models(
             if let Some(key) = api_key {
                 headers.push(("Authorization".into(), format!("Bearer {key}")));
             } else if !provider.env_api_key_vars().is_empty()
-                && provider != ProviderKind::OpenAiCompatible
+                && !matches!(
+                    provider,
+                    ProviderKind::OpenAiCompatible | ProviderKind::OpenRouter
+                )
             {
                 return Err(auth_missing(provider));
             }
@@ -744,7 +785,9 @@ pub fn list_provider_models(
                     if id.is_empty() {
                         continue;
                     }
-                    let spec = if provider == ProviderKind::Nvidia && id.starts_with("nvidia/") {
+                    let spec = if id.starts_with(&format!("{provider}/"))
+                        && matches!(provider, ProviderKind::Nvidia | ProviderKind::OpenRouter)
+                    {
                         id.to_string()
                     } else {
                         format!("{}/{id}", provider.as_str())
@@ -758,9 +801,15 @@ pub fn list_provider_models(
                         .map(|n| n as usize);
                     let display_name = item
                         .get("display_name")
+                        .or_else(|| item.get("name"))
                         .and_then(|s| s.as_str())
                         .map(ToString::to_string);
-                    let coding_suitable = is_coding_suitable_model(id, display_name.as_deref());
+                    let mut coding_suitable = is_coding_suitable_model(id, display_name.as_deref());
+                    if provider == ProviderKind::OpenRouter {
+                        // `:batch` variants answer within a day, not at once.
+                        coding_suitable &= !id.ends_with(":batch")
+                            && openrouter::model_facts(item).is_some_and(|f| f.tools);
+                    }
                     out.push(RemoteModelInfo {
                         id: id.to_string(),
                         spec,
