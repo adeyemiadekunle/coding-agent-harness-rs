@@ -21,6 +21,11 @@ export const PAGES: Record<string, Page> = {
     description: "Install Kestrel, choose an AI model, set what it may do, add skills and tools, and fix common problems.",
     markdown: () => read("docs.md"),
   },
+  mcp: {
+    title: "MCP servers",
+    description: "Connect Kestrel to Notion, Linear, GitHub and other services with MCP, sign in, and choose what they may do.",
+    markdown: () => read("mcp.md"),
+  },
   code: {
     title: "Use it in your code",
     description: "Use the Kestrel coding agent from Node.js, Python, Rust, the browser, or any other language.",
@@ -128,6 +133,7 @@ export function html(path: string): string {
       </a>
       <nav aria-label="Site">
         ${link("docs", "docs")}
+        ${link("mcp", "mcp")}
         ${link("code", "code")}
         ${link("changelog", "changelog")}
         <a href="https://github.com/adeyemiadekunle/kestrel">github</a>
