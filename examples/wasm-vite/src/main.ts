@@ -1,0 +1,313 @@
+import init, { WasmHarness } from "@kestrel-code/wasm";
+import wasmUrl from "@kestrel-code/wasm/kestrel_wasm_bg.wasm?url";
+import { Agent, type Listener } from "./agent.ts";
+import { demoModel } from "./demo-model.ts";
+import { providerModel, readyProviders, type Model } from "./models.ts";
+import { PROJECT } from "./project.ts";
+import { compare, Workspace, type Change, type ToolResult } from "./workspace.ts";
+
+const INSTALL = "curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/kestrel/main/scripts/install.sh | sh";
+
+const COMMANDS: Record<string, [usage: string, help: string, run: (rest: string) => unknown]> = {
+  "/help": ["/help", "show this list", help],
+  "/model": ["/model <name>", "choose a model, such as nvidia/nemotron-3.5-super-vl-120b-a12b or demo", chooseModel],
+  "/models": ["/models", "list the models you can use", listModels],
+  "/files": ["/files", "list the files", async () => note([...(await workspace.files()).keys()].join("\n"))],
+  "/diff": ["/diff", "show what the last turn changed", showDiff],
+  "/undo": ["/undo", "take back the last turn's changes", async () => note((await agent.undo()) ? "Taken back." : "Nothing to undo.")],
+  "/script": ["/script <code>", "run a script yourself, e.g. /script return tools.list_files({}).lines()", runScript],
+  "/clear": ["/clear", "start a new conversation, and keep the files", clear],
+  "/reset": ["/reset", "start again, with the first files", reset],
+};
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const log = $("log");
+const screen = $("screen");
+const input = $<HTMLTextAreaElement>("input");
+
+let kestrel: WasmHarness;
+let ready: string[] = [];
+let workspace: Workspace;
+let agent: Agent;
+let spec = "demo";
+let model: Model = demoModel;
+let running: AbortController | undefined;
+const history: string[] = [];
+let recalled = 0;
+let following = true;
+
+// ---- Commands ----
+
+function help() {
+  const rows = Object.values(COMMANDS).map(([usage, text]) => `${usage.padEnd(16)}${text}`);
+  note([...rows, `${"!<command>".padEnd(16)}run a shell command yourself, such as !./test.sh`, `${"Esc".padEnd(16)}stop`].join("\n"));
+}
+
+function chooseModel(name: string) {
+  if (!name) return note(`Using ${spec}. /models lists the others.`);
+  if (name === "demo") {
+    [spec, model] = [name, demoModel];
+  } else {
+    const info = JSON.parse(kestrel.inspect_model(name));
+    if (!ready.includes(info.provider)) {
+      return problem(`There is no key for ${info.provider}. Add it to .env in the repository and restart Vite.`);
+    }
+    spec = name;
+    model = providerModel(info.provider, info.spec.slice(info.spec.indexOf("/") + 1), info.capabilities.default_max_tokens);
+  }
+  agent.clear();
+  note(`Using ${spec}, in a new conversation.`);
+}
+
+function listModels() {
+  const all = JSON.parse(kestrel.list_models()) as { spec: string; provider: string }[];
+  const usable = all.filter((m) => ready.includes(m.provider)).map((m) => m.spec);
+  note(["demo   (replies written in advance, no key needed)", ...usable].join("\n"));
+  if (!ready.some((provider) => provider !== "ollama")) {
+    note("For other models, add a key such as NVIDIA_API_KEY to .env in the repository and restart Vite.");
+  }
+}
+
+async function showDiff() {
+  const before = agent.previousFiles;
+  const changes = before ? compare(before, await workspace.files()) : [];
+  if (!changes.length) return note("No changes.");
+  for (const change of changes) add("div", "diff").append(...diffLines(change));
+}
+
+async function runScript(code: string) {
+  if (!code) return note("Give a script, for example: /script return tools.list_files({}).lines()");
+  const card = toolCard("script", code);
+  card.finish(await agent.script(code));
+}
+
+function clear() {
+  agent.clear();
+  log.replaceChildren();
+}
+
+function reset() {
+  workspace = new Workspace(PROJECT);
+  agent = new Agent(kestrel, workspace);
+  log.replaceChildren();
+  note("A small project with a failing test is ready. Type /help for commands.");
+  suggest("Fix the failing test", "Find every TODO", "/models");
+}
+
+// ---- Turns ----
+
+async function submit(line: string) {
+  if (!line || running) return;
+  history.push(line);
+  recalled = history.length;
+  input.value = "";
+  hint();
+  suggest();
+  add("div", "user", line);
+  running = new AbortController();
+  following = true;
+  showStatus();
+  try {
+    const [name] = line.split(/\s/, 1);
+    if (line.startsWith("!")) {
+      const command = line.slice(1).trim();
+      const card = toolCard("bash", command);
+      card.finish(await workspace.run(command, running.signal));
+    } else if (Object.hasOwn(COMMANDS, name)) {
+      await COMMANDS[name][2](line.slice(name.length).trim());
+    } else if (line.startsWith("/")) {
+      problem(`There is no command ${name}. /help lists them.`);
+    } else {
+      await agent.run(line, spec, model, listener(), running.signal);
+    }
+  } catch (error) {
+    if (running.signal.aborted) note("Stopped. Finished changes stay; /undo takes them back.");
+    else problem(error instanceof Error ? error.message : String(error));
+  } finally {
+    for (const card of log.querySelectorAll(".running")) card.classList.replace("running", "failed");
+    running = undefined;
+    showStatus();
+    scroll();
+  }
+}
+
+function listener(): Listener {
+  let block: HTMLElement | undefined;
+  let card: ReturnType<typeof toolCard> | undefined;
+  const append = (kind: string, delta: string) => {
+    if (block?.className !== kind) {
+      delta = delta.trimStart();
+      if (!delta) return;
+      block = add("div", kind);
+    }
+    block.append(delta);
+    scroll();
+  };
+  return {
+    text: (delta) => append("reply", delta),
+    thinking: (delta) => append("thinking", delta),
+    toolStart: ({ name, arguments: args }) => {
+      block = undefined;
+      card = toolCard(name, String(args.command ?? args.code ?? args.path ?? args.pattern ?? ""));
+    },
+    toolEnd: (result) => card?.finish(result),
+  };
+}
+
+// ---- What is on screen ----
+
+function add(tag: string, className: string, text = ""): HTMLElement {
+  const element = document.createElement(tag);
+  element.className = className;
+  element.textContent = text;
+  log.append(element);
+  scroll();
+  return element;
+}
+const note = (text: string) => void add("div", "note", text);
+const problem = (text: string) => void add("div", "error", text);
+
+/** One line for the call. A click shows all of the call and its result. */
+function toolCard(name: string, detail: string) {
+  const card = add("details", "tool running") as HTMLDetailsElement;
+  const [first, ...rest] = detail.split("\n");
+  const [title, argument] = [document.createElement("b"), document.createElement("span")];
+  title.textContent = name;
+  argument.textContent = ` ${first}${rest.length ? " …" : ""}`;
+  const summary = document.createElement("summary");
+  summary.append(title, argument);
+  card.append(summary);
+  return {
+    finish({ is_error, content }: ToolResult) {
+      const output = document.createElement("pre");
+      output.textContent = rest.length ? `${detail}\n\n${content}` : content;
+      card.append(output);
+      card.className = is_error ? "tool failed" : "tool done";
+      card.open = output.textContent.split("\n").length <= 30;
+      scroll();
+    },
+  };
+}
+
+function diffLines({ path, before, after }: Change): HTMLElement[] {
+  const line = (className: string, text: string) => {
+    const element = document.createElement("div");
+    element.className = className;
+    element.textContent = text;
+    return element;
+  };
+  const old = before?.split("\n") ?? [];
+  const now = after?.split("\n") ?? [];
+  // Shows the part between the first and the last line that differ.
+  let start = 0;
+  while (start < Math.min(old.length, now.length) && old[start] === now[start]) start++;
+  let end = 0;
+  while (end < Math.min(old.length, now.length) - start && old.at(-1 - end) === now.at(-1 - end)) end++;
+  const label = before === undefined ? " (new)" : after === undefined ? " (deleted)" : `, line ${start + 1}`;
+  return [
+    line("path", path + label),
+    ...old.slice(start, old.length - end).map((text) => line("remove", `- ${text}`)),
+    ...now.slice(start, now.length - end).map((text) => line("add", `+ ${text}`)),
+  ];
+}
+
+function suggest(...lines: string[]) {
+  $("suggestions").replaceChildren(
+    ...lines.map((text) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = text;
+      button.onclick = () => {
+        input.focus();
+        void submit(text);
+      };
+      return button;
+    }),
+  );
+}
+
+function showStatus() {
+  const { input: sent, output: received } = agent.tokens;
+  const parts = [running ? "working, Esc stops" : "ready", spec === "demo" ? "demo model" : spec];
+  if (sent + received) parts.push(`${sent.toLocaleString("en")} tokens in, ${received.toLocaleString("en")} out`);
+  $("status").textContent = parts.join(" · ");
+}
+
+const matching = () =>
+  /^\/\w*$/.test(input.value) ? Object.keys(COMMANDS).filter((name) => name.startsWith(input.value)) : [];
+
+function hint() {
+  $("hints").textContent = matching().map((name) => `${COMMANDS[name][0].padEnd(16)}${COMMANDS[name][1]}`).join("\n");
+  scroll();
+}
+
+/** Follows new output, unless you scrolled up to read something. */
+function scroll() {
+  if (following) screen.scrollTop = screen.scrollHeight;
+}
+screen.addEventListener("scroll", () => {
+  following = screen.scrollHeight - screen.scrollTop - screen.clientHeight < 40;
+});
+$("expand").addEventListener("click", () => {
+  const expanded = $("terminal").classList.toggle("expanded");
+  $("expand").textContent = expanded ? "shrink" : "expand";
+  $("expand").setAttribute("aria-pressed", String(expanded));
+  scroll();
+  input.focus();
+});
+
+// ---- Keys ----
+
+$("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void submit(input.value.trim());
+});
+input.addEventListener("input", hint);
+input.addEventListener("keydown", (event) => {
+  if (event.isComposing) return;
+  const oneLine = !input.value.includes("\n");
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    void submit(input.value.trim());
+  } else if (event.key === "Tab" && matching().length) {
+    event.preventDefault();
+    input.value = `${matching()[0]} `;
+    hint();
+  } else if ((event.key === "ArrowUp" || event.key === "ArrowDown") && oneLine && history.length) {
+    event.preventDefault();
+    recalled = Math.min(history.length, Math.max(0, recalled + (event.key === "ArrowUp" ? -1 : 1)));
+    input.value = history[recalled] ?? "";
+    hint();
+  }
+});
+addEventListener("keydown", (event) => {
+  if (event.key === "Escape") running?.abort();
+});
+$("terminal").addEventListener("click", (event) => {
+  const selecting = getSelection()?.toString();
+  if (!selecting && !(event.target as Element).closest("a, button, summary")) input.focus();
+});
+$("install").addEventListener("click", async ({ currentTarget }) => {
+  const button = currentTarget as HTMLElement;
+  try {
+    await navigator.clipboard.writeText(INSTALL);
+    button.textContent = "copied";
+  } catch {
+    note(INSTALL);
+  }
+  setTimeout(() => (button.textContent = "copy install"), 1500);
+});
+
+// ---- Start ----
+
+try {
+  await init({ module_or_path: wasmUrl });
+  kestrel = new WasmHarness();
+  ready = await readyProviders();
+  reset();
+  showStatus();
+  input.disabled = false;
+  input.focus({ preventScroll: true });
+} catch (error) {
+  $("status").textContent = `Could not start: ${error}`;
+}

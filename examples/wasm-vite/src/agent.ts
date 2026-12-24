@@ -1,0 +1,247 @@
+import type { WasmHarness } from "@kestrel-code/wasm";
+import type { ChatMessage, Model, ModelRequest } from "./models.ts";
+import { FILE_TOOLS, TOOLS, runFileTool } from "./tools.ts";
+import { shorten, type Files, type ToolResult, type Workspace } from "./workspace.ts";
+
+const MAX_STEPS = 25;
+
+const SYSTEM_PROMPT = `You are Kestrel, a coding agent. You work on a small project in the user's browser, in /workspace.
+- Look before you change anything, and check your work with the project's tests.
+- bash has the usual text tools (ls, cat, grep, sed, awk, jq), but no network, git, Node.js or Python.
+- Keep replies short and plain. Your text is shown as it is, without Markdown.`;
+
+interface ToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  thought_signature?: string;
+}
+type Part = Record<string, unknown> & { type: string };
+interface Message {
+  role: "user" | "assistant" | "tool";
+  parts: Part[];
+}
+
+export interface Listener {
+  text(delta: string): void;
+  thinking(delta: string): void;
+  toolStart(call: ToolCall): void;
+  toolEnd(result: ToolResult): void;
+}
+
+/**
+ * The loop of a coding agent. Kestrel's WebAssembly module prepares the request for the model,
+ * reads the reply while it arrives, finds the tool calls in it and runs scripts.
+ */
+export class Agent {
+  readonly tokens = { input: 0, output: 0 };
+  private messages: Message[] = [];
+  private beforeTurn?: Files;
+
+  private readonly kestrel: WasmHarness;
+  private readonly workspace: Workspace;
+
+  constructor(kestrel: WasmHarness, workspace: Workspace) {
+    this.kestrel = kestrel;
+    this.workspace = workspace;
+    // What `search_tools` finds from inside a script.
+    kestrel.register_tools(JSON.stringify(FILE_TOOLS));
+  }
+
+  clear(): void {
+    this.messages = [];
+  }
+
+  /** The files as they were before the last turn. */
+  get previousFiles(): Files | undefined {
+    return this.beforeTurn;
+  }
+
+  async undo(): Promise<boolean> {
+    if (!this.beforeTurn) return false;
+    await this.workspace.write(this.beforeTurn);
+    this.beforeTurn = undefined;
+    return true;
+  }
+
+  async run(prompt: string, spec: string, model: Model, on: Listener, signal: AbortSignal): Promise<void> {
+    this.beforeTurn = await this.workspace.files();
+    this.messages.push({ role: "user", parts: [{ type: "text", text: prompt }] });
+
+    for (let step = 0; step < MAX_STEPS; step++) {
+      const { reply, nativeCalls, cutOff } = await this.ask(spec, model, on, signal);
+      const { visible_text, tool_calls } = JSON.parse(
+        this.kestrel.extract_xml(reply, JSON.stringify(TOOLS.map((t) => t.name)), true),
+      ) as { visible_text: string; tool_calls: ToolCall[] };
+      const calls = [...nativeCalls, ...tool_calls].map((call, i) => ({ ...call, id: `call_${this.messages.length}_${i}` }));
+
+      const parts: Part[] = calls.map((call) => ({ type: "tool_call", ...call }));
+      if (visible_text || !parts.length) parts.unshift({ type: "text", text: visible_text || "(empty reply)" });
+      this.messages.push({ role: "assistant", parts });
+      if (!calls.length) {
+        if (cutOff) throw new Error("The reply was cut off at the model's output limit.");
+        if (!visible_text) throw new Error("The model sent an empty reply.");
+        return;
+      }
+
+      // Every call gets a result, also after a stop, because models expect one.
+      for (const call of calls) {
+        const stopped = { is_error: true, content: "Not run: the user stopped the turn." };
+        if (!signal.aborted) on.toolStart(call);
+        const result = signal.aborted ? stopped : await this.call(call, signal);
+        if (!signal.aborted) on.toolEnd(result);
+        this.messages.push({
+          role: "tool",
+          parts: [{ type: "tool_result", tool_call_id: call.id, name: call.name, ...result }],
+        });
+      }
+      signal.throwIfAborted();
+    }
+    throw new Error(`Stopped after ${MAX_STEPS} steps. Send another message to go on.`);
+  }
+
+  private async ask(spec: string, model: Model, on: Listener, signal: AbortSignal) {
+    let reply = "";
+    let shown = false;
+    let cutOff = false;
+    const native: { name: string; json: string; signature?: string }[] = [];
+    const show = (json: string) => {
+      for (const event of JSON.parse(json) as { type: string; text: string }[]) {
+        if (event.type === "thinking_delta") on.thinking(event.text);
+        else on.text(event.text);
+        shown ||= event.type === "text_delta" && event.text.trim() !== "";
+      }
+    };
+    // The last turn may have been stopped in the middle of a reply.
+    this.kestrel.stream_filter_finish();
+    try {
+      for await (const delta of model(this.prepare(spec), signal)) {
+        if (delta.thinking) on.thinking(delta.thinking);
+        if (delta.text) {
+          reply += delta.text;
+          show(this.kestrel.stream_filter_push(delta.text));
+        }
+        for (const part of delta.toolCalls ?? []) {
+          const call = (native[part.index] ??= { name: "", json: "" });
+          call.name += part.name ?? "";
+          call.json += part.arguments ?? "";
+          call.signature ??= part.signature;
+        }
+        if (delta.tokens) {
+          this.tokens.input += delta.tokens.input;
+          this.tokens.output += delta.tokens.output;
+        }
+        cutOff ||= delta.cutOff ?? false;
+      }
+      signal.throwIfAborted();
+    } catch (error) {
+      if (reply) this.messages.push({ role: "assistant", parts: [{ type: "text", text: "(stopped)" }] });
+      throw error;
+    }
+    show(this.kestrel.stream_filter_finish());
+    if (!shown) {
+      // The filter of @kestrel-code/wasm 0.8.0 returns nothing, so there the text comes at the end.
+      const { visible_text } = JSON.parse(this.kestrel.extract_xml(reply, undefined, true));
+      if (visible_text) on.text(visible_text);
+    }
+    const nativeCalls = native.filter(Boolean).map(({ name, json, signature }) => ({
+      name,
+      arguments: parseArguments(json),
+      ...(signature ? { thought_signature: signature } : {}),
+    }));
+    return { reply, nativeCalls, cutOff };
+  }
+
+  /**
+   * Kestrel fits the conversation to the model. For a model without tool calls of its own, it puts
+   * the tools into the system prompt, and the calls come back as text.
+   */
+  private prepare(spec: string): ModelRequest {
+    const request = {
+      model: spec,
+      messages: [{ role: "system", parts: [{ type: "text", text: SYSTEM_PROMPT }] }, ...this.messages],
+      tools: TOOLS,
+      tool_choice: "auto",
+      temperature: null,
+      max_tokens: null,
+      stop_sequences: [],
+      stream: true,
+      thinking_budget_tokens: null,
+      extra_headers: {},
+    };
+    const prepared = JSON.parse(this.kestrel.normalize_request(spec, JSON.stringify(request), toolsAsText(spec)));
+    const messages = (prepared.request.messages as Message[]).flatMap(toChat);
+    if (prepared.using_xml_tools) return { messages };
+    return { messages, tools: TOOLS.map((tool) => ({ type: "function", function: tool })) };
+  }
+
+  private async call({ name, arguments: args }: ToolCall, signal: AbortSignal): Promise<ToolResult> {
+    try {
+      if ("__malformed_arguments" in args) return { is_error: true, content: "The arguments are not valid JSON." };
+      if (name === "bash") return await this.workspace.run(String(args.command ?? ""), signal);
+      if (name === "code_execute") return await this.script(String(args.code ?? ""));
+      const files = await this.workspace.files();
+      const result = runFileTool(name, args, files);
+      await this.workspace.write(files);
+      return { ...result, content: shorten(result.content) };
+    } catch (error) {
+      return { is_error: true, content: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /** Runs a script in Kestrel's own interpreter. It works on a copy, which is only kept if it succeeds. */
+  async script(code: string): Promise<ToolResult> {
+    const files = await this.workspace.files();
+    const callTool = (name: string, args: string) => JSON.stringify(runFileTool(name, JSON.parse(args), files));
+    let report: { return_value: unknown; logs: string[]; failed_calls: string[] };
+    try {
+      report = JSON.parse(this.kestrel.execute_code(code, callTool));
+    } catch (error) {
+      return { is_error: true, content: `${error}\nNone of the script's changes were kept.` };
+    }
+    await this.workspace.write(files);
+    const { return_value: value, logs, failed_calls: failed } = report;
+    const lines = [...logs, ...failed.map((call) => `failed: ${call}`)];
+    if (value !== null && value !== undefined) {
+      lines.push(typeof value === "string" ? value : JSON.stringify(value, null, 2));
+    }
+    return { is_error: false, content: shorten(lines.join("\n")) || "(no output)" };
+  }
+}
+
+/** The demo writes its calls as text. OpenAI's newest models take tools only through another API. */
+const toolsAsText = (spec: string) => spec === "demo" || spec.startsWith("openai/");
+
+function parseArguments(json: string): Record<string, unknown> {
+  try {
+    const value = JSON.parse(json || "{}");
+    if (value && typeof value === "object") return value;
+  } catch {
+    // Reported to the model below.
+  }
+  return { __malformed_arguments: json };
+}
+
+/** One of Kestrel's messages in the OpenAI chat format. */
+function toChat({ role, parts }: Message): ChatMessage[] {
+  const results = parts.filter((part) => part.type === "tool_result");
+  if (results.length) {
+    return results.map((part) => ({
+      role: "tool",
+      tool_call_id: String(part.tool_call_id),
+      content: String(part.content),
+    }));
+  }
+  const text = parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+  const calls = parts.flatMap((part) => {
+    if (part.type !== "tool_call") return [];
+    const { id, name, arguments: args, thought_signature: signature } = part;
+    return {
+      id,
+      type: "function",
+      function: { name, arguments: JSON.stringify(args) },
+      ...(signature ? { extra_content: { google: { thought_signature: signature } } } : {}),
+    };
+  });
+  return [calls.length ? { role, content: text || null, tool_calls: calls } : { role, content: text }];
+}

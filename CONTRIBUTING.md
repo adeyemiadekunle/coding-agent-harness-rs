@@ -26,6 +26,7 @@ The SDK tests use the program in `target`, so build it first. `kestrel demo` sho
 | [src/tui.rs](src/tui.rs), [src/repl.rs](src/repl.rs), [src/server.rs](src/server.rs) | The ways to use it |
 | [skills/](skills) | The skills that come with Kestrel |
 | [crates/](crates) | The portable core, the Rust SDK and WebAssembly |
+| [examples/wasm-vite/](examples/wasm-vite) | Kestrel as a page in the browser |
 | [sdks/](sdks) | The Node.js and Python SDKs |
 
 ## Measure

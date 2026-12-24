@@ -1,4 +1,5 @@
 /target/
+/dist/
 /.kestrel/
 /.harness/
 /kestrel.toml

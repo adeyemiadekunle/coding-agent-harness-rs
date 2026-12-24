@@ -160,7 +160,7 @@ Kestrel can also remember things between sessions (`kestrel memory`), split work
 | Node.js, TypeScript | `npm install @kestrel-code/sdk` | [README](https://github.com/adeyemiadekunle/kestrel/blob/main/sdks/node/README.md) |
 | Python | `pip install kestrel-code-sdk` | [README](https://github.com/adeyemiadekunle/kestrel/blob/main/sdks/python/README.md) |
 | Rust | `cargo add kestrel-sdk` | [Documentation](https://docs.rs/kestrel-sdk) |
-| Browsers (WebAssembly) | `npm install @kestrel-code/wasm` | [Demo](https://github.com/adeyemiadekunle/kestrel/blob/main/crates/kestrel-wasm/web/index.html) |
+| Browsers (WebAssembly) | `npm install @kestrel-code/wasm` | [Example](https://github.com/adeyemiadekunle/kestrel/tree/main/examples/wasm-vite) |
 
 ```python
 from kestrel_sdk import KestrelClient

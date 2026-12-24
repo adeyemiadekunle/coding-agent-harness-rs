@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="description" content="Kestrel, a coding agent, running in your browser with WebAssembly." />
+    <title>Kestrel in the browser</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='%23d9743f' d='M1 4l7 3 7-3-5 6-2 4-2-4z'/></svg>" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 4l7 3 7-3-5 6-2 4-2-4z" /></svg>
+        kestrel
+      </h1>
+      <nav>
+        <a href="https://github.com/adeyemiadekunle/kestrel">source</a>
+        <a href="https://www.npmjs.com/package/@kestrel-code/wasm">npm</a>
+      </nav>
+      <button id="install" type="button" title="Copy the install command">copy install</button>
+    </header>
+    <main>
+      <p class="about">
+        Kestrel's core runs here as WebAssembly. Files and shell are in this page's memory, so nothing
+        touches your computer.
+      </p>
+      <section id="terminal" aria-label="Terminal">
+        <div class="bar">
+          <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span>kestrel</span>
+          <button id="expand" type="button" aria-pressed="false">expand</button>
+        </div>
+        <div id="screen">
+          <div id="log" role="log" aria-label="Conversation"></div>
+          <div id="suggestions"></div>
+          <form id="form">
+            <label for="input" class="mark" aria-hidden="true">›</label>
+            <textarea id="input" rows="1" aria-label="Message" autocomplete="off" autocapitalize="off" spellcheck="false" disabled></textarea>
+          </form>
+          <p id="hints" aria-live="polite"></p>
+          <p id="status">loading…</p>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
