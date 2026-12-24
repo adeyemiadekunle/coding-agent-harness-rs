@@ -19,12 +19,14 @@ use tempfile::TempDir;
 enum Reply {
     Say(&'static str),
     Call(&'static str, Value),
+    /// Several calls in one reply.
+    Calls(Vec<(&'static str, Value)>),
     /// Text and thinking that end at the output limit.
     Cut(&'static str),
     /// A tool call that the provider could not read, with its error.
     Garbled(u16, &'static str),
 }
-use Reply::{Call, Cut, Garbled, Say};
+use Reply::{Call, Calls, Cut, Garbled, Say};
 
 struct Scripted {
     replies: Mutex<VecDeque<Reply>>,
@@ -51,6 +53,20 @@ impl LlmProvider for Scripted {
                     arguments,
                     thought_signature: None,
                 })]
+            }
+            Some(Calls(calls)) => {
+                message.parts = calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, arguments))| {
+                        ContentPart::ToolCall(ToolCall {
+                            id: format!("call_{}_{i}", requests.len()),
+                            name: name.into(),
+                            arguments,
+                            thought_signature: None,
+                        })
+                    })
+                    .collect()
             }
             Some(Cut(text)) => {
                 cut = true;
@@ -129,6 +145,63 @@ fn python_available() -> bool {
         .arg("--version")
         .output()
         .is_ok_and(|out| out.status.success())
+}
+
+#[test]
+fn a_question_holds_the_first_edit_back_once() {
+    let edit = || write("a.txt", "new");
+    for (prompt, replies, edited) in [
+        ("Why is a.txt old?", vec![edit(), Say("Because")], false),
+        (
+            "Can you update a.txt?",
+            vec![edit(), edit(), Say("Done")],
+            true,
+        ),
+        (
+            "Update a.txt from x.com/?q=1",
+            vec![edit(), Say("Done")],
+            true,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let requests = replies.len();
+        let (provider, mut h) = harness(dir.path(), replies, AgentConfig::default());
+        let sink = CollectingEventSink::default();
+        h.run_prompt(prompt, Vec::new(), &sink).unwrap();
+        assert_eq!(provider.count(), requests, "{prompt}");
+        assert_eq!(dir.path().join("a.txt").exists(), edited, "{prompt}");
+        let held = provider.last_message(1).contains("not run yet");
+        assert_eq!(held, prompt.ends_with('?'), "{prompt}");
+    }
+}
+
+#[test]
+fn what_follows_a_held_edit_waits_too() {
+    let dir = TempDir::new().unwrap();
+    let both = Calls(vec![
+        ("read_file", json!({ "path": "b.txt" })),
+        ("write_file", json!({ "path": "a.txt", "content": "new" })),
+        ("bash", json!({ "command": "echo committed > log.txt" })),
+    ]);
+    let replies = vec![both.clone(), both, Say("Done")];
+    std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+    let (provider, mut h) = harness(dir.path(), replies, AgentConfig::default());
+    let sink = CollectingEventSink::default();
+    h.run_prompt("Can you add a.txt and commit it?", Vec::new(), &sink)
+        .unwrap();
+    let ran: Vec<String> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            HarnessEvent::ToolCallRequested { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ran, ["read_file", "read_file", "write_file", "bash"]);
+    assert!(provider.last_message(1).contains("not run yet"));
+    assert!(dir.path().join("log.txt").exists());
 }
 
 #[test]

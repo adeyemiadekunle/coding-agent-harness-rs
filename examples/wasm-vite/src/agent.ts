@@ -6,9 +6,15 @@ import { shorten, type Files, type ToolResult, type Workspace } from "./workspac
 const MAX_STEPS = 25;
 
 const SYSTEM_PROMPT = `You are Kestrel, a coding agent. You work on a small project in the user's browser, in /workspace.
-- Look before you change anything, and check your work with the project's tests.
+- A question gets an answer, not a change. When the user asks what, why or how, or only talks to you, change no files: look at what you need to know, answer, and offer the change if there is one to make.
+- When the user asks for a change, look first, make it, and check it with the project's tests.
+- Use tools without announcing them. Write only what the user needs to know, once, at the end.
 - bash has the usual text tools (ls, cat, grep, sed, awk, jq), but no network, git, Node.js or Python.
 - Keep replies short and plain. Your text is shown as it is, without Markdown.`;
+
+// Models like to fix what they were only asked about, so the first edit is held back once.
+const EDITS = ["edit_file", "write_file"];
+const CONFIRM_EDIT = `Not run yet. The user's message has a question in it. If it only asks something, such as why something fails, whether it is right or how you would do it, change nothing: answer now, describe the change, and offer to make it. If the user asks for the change itself, send this call again.`;
 
 interface ToolCall {
   id: string;
@@ -68,6 +74,7 @@ export class Agent {
     this.beforeTurn = await this.workspace.files();
     this.messages.push({ role: "user", parts: [{ type: "text", text: prompt }] });
 
+    let confirmEdits = /[?？؟](?![\p{L}\p{N}.])/u.test(prompt);
     for (let step = 0; step < MAX_STEPS; step++) {
       const { reply, nativeCalls, cutOff } = await this.ask(spec, model, on, signal);
       const { visible_text, tool_calls } = JSON.parse(
@@ -85,7 +92,19 @@ export class Agent {
       }
 
       // Every call gets a result, also after a stop, because models expect one.
+      // What follows an edit may count on it.
+      const firstEdit = confirmEdits ? calls.findIndex((call) => EDITS.includes(call.name)) : -1;
+      const held = firstEdit < 0 ? [] : calls.slice(firstEdit);
+      if (held.length) confirmEdits = false;
       for (const call of calls) {
+        if (held.includes(call)) {
+          const result = { is_error: false, content: CONFIRM_EDIT };
+          this.messages.push({
+            role: "tool",
+            parts: [{ type: "tool_result", tool_call_id: call.id, name: call.name, ...result }],
+          });
+          continue;
+        }
         const stopped = { is_error: true, content: "Not run: the user stopped the turn." };
         if (!signal.aborted) on.toolStart(call);
         const result = signal.aborted ? stopped : await this.call(call, signal);

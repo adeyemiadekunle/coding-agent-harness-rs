@@ -108,3 +108,19 @@ test("after a stop, the next message still works", async () => {
   await agent.run("And now?", "demo", second.model, on, new AbortController().signal);
   assert.match(second.asked[0].messages.map((m) => m.content).join("\n"), /stopped the turn[^]*And now\?/);
 });
+
+test("a question holds the first edit back once", async () => {
+  const edit = call("write_file", { path: "a.txt", content: "new" });
+  for (const [prompt, sent, edited] of [
+    ["Why is a.txt missing?", [edit, "Because"], false],
+    ["Can you add a.txt?", [edit, edit, "Done"], true],
+    ["Is a.txt there?", [edit + call("bash", { command: "touch a.txt" }), "No"], false],
+    ["Add a.txt from x.com/?q=1", [edit, "Done"], true],
+  ] as const) {
+    const { agent, workspace, on, signal } = setUp();
+    const { model, asked } = replies(...sent);
+    await agent.run(prompt, "demo", model, on, signal);
+    assert.equal(asked.length, sent.length, prompt);
+    assert.equal(!(await workspace.run("cat a.txt")).is_error, edited, prompt);
+  }
+});

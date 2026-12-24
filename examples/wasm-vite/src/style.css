@@ -110,7 +110,8 @@ main { flex: 1; padding-block: 12px 56px; }
 #log > * { margin-top: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .user { padding-left: 12px; border-left: 2px solid var(--accent); }
 .thinking, .note { color: var(--dim); }
-.thinking { font-style: italic; }
+.thinking summary { cursor: pointer; }
+.thinking div { font-style: italic; }
 .error, .failed summary::after { color: var(--bad); }
 
 .tool summary { cursor: pointer; list-style: none; }

@@ -133,7 +133,7 @@ async function submit(line: string) {
     const [name] = line.split(/\s/, 1);
     if (line.startsWith("!")) {
       const command = line.slice(1).trim();
-      const card = toolCard("bash", command);
+      const card = toolCard("bash", command, true);
       card.finish(await workspace.run(command, running.signal));
     } else if (Object.hasOwn(COMMANDS, name)) {
       await COMMANDS[name][2](line.slice(name.length).trim());
@@ -172,15 +172,17 @@ async function submit(line: string) {
 
 function listener(onOutput: () => void): Listener {
   let block: HTMLElement | undefined;
+  let shown = "";
   let card: ReturnType<typeof toolCard> | undefined;
   const append = (kind: string, delta: string) => {
     onOutput();
-    if (block?.className !== kind) {
+    if (kind !== shown) {
       delta = delta.trimStart();
       if (!delta) return;
-      block = add("div", kind);
+      block = kind === "thinking" ? thinkingBlock() : add("div", kind);
+      shown = kind;
     }
-    block.append(delta);
+    block?.append(delta);
     scroll();
   };
   return {
@@ -188,7 +190,7 @@ function listener(onOutput: () => void): Listener {
     thinking: (delta) => append("thinking", delta),
     toolStart: ({ name, arguments: args }) => {
       onOutput();
-      block = undefined;
+      shown = "";
       card = toolCard(name, String(args.command ?? args.code ?? args.path ?? args.pattern ?? ""));
     },
     toolEnd: (result) => card?.finish(result),
@@ -208,8 +210,17 @@ function add(tag: string, className: string, text = ""): HTMLElement {
 const note = (text: string) => void add("div", "note", text);
 const problem = (text: string) => void add("div", "error", text);
 
+/** What the model thinks is long and not meant for you, so it stays folded until you click it. */
+function thinkingBlock(): HTMLElement {
+  const block = add("details", "thinking");
+  const [summary, text] = [document.createElement("summary"), document.createElement("div")];
+  summary.textContent = "thinking";
+  block.append(summary, text);
+  return text;
+}
+
 /** One line for the call. A click shows all of the call and its result. */
-function toolCard(name: string, detail: string) {
+function toolCard(name: string, detail: string, open = false) {
   const card = add("details", "tool running") as HTMLDetailsElement;
   const [first, ...rest] = detail.split("\n");
   const [title, argument] = [document.createElement("b"), document.createElement("span")];
@@ -224,7 +235,8 @@ function toolCard(name: string, detail: string) {
       output.textContent = rest.length ? `${detail}\n\n${content}` : content;
       card.append(output);
       card.className = is_error ? "tool failed" : "tool done";
-      card.open = output.textContent.split("\n").length <= 30;
+      // Your own commands show their output, and so do failures, unless it is long.
+      card.open = (open || is_error) && output.textContent.split("\n").length <= 30;
       scroll();
     },
   };
