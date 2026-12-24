@@ -69,6 +69,7 @@ impl ApprovalHandler for StdinApprovalHandler {
     }
 
     fn confirm(&self, action_summary: &str) -> bool {
+        let _hold = crate::status::hold();
         eprint!("[approval] Allow {action_summary}? [y/N]: ");
         let _ = io::stderr().flush();
         let _reading = crate::process::TERMINAL_INPUT.lock().unwrap();
