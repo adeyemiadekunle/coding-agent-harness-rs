@@ -98,9 +98,22 @@ fn main() -> Result<()> {
                     }
                     Ok(())
                 }
-                McpAction::Login { name, no_verify } => {
-                    kestrel::mcp::keys::login(&config, name, *no_verify)
-                }
+                McpAction::Login {
+                    name,
+                    no_verify,
+                    oauth,
+                    token,
+                    no_browser,
+                } => kestrel::mcp::keys::login(
+                    &config,
+                    name,
+                    kestrel::mcp::keys::LoginOptions {
+                        no_verify: *no_verify,
+                        force_oauth: *oauth,
+                        force_token: *token,
+                        no_browser: *no_browser,
+                    },
+                ),
                 McpAction::Logout { name } => kestrel::mcp::keys::logout(&config, name),
             };
         }
@@ -356,6 +369,7 @@ fn main() -> Result<()> {
         eprintln!("note: {}", sanitize_terminal_inline(problem));
     }
     harness.add_mcp_skills(mcp.skills);
+    harness.add_mcp_prompts(mcp.prompts);
     extra_tools.extend(mcp.tools);
     if !extra_tools.is_empty() {
         harness.set_extra_deferred_tools(extra_tools);

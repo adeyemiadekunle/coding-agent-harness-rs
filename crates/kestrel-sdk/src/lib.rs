@@ -417,6 +417,7 @@ impl HeadlessHarnessBuilder {
             Default::default()
         };
         harness.add_mcp_skills(mcp.skills);
+        harness.add_mcp_prompts(mcp.prompts);
         let mut all_extra = config.build_custom_tools();
         all_extra.extend(mcp.tools);
         all_extra.extend(self.custom_tools);
@@ -649,11 +650,27 @@ impl HeadlessHarness {
         self.inner.commands.clone()
     }
 
-    /// Expands a `/command [args]` or `/skill [args]` input into its rendered prompt.
+    /// Expands a `/command [args]`, `/mcp:<server>:<prompt> [args]`, or `/skill [args]` input
+    /// into its rendered prompt.
+    ///
+    /// Images and errors of MCP servers are left out: use [`Self::try_expand_command`] for them.
     pub fn expand_command(&self, input: &str) -> Option<(String, String)> {
-        self.inner
-            .commands
-            .expand_slash_input(input, &self.inner.skills)
+        let expanded = self.try_expand_command(input).ok().flatten();
+        expanded.map(|(name, text, _)| (name, text))
+    }
+
+    /// Like [`Self::expand_command`], with the images of the prompt, and with the reason if an MCP
+    /// server did not give it.
+    #[allow(clippy::type_complexity)]
+    pub fn try_expand_command(
+        &self,
+        input: &str,
+    ) -> Result<Option<(String, String, Vec<ContentPart>)>> {
+        self.inner.commands.expand_slash_input_with_parts(
+            input,
+            &self.inner.skills,
+            Some(&self.inner.policy.canonical_root),
+        )
     }
 }
 

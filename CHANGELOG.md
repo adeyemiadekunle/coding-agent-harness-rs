@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Sign in to MCP servers in your browser**: `kestrel mcp login <server>` now does this for servers with OAuth, and Kestrel renews the sign-in by itself. `--no-browser` only prints the link, and `--token` asks for a key instead. A server that gives sign-in details of another server is refused.
+- **Resources and prompts of MCP servers**: the model can list and read a server's resources (`mcp_list_resources`, `mcp_read_resource`), with your approval like any other tool of a server. A server's prompts are commands, `/mcp:<server>:<prompt>`. `kestrel mcp list` counts both.
+- Images in the answers of MCP servers reach the model, after Kestrel has checked that they are whole and not too large. Hints such as "destructive" are shown when Kestrel asks for approval.
+
 ## [0.9.0] - 2026-12-24
 
 One OpenRouter key now gives Kestrel hundreds of models from many companies, and a live status shows what Kestrel is doing while you wait. You can also try Kestrel in your browser.

@@ -116,7 +116,7 @@ impl Sha256Hasher {
         }
     }
 
-    fn finalize_hex(mut self) -> String {
+    fn finalize_bytes(mut self) -> [u8; 32] {
         let bit_len = self.total_bytes.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -131,12 +131,27 @@ impl Sha256Hasher {
         let block = self.buf;
         Self::compress(&mut self.state, &block);
 
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            out.push_str(&format!("{word:08x}"));
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
         out
     }
+
+    fn finalize_hex(self) -> String {
+        let mut out = String::with_capacity(64);
+        for b in self.finalize_bytes() {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest returning raw 32 bytes.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256Hasher::new();
+    h.update(data);
+    h.finalize_bytes()
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 digest returning a 64-character lowercase hex string.

@@ -245,6 +245,104 @@ pub(crate) fn load_for(account: &str, base_url: &str) -> Result<Option<String>> 
     Ok(Some(key))
 }
 
+/// Like [`load_for`], but sees what another Kestrel saved since this one last looked.
+pub(crate) fn reload_for(account: &str, base_url: &str) -> Result<Option<String>> {
+    if let Some(path) = index_path() {
+        let cached = cache_name(&path, &entry_name(account, base_url));
+        cache().lock().unwrap().remove(&cached);
+    }
+    load_for(account, base_url)
+}
+
+/// Keeps other Kestrels from renewing the same saved key until the returned file is dropped.
+pub(crate) fn lock_for(account: &str, base_url: &str) -> Result<std::fs::File> {
+    let dir = index_path().context("no user config directory on this system")?;
+    let dir = dir.with_file_name("locks");
+    std::fs::create_dir_all(&dir)?;
+    let name = crate::plugins::sha256_hex(entry_name(account, base_url).as_bytes());
+    let file = std::fs::File::create(dir.join(&name[..16]))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Keeps values that are too long for one entry of the system's store in several.
+#[cfg(any(windows, test))]
+mod parts {
+    use anyhow::{Context, Result};
+
+    /// Windows takes 2560 bytes, and stores two for most characters.
+    const MAX_UNITS: usize = 1200;
+    const MARK: &str = "kestrel-parts:";
+
+    pub trait Store {
+        fn set(&self, entry: &str, value: &str) -> Result<()>;
+        fn get(&self, entry: &str) -> Result<String>;
+        fn delete(&self, entry: &str) -> Result<()>;
+    }
+
+    fn split(value: &str) -> Vec<String> {
+        let mut parts = vec![String::new()];
+        let mut units = 0;
+        for c in value.chars() {
+            if units + c.len_utf16() > MAX_UNITS {
+                parts.push(String::new());
+                units = 0;
+            }
+            units += c.len_utf16();
+            parts.last_mut().unwrap().push(c);
+        }
+        parts
+    }
+
+    /// The entries that hold the parts, if this value only says where they are.
+    fn names(entry: &str, value: &str) -> Option<Vec<String>> {
+        let (id, count) = value.strip_prefix(MARK)?.split_once(':')?;
+        let count: usize = count.parse().ok()?;
+        Some((0..count).map(|i| format!("{entry}#{id}.{i}")).collect())
+    }
+
+    pub fn set(store: &dyn Store, entry: &str, value: &str) -> Result<()> {
+        let old = store.get(entry).ok().and_then(|v| names(entry, &v));
+        let parts = split(value);
+        let mut new = Vec::new();
+        if parts.len() == 1 {
+            store.set(entry, value)?;
+        } else {
+            let id = crate::plugins::sha256_hex(value.as_bytes());
+            let mark = format!("{MARK}{}:{}", &id[..8], parts.len());
+            new = names(entry, &mark).unwrap_or_default();
+            // The parts first, so that the entry never points at something that is not there.
+            for (name, part) in new.iter().zip(&parts) {
+                store.set(name, part)?;
+            }
+            store.set(entry, &mark)?;
+        }
+        for name in old.into_iter().flatten().filter(|n| !new.contains(n)) {
+            let _ = store.delete(&name);
+        }
+        Ok(())
+    }
+
+    pub fn get(store: &dyn Store, entry: &str) -> Result<String> {
+        let value = store.get(entry)?;
+        match names(entry, &value) {
+            None => Ok(value),
+            Some(names) => names
+                .iter()
+                .map(|n| store.get(n).context("a part of the saved key is missing"))
+                .collect(),
+        }
+    }
+
+    pub fn delete(store: &dyn Store, entry: &str) -> Result<()> {
+        let value = store.get(entry).unwrap_or_default();
+        for name in names(entry, &value).into_iter().flatten() {
+            store.delete(&name)?;
+        }
+        store.delete(entry)
+    }
+}
+
 /// Trims a pasted key and refuses anything that cannot be sent in an HTTP header.
 pub fn clean_key(raw: &str) -> Result<String> {
     let key = raw.trim();
@@ -316,7 +414,7 @@ mod os_store {
 
 #[cfg(windows)]
 mod os_store {
-    use super::SERVICE;
+    use super::{parts, SERVICE};
     use anyhow::Result;
     use keyring_core::{api::CredentialStoreApi, Entry, Error};
 
@@ -327,19 +425,35 @@ mod os_store {
         Ok(store.build(SERVICE, entry, None)?)
     }
 
+    struct Manager;
+
+    impl parts::Store for Manager {
+        fn set(&self, entry: &str, value: &str) -> Result<()> {
+            Ok(open(entry)?.set_password(value)?)
+        }
+
+        fn get(&self, entry: &str) -> Result<String> {
+            Ok(open(entry)?.get_password()?)
+        }
+
+        fn delete(&self, entry: &str) -> Result<()> {
+            match open(entry)?.delete_credential() {
+                Ok(()) | Err(Error::NoEntry) => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+
     pub fn set(entry: &str, key: &str) -> Result<()> {
-        Ok(open(entry)?.set_password(key)?)
+        parts::set(&Manager, entry, key)
     }
 
     pub fn get(entry: &str) -> Result<String> {
-        Ok(open(entry)?.get_password()?)
+        parts::get(&Manager, entry)
     }
 
     pub fn delete(entry: &str) -> Result<()> {
-        match open(entry)?.delete_credential() {
-            Ok(()) | Err(Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        parts::delete(&Manager, entry)
     }
 }
 
@@ -439,6 +553,40 @@ mod tests {
         assert!(clean_key(" \n").is_err());
         assert!(clean_key("sk-abc\r\nX-Evil: 1").is_err());
         assert!(clean_key("sk abc").is_err());
+    }
+
+    #[test]
+    fn long_keys_are_kept_in_parts() {
+        #[derive(Default)]
+        struct Small(Mutex<BTreeMap<String, String>>);
+        impl parts::Store for Small {
+            fn set(&self, entry: &str, value: &str) -> Result<()> {
+                anyhow::ensure!(value.encode_utf16().count() * 2 <= 2560, "too long");
+                self.0.lock().unwrap().insert(entry.into(), value.into());
+                Ok(())
+            }
+            fn get(&self, entry: &str) -> Result<String> {
+                self.0.lock().unwrap().get(entry).cloned().context("none")
+            }
+            fn delete(&self, entry: &str) -> Result<()> {
+                self.0.lock().unwrap().remove(entry);
+                Ok(())
+            }
+        }
+        let store = Small::default();
+        let count = || store.0.lock().unwrap().len();
+        for (value, entries) in [
+            ("k".repeat(1200), 1),
+            ("é𝄞k".repeat(1500), 6),
+            ("j".into(), 1),
+        ] {
+            parts::set(&store, "a", &value).unwrap();
+            assert_eq!(parts::get(&store, "a").unwrap(), value);
+            assert_eq!(count(), entries);
+        }
+        parts::set(&store, "a", &"k".repeat(5000)).unwrap();
+        parts::delete(&store, "a").unwrap();
+        assert_eq!(count(), 0);
     }
 
     #[cfg(unix)]

@@ -154,7 +154,7 @@ name = "github"
 url = "https://api.githubcopilot.com/mcp/"
 ```
 
-`kestrel mcp login github` saves a key for a server, and `kestrel mcp list` shows whether each one works. Servers that only let you sign in through a browser are not supported yet.
+`kestrel mcp login github` signs in to a server in your browser, or asks for a key if the server takes one. `kestrel mcp list` shows whether each server works. Kestrel can also read a server's resources, and its prompts are commands: `/mcp:<server>:<prompt>`.
 
 **Plugins** bundle skills, commands, tools, hooks and MCP servers. Install one from a folder or a Git address with `kestrel plugin install <source>`, and allow it to run programs with `kestrel plugin trust <name>`.
 

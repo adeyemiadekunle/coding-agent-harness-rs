@@ -1535,14 +1535,10 @@ fn submit(
     worker_rx: &mut Option<Receiver<WorkerMsg>>,
     config: &mut HarnessConfig,
 ) {
-    let prompt_to_run = if line.starts_with('/') {
-        match handle_tui_slash(app, &line, harness_slot, config) {
-            Some(expanded) => expanded,
-            None => return,
-        }
-    } else {
-        line.clone()
-    };
+    let is_command = line.starts_with('/');
+    if is_command && !handle_tui_slash(app, &line, harness_slot, config) {
+        return;
+    }
 
     if let Some(mut h) = harness_slot.take() {
         app.chat.push(ChatEntry::User(line.clone()));
@@ -1556,8 +1552,12 @@ fn submit(
         std::thread::spawn(move || {
             let sink = ChannelEventSink(tx.clone());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                h.run_prompt(&prompt_to_run, Vec::new(), &sink)
-                    .map_err(|e| format!("{e:#}"))
+                let result = if is_command {
+                    h.run_command(&line, &sink)
+                } else {
+                    h.run_prompt(&line, Vec::new(), &sink)
+                };
+                result.map_err(|e| format!("{e:#}"))
             }))
             .unwrap_or_else(|_| Err("internal error: the agent crashed".into()));
             let _ = tx.send(WorkerMsg::Finished(Box::new(h), res));
@@ -1565,12 +1565,13 @@ fn submit(
     }
 }
 
+/// Runs a command of the TUI itself. Returns whether the line starts a turn instead.
 fn handle_tui_slash(
     app: &mut TuiApp,
     line: &str,
     harness_slot: &mut Option<AgentHarness>,
     config: &mut HarnessConfig,
-) -> Option<String> {
+) -> bool {
     let mut parts = line.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
@@ -1696,7 +1697,7 @@ fn handle_tui_slash(
                     Ok(p) => p,
                     Err(e) => {
                         app.chat.push(ChatEntry::Error(format!("{e:#}")));
-                        return None;
+                        return false;
                     }
                 }
             };
@@ -1753,9 +1754,8 @@ fn handle_tui_slash(
         }
         _ => {
             if let Some(h) = harness_slot.as_ref() {
-                if let Some((resolved, expanded)) = h.commands.expand_slash_input(line, &h.skills) {
-                    app.status_message = format!("Running /{resolved}...");
-                    return Some(expanded);
+                if h.commands.find(line, &h.skills).is_some() {
+                    return true;
                 }
             }
             app.chat.push(ChatEntry::System(format!(
@@ -1763,7 +1763,7 @@ fn handle_tui_slash(
             )));
         }
     }
-    None
+    false
 }
 
 #[cfg(test)]

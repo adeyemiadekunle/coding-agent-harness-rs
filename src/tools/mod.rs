@@ -2,6 +2,7 @@ pub mod bash_tool;
 pub mod custom_tools;
 pub mod fs_tools;
 pub mod gate;
+pub mod mcp_tools;
 pub mod memory_tools;
 pub mod patch;
 pub mod plan_tool;

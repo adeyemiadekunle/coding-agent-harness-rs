@@ -5,7 +5,7 @@ use crate::llm::capabilities::{
     builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind, SystemRoleMode, ToolCallMode,
 };
 use crate::llm::ClientOptions;
-use crate::mcp::McpServerConfig;
+use crate::mcp::{McpClient, McpPromptSpec, McpServerConfig};
 use crate::policy::PermissionMode;
 use crate::router::RouterConfig;
 use crate::sandbox::SandboxMode;
@@ -74,8 +74,10 @@ impl std::fmt::Debug for MainConnection {
 /// What the MCP servers offer, and what went wrong.
 #[derive(Default)]
 pub struct McpConnections {
+    pub clients: Vec<std::sync::Arc<McpClient>>,
     pub tools: Vec<std::sync::Arc<dyn Tool>>,
     pub skills: Vec<SkillRecord>,
+    pub prompts: Vec<(std::sync::Arc<McpClient>, McpPromptSpec)>,
     pub connected: bool,
     pub problems: Vec<String>,
 }
@@ -610,13 +612,29 @@ impl HarnessConfig {
     /// Starts or connects to the `[[mcp_servers]]`, all at the same time.
     pub fn connect_mcp(&self) -> McpConnections {
         let mut all = McpConnections::default();
+        let mut resource_clients = Vec::new();
         for (cfg, found) in self.mcp_servers.iter().zip(self.connect_each_mcp()) {
+            for client in &found.clients {
+                if client.supports_resources() {
+                    resource_clients.push(client.clone());
+                }
+            }
+            all.clients.extend(found.clients);
             all.tools.extend(found.tools);
             all.skills.extend(found.skills);
+            all.prompts.extend(found.prompts);
             all.connected |= found.connected;
             let problems = found.problems.iter();
             all.problems
                 .extend(problems.map(|p| format!("MCP server `{}`: {p}", cfg.name)));
+        }
+        if !resource_clients.is_empty() {
+            all.tools.push(std::sync::Arc::new(
+                crate::tools::mcp_tools::McpListResourcesTool::new(resource_clients.clone()),
+            ));
+            all.tools.push(std::sync::Arc::new(
+                crate::tools::mcp_tools::McpReadResourceTool::new(resource_clients),
+            ));
         }
         all
     }
@@ -633,6 +651,7 @@ impl HarnessConfig {
                 }
             };
             found.connected = true;
+            found.clients.push(client.clone());
             match client.list_skills() {
                 Ok((skills, problems)) => {
                     found.skills = skills.into_iter().map(SkillRecord::from).collect();
@@ -640,10 +659,21 @@ impl HarnessConfig {
                 }
                 Err(e) => found.problems.push(format!("no skills: {e:#}")),
             }
+            if client.supports_prompts() {
+                match client.list_prompts() {
+                    Ok(prompts) => {
+                        found.prompts = prompts.into_iter().map(|p| (client.clone(), p)).collect();
+                    }
+                    Err(e) => found.problems.push(format!("no prompts: {e:#}")),
+                }
+            }
             match client.bridge_all_tools() {
                 Ok(tools) => found.tools = tools,
-                // A server may have only skills.
-                Err(_) if !found.skills.is_empty() => {}
+                // A server may have only skills, resources, or prompts.
+                Err(_)
+                    if !found.skills.is_empty()
+                        || !found.prompts.is_empty()
+                        || client.supports_resources() => {}
                 Err(e) => found.problems.push(format!("no tools: {e:#}")),
             }
             found
