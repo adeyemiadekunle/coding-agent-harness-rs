@@ -76,6 +76,8 @@ struct MemoryFile {
 pub struct MemoryStore {
     workspace_path: PathBuf,
     global_path: Option<PathBuf>,
+    /// The project that its memories must stay inside of.
+    workspace: Option<PathBuf>,
     io_lock: Mutex<()>,
 }
 
@@ -104,6 +106,7 @@ impl MemoryStore {
         Self {
             workspace_path,
             global_path,
+            workspace: Some(workspace_root.to_path_buf()),
             io_lock: Mutex::new(()),
         }
     }
@@ -113,6 +116,7 @@ impl MemoryStore {
         Self {
             workspace_path,
             global_path,
+            workspace: None,
             io_lock: Mutex::new(()),
         }
     }
@@ -127,12 +131,26 @@ impl MemoryStore {
 
     fn path_for_scope(&self, scope: MemoryScope) -> Result<&Path> {
         match scope {
-            MemoryScope::Workspace => Ok(&self.workspace_path),
+            MemoryScope::Workspace => {
+                let path = &self.workspace_path;
+                if let Some(root) = &self.workspace {
+                    for file in [path.clone(), Self::lock_path(path)] {
+                        crate::policy::inside(root, &file).with_context(|| {
+                            format!("{} is a link out of the project", file.display())
+                        })?;
+                    }
+                }
+                Ok(path)
+            }
             MemoryScope::Global => self
                 .global_path
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("global memory directory unavailable")),
         }
+    }
+
+    fn lock_path(path: &Path) -> PathBuf {
+        path.with_extension("json.lock")
     }
 
     /// Keeps other Kestrel processes from changing the store between our read and our write.
@@ -142,7 +160,7 @@ impl MemoryStore {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed creating memory dir {}", parent.display()))?;
         }
-        let lock_path = path.with_extension("json.lock");
+        let lock_path = Self::lock_path(path);
         let file = std::fs::File::create(&lock_path)
             .with_context(|| format!("failed opening {}", lock_path.display()))?;
         file.lock()
@@ -252,7 +270,8 @@ impl MemoryStore {
         let _guard = self.io_lock.lock().unwrap();
         let mut out = Vec::new();
         if scope.is_none() || scope == Some(MemoryScope::Workspace) {
-            if let Ok(mf) = Self::read_file(&self.workspace_path) {
+            let own = self.path_for_scope(MemoryScope::Workspace);
+            if let Ok(mf) = own.and_then(Self::read_file) {
                 for mut e in mf.entries {
                     e.scope = MemoryScope::Workspace;
                     out.push(e);

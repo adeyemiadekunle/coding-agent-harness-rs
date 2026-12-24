@@ -6,7 +6,25 @@ use crate::policy::PermissionMode;
 use crate::tools::truncate_output;
 use anyhow::Result;
 use std::path::Path;
-use std::process::Command;
+
+/// Files with instructions for the model, which it always gets.
+const INSTRUCTION_FILES: [&str; 5] = [
+    "AGENTS.md",
+    "KESTREL.md",
+    "CLAUDE.md",
+    ".kestrel/instructions.md",
+    ".harness/instructions.md",
+];
+
+/// Instruction files that are not used, because they are links to somewhere outside of the project.
+pub fn skipped_instructions(workspace_root: &Path) -> Vec<&'static str> {
+    let there = |name: &&str| workspace_root.join(name).symlink_metadata().is_ok();
+    INSTRUCTION_FILES
+        .into_iter()
+        .filter(there)
+        .filter(|name| crate::policy::inside(workspace_root, Path::new(name)).is_none())
+        .collect()
+}
 
 /// Builds the system prompt for the workspace, OS, permission mode, and any project instruction files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`).
 pub fn build_system_prompt(
@@ -48,16 +66,12 @@ pub fn build_system_prompt(
         mode.as_str()
     );
 
-    for rule_rel in [
-        "AGENTS.md",
-        "KESTREL.md",
-        "CLAUDE.md",
-        ".kestrel/instructions.md",
-        ".harness/instructions.md",
-    ] {
-        let rule_path = workspace_root.join(rule_rel);
-        if rule_path.is_file() {
+    for rule_rel in INSTRUCTION_FILES {
+        // A link to a file elsewhere, such as one with keys, would send that file to the model.
+        let rule_path = crate::policy::inside(workspace_root, Path::new(rule_rel));
+        if let Some(rule_path) = rule_path.filter(|p| p.is_file()) {
             if let Ok(content) = std::fs::read_to_string(&rule_path) {
+                let content = crate::secrets::redact(&content, workspace_root).unwrap_or(content);
                 let capped = if content.len() > 8000 {
                     format!(
                         "{}...\n[truncated]",
@@ -140,10 +154,7 @@ fn git_state(root: &Path) -> Option<(String, String)> {
         return None;
     }
     let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
+        let out = crate::git::look(root, args)
             .ok()
             .filter(|out| out.status.success())?;
         Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())

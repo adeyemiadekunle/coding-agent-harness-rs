@@ -33,13 +33,19 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 ```
 
-Then check that it works:
+Servers in a project's `kestrel.toml` stay off until you allow them, also in your own projects, because a server is a program that can do anything you can. Read the file, then run this in the project, and again whenever you change these settings:
+
+```bash
+kestrel trust
+```
+
+Servers in your own settings file, which `kestrel doctor` shows, need no such step. Then check that it works:
 
 ```bash
 kestrel mcp list
 ```
 
-This shows whether each server is connected, how you are signed in, and what it offers. In a project that came from someone else, its servers stay off until you have read the file and run `kestrel trust`.
+This shows whether each server is connected, how you are signed in, and what it offers.
 
 ## Sign in
 

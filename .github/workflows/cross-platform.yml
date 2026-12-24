@@ -28,5 +28,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: nightly-${{ matrix.os }}
+      # Ubuntu does not let programs make the namespaces of the sandbox unless this is off.
+      - name: Install the sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # Without a sandbox, the tests that need one skip themselves.
+      - name: Expect a sandbox
+        if: runner.os != 'Windows'
+        shell: bash
+        run: echo "KESTREL_TEST_EXPECT_SANDBOX=1" >> "$GITHUB_ENV"
       - name: Workspace Test Suite
         run: cargo test --workspace --no-fail-fast

@@ -2,7 +2,9 @@ use crate::intel::diagnostics::run_workspace_diagnostics;
 use crate::intel::repo_map::build_repo_map;
 use crate::llm::types::ToolDefinition;
 use crate::paths::PathExt;
+use crate::policy::{ActionKind, PermissionMode, WorkspacePolicy};
 use crate::sandbox::is_secret_env_var;
+use crate::sandbox::{self, Access, SandboxMode};
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -272,17 +274,42 @@ impl Drop for ClearOnDrop {
 }
 
 impl LspSession {
-    fn start(cfg: &LspServerConfig, workspace_root: &Path, timeout: Duration) -> Result<Self> {
-        let mut cmd = Command::new(&cfg.command);
-        // Language servers run project code (build scripts, plugins), which has no business with
-        // the API keys in our environment.
+    /// Language servers run project code, such as build scripts and plugins, so they get the same
+    /// sandbox as commands. With `only_reads` they cannot change the project either.
+    fn start(
+        cfg: &LspServerConfig,
+        workspace_root: &Path,
+        timeout: Duration,
+        confined: bool,
+        only_reads: bool,
+    ) -> Result<Self> {
+        let mut cmd = if confined {
+            let access = Access {
+                writable: !only_reads,
+                also_writable: Vec::new(),
+                protect_git: true,
+            };
+            let args: Vec<&str> = cfg.args.iter().map(String::as_str).collect();
+            let mut cmd = sandbox::confined(&cfg.command, &args, workspace_root, &access)?;
+            // The usual places for what Go keeps cannot be written to.
+            for (name, dir) in [("GOCACHE", "go-build"), ("GOPLSCACHE", "gopls")] {
+                if std::env::var_os(name).is_none() {
+                    cmd.env(name, std::env::temp_dir().join("kestrel-lsp").join(dir));
+                }
+            }
+            cmd
+        } else {
+            let mut cmd = Command::new(&cfg.command);
+            cmd.args(&cfg.args);
+            cmd
+        };
+        // Project code has no business with the API keys in our environment.
         for (key, _) in std::env::vars_os() {
             if key.to_str().is_some_and(is_secret_env_var) {
                 cmd.env_remove(&key);
             }
         }
-        cmd.args(&cfg.args)
-            .current_dir(workspace_root)
+        cmd.current_dir(workspace_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -378,8 +405,9 @@ impl LspSession {
         };
 
         let root_uri = path_to_file_uri(workspace_root);
-        let init_params = json!({
-            "processId": std::process::id(),
+        let mut init_params = json!({
+            // A server in the sandbox may not see our process, and would think that we are gone.
+            "processId": (!confined).then(std::process::id),
             "rootUri": root_uri,
             "capabilities": {
                 "textDocument": {
@@ -391,6 +419,13 @@ impl LspSession {
                 }
             }
         });
+        if only_reads && cfg.language.eq_ignore_ascii_case("rust") {
+            init_params["initializationOptions"] = json!({
+                "cargo": { "buildScripts": { "enable": false } },
+                "procMacro": { "enable": false },
+                "checkOnSave": false
+            });
+        }
         let _ = session.request("initialize", init_params)?;
         session.notify("initialized", json!({}))?;
         Ok(session)
@@ -499,12 +534,17 @@ impl Drop for LspSession {
 
 /// Lazy on-demand LSP manager. Constructing `LspManager` spawns zero processes;
 /// language servers are launched only on the first LSP query for a matching extension.
+#[derive(Clone)]
 pub struct LspManager {
     workspace_root: PathBuf,
-    configs: Vec<LspServerConfig>,
-    sessions: Mutex<HashMap<String, Arc<LspSession>>>,
+    configs: Arc<Vec<LspServerConfig>>,
+    /// By language, and whether the server can only read.
+    sessions: Arc<Mutex<Sessions>>,
     timeout: Duration,
+    policy: Option<WorkspacePolicy>,
 }
+
+type Sessions = HashMap<(String, bool), Arc<LspSession>>;
 
 impl LspManager {
     pub fn new(workspace_root: PathBuf, custom_servers: Vec<LspServerConfig>) -> Self {
@@ -524,9 +564,18 @@ impl LspManager {
         }
         Self {
             workspace_root,
-            configs: merged,
-            sessions: Mutex::new(HashMap::new()),
+            configs: Arc::new(merged),
+            sessions: Arc::default(),
             timeout: Duration::from_secs(15),
+            policy: None,
+        }
+    }
+
+    /// The same servers, for somebody with these permissions.
+    pub fn for_policy(&self, policy: &WorkspacePolicy) -> Self {
+        Self {
+            policy: Some(policy.clone()),
+            ..self.clone()
         }
     }
 
@@ -553,14 +602,21 @@ impl LspManager {
             )
         })?;
 
-        let lang_key = cfg.language.to_ascii_lowercase();
+        let mode = self.policy.as_ref().map(|p| p.mode).unwrap_or_default();
+        let only_reads = mode == PermissionMode::ReadOnly;
+        let language = cfg.language.to_ascii_lowercase();
         // Held while starting, so parallel queries share one server instead of racing to spawn two.
         let mut sessions = self.sessions.lock().unwrap();
-        if let Some(existing) = sessions.get(&lang_key) {
-            if existing.alive.load(Ordering::SeqCst) {
-                return Ok(existing.clone());
+        // One that was started with more permissions will do too.
+        for key in [(language.clone(), false), (language.clone(), true)] {
+            if key.1 && !only_reads {
+                continue;
             }
-            sessions.remove(&lang_key);
+            match sessions.get(&key) {
+                Some(s) if s.alive.load(Ordering::SeqCst) => return Ok(s.clone()),
+                Some(_) => drop(sessions.remove(&key)),
+                None => {}
+            }
         }
 
         if !binary_exists(&cfg.command) {
@@ -571,8 +627,37 @@ impl LspManager {
             );
         }
 
-        let started = Arc::new(LspSession::start(cfg, &self.workspace_root, self.timeout)?);
-        sessions.insert(lang_key, started.clone());
+        let wanted = self
+            .policy
+            .as_ref()
+            .map(|p| p.sandbox_mode)
+            .unwrap_or_default();
+        let available = sandbox::os_sandbox_available();
+        let confined = match wanted {
+            _ if only_reads => true,
+            SandboxMode::Auto => available,
+            SandboxMode::OsEnforced => true,
+            SandboxMode::EnvScrub | SandboxMode::None => false,
+        };
+        if confined && !available {
+            bail!(
+                "'{}' was not started, because it can run code of the project and there is no sandbox here",
+                cfg.command
+            );
+        }
+        if let Some(policy) = self.policy.as_ref().filter(|_| !confined) {
+            let command = format!("{} {}", cfg.command, cfg.args.join(" "));
+            policy.check_action(&ActionKind::ShellCommand(command.trim().to_string()))?;
+        }
+
+        let started = Arc::new(LspSession::start(
+            cfg,
+            &self.workspace_root,
+            self.timeout,
+            confined,
+            only_reads,
+        )?);
+        sessions.insert((language, only_reads), started.clone());
         Ok(started)
     }
 
@@ -844,7 +929,7 @@ impl Tool for LspDefinitionTool {
             Err(e) => return ToolOutput::err(e.to_string()),
         };
 
-        match ctx.lsp.definition(&path, line, col) {
+        match ctx.lsp.for_policy(&ctx.policy).definition(&path, line, col) {
             Ok(locs) => {
                 ToolOutput::ok(serde_json::to_string_pretty(&locs).unwrap_or_else(|_| "[]".into()))
             }
@@ -905,7 +990,7 @@ impl Tool for LspReferencesTool {
             Err(e) => return ToolOutput::err(e.to_string()),
         };
 
-        match ctx.lsp.references(&path, line, col, incl) {
+        match ctx.lsp.for_policy(&ctx.policy).references(&path, line, col, incl) {
             Ok(locs) => ToolOutput::ok(
                 serde_json::to_string_pretty(&locs).unwrap_or_else(|_| "[]".into()),
             ),
@@ -957,7 +1042,7 @@ impl Tool for LspHoverTool {
             Err(e) => return ToolOutput::err(e.to_string()),
         };
 
-        match ctx.lsp.hover(&path, line, col) {
+        match ctx.lsp.for_policy(&ctx.policy).hover(&path, line, col) {
             Ok(txt) => ToolOutput::ok(truncate_output(&txt, 16_000, 200)),
             Err(e) => ToolOutput::ok(
                 serde_json::to_string_pretty(&json!({
@@ -1001,7 +1086,7 @@ impl Tool for LspSymbolsTool {
             Err(e) => return ToolOutput::err(e.to_string()),
         };
 
-        match ctx.lsp.document_symbols(&path) {
+        match ctx.lsp.for_policy(&ctx.policy).document_symbols(&path) {
             Ok(syms) => {
                 ToolOutput::ok(serde_json::to_string_pretty(&syms).unwrap_or_else(|_| "[]".into()))
             }
@@ -1051,7 +1136,7 @@ impl Tool for LspDiagnosticsTool {
             Err(e) => return ToolOutput::err(e.to_string()),
         };
 
-        match ctx.lsp.diagnostics(&path) {
+        match ctx.lsp.for_policy(&ctx.policy).diagnostics(&path) {
             Ok(diags) => {
                 ToolOutput::ok(serde_json::to_string_pretty(&diags).unwrap_or_else(|_| "[]".into()))
             }

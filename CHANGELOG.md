@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Sign in to MCP servers in your browser**: `kestrel mcp login <server>` now does this for servers with OAuth, and Kestrel renews the sign-in by itself. `--no-browser` only prints the link, and `--token` asks for a key instead. A server that gives sign-in details of another server is refused.
 - **Resources and prompts of MCP servers**: the model can list and read a server's resources (`mcp_list_resources`, `mcp_read_resource`), with your approval like any other tool of a server. A server's prompts are commands, `/mcp:<server>:<prompt>`. `kestrel mcp list` counts both.
 - Images in the answers of MCP servers reach the model, after Kestrel has checked that they are whole and not too large. Hints such as "destructive" are shown when Kestrel asks for approval.
+- `kestrel doctor` shows whether commands run in a sandbox, and Kestrel says so at the start if yours cannot. On Linux this needs `bubblewrap`; Windows has no sandbox yet.
+
+### Changed
+- A model has to be chosen. Without one, `kestrel run` used an offline demo that claimed to have fixed a bug. Now it fails and says what to do. `--model mock://demo` still starts the demo, which says that it is one.
+- "Always allow" for a command allows that exact command. It used to allow every command until you closed Kestrel. For a tool of an MCP server, the question also shows what the tool is called with.
+- The box that asks for approval shows the whole command, and long ones scroll.
+- For Rust programs: `LlmError` has a new variant, `NoModel`.
+
+### Security
+- The Git settings of a project can no longer start programs when Kestrel looks at the project. This happened even in `read-only` mode. Where Kestrel needs such a program, for a worktree or a merge, it runs in the sandbox.
+- Language servers run in the sandbox, because they run code of the project. In `read-only` mode they cannot change the project, and do not start where there is no sandbox. In `interactive` mode without a sandbox, Kestrel asks first.
+- Links in a project can no longer make Kestrel write outside of it, or send a file from elsewhere to the model as instructions.
+- An API key in the `.env` of a project that you do not trust no longer replaces your own.
+- Sandboxed commands could read the environment that Kestrel was started with, and with it API keys. Now those are kept where only Kestrel can read them.
+- Sandboxed commands cannot change a repository's Git settings or hooks, which could start programs the next time you use Git. On Linux they no longer see other programs, or reach your desktop session or Docker.
+- Questions show control characters, which could hide a part of a command.
+
+### Fixed
+- `kestrel mcp list` and `login` say that a server is off until you run `kestrel trust`. They used to say that there is no such server.
 
 ## [0.9.0] - 2026-12-24
 

@@ -304,6 +304,45 @@ pub fn install_signal_forwarding() {
     }
 }
 
+/// Moves the values of secret variables to where only this process can read them.
+///
+/// Other programs of the same user, also those in the macOS sandbox, can read the environment that a
+/// process was started with. The variables keep working, for this process and those it starts.
+///
+/// Call it first in `main`, before there are other threads.
+pub fn hide_secret_environment() {
+    #[cfg(unix)]
+    // SAFETY: there is only one thread, so nothing else uses the environment. Each pointer comes
+    // from the list that the system made for this process, whose texts are writable and end in 0.
+    unsafe {
+        extern "C" {
+            static environ: *const *mut libc::c_char;
+        }
+        let mut entries = Vec::new();
+        let mut next = environ;
+        while !next.is_null() && !(*next).is_null() {
+            entries.push(*next);
+            next = next.add(1);
+        }
+        for entry in entries {
+            let text = std::ffi::CStr::from_ptr(entry).to_bytes().to_vec();
+            let Some(at) = text.iter().position(|b| *b == b'=') else {
+                continue;
+            };
+            use std::os::unix::ffi::OsStrExt;
+            let (name, value) = (&text[..at], &text[at + 1..]);
+            if !std::str::from_utf8(name).is_ok_and(crate::sandbox::is_secret_env_var) {
+                continue;
+            }
+            let name = std::ffi::OsStr::from_bytes(name);
+            // Removed first, or the new value could be put in the old place.
+            std::env::remove_var(name);
+            libc::memset(entry.add(at + 1).cast(), 0, value.len());
+            std::env::set_var(name, std::ffi::OsStr::from_bytes(value));
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

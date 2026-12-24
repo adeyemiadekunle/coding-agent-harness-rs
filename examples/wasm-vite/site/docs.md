@@ -32,7 +32,7 @@ Save a key for that provider, or choose a model from a provider you have a key f
 kestrel auth login anthropic
 ```
 
-A key in an environment variable or in the project's `.env` is used first. If Kestrel uses the wrong one, `kestrel auth list` shows where it comes from.
+A key in an environment variable is used first, and so is one in the `.env` of a project that you trust. If Kestrel uses the wrong one, `kestrel auth list` shows where it comes from.
 
 ### The model is slow, or does not answer
 

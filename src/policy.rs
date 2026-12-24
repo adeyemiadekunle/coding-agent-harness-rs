@@ -70,7 +70,9 @@ impl ApprovalHandler for StdinApprovalHandler {
 
     fn confirm(&self, action_summary: &str) -> bool {
         let _hold = crate::status::hold();
-        eprint!("[approval] Allow {action_summary}? [y/N]: ");
+        // Later lines are indented, so that they cannot pass for a prompt of their own.
+        let shown = visible(action_summary).replace('\n', "\n    ");
+        eprint!("[approval] Allow {shown}? [y/N]: ");
         let _ = io::stderr().flush();
         let _reading = crate::process::TERMINAL_INPUT.lock().unwrap();
         #[cfg(unix)]
@@ -102,6 +104,9 @@ pub struct ApprovalRequest {
     pub reply_tx: mpsc::Sender<ApprovalDecision>,
 }
 
+/// Comes between the name of a tool from elsewhere and what it is called with.
+pub(crate) const TOOL_ARGUMENTS: &str = "\nwith ";
+
 /// Non-stdin channel-based approval handler used by interactive UIs (such as the `ratatui` TUI)
 /// to display a modal confirmation dialog without blocking or corrupting raw terminal mode.
 pub struct ChannelApprovalHandler {
@@ -117,17 +122,39 @@ impl ChannelApprovalHandler {
         }
     }
 
-    /// "Always allow" category. External tools and skills each have their own, so approving one
-    /// never approves the others.
+    /// "Always allow" category. A command, a skill and a tool from elsewhere each have their own, so
+    /// approving one never approves the others. For a tool it does not matter what it is called with.
     pub fn category_for_summary(summary: &str) -> String {
-        if summary.starts_with("use external tool ") || summary.starts_with("load skill ") {
-            return summary.to_ascii_lowercase();
+        if summary.starts_with("use external tool ") {
+            return summary
+                .split(TOOL_ARGUMENTS)
+                .next()
+                .unwrap_or(summary)
+                .to_string();
+        }
+        if summary.starts_with("run command ") || summary.starts_with("load skill ") {
+            return summary.to_string();
         }
         summary
             .split_whitespace()
             .next()
             .unwrap_or("action")
             .to_ascii_lowercase()
+    }
+
+    /// What "always allow" would allow, for the user.
+    pub fn always_label(summary: &str) -> &'static str {
+        if summary.starts_with("run command ") {
+            "this exact command"
+        } else if summary.starts_with("use external tool ") {
+            "this tool"
+        } else if summary.starts_with("load skill ") {
+            "this skill"
+        } else if summary.starts_with("write ") {
+            "all file changes"
+        } else {
+            "this"
+        }
     }
 }
 
@@ -139,7 +166,7 @@ impl ApprovalHandler for ChannelApprovalHandler {
         }
         let (reply_tx, reply_rx) = mpsc::channel();
         let req = ApprovalRequest {
-            action_summary: action_summary.to_string(),
+            action_summary: visible(action_summary),
             reply_tx,
         };
         if self.req_tx.lock().unwrap().send(req).is_err() {
@@ -214,7 +241,9 @@ impl WorkspacePolicy {
         // Walk up until an existing ancestor is found, canonicalize it, and verify confinement.
         let mut remainder = Vec::new();
         let mut cursor = normalized.as_path();
-        while !cursor.exists() {
+        // Not `exists`, which follows links: writing to a link whose target is missing would create
+        // the target, wherever that is.
+        while cursor.symlink_metadata().is_err() {
             if let Some(name) = cursor.file_name() {
                 remainder.push(name.to_os_string());
             }
@@ -224,9 +253,9 @@ impl WorkspacePolicy {
             }
         }
 
-        let canon_ancestor = cursor
-            .canonical()
-            .with_context(|| format!("failed to canonicalize ancestor for '{}'", raw_path))?;
+        let canon_ancestor = cursor.canonical().with_context(|| {
+            format!("'{raw_path}' leads through a link to something that is not there")
+        })?;
         if !canon_ancestor.starts_with(&self.canonical_root) {
             bail!(
                 "path '{}' escapes workspace root '{}'",
@@ -294,6 +323,28 @@ impl WorkspacePolicy {
             }
         }
     }
+}
+
+/// Where a file that Kestrel reads or writes by itself really is, if that is inside `root`. A
+/// project can hold links to anywhere.
+pub(crate) fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
+    let policy = WorkspacePolicy::new(root.to_path_buf(), PermissionMode::ReadOnly).ok()?;
+    policy.resolve_workspace_path(&path.to_string_lossy()).ok()
+}
+
+/// Shows control characters instead of sending them to the terminal, where they could hide a part
+/// of what the user is asked to approve.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hides = matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+        match c {
+            '\n' | '\t' => out.push(c),
+            _ if c.is_control() || hides => out.extend(c.escape_unicode()),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {

@@ -111,6 +111,8 @@ pub struct TuiApp {
     pub command_picker_idx: usize,
     pub palette_entries: Vec<PaletteEntry>,
     pub pending_approval: Option<ApprovalRequest>,
+    /// The first line shown of what is to be approved.
+    approval_scroll: std::cell::Cell<usize>,
     pub key_prompt: Option<KeyPrompt>,
     pub should_quit: bool,
     /// Messages for the running turn that the model has not seen yet.
@@ -286,6 +288,7 @@ impl TuiApp {
             command_picker_idx: 0,
             palette_entries: Self::build_palette_entries(harness),
             pending_approval: None,
+            approval_scroll: Default::default(),
             key_prompt: None,
             should_quit: false,
             steering: Vec::new(),
@@ -300,6 +303,11 @@ impl TuiApp {
             app.active_model,
             app.permission_mode.as_str()
         )));
+        let runs_unasked = harness.policy.mode == PermissionMode::WorkspaceWrite;
+        let note = crate::sandbox::missing_note(harness.policy.sandbox_mode);
+        if let Some(note) = note.filter(|_| runs_unasked) {
+            app.chat.push(ChatEntry::System(note.into()));
+        }
         app
     }
 
@@ -521,6 +529,12 @@ impl TuiApp {
             let text = std::mem::take(&mut self.streaming_text);
             self.chat.push(ChatEntry::Assistant(text));
         }
+    }
+
+    /// Moves through the text of what is to be approved.
+    pub fn scroll_approval(&mut self, lines: isize) {
+        let from = self.approval_scroll.get();
+        self.approval_scroll.set(from.saturating_add_signed(lines));
     }
 
     pub fn render(&self, f: &mut Frame) {
@@ -881,52 +895,87 @@ impl TuiApp {
         }
 
         if let Some(ref req) = self.pending_approval {
-            let area = centered_rect(68, 34, f.area());
-            f.render_widget(Clear, area);
-            let cat = ChannelApprovalHandler::category_for_summary(&req.action_summary);
-            let lines = vec![
-                Line::from(Span::styled(
-                    "Interactive Approval Required",
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    req.action_summary.clone(),
-                    Style::default().fg(Color::White),
-                )),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled(
-                        "[y] Allow once  ",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
+            let screen = f.area();
+            let width = (screen.width * 4 / 5).clamp(40.min(screen.width), 110);
+            let inner = usize::from(width.saturating_sub(2)).max(1);
+            let text: Vec<String> = req
+                .action_summary
+                .replace('\t', "    ")
+                .split('\n')
+                .flat_map(|line| wrap_exactly(line, inner))
+                .collect();
+            let choices = [
+                ("[y] Allow once".to_string(), Color::Green),
+                (
+                    format!(
+                        "[a] Allow {} for this session",
+                        ChannelApprovalHandler::always_label(&req.action_summary)
                     ),
-                    Span::styled(
-                        format!("[a] Always allow '{cat}'  "),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        "[n / Esc] Deny",
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    ),
-                ]),
+                    Color::Cyan,
+                ),
+                ("[n / Esc] Deny".to_string(), Color::Red),
             ];
-            let popup = Paragraph::new(lines)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Yellow))
-                        .title(" Action Approval "),
+            // The choices always show. The text scrolls if there is no room for all of it.
+            let others = choices.len() as u16 + 4;
+            let room = usize::from(screen.height.saturating_sub(others)).max(1);
+            let rows = text.len().min(room);
+            let last = text.len() - rows;
+            let from = self.approval_scroll.get().min(last);
+            self.approval_scroll.set(from);
+            let height = (rows as u16 + others).min(screen.height);
+            let area = Rect {
+                x: screen.x + (screen.width - width) / 2,
+                y: screen.y + (screen.height - height) / 2,
+                width,
+                height,
+            };
+            f.render_widget(Clear, area);
+            let mut lines: Vec<Line> = text[from..from + rows]
+                .iter()
+                .map(|line| Line::styled(line.clone(), Style::default().fg(Color::White)))
+                .collect();
+            lines.push(if last > 0 {
+                Line::styled(
+                    format!(
+                        "[Up/Down] lines {}-{} of {}",
+                        from + 1,
+                        from + rows,
+                        text.len()
+                    ),
+                    Style::default().fg(Color::Yellow),
                 )
-                .wrap(Wrap { trim: false });
+            } else {
+                Line::from("")
+            });
+            lines.extend(choices.map(|(label, color)| {
+                let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+                Line::styled(label, style)
+            }));
+            let popup = Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(" Kestrel asks: allow this? "),
+            );
             f.render_widget(popup, area);
         }
     }
+}
+
+/// Cuts a line into rows of at most `width` columns, without leaving anything out.
+fn wrap_exactly(line: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for c in line.chars() {
+        let wide = Span::raw(c.to_string()).width();
+        if used + wide > width {
+            rows.push(String::new());
+            used = 0;
+        }
+        used += wide;
+        rows.last_mut().expect("there is a row").push(c);
+    }
+    rows
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -1068,6 +1117,7 @@ fn run_tui_loop(
                 app.status_message =
                     "Approval required — press [y] allow, [a] always, [n] deny".into();
                 app.pending_approval = Some(req);
+                app.approval_scroll.set(0);
             }
         }
 
@@ -1319,6 +1369,15 @@ fn handle_key(
         matches!(key.code, KeyCode::Char(_)) && !key.modifiers.contains(KeyModifiers::CONTROL);
     if app.pending_approval.is_some() && !(typed && app.is_typing()) {
         let decision = match key.code {
+            KeyCode::Up | KeyCode::PageUp | KeyCode::Down | KeyCode::PageDown => {
+                app.scroll_approval(match key.code {
+                    KeyCode::Up => -1,
+                    KeyCode::PageUp => -10,
+                    KeyCode::Down => 1,
+                    _ => 10,
+                });
+                None
+            }
             // Not Enter: it is easily pressed for something else as the question appears.
             KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalDecision::AllowOnce),
             KeyCode::Char('a') | KeyCode::Char('A') => Some(ApprovalDecision::AlwaysAllowCategory),

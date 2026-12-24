@@ -6,7 +6,7 @@ use kestrel::cli::{
     AuthAction, Cli, Commands, McpAction, MemoryAction, ModelAction, PluginAction, SkillAction,
     ToolAction, WorktreeAction,
 };
-use kestrel::config::{HarnessConfig, ModelProfile};
+use kestrel::config::{HarnessConfig, ModelProfile, NO_MODEL};
 use kestrel::llm::capabilities::{compaction_threshold, ModelSpec, ProviderKind};
 use kestrel::llm::types::ContentPart;
 use kestrel::llm::{
@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn main() -> Result<()> {
+    kestrel::process::hide_secret_environment();
     let cli = Cli::parse();
     kestrel::process::install_signal_forwarding();
 
@@ -284,11 +285,16 @@ fn main() -> Result<()> {
     let can_ask = matches!(cli.command, None | Some(Commands::Tui | Commands::Repl))
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
-    if can_ask && cli.model.is_none() && requested_model == HarnessConfig::default().default_model {
+    if requested_model == NO_MODEL && matches!(cli.command, Some(Commands::Run { .. })) {
+        anyhow::bail!(kestrel::auth::no_model_message());
+    }
+    if can_ask && cli.model.is_none() && requested_model == NO_MODEL {
         let path = HarnessConfig::default_user_config_path(&workspace, false);
         if let Some(model) = kestrel::auth::first_run_setup(&path)? {
             config.default_model = model.clone();
             requested_model = model;
+        } else {
+            requested_model = "mock://demo".into();
         }
     }
     let (resolved_spec, client_opts) = config.resolve_main_model(
@@ -340,6 +346,13 @@ fn main() -> Result<()> {
     let mut policy = WorkspacePolicy::new(workspace.clone(), mode)?;
     policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
     policy.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
+    for name in kestrel::context::skipped_instructions(&workspace) {
+        eprintln!("note: {name} is not used: it is a link to a file outside of this project");
+    }
+    let watched = std::io::stderr().is_terminal() && mode == PermissionMode::WorkspaceWrite;
+    if let Some(note) = kestrel::sandbox::missing_note(policy.sandbox_mode).filter(|_| watched) {
+        eprintln!("note: {note}");
+    }
     if matches!(cli.command, Some(Commands::Serve { .. })) {
         // stdin carries the protocol (or nobody is watching), so an approval prompt would hang.
         policy.approval = Arc::new(kestrel::policy::AutoApprovalHandler { allow: false });
@@ -658,8 +671,17 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
     println!("Kestrel Doctor (v{})", env!("CARGO_PKG_VERSION"));
     println!("=======================");
     println!("Workspace:     {}", workspace.display());
-    println!("Default Model: {}", config.default_model);
+    if config.default_model == NO_MODEL {
+        println!("Default Model: none yet");
+        println!("               {}", kestrel::auth::no_model_message());
+    } else {
+        println!("Default Model: {}", config.default_model);
+    }
     println!("Default Mode:  {}", config.default_mode.as_str());
+    println!(
+        "Sandbox:       {}",
+        kestrel::sandbox::describe(config.sandbox_mode)
+    );
     println!("\nConfig Search Paths:");
     for p in HarnessConfig::config_search_paths(workspace) {
         let status = if p.is_file() { "FOUND" } else { "missing" };

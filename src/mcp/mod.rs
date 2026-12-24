@@ -1030,10 +1030,16 @@ impl Tool for McpBridgedTool {
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         // Always enforce `ExternalTool` policy regardless of remote `readOnlyHint`: an external
         // MCP server is never trusted to bypass local approval or read-only mode.
-        let action_label = match self.annotations.hint_badge() {
+        let mut action_label = match self.annotations.hint_badge() {
             Some(badge) => format!("{} {badge}", self.definition.name),
             None => self.definition.name.clone(),
         };
+        if ctx.policy.mode == crate::policy::PermissionMode::Interactive {
+            let shown = args.to_string();
+            let shown = crate::secrets::redact(&shown, &ctx.policy.canonical_root).unwrap_or(shown);
+            action_label.push_str(crate::policy::TOOL_ARGUMENTS);
+            action_label.push_str(&shown);
+        }
         if let Err(e) = ctx
             .policy
             .check_action(&ActionKind::ExternalTool(action_label))

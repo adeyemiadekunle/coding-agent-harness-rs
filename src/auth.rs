@@ -95,7 +95,7 @@ pub fn overriding_variable(provider: ProviderKind) -> Option<&'static str> {
         .env_api_key_vars()
         .iter()
         .copied()
-        .find(|v| get_env_var(v).is_some())
+        .find(|v| crate::llm::own_env_var(v).is_some())
 }
 
 /// Describes where a key was saved, for the user.
@@ -243,6 +243,20 @@ fn prompt_until_saved(
             Ok(None) => {}
             Err(e) => println!("{e:#}"),
         }
+    }
+}
+
+/// What to do when no model is chosen yet, with a model for a key that is already there.
+pub fn no_model_message() -> String {
+    let ready = keyed_providers()
+        .filter(|p| *p != ProviderKind::OpenAiCompatible)
+        .find(|p| key_source(*p, &effective_base_url(*p, None)).is_some())
+        .and_then(|p| starting_model(p, &[]));
+    match ready {
+        Some(model) => format!(
+            "No model is chosen yet. You have a key for {model}: add `--model {model}`, or put `default_model = \"{model}\"` in kestrel.toml"
+        ),
+        None => "No model is chosen yet. Start `kestrel` to choose one, or save a key with `kestrel auth login <provider>` and add `--model <provider>/<model>`. `kestrel models` lists them".into(),
     }
 }
 
