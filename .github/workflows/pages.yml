@@ -1,0 +1,63 @@
+name: Browser Demo
+
+# Puts examples/wasm-vite on GitHub Pages: https://adeyemiadekunle.github.io/kestrel/
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'examples/wasm-vite/**'
+      - 'crates/kestrel-wasm/**'
+      - 'crates/kestrel-core/**'
+      - 'Cargo.lock'
+      - 'scripts/build-wasm-npm.sh'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+
+jobs:
+  build:
+    name: Build the Page
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pages
+      - uses: taiki-e/install-action@wasm-pack
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      # The page uses this package instead of the one on npm.
+      - run: ./scripts/build-wasm-npm.sh
+      - working-directory: examples/wasm-vite
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm run build
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: examples/wasm-vite/dist
+
+  deploy:
+    name: Publish the Page
+    needs: build
+    # Only main goes on the website, also when the workflow is started by hand.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

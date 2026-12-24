@@ -11,11 +11,17 @@ Then open http://localhost:5199. You need Node.js 22.18 or newer.
 
 ## Models
 
-The page starts with a **demo model**, which needs no key. Its replies are written in advance for two tasks, but the tool calls really run.
+Put a key in `.env` in this repository's main folder and start Vite. With `NVIDIA_API_KEY=…`, which is free from [build.nvidia.com](https://build.nvidia.com), the page starts with NVIDIA's Nemotron. `/models` lists what else you can use, and `/model <name>` chooses one. Ollama needs no key.
 
-For a real model, put its key in `.env` in this repository's main folder, such as `NVIDIA_API_KEY=…`, and restart Vite. `/models` lists what you can use, and `/model <name>` chooses one. Ollama needs no key.
+Without a key, the page uses a **demo model**. Its replies are written in advance for two tasks, but the tool calls really run.
 
-Vite adds the key to each request, so the page never gets it, and only answers this page on this computer. If you put the built page on a website, it only has the demo model: real ones need a server of your own that does what [model-proxy.ts](model-proxy.ts) does, and that checks who may use it.
+Vite adds these keys to each request, so the page never gets them, and only answers this page on this computer.
+
+### On a website
+
+`npm run build` makes a page that needs no server. [pages.yml](../../.github/workflows/pages.yml) puts it on GitHub Pages when a change to it reaches `main`. Visitors choose **use your key** and sign in with [OpenRouter](https://openrouter.ai), which has free models, or paste a key from there. The key stays in their tab until they close it, and is only sent to OpenRouter. An account that never paid gets 50 free requests a day, and a task takes about ten.
+
+Do not share a key of your own with visitors. They would use up your credit, and some terms forbid it: NVIDIA's free keys are only for your own testing.
 
 ## What Kestrel does here
 
@@ -30,6 +36,14 @@ Vite adds the key to each request, so the page never gets it, and only answers t
 The agent's loop, the tools and the page are part of this example. The shell is [just-bash](https://justbash.dev).
 
 With `@kestrel-code/wasm` 0.8.0, text the model writes around its tool calls appears when the reply is finished, not word by word. Later versions show it as it arrives. To use the version in this checkout, run `./scripts/build-wasm-npm.sh` in the main folder (it needs `wasm-pack`) and restart Vite.
+
+## Version, size and speed
+
+The numbers at the top of the page come from [release.json](release.json). After a release, measure the new program, on an Apple silicon Mac to keep the numbers comparable:
+
+```bash
+npm run measure -- /path/to/kestrel
+```
 
 ## Test
 

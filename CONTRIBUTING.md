@@ -42,3 +42,4 @@ kestrel eval --suite polyglot --models gemini/gemini-4-neon  # harder tasks, wit
 1. Set the new version in every `Cargo.toml` and `package.json`, in `pyproject.toml` and in `kestrel_sdk/__init__.py`, and give the unreleased notes in [CHANGELOG.md](CHANGELOG.md) that version.
 2. After the merge, push the tag `vX.Y.Z`. [release.yml](.github/workflows/release.yml) builds the programs, publishes the GitHub release and updates the Homebrew formula.
 3. Start **Publish Packages** ([publish.yml](.github/workflows/publish.yml)) on GitHub's Actions page with that tag. It does a trial run for crates.io, npm and PyPI unless you tick `publish`. A published version can never be replaced.
+4. Measure the new program for the browser demo, as [its guide](examples/wasm-vite/README.md#version-size-and-speed) says.

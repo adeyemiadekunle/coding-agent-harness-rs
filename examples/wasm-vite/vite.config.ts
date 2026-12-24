@@ -9,6 +9,8 @@ const localPackage = fileURLToPath(new URL("../../dist/wasm-npm", import.meta.ur
 const useLocal = existsSync(`${localPackage}/kestrel_wasm.js`);
 
 export default defineConfig({
+  // The built page also works in a folder of a website, as on GitHub Pages.
+  base: "./",
   plugins: [modelProxy(repository)],
   resolve: {
     alias: useLocal ? [{ find: /^@kestrel-code\/wasm/, replacement: localPackage }] : [],
