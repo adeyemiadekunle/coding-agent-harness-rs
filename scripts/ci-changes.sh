@@ -21,7 +21,7 @@ else
       crates/kestrel-sdk/*) lint=true unit=true integration=true ;;
       crates/kestrel-wasm/*) lint=true unit=true integration=true wasm=true ;;
       # No CI job reads these.
-      README.md | CHANGELOG.md | LICENSE | kestrel.example.toml | Formula/*) ;;
+      README.md | CONTRIBUTING.md | CHANGELOG.md | LICENSE | kestrel.example.toml | Formula/*) ;;
       scripts/install.sh | scripts/update-formula.sh | scripts/build-wasm-npm.sh) ;;
       .github/workflows/release.yml | .github/workflows/cross-platform.yml) ;;
       # The core crate, Cargo files, ci.yml, this script, and anything new.

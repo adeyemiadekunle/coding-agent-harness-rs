@@ -8,7 +8,7 @@ Zero-dependency Python 3.9+ SDK (sync & async) for [Kestrel](https://github.com/
 pip install kestrel-code-sdk
 ```
 
-Requires the [`kestrel` program](https://github.com/adeyemiadekunle/kestrel#quick-install) on your `PATH` (or pass `binary_path=...`).
+Requires the [`kestrel` program](https://github.com/adeyemiadekunle/kestrel#install) on your `PATH` (or pass `binary_path=...`).
 
 ## Quick Start
 

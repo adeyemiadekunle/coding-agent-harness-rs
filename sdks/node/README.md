@@ -8,7 +8,7 @@ Zero-dependency TypeScript/JavaScript SDK for [Kestrel](https://github.com/adeye
 npm install @kestrel-code/sdk
 ```
 
-Requires the [`kestrel` program](https://github.com/adeyemiadekunle/kestrel#quick-install) on your `PATH` (or pass `binaryPath`).
+Requires the [`kestrel` program](https://github.com/adeyemiadekunle/kestrel#install) on your `PATH` (or pass `binaryPath`).
 
 ## Quick Start
 
