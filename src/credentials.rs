@@ -445,6 +445,7 @@ mod tests {
     #[test]
     fn secret_tool_gets_the_key_over_stdin_only() {
         use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
         let dir = tempfile::tempdir().unwrap();
         let tool = dir.path().join("secret-tool");
         let d = dir.path().display();
@@ -456,6 +457,12 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A process that another test starts right now holds the new file open for a moment, and
+        // Linux does not run a file that is open for writing.
+        let busy = std::io::ErrorKind::ExecutableFileBusy;
+        while matches!(Command::new(&tool).output(), Err(e) if e.kind() == busy) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let tool = tool.to_str().unwrap();
 
         secret_tool::set(tool, "openai@x", "sk-secret-1").unwrap();

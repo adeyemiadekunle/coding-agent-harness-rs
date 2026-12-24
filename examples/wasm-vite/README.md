@@ -39,7 +39,7 @@ Do not share a key of your own with visitors. They would use up your credit, and
 
 The agent's loop, the tools and the page are part of this example. The shell is [just-bash](https://justbash.dev).
 
-With `@kestrel-code/wasm` 0.8.0, text the model writes around its tool calls appears when the reply is finished, not word by word. Later versions show it as it arrives. To use the version in this checkout, run `./scripts/build-wasm-npm.sh` in the main folder (it needs `wasm-pack`) and restart Vite.
+To use the version in this checkout, run `./scripts/build-wasm-npm.sh` in the main folder (it needs `wasm-pack`) and restart Vite.
 
 ## Version, size and speed
 

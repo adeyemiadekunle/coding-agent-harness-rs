@@ -121,14 +121,12 @@ export class Agent {
 
   private async ask(spec: string, model: Model, on: Listener, signal: AbortSignal) {
     let reply = "";
-    let shown = false;
     let cutOff = false;
     const native: { name: string; json: string; signature?: string }[] = [];
     const show = (json: string) => {
       for (const event of JSON.parse(json) as { type: string; text: string }[]) {
         if (event.type === "thinking_delta") on.thinking(event.text);
         else on.text(event.text);
-        shown ||= event.type === "text_delta" && event.text.trim() !== "";
       }
     };
     // The last turn may have been stopped in the middle of a reply.
@@ -158,11 +156,6 @@ export class Agent {
       throw error;
     }
     show(this.kestrel.stream_filter_finish());
-    if (!shown) {
-      // The filter of @kestrel-code/wasm 0.8.0 returns nothing, so there the text comes at the end.
-      const { visible_text } = JSON.parse(this.kestrel.extract_xml(reply, undefined, true));
-      if (visible_text) on.text(visible_text);
-    }
     const nativeCalls = native.filter(Boolean).map(({ name, json, signature }) => ({
       name,
       arguments: parseArguments(json),
