@@ -375,7 +375,7 @@ impl McpClient {
                     if sent {
                         "refused the key"
                     } else {
-                        "needs authentication"
+                        "needs a key"
                     },
                     resp.status,
                     self.server_name
