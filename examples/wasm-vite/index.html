@@ -3,6 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Scripts only from this page, and connections only to it and OpenRouter: a key is in here. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'self' https://openrouter.ai; base-uri 'none'; form-action 'none'" />
     <meta name="color-scheme" content="dark light" />
     <meta name="description" content="Kestrel, a coding agent, running in your browser with WebAssembly." />
     <title>Kestrel in the browser</title>
@@ -19,6 +21,7 @@
         <a href="https://github.com/adeyemiadekunle/kestrel">source</a>
         <a href="https://www.npmjs.com/package/@kestrel-code/wasm">npm</a>
       </nav>
+      <button id="open-key" type="button">use your key</button>
       <button id="install" type="button" title="Copy the install command">copy install</button>
     </header>
     <main>
@@ -44,6 +47,28 @@
         </div>
       </section>
     </main>
+    <dialog id="key-dialog" aria-labelledby="key-title">
+      <h2 id="key-title">Use a real model</h2>
+      <p>
+        OpenRouter has models that cost nothing. The page uses your own account there, and starts with a
+        free one. What you type goes to OpenRouter and the company that runs the model, and free models
+        may learn from it, so leave out anything private.
+      </p>
+      <button id="sign-in" type="button" class="primary">Sign in with OpenRouter</button>
+      <form id="key-form">
+        <label for="key-input">Or paste a key</label>
+        <div>
+          <input id="key-input" type="password" placeholder="sk-or-…" autocomplete="off" spellcheck="false" />
+          <button type="submit">Use key</button>
+        </div>
+        <p id="key-error" role="alert"></p>
+      </form>
+      <p>The key stays in this tab, is only sent to OpenRouter, and is gone when you close the tab.</p>
+      <footer>
+        <button id="forget" type="button">Forget the key</button>
+        <button id="key-close" type="button">Close</button>
+      </footer>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

@@ -38,19 +38,24 @@ export async function readyProviders(): Promise<string[]> {
   }
 }
 
-/** A real model, through the proxy in model-proxy.ts. */
+/** A model through the proxy in model-proxy.ts, which adds the key. */
 export function providerModel(provider: string, model: string, maxTokens: number): Model {
+  const limit = provider === "openai" ? "max_completion_tokens" : "max_tokens";
+  return chatModel({ url: `/api/${provider}/chat/completions`, body: { model, [limit]: maxTokens } });
+}
+
+/** A model that speaks the OpenAI chat format. */
+export function chatModel(to: { url: string; headers?: Record<string, string>; body: object }): Model {
   return async function* ({ messages, tools }, signal) {
-    const answer = await fetch(`/api/${provider}/chat/completions`, {
+    const answer = await fetch(to.url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...to.headers },
       body: JSON.stringify({
-        model,
+        ...to.body,
         messages,
         tools,
         stream: true,
         stream_options: { include_usage: true },
-        [provider === "openai" ? "max_completion_tokens" : "max_tokens"]: maxTokens,
       }),
       signal,
     });

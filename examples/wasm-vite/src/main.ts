@@ -3,6 +3,7 @@ import wasmUrl from "@kestrel-code/wasm/kestrel_wasm_bg.wasm?url";
 import { Agent, type Listener } from "./agent.ts";
 import { demoModel } from "./demo-model.ts";
 import { providerModel, readyProviders, type Model } from "./models.ts";
+import * as openRouter from "./openrouter.ts";
 import { PROJECT } from "./project.ts";
 import { compare, Workspace, type Change, type ToolResult } from "./workspace.ts";
 
@@ -13,6 +14,7 @@ const INSTALL = "curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/ke
 const COMMANDS: Record<string, [usage: string, help: string, run: (rest: string) => unknown]> = {
   "/help": ["/help", "show this list", help],
   "/model": ["/model <name>", `choose a model, such as ${FIRST_CHOICE} or demo`, chooseModel],
+  "/key": ["/key", "use your own OpenRouter key", () => keyDialog.showModal()],
   "/models": ["/models", "list the models you can use", listModels],
   "/files": ["/files", "list the files", async () => note([...(await workspace.files()).keys()].join("\n"))],
   "/diff": ["/diff", "show what the last turn changed", showDiff],
@@ -26,12 +28,16 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const log = $("log");
 const screen = $("screen");
 const input = $<HTMLTextAreaElement>("input");
+const keyDialog = $<HTMLDialogElement>("key-dialog");
+const keyInput = $<HTMLInputElement>("key-input");
 
 let kestrel: WasmHarness;
 let ready: string[] = [];
 let workspace: Workspace;
 let agent: Agent;
 let spec = "demo";
+/** What Kestrel calls the model. It does not know OpenRouter by name. */
+let kestrelSpec = "demo";
 let model: Model = demoModel;
 let running: AbortController | undefined;
 const history: string[] = [];
@@ -47,30 +53,35 @@ function help() {
 
 function chooseModel(name: string) {
   if (!name) return note(`Using ${spec}. /models lists the others.`);
-  if (!useModel(name)) return problem("There is no key for that model. Add it to .env in the repository and restart Vite.");
+  if (!useModel(name)) return problem("There is no key for that model. /key lets you use your own.");
   agent.clear();
   note(`Using ${spec}, in a new conversation.`);
 }
 
 function useModel(name: string): boolean {
   if (name === "demo") {
-    [spec, model] = [name, demoModel];
+    [spec, kestrelSpec, model] = [name, name, demoModel];
+  } else if (name.startsWith("openrouter/")) {
+    const key = openRouter.savedKey();
+    if (!key) return false;
+    spec = name;
+    kestrelSpec = `compatible/${name.slice("openrouter/".length)}`;
+    model = openRouter.openRouterModel(name, key);
   } else {
     const info = JSON.parse(kestrel.inspect_model(name));
     if (!ready.includes(info.provider)) return false;
-    spec = name;
+    spec = kestrelSpec = name;
     model = providerModel(info.provider, info.spec.slice(info.spec.indexOf("/") + 1), info.capabilities.default_max_tokens);
   }
   return true;
 }
 
-function listModels() {
+async function listModels() {
   const all = JSON.parse(kestrel.list_models()) as { spec: string; provider: string }[];
   const usable = all.filter((m) => ready.includes(m.provider)).map((m) => m.spec);
-  note(["demo   (replies written in advance, no key needed)", ...usable].join("\n"));
-  if (!ready.some((provider) => provider !== "ollama")) {
-    note("For other models, add a key such as NVIDIA_API_KEY to .env in the repository and restart Vite.");
-  }
+  if (openRouter.savedKey()) usable.push(...(await openRouter.freeModels()));
+  note(["demo   (replies written in advance)", ...usable].join("\n"));
+  if (!openRouter.savedKey()) note("With an OpenRouter key there are more, some of them free: /key");
 }
 
 async function showDiff() {
@@ -97,9 +108,9 @@ function reset() {
   log.replaceChildren();
   note("A small project with a failing test is ready. Type /help for commands.");
   if (spec === "demo") {
-    note("There is no model key, so replies are written in advance. Add NVIDIA_API_KEY to .env in the repository for a real model.");
+    note("Replies are written in advance until you choose a real model. Some are free: /key");
   }
-  suggest("Fix the failing test", "Find every TODO", "/models");
+  suggest("Fix the failing test", "Find every TODO", spec === "demo" ? "/key" : "/models");
 }
 
 // ---- Turns ----
@@ -126,7 +137,7 @@ async function submit(line: string) {
     } else if (line.startsWith("/")) {
       problem(`There is no command ${name}. /help lists them.`);
     } else {
-      await agent.run(line, spec, model, listener(), running.signal);
+      await agent.run(line, kestrelSpec, model, listener(), running.signal);
     }
   } catch (error) {
     if (running.signal.aborted) note("Stopped. Finished changes stay; /undo takes them back.");
@@ -306,14 +317,62 @@ $("install").addEventListener("click", async ({ currentTarget }) => {
   setTimeout(() => (button.textContent = "copy install"), 1500);
 });
 
+// ---- The visitor's own key ----
+
+$("open-key").addEventListener("click", () => keyDialog.showModal());
+$("sign-in").addEventListener("click", () => void openRouter.signIn());
+$("key-close").addEventListener("click", () => keyDialog.close());
+keyDialog.addEventListener("close", () => {
+  // The key never stays in the page's fields.
+  keyInput.value = "";
+  $("key-error").textContent = "";
+  input.focus({ preventScroll: true });
+});
+$("forget").addEventListener("click", () => {
+  openRouter.forgetKey();
+  if (spec.startsWith("openrouter/")) {
+    running?.abort();
+    if (!useModel(FIRST_CHOICE)) useModel("demo");
+    agent.clear();
+  }
+  keyDialog.close();
+  note(`This page has no OpenRouter key now. Using ${spec}.`);
+  showStatus();
+});
+$("key-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const key = keyInput.value.trim();
+  if (!key) return;
+  $("key-error").textContent = "Checking…";
+  try {
+    await openRouter.useKey(key);
+  } catch (error) {
+    $("key-error").textContent = error instanceof Error ? error.message : String(error);
+    return;
+  }
+  keyDialog.close();
+  if (running) return note("The key is saved. Choose a model with /models when this turn is done.");
+  chooseModel(openRouter.FREE_MODEL);
+  suggest("Fix the failing test", "Find every TODO", "/models");
+  showStatus();
+});
+
 // ---- Start ----
 
 try {
   await init({ module_or_path: wasmUrl });
   kestrel = new WasmHarness();
   ready = await readyProviders();
-  useModel(FIRST_CHOICE);
+  let signInError = "";
+  const signedIn = await openRouter.finishSignIn().catch((error) => {
+    signInError = String(error.message);
+    return false;
+  });
+  // A key that the visitor just gave comes first, and so does the one from before in this tab.
+  if (!useModel(openRouter.FREE_MODEL)) useModel(FIRST_CHOICE);
   reset();
+  if (signedIn) note(`Signed in with OpenRouter. Using ${spec}.`);
+  if (signInError) problem(signInError);
   showStatus();
   input.disabled = false;
   input.focus({ preventScroll: true });

@@ -15,7 +15,13 @@ Put a key in `.env` in this repository's main folder and start Vite. With `NVIDI
 
 Without a key, the page uses a **demo model**. Its replies are written in advance for two tasks, but the tool calls really run.
 
-Vite adds the key to each request, so the page never gets it, and only answers this page on this computer. If you put the built page on a website, it only has the demo model: real ones need a server of your own that does what [model-proxy.ts](model-proxy.ts) does, and that checks who may use it. Read the provider's terms first: NVIDIA's free keys are only for your own testing, not for visitors.
+Vite adds these keys to each request, so the page never gets them, and only answers this page on this computer.
+
+### On a website
+
+`npm run build` makes a page that needs no server. Visitors choose **use your key** and sign in with [OpenRouter](https://openrouter.ai), which has free models, or paste a key from there. The key stays in their tab until they close it, and is only sent to OpenRouter. An account that never paid gets 50 free requests a day, and a task takes about ten.
+
+Do not share a key of your own with visitors. They would use up your credit, and some terms forbid it: NVIDIA's free keys are only for your own testing.
 
 ## What Kestrel does here
 
