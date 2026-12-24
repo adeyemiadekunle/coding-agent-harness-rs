@@ -370,6 +370,7 @@ fn parse_anthropic_usage(u_opt: Option<&Value>) -> TokenUsage {
         output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
         reasoning_tokens: 0,
         cached_tokens: cache_read,
+        cost_usd: None,
     }
 }
 

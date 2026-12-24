@@ -41,7 +41,7 @@ fn stream_events_json(events: Vec<StreamEvent>) -> String {
 ///
 /// Exposes:
 /// - Curated 7-provider model catalog + user custom model registration
-/// - Request normalization (`normalize_request`) for Gemini/OpenAI/Anthropic/Grok/NVIDIA/Meta/DeepSeek
+/// - Request normalization (`normalize_request`) for Gemini/OpenAI/Anthropic/Grok/NVIDIA/Meta/DeepSeek/OpenRouter
 /// - Live `<think>` / `<tool_call>` / `<code_mode>` XML stream filtering & extraction
 /// - Inverted-index Okapi BM25 + Regex tool discovery (`register_tools`, `search_tools`)
 /// - Full TypeScript-tolerant `CodeModeVm` sandbox with JS callback tool execution (`execute_code`)
