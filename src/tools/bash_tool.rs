@@ -149,6 +149,9 @@ impl Tool for BashTool {
             truncate_output(&combined, 24_000, 400)
         );
         let changes = before.and_then(|b| ctx.checkpoints.mark_changed_since(&b, root));
+        if changes.is_none() {
+            ctx.checkpoints.mark_unwatched_command();
+        }
         match changes {
             Some(changes) if !changes.is_empty() => {
                 content.push_str(&format!("\n{}", describe_changes(&changes, root)));

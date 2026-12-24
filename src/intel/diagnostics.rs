@@ -4,7 +4,7 @@ use crate::process::run_captured;
 use crate::sandbox::build_sandboxed_command;
 use crate::tools::search_tools::walk_files;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
-use crate::verify::checks_for;
+use crate::verify::{checks_for, CARGO_CHECK};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Serialize;
@@ -105,6 +105,28 @@ impl DiagnosticsReport {
 
 /// Runs one check command in `dir`.
 pub fn run_check(policy: &WorkspacePolicy, cmd: &str, dir: &Path) -> Result<DiagnosticsReport> {
+    let report = run_once(policy, cmd, dir)?;
+    // Without a network, dependencies that only the tests need may be missing. The code itself can
+    // still be checked.
+    if cmd == CARGO_CHECK && !report.clean && report.diagnostics.is_empty() {
+        return run_once(policy, cmd.trim_end_matches(" --all-targets"), dir);
+    }
+    Ok(report)
+}
+
+/// Compilers may use colors even when no one looks, such as with `CARGO_TERM_COLOR=always`.
+fn without_colors(text: &str) -> String {
+    let mut parts = text.split("\x1b[");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        // The code ends with its first letter.
+        let end = part.find(|c: char| ('@'..='~').contains(&c));
+        out.push_str(end.map_or("", |end| &part[end + 1..]));
+    }
+    out
+}
+
+fn run_once(policy: &WorkspacePolicy, cmd: &str, dir: &Path) -> Result<DiagnosticsReport> {
     let root = &policy.canonical_root;
     // Checks run compilers and build scripts, so they need the same approval as `bash`.
     policy.check_action(&ActionKind::ShellCommand(cmd.to_string()))?;
@@ -118,7 +140,7 @@ pub fn run_check(policy: &WorkspacePolicy, cmd: &str, dir: &Path) -> Result<Diag
     )?;
     let run = run_captured(command, None, CHECK_TIMEOUT)?;
     let status_ok = run.success();
-    let mut combined = format!("{}\n{}", run.stdout, run.stderr);
+    let mut combined = without_colors(&format!("{}\n{}", run.stdout, run.stderr));
     if run.timed_out {
         combined.push_str("\n[timed out]");
     }

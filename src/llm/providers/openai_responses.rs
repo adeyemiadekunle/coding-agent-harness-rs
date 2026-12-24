@@ -256,6 +256,7 @@ fn parse_responses_usage(u_opt: Option<&Value>) -> TokenUsage {
         return TokenUsage::default();
     };
     TokenUsage {
+        cache_write_tokens: 0,
         input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
         output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
         reasoning_tokens: u

@@ -428,6 +428,7 @@ fn parse_openai_usage(usage_opt: Option<&Value>) -> TokenUsage {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     TokenUsage {
+        cache_write_tokens: 0,
         input_tokens,
         output_tokens,
         reasoning_tokens,

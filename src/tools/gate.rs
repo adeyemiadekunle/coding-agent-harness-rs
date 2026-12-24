@@ -14,6 +14,8 @@ pub struct ToolGate {
     pub hooks: Arc<HookRunner>,
     pub audit: Option<Arc<AuditLogger>>,
     pub session_id: String,
+    /// The user's own command to check edits with.
+    pub verify_command: Option<String>,
 }
 
 pub struct GatedOutput {
@@ -172,16 +174,26 @@ impl ToolGate {
             None => ToolOutput::err(unknown_tool(name, ctx)),
         };
         if !output.is_error {
-            let ran_check = match name {
-                "diagnostics" => true,
-                "bash" => args
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(crate::verify::is_check_command),
-                _ => false,
-            };
-            if ran_check {
-                ctx.checkpoints.mark_checked();
+            let text = |key: &str| args.get(key).and_then(Value::as_str);
+            let command = text("command");
+            let dir = text("working_dir").filter(|_| name == "bash");
+            let dir = dir.map_or_else(|| root.to_path_buf(), |dir| root.join(dir));
+            let own = self.verify_command.as_deref().map(str::trim);
+            match (name, command) {
+                // It covers what the user wants covered, so it need not run twice.
+                ("bash", Some(command)) if own == Some(command.trim()) && dir == *root => {
+                    ctx.checkpoints.mark_checked();
+                }
+                ("bash" | "diagnostics", Some(command)) => ctx
+                    .checkpoints
+                    .mark_checked_if(|file| crate::verify::covers(command, &dir, file)),
+                // These are the checks that Kestrel would run for the project at the top.
+                ("diagnostics", None) => ctx.checkpoints.mark_checked_if(|file| {
+                    [crate::verify::CARGO_CHECK, "tsc", "go vet ./..."]
+                        .iter()
+                        .any(|command| crate::verify::covers(command, &dir, file))
+                }),
+                _ => {}
             }
         }
         if let Some(safe) = crate::secrets::redact(&output.content, root) {

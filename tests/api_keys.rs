@@ -282,7 +282,7 @@ fn a_saved_key_goes_only_to_the_endpoint_it_was_saved_for() {
 
 #[test]
 fn the_main_models_key_is_not_sent_to_other_providers() {
-    let (main, fallback) = (Provider::start(None, 503), Provider::start(None, 200));
+    let (main, fallback) = (Provider::start(None, 500), Provider::start(None, 200));
     let home = Home::new()
         .env("KESTREL_API_KEY", "main-key-12345")
         .env("KESTREL_BASE_URL", &main.url)

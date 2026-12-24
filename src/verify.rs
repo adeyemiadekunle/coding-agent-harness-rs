@@ -15,6 +15,10 @@ pub struct Check {
     pub command: String,
 }
 
+/// Tests and examples have to compile too.
+pub(crate) const CARGO_CHECK: &str = "cargo check --offline --message-format=short --all-targets";
+const TSC: &str = "npx --no-install tsc --noEmit --pretty false";
+
 /// Prints syntax errors as `file:line:col: error: message`, without writing `__pycache__`.
 const PYTHON_SYNTAX_CHECK: &str = "import sys
 bad = 0
@@ -32,20 +36,15 @@ pub fn checks_for(root: &Path, files: &[PathBuf]) -> Vec<Check> {
     let mut python = Vec::new();
     for file in files {
         let (manifest, command) = match file.extension().and_then(|e| e.to_str()) {
-            Some("rs") => ("Cargo.toml", "cargo check --offline --message-format=short"),
-            Some("ts" | "tsx" | "mts" | "cts") => (
-                "tsconfig.json",
-                "npx --no-install tsc --noEmit --pretty false",
-            ),
+            Some("rs") => ("Cargo.toml", CARGO_CHECK),
+            Some("ts" | "tsx" | "mts" | "cts") => ("tsconfig.json", TSC),
             Some("go") => ("go.mod", "go vet ./..."),
             Some("py") if file.is_file() => {
                 python.push(file);
                 continue;
             }
             _ => match file.file_name().and_then(|n| n.to_str()) {
-                Some("Cargo.toml") => {
-                    ("Cargo.toml", "cargo check --offline --message-format=short")
-                }
+                Some("Cargo.toml") => ("Cargo.toml", CARGO_CHECK),
                 Some("go.mod") => ("go.mod", "go vet ./..."),
                 _ => continue,
             },
@@ -65,9 +64,22 @@ pub fn checks_for(root: &Path, files: &[PathBuf]) -> Vec<Check> {
     }
     let mut checks: Vec<Check> = projects
         .into_iter()
-        .map(|(manifest, command)| Check {
-            dir: manifest.parent().unwrap_or(root).to_path_buf(),
-            command: command.to_string(),
+        .flat_map(|(manifest, command)| {
+            let dir = manifest.parent().unwrap_or(root).to_path_buf();
+            let commands = match command {
+                TSC => match part_configs(&manifest) {
+                    parts if parts.is_empty() => vec![TSC.to_string()],
+                    parts => parts
+                        .iter()
+                        .map(|part| format!("{TSC} -p {}", shell_single_quote(part)))
+                        .collect(),
+                },
+                _ => vec![command.to_string()],
+            };
+            commands.into_iter().map(move |command| Check {
+                dir: dir.clone(),
+                command,
+            })
         })
         .collect();
     if !python.is_empty() {
@@ -87,6 +99,80 @@ pub fn checks_for(root: &Path, files: &[PathBuf]) -> Vec<Check> {
         });
     }
     checks
+}
+
+/// The configs that a `tsconfig.json` without files of its own refers to. Checking such a config, as
+/// Vite projects have, checks nothing and succeeds.
+fn part_configs(tsconfig: &Path) -> Vec<String> {
+    static PATTERNS: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [comments, no_files, path] = PATTERNS.get_or_init(|| {
+        [
+            r"(?m)/\*[\s\S]*?\*/|^\s*//.*$",
+            r#""files"\s*:\s*\[\s*\]"#,
+            r#""path"\s*:\s*"([^"]+)""#,
+        ]
+        .map(|re| Regex::new(re).unwrap())
+    });
+    let text = std::fs::read_to_string(tsconfig).unwrap_or_default();
+    let text = comments.replace_all(&text, "");
+    let Some((_, references)) = text.split_once("\"references\"") else {
+        return Vec::new();
+    };
+    if !no_files.is_match(&text) {
+        return Vec::new();
+    }
+    path.captures_iter(references)
+        .take(8)
+        .map(|found| found[1].to_string())
+        .collect()
+}
+
+/// Whether a check that passed has also looked at `file`. When in doubt it has not: Kestrel then
+/// runs its own check, which is quick after a build.
+pub fn covers(command: &str, dir: &Path, file: &Path) -> bool {
+    static RE: OnceLock<[Regex; 4]> = OnceLock::new();
+    if let Some((cd, rest)) = command.split_once("&&") {
+        let to = cd.trim().strip_prefix("cd ").map(str::trim);
+        return to.is_some_and(|to| covers(rest, &dir.join(to), file));
+    }
+    if !is_check_command(command) {
+        return false;
+    }
+    let [cargo_all, cargo_part, go, tsc] = RE.get_or_init(|| {
+        [
+            r"\bcargo\s+(\+\S+\s+)?(test|nextest)\b|\bcargo\b.*\s--(all-targets|tests)\b",
+            r"\s(-p|--package|--lib|--bins?|--test|--doc|--examples?|--benches|--bench|--exclude|--manifest-path)\b",
+            r"\bgo\s+(test|vet)\b.*\s\./\.\.\.(\s|$)",
+            r"\btsc\b|\btype-?check\b",
+        ]
+        .map(|re| Regex::new(re).unwrap())
+    });
+    let extension = file.extension().and_then(|e| e.to_str());
+    let manifest = match extension {
+        Some("rs") => "Cargo.toml",
+        Some("toml") if file.ends_with("Cargo.toml") => "Cargo.toml",
+        Some("go") => "go.mod",
+        Some("ts" | "tsx" | "mts" | "cts") => "tsconfig.json",
+        _ => return false,
+    };
+    let project = file
+        .ancestors()
+        .skip(1)
+        .find(|d| d.join(manifest).is_file());
+    let same_project = project.and_then(|p| p.canonicalize().ok()) == dir.canonicalize().ok();
+    match manifest {
+        "Cargo.toml" => {
+            let whole =
+                command.contains("--workspace") && project.is_some_and(|p| p.starts_with(dir));
+            cargo_all.is_match(command) && !cargo_part.is_match(command) && (same_project || whole)
+        }
+        "go.mod" => go.is_match(command) && same_project,
+        _ => {
+            tsc.is_match(command)
+                && same_project
+                && project.is_some_and(|p| part_configs(&p.join(manifest)).is_empty())
+        }
+    }
 }
 
 /// Whether a shell command is a test, build or lint run whose exit code can be trusted.

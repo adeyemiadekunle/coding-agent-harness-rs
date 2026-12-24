@@ -210,6 +210,9 @@ pub struct TokenUsage {
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     pub cached_tokens: u64,
+    /// The part of the input that was put into the cache, where the provider charges more for that.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     /// What the provider says this cost, if it does. Kestrel estimates it from list prices otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
@@ -225,6 +228,7 @@ impl TokenUsage {
         self.output_tokens += other.output_tokens;
         self.reasoning_tokens += other.reasoning_tokens;
         self.cached_tokens += other.cached_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
         if let Some(cost) = other.cost_usd {
             *self.cost_usd.get_or_insert(0.0) += cost;
         }
