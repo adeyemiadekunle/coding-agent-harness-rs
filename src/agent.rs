@@ -1054,6 +1054,7 @@ impl AgentHarness {
             );
             anyhow::bail!("PrePrompt hook blocked turn: {reason}");
         }
+        let asks_something = crate::context::has_question(user_prompt);
         let prompt_with_hook_ctx = match pre_prompt.additional_context {
             Some(ctx) => format!("{user_prompt}\n\n<hook_context>\n{ctx}\n</hook_context>"),
             None => user_prompt.to_string(),
@@ -1176,7 +1177,7 @@ impl AgentHarness {
         let mut failed_commands = 0usize;
         let mut check_rounds = 0usize;
         // Models like to fix what they were only asked about, so the first edit is held back once.
-        let mut confirm_edits = self.depth == 0 && crate::context::has_question(user_prompt);
+        let mut confirm_edits = self.depth == 0 && asks_something;
         let mut broken_replies = 0usize;
         // The start of an answer that was cut off by the output limit.
         let mut answer_so_far = String::new();
@@ -1334,13 +1335,19 @@ impl AgentHarness {
             let edits_before = self.checkpoints.edit_count();
             let mut refused = self.pointless_calls(&tool_calls, &repeats);
             if confirm_edits {
-                for (call, refused) in tool_calls.iter().zip(&mut refused) {
-                    if matches!(
+                let is_edit = |call: &ToolCall| {
+                    matches!(
                         call.name.as_str(),
                         "edit_file" | "write_file" | "apply_patch"
-                    ) {
-                        *refused = Some(Refusal::Unconfirmed);
-                        confirm_edits = false;
+                    )
+                };
+                if let Some(first) = tool_calls.iter().position(is_edit) {
+                    confirm_edits = false;
+                    // What follows, such as a commit, may count on the edit.
+                    for (call, refused) in tool_calls.iter().zip(&mut refused).skip(first) {
+                        if !self.find_tool(&call.name).is_some_and(|t| t.is_read_only()) {
+                            *refused = Some(Refusal::Unconfirmed);
+                        }
                     }
                 }
             }

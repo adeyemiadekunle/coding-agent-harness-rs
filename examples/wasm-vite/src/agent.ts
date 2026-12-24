@@ -92,7 +92,9 @@ export class Agent {
       }
 
       // Every call gets a result, also after a stop, because models expect one.
-      const held = confirmEdits ? calls.filter((call) => EDITS.includes(call.name)) : [];
+      // What follows an edit may count on it.
+      const firstEdit = confirmEdits ? calls.findIndex((call) => EDITS.includes(call.name)) : -1;
+      const held = firstEdit < 0 ? [] : calls.slice(firstEdit);
       if (held.length) confirmEdits = false;
       for (const call of calls) {
         if (held.includes(call)) {

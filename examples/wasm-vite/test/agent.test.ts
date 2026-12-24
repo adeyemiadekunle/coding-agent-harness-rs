@@ -114,6 +114,7 @@ test("a question holds the first edit back once", async () => {
   for (const [prompt, sent, edited] of [
     ["Why is a.txt missing?", [edit, "Because"], false],
     ["Can you add a.txt?", [edit, edit, "Done"], true],
+    ["Is a.txt there?", [edit + call("bash", { command: "touch a.txt" }), "No"], false],
     ["Add a.txt from x.com/?q=1", [edit, "Done"], true],
   ] as const) {
     const { agent, workspace, on, signal } = setUp();
