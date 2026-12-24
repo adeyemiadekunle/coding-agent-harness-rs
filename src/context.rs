@@ -198,6 +198,40 @@ pub fn estimate_request_tokens(messages: &[Message], tools: &[ToolDefinition]) -
     estimate_messages_tokens(messages) + schemas / 4
 }
 
+/// Where the last reply of the model starts, if it called tools whose results it has not seen yet.
+pub(crate) fn first_unread(messages: &[Message]) -> Option<usize> {
+    let last = messages.iter().rposition(|m| m.role == Role::Assistant)?;
+    messages[last].has_tool_calls().then_some(last)
+}
+
+/// Shortens the longest tool results that the model has not seen yet by `excess` bytes in all, and
+/// tells it so. For when they alone are too much for the model.
+pub(crate) fn shorten_unread(messages: &mut [Message], excess: usize) {
+    const NOTE: &str = "\n[shortened to fit the context; ask for a smaller part if you need more]";
+    let Some(first) = first_unread(messages) else {
+        return;
+    };
+    let mut results: Vec<&mut String> = messages[first..]
+        .iter_mut()
+        .flat_map(|m| &mut m.parts)
+        .filter_map(|part| match part {
+            ContentPart::ToolResult(res) => Some(&mut res.content),
+            _ => None,
+        })
+        .collect();
+    let mut texts: Vec<String> = results.iter().map(|text| text.to_string()).collect();
+    let total: usize = texts.iter().map(String::len).sum();
+    // Room for the note, and for the line that says what is left out.
+    let extra = 200 * texts.len();
+    fit_texts(&mut texts, total.saturating_sub(excess + extra));
+    for (result, text) in results.iter_mut().zip(texts) {
+        if text != **result {
+            **result = text + NOTE;
+        }
+    }
+    strip_signed_reasoning(messages);
+}
+
 /// Trims bulky tool outputs in older messages while preserving recent messages verbatim.
 /// Returns the number of tool results pruned.
 pub fn prune_old_tool_outputs(
@@ -206,6 +240,7 @@ pub fn prune_old_tool_outputs(
     max_old_tool_chars: usize,
 ) -> usize {
     let cutoff = messages.len().saturating_sub(keep_recent_messages);
+    let cutoff = cutoff.min(first_unread(messages).unwrap_or(usize::MAX));
     let mut pruned = 0usize;
     for msg in messages.iter_mut().take(cutoff) {
         if msg.role == Role::Tool {
@@ -304,6 +339,8 @@ pub fn compact_conversation(
     while split_idx < messages.len() && messages[split_idx].role == Role::Tool {
         split_idx += 1;
     }
+    // Results that the model has not seen yet stay as they are, however many there are.
+    split_idx = split_idx.min(first_unread(messages).unwrap_or(usize::MAX));
     // Also do not split right after an Assistant message that has pending tool calls.
     if split_idx > start_idx && split_idx < messages.len() {
         let prev = &messages[split_idx - 1];

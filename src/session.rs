@@ -14,7 +14,16 @@ pub(crate) fn write_atomically(path: &Path, data: &str) -> std::io::Result<()> {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::write(&tmp, data)
+    let write = || {
+        use std::io::Write;
+        let mut file = std::fs::File::create_new(&tmp)?;
+        // Before anything is in it, as the file may be private.
+        if let Ok(old) = std::fs::metadata(path) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.write_all(data.as_bytes())
+    };
+    write()
         .and_then(|()| std::fs::rename(&tmp, path))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);

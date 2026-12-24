@@ -1,7 +1,7 @@
 use crate::llm::types::ToolDefinition;
 use crate::paths::PathExt;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
-use glob::Pattern;
+use globset::{Glob, GlobMatcher};
 use ignore::{DirEntry, WalkBuilder};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -45,6 +45,24 @@ pub(crate) fn walk_files(
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+}
+
+/// Whether to look at dotfiles too: when asked to, or when the pattern or folder names one.
+fn include_hidden(args: &Value, pattern: &str) -> bool {
+    let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let names_one = |text: &str| {
+        text.split(['/', '\\', '{', ',']).any(|part| {
+            part.starts_with('.') && part.trim_start_matches('.').starts_with(|c| c != '/')
+        })
+    };
+    args.get("include_hidden").and_then(Value::as_bool) == Some(true)
+        || names_one(pattern)
+        || names_one(path)
+}
+
+fn glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    Ok(Glob::new(pattern)?.compile_matcher())
 }
 
 fn include_ignored(args: &Value) -> bool {
@@ -130,13 +148,14 @@ impl Tool for GlobFilesTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "glob_files".into(),
-            description: "Find files matching a glob pattern (e.g. `**/*.rs`, `src/**/*.ts`)."
-                .into(),
+            description:
+                "Find files matching a glob pattern (e.g. `**/*.rs`, `src/**/*.{ts,tsx}`).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "pattern": { "type": "string", "description": "Glob pattern" },
                     "path": { "type": "string", "description": "Base directory (default '.')" },
+                    "include_hidden": { "type": "boolean", "description": "Also search dotfiles (default: only if the pattern names one)" },
                     "include_ignored": { "type": "boolean", "description": "Also search files that .gitignore leaves out (default false)" }
                 },
                 "required": ["pattern"]
@@ -158,35 +177,37 @@ impl Tool for GlobFilesTool {
             Err(e) => return ToolOutput::err(e.to_string()),
         };
 
-        let pattern = match Pattern::new(pattern_str) {
+        let pattern = match glob(pattern_str) {
             Ok(p) => p,
             Err(e) => return ToolOutput::err(format!("invalid glob pattern: {e}")),
         };
 
-        let mut matches = Vec::new();
-        for entry in walk_files(&root, false, include_ignored(&args)) {
-            let rel = entry
-                .path()
-                .strip_prefix(&root)
-                .unwrap_or(entry.path())
-                .to_string_lossy()
-                .replace('\\', "/");
-            if pattern.matches(&rel) {
-                matches.push(rel);
-                if matches.len() >= 300 {
-                    matches.push(
-                        "[stopped at 300 files; there may be more, so narrow the pattern]".into(),
-                    );
-                    break;
-                }
-            }
+        let find = |hidden: bool| {
+            walk_files(&root, hidden, include_ignored(&args))
+                .map(|entry| {
+                    let path = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+                    path.slashed()
+                })
+                .filter(|rel| pattern.is_match(rel) || rel == pattern_str)
+                .take(301)
+                .collect::<Vec<_>>()
+        };
+        let hidden = include_hidden(&args, pattern_str);
+        let mut matches = find(hidden);
+        if matches.len() > 300 {
+            matches[300] =
+                "[stopped at 300 files; there may be more, so narrow the pattern]".into();
         }
-
-        if matches.is_empty() {
-            ToolOutput::ok(format!("No files matched '{pattern_str}'."))
-        } else {
-            ToolOutput::ok(matches.join("\n"))
+        if !matches.is_empty() {
+            return ToolOutput::ok(matches.join("\n"));
         }
+        let mut none = format!("No files matched '{pattern_str}'.");
+        if !hidden && !find(true).is_empty() {
+            none.push_str(
+                " Some dotfiles or files in dot folders do: set include_hidden to see them.",
+            );
+        }
+        ToolOutput::ok(none)
     }
 }
 
@@ -202,8 +223,9 @@ impl Tool for GrepSearchTool {
                 "properties": {
                     "pattern": { "type": "string", "description": "Regex pattern to search" },
                     "path": { "type": "string", "description": "Directory or file path (default '.')" },
-                    "include": { "type": "string", "description": "Optional filename glob filter (e.g. '*.rs')" },
+                    "include": { "type": "string", "description": "Optional glob filter for file names, or for paths if it has a '/' (e.g. '*.{js,ts}', 'src/**/*.rs')" },
                     "context_lines": { "type": "integer", "description": "Context lines before/after match (default 0)" },
+                    "include_hidden": { "type": "boolean", "description": "Also search dotfiles (default: only if `include` or `path` names one)" },
                     "include_ignored": { "type": "boolean", "description": "Also search files that .gitignore leaves out (default false)" }
                 },
                 "required": ["pattern"]
@@ -229,7 +251,7 @@ impl Tool for GrepSearchTool {
             Err(e) => return ToolOutput::err(e.to_string()),
         };
         let include_pat = match args.get("include").and_then(|v| v.as_str()) {
-            Some(s) => match Pattern::new(s) {
+            Some(s) => match glob(s) {
                 Ok(p) => Some(p),
                 Err(e) => return ToolOutput::err(format!("invalid include glob: {e}")),
             },
@@ -240,60 +262,81 @@ impl Tool for GrepSearchTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
 
-        let mut results = Vec::new();
-        for entry in walk_files(&root, false, include_ignored(&args)) {
-            let file_name = entry.file_name().to_string_lossy();
-            if let Some(ref pat) = include_pat {
-                if !pat.matches(&file_name) {
+        let include = args.get("include").and_then(Value::as_str).unwrap_or("");
+        let search = |hidden: bool| {
+            let mut results = Vec::new();
+            for entry in walk_files(&root, hidden, include_ignored(&args)) {
+                let file_name = entry.file_name().to_string_lossy();
+                if let Some(ref pat) = include_pat {
+                    let below = |dir: &Path| {
+                        entry
+                            .path()
+                            .strip_prefix(dir)
+                            .is_ok_and(|rel| pat.is_match(rel.slashed()))
+                    };
+                    let named = if include.contains('/') {
+                        below(&root) || below(&ctx.policy.canonical_root)
+                    } else {
+                        pat.is_match(&*file_name) || include == file_name
+                    };
+                    if !named {
+                        continue;
+                    }
+                }
+                let Ok(bytes) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                if bytes.iter().take(2048).any(|&b| b == 0) {
                     continue;
                 }
-            }
-            let Ok(bytes) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            if bytes.iter().take(2048).any(|&b| b == 0) {
-                continue;
-            }
-            let text = crate::secrets::visible_text(
-                entry.path(),
-                String::from_utf8_lossy(&bytes).into_owned(),
-            );
-            let lines: Vec<&str> = text.lines().collect();
-            let rel = entry
-                .path()
-                .strip_prefix(&ctx.policy.canonical_root)
-                .unwrap_or(entry.path())
-                .slashed();
+                let text = crate::secrets::visible_text(
+                    entry.path(),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                );
+                let lines: Vec<&str> = text.lines().collect();
+                let rel = entry
+                    .path()
+                    .strip_prefix(&ctx.policy.canonical_root)
+                    .unwrap_or(entry.path())
+                    .slashed();
 
-            for (idx, line) in lines.iter().enumerate() {
-                if re.is_match(line) {
-                    if context == 0 {
-                        results.push(format!("{rel}:{}: {line}", idx + 1));
-                    } else {
-                        let lo = idx.saturating_sub(context);
-                        let hi = (idx + context + 1).min(lines.len());
-                        for (c_idx, c_line) in lines.iter().enumerate().take(hi).skip(lo) {
-                            let marker = if c_idx == idx { ":" } else { "-" };
-                            results.push(format!("{rel}{}{}: {c_line}", marker, c_idx + 1));
+                for (idx, line) in lines.iter().enumerate() {
+                    if re.is_match(line) {
+                        if context == 0 {
+                            results.push(format!("{rel}:{}: {line}", idx + 1));
+                        } else {
+                            let lo = idx.saturating_sub(context);
+                            let hi = (idx + context + 1).min(lines.len());
+                            for (c_idx, c_line) in lines.iter().enumerate().take(hi).skip(lo) {
+                                let marker = if c_idx == idx { ":" } else { "-" };
+                                results.push(format!("{rel}{}{}: {c_line}", marker, c_idx + 1));
+                            }
+                            results.push("--".into());
                         }
-                        results.push("--".into());
-                    }
-                    if results.len() >= 200 {
-                        break;
+                        if results.len() >= 200 {
+                            break;
+                        }
                     }
                 }
-            }
-            if results.len() >= 200 {
-                results.push(
+                if results.len() >= 200 {
+                    results.push(
                     "[stopped at 200 lines; there may be more, so narrow the pattern or the path]"
                         .into(),
                 );
-                break;
+                    break;
+                }
             }
-        }
 
+            results
+        };
+        let hidden = include_hidden(&args, include);
+        let results = search(hidden);
         if results.is_empty() {
-            ToolOutput::ok(format!("No matches for /{pattern_str}/."))
+            let mut none = format!("No matches for /{pattern_str}/.");
+            if !hidden && !search(true).is_empty() {
+                none.push_str(" There are some in dotfiles: set include_hidden to see them.");
+            }
+            ToolOutput::ok(none)
         } else {
             ToolOutput::ok(truncate_output(&results.join("\n"), 24_000, 250))
         }

@@ -812,7 +812,10 @@ pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
         ProviderKind::Anthropic => {
             let (input, output, cache_mult) = claude_rates(&m, usage.input_tokens);
             let cached = usage.cached_tokens.min(usage.input_tokens);
-            let billed_input = (usage.input_tokens - cached) as f64 + cached as f64 * cache_mult;
+            // Writing to the cache costs a quarter more than plain input.
+            let billed_input = (usage.input_tokens - cached) as f64
+                + cached as f64 * cache_mult
+                + usage.cache_write_tokens as f64 * 0.25;
             return (billed_input * input + usage.output_tokens as f64 * output) / 1_000_000.0;
         }
         // Providers' own price pages, checked 2026-12-23. The last rate of each is for the models

@@ -626,53 +626,50 @@ impl HarnessConfig {
 
     /// Persists a user-defined declarative tool into `[[custom_tools]]` in `harness.toml`.
     pub fn add_custom_tool(path: &Path, tool: CustomToolConfig) -> Result<()> {
-        let mut doc: toml::Table = if path.is_file() {
-            let raw = std::fs::read_to_string(path)
-                .with_context(|| format!("failed reading {}", path.display()))?;
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?
-        } else {
-            toml::Table::new()
-        };
+        let mut doc = read_document(path)?;
 
-        let arr_val = doc
-            .entry("custom_tools".to_string())
-            .or_insert_with(|| toml::Value::Array(Vec::new()));
-        let arr = arr_val
-            .as_array_mut()
-            .ok_or_else(|| anyhow::anyhow!("custom_tools in {} is not an array", path.display()))?;
-        arr.retain(|item| item.get("name").and_then(|v| v.as_str()) != Some(tool.name.as_str()));
-        let serialized =
-            toml::Value::try_from(tool).context("failed serializing custom tool to TOML")?;
-        arr.push(serialized);
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let table = toml_edit::ser::to_document(&tool)
+            .context("failed serializing custom tool to TOML")?
+            .into_table();
+        let list = doc
+            .entry("custom_tools")
+            .or_insert(toml_edit::Item::ArrayOfTables(Default::default()));
+        if list.as_array().is_some_and(|list| list.is_empty()) {
+            *list = toml_edit::Item::ArrayOfTables(Default::default());
         }
-        std::fs::write(path, toml::to_string_pretty(&doc)?)
-            .with_context(|| format!("failed writing {}", path.display()))?;
-        Ok(())
+        // A list can also be written as `custom_tools = [{ … }]`.
+        if let Some(list) = list.as_array_mut() {
+            list.retain(|item| named_value(item) != Some(tool.name.as_str()));
+            list.push(table.into_inline_table());
+        } else {
+            let list = list
+                .as_array_of_tables_mut()
+                .with_context(|| format!("custom_tools in {} is not a list", path.display()))?;
+            list.retain(|item| named(item) != Some(tool.name.as_str()));
+            list.push(table);
+        }
+
+        write_document(path, &doc)
     }
 
     /// Removes a declarative tool by name from `[[custom_tools]]` in `harness.toml`.
     pub fn remove_custom_tool(path: &Path, name: &str) -> Result<bool> {
-        if !path.is_file() {
-            return Ok(false);
-        }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed reading {}", path.display()))?;
-        let mut doc: toml::Table =
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
-        let removed = if let Some(arr) = doc.get_mut("custom_tools").and_then(|v| v.as_array_mut())
-        {
-            let before = arr.len();
-            arr.retain(|item| item.get("name").and_then(|v| v.as_str()) != Some(name));
-            arr.len() != before
-        } else {
-            false
+        let mut doc = read_document(path)?;
+        let removed = match doc.get_mut("custom_tools") {
+            Some(toml_edit::Item::ArrayOfTables(list)) => {
+                let before = list.len();
+                list.retain(|item| named(item) != Some(name));
+                list.len() != before
+            }
+            Some(toml_edit::Item::Value(toml_edit::Value::Array(list))) => {
+                let before = list.len();
+                list.retain(|item| named_value(item) != Some(name));
+                list.len() != before
+            }
+            _ => false,
         };
         if removed {
-            std::fs::write(path, toml::to_string_pretty(&doc)?)
-                .with_context(|| format!("failed writing {}", path.display()))?;
+            write_document(path, &doc)?;
         }
         Ok(removed)
     }
@@ -952,72 +949,84 @@ impl HarnessConfig {
 
     /// Saves the model to use when none is named, keeping the rest of the file's settings.
     pub fn set_default_model(path: &Path, model: &str) -> Result<()> {
-        let mut doc: toml::Table = if path.is_file() {
-            let raw = std::fs::read_to_string(path)
-                .with_context(|| format!("failed reading {}", path.display()))?;
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?
-        } else {
-            toml::Table::new()
-        };
-        doc.insert("default_model".into(), model.into());
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let mut doc = read_document(path)?;
+        match doc.get_mut("default_model").and_then(|v| v.as_value_mut()) {
+            // A comment after the value belongs to the setting.
+            Some(value) => {
+                let around = value.decor().clone();
+                *value = model.into();
+                *value.decor_mut() = around;
+            }
+            None => {
+                doc.insert("default_model", toml_edit::value(model));
+            }
         }
-        std::fs::write(path, toml::to_string_pretty(&doc)?)
-            .with_context(|| format!("failed writing {}", path.display()))
+        write_document(path, &doc)
     }
 
     /// Persists a user-added model profile into the given `harness.toml` file without
     /// overwriting unrelated settings in that file.
     pub fn add_custom_model(path: &Path, alias: &str, profile: ModelProfile) -> Result<()> {
-        let mut doc: toml::Table = if path.is_file() {
-            let raw = std::fs::read_to_string(path)
-                .with_context(|| format!("failed reading {}", path.display()))?;
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?
-        } else {
-            toml::Table::new()
-        };
+        let mut doc = read_document(path)?;
 
-        let profiles_val = doc
-            .entry("profiles".to_string())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        let profiles_tbl = profiles_val
-            .as_table_mut()
-            .ok_or_else(|| anyhow::anyhow!("[profiles] in {} is not a table", path.display()))?;
-        let serialized = toml::Value::try_from(profile)
-            .context("failed serializing custom model profile to TOML")?;
-        profiles_tbl.insert(alias.to_string(), serialized);
+        let table = toml_edit::ser::to_document(&profile)
+            .context("failed serializing custom model profile to TOML")?
+            .into_table();
+        let profiles = doc.entry("profiles").or_insert_with(|| {
+            let mut table = toml_edit::Table::new();
+            table.set_implicit(true);
+            toml_edit::Item::Table(table)
+        });
+        let profiles = profiles
+            .as_table_like_mut()
+            .with_context(|| format!("[profiles] in {} is not a table", path.display()))?;
+        profiles.insert(alias, toml_edit::Item::Table(table));
 
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let rendered = toml::to_string_pretty(&doc)?;
-        std::fs::write(path, rendered)
-            .with_context(|| format!("failed writing {}", path.display()))?;
-        Ok(())
+        write_document(path, &doc)
     }
 
     /// Removes a user-added model profile from `harness.toml`. Returns `true` if removed.
     pub fn remove_custom_model(path: &Path, alias: &str) -> Result<bool> {
-        if !path.is_file() {
-            return Ok(false);
-        }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed reading {}", path.display()))?;
-        let mut doc: toml::Table =
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        let mut doc = read_document(path)?;
         let removed = doc
             .get_mut("profiles")
-            .and_then(|v| v.as_table_mut())
+            .and_then(|v| v.as_table_like_mut())
             .and_then(|t| t.remove(alias))
             .is_some();
         if removed {
-            let rendered = toml::to_string_pretty(&doc)?;
-            std::fs::write(path, rendered)
-                .with_context(|| format!("failed writing {}", path.display()))?;
+            write_document(path, &doc)?;
         }
         Ok(removed)
     }
+}
+
+/// Reads a settings file so that it can be written again with its comments and order.
+fn read_document(path: &Path) -> Result<toml_edit::DocumentMut> {
+    if !path.is_file() {
+        return Ok(Default::default());
+    }
+    std::fs::read_to_string(path)
+        .with_context(|| format!("failed reading {}", path.display()))?
+        .parse()
+        .with_context(|| format!("invalid TOML in {}", path.display()))
+}
+
+fn write_document(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Follows a link, as people who keep their settings in another folder use.
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    crate::session::write_atomically(&target, &doc.to_string())
+        .with_context(|| format!("failed writing {}", path.display()))
+}
+
+fn named(table: &toml_edit::Table) -> Option<&str> {
+    table.get("name").and_then(|name| name.as_str())
+}
+
+fn named_value(value: &toml_edit::Value) -> Option<&str> {
+    value.as_inline_table()?.get("name")?.as_str()
 }
 
 #[cfg(test)]

@@ -1235,7 +1235,6 @@ fn run_tui_loop(
             match res {
                 Ok(reply) => {
                     app.finish_turn(reply);
-                    let _ = h.session.save();
                 }
                 Err(err) => {
                     app.streaming_text.clear();
@@ -1244,6 +1243,9 @@ fn run_tui_loop(
                     app.status_message = "Turn failed — see conversation pane".into();
                     offer_key_prompt(&mut app, &h.client);
                 }
+            }
+            if let Err(e) = h.session.save() {
+                app.status_message = format!("This session could not be saved: {e:#}");
             }
             harness_slot = Some(*h);
             worker_rx = None;
@@ -1955,6 +1957,7 @@ mod tests {
                 output_tokens: 10,
                 reasoning_tokens: 0,
                 cached_tokens: 0,
+                cache_write_tokens: 0,
                 cost_usd: None,
             },
         });

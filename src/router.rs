@@ -1,3 +1,4 @@
+use crate::context::estimate_request_tokens;
 use crate::llm::transport::LlmError;
 use crate::llm::types::{
     strip_signed_reasoning, CompletionRequest, CompletionResponse, StreamEvent,
@@ -98,9 +99,21 @@ impl ModelRouter {
                     return Err(primary_err);
                 }
 
-                let mut last_err = primary_err;
+                // The user has to hear why their own model failed, whatever else went wrong.
+                let mut also = Vec::new();
+                let size = estimate_request_tokens(&req.messages, &req.tools);
                 let from_id = primary.spec.canonical_id();
                 for fb in &self.fallbacks {
+                    if crate::turn::stopped() {
+                        break;
+                    }
+                    if size > fb.capabilities.context_window {
+                        also.push(format!(
+                            "{}: the conversation is too long",
+                            fb.spec.canonical_id()
+                        ));
+                        continue;
+                    }
                     let mut fb_req = req.clone();
                     fb_req.model = fb.spec.model.clone();
                     if fb.spec.provider != primary.spec.provider {
@@ -113,13 +126,34 @@ impl ModelRouter {
                         Ok((resp, used_xml)) => {
                             return Ok((resp, used_xml, Some((from_id, fb.spec.canonical_id()))));
                         }
-                        Err(e) => last_err = e,
+                        Err(e) => {
+                            let e: String = e.to_string().chars().take(300).collect();
+                            also.push(format!("{}: {e}", fb.spec.canonical_id()));
+                        }
                     }
                 }
-                Err(last_err)
+                Err(with_note(primary_err, &also))
             }
         }
     }
+}
+
+/// The same error, which also says what became of the fallbacks.
+fn with_note(mut err: LlmError, fallbacks: &[String]) -> LlmError {
+    let text = match &mut err {
+        LlmError::RateLimited { message, .. } => message,
+        LlmError::HttpStatus { body, .. } => body,
+        LlmError::AuthMissing(text) => text,
+        // Its text is searched for signs of a conversation that is too long.
+        _ => return err,
+    };
+    if !fallbacks.is_empty() {
+        text.push_str(&format!(
+            " (the fallbacks failed too: {})",
+            fallbacks.join("; ")
+        ));
+    }
+    err
 }
 
 fn is_failover_eligible(err: &LlmError) -> bool {

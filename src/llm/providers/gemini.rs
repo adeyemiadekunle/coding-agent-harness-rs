@@ -259,6 +259,7 @@ fn parse_gemini_usage(u_opt: Option<&Value>) -> TokenUsage {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     TokenUsage {
+        cache_write_tokens: 0,
         input_tokens: u
             .get("promptTokenCount")
             .and_then(|v| v.as_u64())
