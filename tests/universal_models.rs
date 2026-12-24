@@ -1625,3 +1625,56 @@ fn openrouter_keys_are_checked_although_its_model_list_is_public() {
     }]);
     assert!(matches!(outcome, KeyCheck::Rejected(why) if why == "User not found."));
 }
+
+#[test]
+fn the_status_follows_what_the_agent_does_and_ends_when_it_fails() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Hm\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"m.\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let tr = MockHttpTransport::new(vec![
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: sse.into(),
+        },
+        MockResponse {
+            status: 400,
+            content_type: "application/json",
+            body: "{}".into(),
+        },
+    ]);
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let client = openrouter("compatible/acme/coder", &tr, ClientOptions::default());
+    let policy = WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
+    let mut harness = AgentHarness::new(Arc::new(client), policy, AgentConfig::default());
+    let sink = CollectingEventSink::default();
+    harness.run_prompt("Hi", Vec::new(), &sink).unwrap_err();
+
+    let events = sink.events.lock().unwrap();
+    let seen: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            HarnessEvent::Status { activity, detail } => Some(
+                activity
+                    .label(detail)
+                    .unwrap_or_else(|| format!("{activity:?}")),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "Waiting for coder",
+            "Thinking",
+            "Choosing the next step",
+            "Reading a.txt",
+            "Waiting for coder",
+            "Idle"
+        ]
+    );
+}

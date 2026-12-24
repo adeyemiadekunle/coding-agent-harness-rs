@@ -10,9 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - [Kestrel in your browser](https://adeyemiadekunle.github.io/kestrel/): the example in `examples/wasm-vite` is a coding agent on a web page, with files and a shell in memory. Visitors can use their own OpenRouter key.
 - **OpenRouter is built in**: `kestrel auth login openrouter`, then `--model openrouter/<company>/<model>`. Kestrel reads each model's size and abilities from OpenRouter's list, shows what each request really cost, sends a model's reasoning back to it between tool calls, and turns on prompt caching for Claude.
+- **Live status**: while Kestrel works, the terminal and the TUI show what it is doing and for how long, such as `Waiting for glm-5.3… 4s`, `Thinking… 12s` or `Reading src/main.rs…`. JSON output has `status` events. Output that does not go to a terminal, and `kestrel repl`, get a line after 10 seconds instead.
 
 ### Changed
-- For Rust programs: `ProviderKind` has a new variant, `OpenRouter`, and `TokenUsage` a new field, `cost_usd`, and is no longer `Eq`.
+- For Rust programs: `ProviderKind` has a new variant, `OpenRouter`, and `TokenUsage` a new field, `cost_usd`, and is no longer `Eq`. `HarnessEvent` has a new variant, `Status`.
 
 ### Fixed
 - `@kestrel-code/wasm`: `stream_filter_push` and `stream_filter_finish` return the filtered text. They always returned an empty list.

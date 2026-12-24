@@ -27,6 +27,7 @@ pub mod secrets;
 pub mod server;
 pub mod session;
 pub mod skills;
+pub mod status;
 pub mod tasks;
 pub mod tools;
 pub mod trust;
