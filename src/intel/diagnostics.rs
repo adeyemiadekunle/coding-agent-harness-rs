@@ -114,6 +114,18 @@ pub fn run_check(policy: &WorkspacePolicy, cmd: &str, dir: &Path) -> Result<Diag
     Ok(report)
 }
 
+/// Compilers may use colors even when no one looks, such as with `CARGO_TERM_COLOR=always`.
+fn without_colors(text: &str) -> String {
+    let mut parts = text.split("\x1b[");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        // The code ends with its first letter.
+        let end = part.find(|c: char| ('@'..='~').contains(&c));
+        out.push_str(end.map_or("", |end| &part[end + 1..]));
+    }
+    out
+}
+
 fn run_once(policy: &WorkspacePolicy, cmd: &str, dir: &Path) -> Result<DiagnosticsReport> {
     let root = &policy.canonical_root;
     // Checks run compilers and build scripts, so they need the same approval as `bash`.
@@ -128,7 +140,7 @@ fn run_once(policy: &WorkspacePolicy, cmd: &str, dir: &Path) -> Result<Diagnosti
     )?;
     let run = run_captured(command, None, CHECK_TIMEOUT)?;
     let status_ok = run.success();
-    let mut combined = format!("{}\n{}", run.stdout, run.stderr);
+    let mut combined = without_colors(&format!("{}\n{}", run.stdout, run.stderr));
     if run.timed_out {
         combined.push_str("\n[timed out]");
     }
