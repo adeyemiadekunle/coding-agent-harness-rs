@@ -1789,6 +1789,7 @@ mod tests {
                 output_tokens: 10,
                 reasoning_tokens: 0,
                 cached_tokens: 0,
+                cost_usd: None,
             },
         });
 

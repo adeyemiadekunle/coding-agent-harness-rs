@@ -309,7 +309,7 @@ fn handle_slash_command(
                                 }
                                 if hidden > 0 {
                                     println!(
-                                        "  ({hidden} non-coding modality model(s) hidden; pass --all to show)"
+                                        "  ({hidden} model(s) that do not suit coding hidden; pass --all to show)"
                                     );
                                 }
                             }

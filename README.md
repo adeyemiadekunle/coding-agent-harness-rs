@@ -72,9 +72,14 @@ Use `--model`, `/model`, or `default_model` in the settings:
 | DeepSeek | `deepseek/deepseek-flash` | `DEEPSEEK_API_KEY` |
 | Meta | `meta/muse-spark-1.3` | `META_API_KEY` |
 | NVIDIA | `nvidia/nemotron-3.5-super-vl-120b-a12b` | `NVIDIA_API_KEY` |
+| OpenRouter | `openrouter/z-ai/glm-5.3` | `OPENROUTER_API_KEY` |
 | Ollama | `ollama/qwen4:35b-a3b` | none |
 
-`kestrel models` lists more. For any other server that speaks the OpenAI format:
+`kestrel models` lists more.
+
+OpenRouter offers hundreds of models from many companies with one key. `kestrel models --live openrouter` lists those that can use tools. The ones that end in `:free` cost nothing, but have a daily limit, and the companies that run them may keep what you send.
+
+For any other server that speaks the OpenAI format:
 
 ```bash
 kestrel models add my-model --spec compatible/<model> --base-url https://my.host/v1

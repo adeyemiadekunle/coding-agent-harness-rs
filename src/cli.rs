@@ -141,7 +141,7 @@ pub enum Commands {
         /// Optional model spec/alias to inspect, or provider name when used with --live
         spec: Option<String>,
 
-        /// Filter catalog by provider (gemini, openai, anthropic, grok, nvidia, meta, deepseek)
+        /// Filter catalog by provider (gemini, openai, anthropic, grok, nvidia, meta, deepseek, openrouter)
         #[arg(long)]
         provider: Option<String>,
 
@@ -149,7 +149,7 @@ pub enum Commands {
         #[arg(long)]
         live: bool,
 
-        /// Include non-coding modality models (TTS, image, music, embeddings, guards) when used with --live
+        /// Include models that do not suit coding (speech, image, music, embeddings, guards) when used with --live
         #[arg(long)]
         all: bool,
     },
@@ -300,7 +300,7 @@ pub enum AuthAction {
     /// Save an API key in the system's credential store. Reads it from a hidden prompt, or from
     /// stdin when piped. Use --base-url for a key that belongs to another endpoint
     Login {
-        /// Provider: anthropic, openai, gemini, grok, nvidia, meta, deepseek or compatible
+        /// Provider: anthropic, openai, gemini, grok, nvidia, meta, deepseek, openrouter or compatible
         provider: String,
 
         /// Save without asking the provider whether the key works
