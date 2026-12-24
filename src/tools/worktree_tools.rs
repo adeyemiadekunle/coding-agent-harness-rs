@@ -10,9 +10,7 @@ impl Tool for WorktreeListTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "worktree_list".into(),
-            description:
-                "List active harness-managed isolated git worktrees under .harness/worktrees/."
-                    .into(),
+            description: "List active isolated git worktrees under .kestrel/worktrees/.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {}
@@ -40,11 +38,11 @@ impl Tool for WorktreeDiffTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "worktree_diff".into(),
-            description: "Inspect committed and uncommitted changes in an isolated harness git worktree relative to HEAD.".into(),
+            description: "Inspect committed and uncommitted changes in an isolated git worktree relative to HEAD.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Worktree ID (wt-...) or branch name (harness/wt-...)" }
+                    "id": { "type": "string", "description": "Worktree ID (wt-...) or branch name (kestrel/wt-...)" }
                 },
                 "required": ["id"]
             }),
@@ -76,7 +74,7 @@ impl Tool for WorktreeCreateTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "worktree_create".into(),
-            description: "Create an isolated git worktree under .harness/worktrees/<id> on a fresh harness/* branch.".into(),
+            description: "Create an isolated git worktree under .kestrel/worktrees/<id> on a fresh kestrel/* branch.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -111,11 +109,11 @@ impl Tool for WorktreeMergeTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "worktree_merge".into(),
-            description: "Merge a harness worktree branch back into the parent workspace. Auto-cleans up on clean merge; aborts safely and preserves worktree on conflicts.".into(),
+            description: "Merge a worktree branch back into the parent workspace. Auto-cleans up on clean merge; aborts safely and preserves worktree on conflicts.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Worktree ID (wt-...) or branch name (harness/wt-...)" },
+                    "id": { "type": "string", "description": "Worktree ID (wt-...) or branch name (kestrel/wt-...)" },
                     "cleanup": { "type": "boolean", "description": "Remove worktree & ephemeral branch after a clean merge (default true)" }
                 },
                 "required": ["id"]
@@ -167,12 +165,12 @@ impl Tool for WorktreeRemoveTool {
         ToolDefinition {
             name: "worktree_remove".into(),
             description:
-                "Remove a harness-managed git worktree and delete its ephemeral harness/* branch."
+                "Remove a git worktree that Kestrel made and delete its ephemeral kestrel/* branch."
                     .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Worktree ID (wt-...) or branch name (harness/wt-...)" },
+                    "id": { "type": "string", "description": "Worktree ID (wt-...) or branch name (kestrel/wt-...)" },
                     "force": { "type": "boolean", "description": "Force removal even with uncommitted changes (default true)" }
                 },
                 "required": ["id"]
@@ -198,7 +196,7 @@ impl Tool for WorktreeRemoveTool {
         }
         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(true);
         match WorktreeManager::remove(&ctx.policy.canonical_root, id, force) {
-            Ok(()) => ToolOutput::ok(format!("Removed harness worktree '{id}'.")),
+            Ok(()) => ToolOutput::ok(format!("Removed worktree '{id}'.")),
             Err(e) => ToolOutput::err(format!("worktree_remove failed: {e}")),
         }
     }

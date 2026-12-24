@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `kestrel --continue` (`-c`) goes on with the last session of the project.
+- A session that goes on shows the earlier conversation. The screen used to stay empty.
+- Kestrel names settings that it does not know, and what you probably meant: ``defualt_model (did you mean `default_model`?)``. They used to be ignored without a word.
+
+### Changed
+- `kestrel repl` saves the conversation after each turn. Before, only `/save` did.
+- `/clear` starts a new session. The earlier conversation stays saved, and `--continue` does not bring it back.
+- `--json-events` has a new event, `reply_discarded`: the text of the current reply is void, as it starts again.
+- For Rust programs: `HarnessConfig` has a new field, `unknown_settings`, and `Session` has `after_clear` and `commands`. `HarnessEvent::ReplyDiscarded` and `StreamEvent::Restarted` are new.
+
+### Security
+- A session is always saved in its own project, whatever its file says. A file that came with a project could make Kestrel write elsewhere.
+
+### Fixed
+- The terminal app no longer shows an answer twice when the model said something before using a tool, when a reply broke off and started again, or when it reached the output limit. If a fallback model takes over in the middle of an answer, only its own answer is shown.
+- The lists of models and commands scroll with the selection. PgUp and PgDn move ten rows.
+- Messages and tool descriptions name `kestrel.toml` and `.kestrel` instead of the old `harness.toml` and `.harness`. The old files still work.
+
 ## [0.9.1] - 2026-12-24
 
 **Please update.** This version closes ways in which a project you open, or a command of the model, could reach further than it should. Sign-in, resources and prompts of MCP servers are new too.

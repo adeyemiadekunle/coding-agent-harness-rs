@@ -334,7 +334,7 @@ pub(crate) fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
 
 /// Shows control characters instead of sending them to the terminal, where they could hide a part
 /// of what the user is asked to approve.
-fn visible(text: &str) -> String {
+pub(crate) fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         let hides = matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');

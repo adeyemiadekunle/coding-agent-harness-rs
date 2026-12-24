@@ -406,7 +406,7 @@ impl WorktreeManager {
             .find(|w| w.id == needle || w.branch == needle)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "harness worktree '{needle}' not found (use `worktree_list` to inspect active worktrees)"
+                    "worktree '{needle}' not found (use `worktree_list` to inspect active worktrees)"
                 )
             })
     }
@@ -528,7 +528,7 @@ impl WorktreeManager {
         let wt = Self::resolve(&canon_root, id_or_branch)?;
 
         let _ =
-            Self::commit_all_if_dirty(&wt.path, &format!("harness worktree changes ({})", wt.id))?;
+            Self::commit_all_if_dirty(&wt.path, &format!("kestrel worktree changes ({})", wt.id))?;
 
         let uncommitted_base = Self::uncommitted_base(&canon_root, &wt.branch);
         let base = uncommitted_base.as_deref().unwrap_or("HEAD");

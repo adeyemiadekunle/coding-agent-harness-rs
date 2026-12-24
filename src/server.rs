@@ -207,7 +207,7 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
                 }
                 tools_list.push(json!({
                     "name": "agent_prompt",
-                    "description": "Run a full multi-step coding agent prompt in the harness workspace.",
+                    "description": "Run a full multi-step coding agent prompt in the workspace.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {

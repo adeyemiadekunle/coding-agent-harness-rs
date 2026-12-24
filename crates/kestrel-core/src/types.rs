@@ -257,6 +257,8 @@ pub enum StreamEvent {
         arguments_delta: String,
     },
     Usage(TokenUsage),
+    /// The reply broke off, and another model starts it again from the beginning.
+    Restarted,
 }
 
 /// Key under which tool arguments that were not valid JSON are kept, so execution can refuse them.

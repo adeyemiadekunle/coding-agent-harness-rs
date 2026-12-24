@@ -228,8 +228,10 @@ pub fn prune_old_tool_outputs(
     pruned
 }
 
-const SUMMARY_TAG: &str = "<conversation_summary>";
-const USER_TAG: &str = "<user_message>";
+pub(crate) const SUMMARY_TAG: &str = "<conversation_summary>";
+/// How the message starts that shows the model the images of tool results.
+pub(crate) const TOOL_IMAGES: &str = "Attached image(s) from tool output:";
+pub(crate) const USER_TAG: &str = "<user_message>";
 
 /// What the user wrote in these messages, one wrapped text per message. Leaves out what the harness
 /// added: its own messages, and the context that follows the user's words as further parts.
@@ -248,7 +250,7 @@ fn user_words(messages: &[Message]) -> Vec<String> {
             Some(first)
                 if !first.trim().is_empty()
                     && !first.starts_with("[harness]")
-                    && !first.starts_with("Attached image(s) from tool output:") =>
+                    && !first.starts_with(TOOL_IMAGES) =>
             {
                 words.push(format!("{USER_TAG}\n{first}\n</user_message>"));
             }
