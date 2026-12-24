@@ -1,4 +1,4 @@
-# Example configuration for Kestrel (`kestrel.toml` or `~/.config/kestrel/kestrel.toml`)
+# Example settings for Kestrel. `kestrel doctor` shows where your `kestrel.toml` files belong.
 default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "workspace-write"
 sandbox_mode = "auto"

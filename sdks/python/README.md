@@ -5,10 +5,10 @@ Zero-dependency Python 3.9+ SDK (sync & async) for [Kestrel](https://github.com/
 ## Install
 
 ```bash
-pip install "git+https://github.com/adeyemiadekunle/kestrel#subdirectory=sdks/python"
+pip install kestrel-code-sdk
 ```
 
-Requires the `kestrel` CLI binary on your `PATH` (or pass `binary_path=...`).
+Requires the [`kestrel` program](https://github.com/adeyemiadekunle/kestrel#install) on your `PATH` (or pass `binary_path=...`).
 
 ## Quick Start
 

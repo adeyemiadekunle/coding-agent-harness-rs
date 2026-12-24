@@ -1,0 +1,43 @@
+# Contributing to Kestrel
+
+## Build and test
+
+```bash
+cargo build --release                                # target/release/kestrel
+cargo test --workspace                               # needs no network and no API keys
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+node --test sdks/node/test/sdk.test.mjs
+PYTHONPATH=sdks/python/src python3 -m unittest discover -s sdks/python/tests
+```
+
+The SDK tests use the program in `target`, so build it first. `kestrel demo` shows a whole turn without a model.
+
+## Where things are
+
+| Path | What it does |
+|---|---|
+| [src/agent.rs](src/agent.rs) | The agent: its steps, events, retries and subagents |
+| [src/llm/](src/llm/mod.rs) | Providers, and what each model can do |
+| [src/tools/](src/tools/mod.rs) | The tools, and the gate that every call goes through |
+| [src/codemode/](src/codemode/mod.rs) | Scripts (`code_execute`) and the search for tools |
+| [src/policy.rs](src/policy.rs), [src/sandbox.rs](src/sandbox.rs), [src/trust.rs](src/trust.rs) | What Kestrel may do |
+| [src/mcp/](src/mcp/mod.rs), [src/skills.rs](src/skills.rs), [src/plugins.rs](src/plugins.rs) | Extensions |
+| [src/tui.rs](src/tui.rs), [src/repl.rs](src/repl.rs), [src/server.rs](src/server.rs) | The ways to use it |
+| [skills/](skills) | The skills that come with Kestrel |
+| [crates/](crates) | The portable core, the Rust SDK and WebAssembly |
+| [sdks/](sdks) | The Node.js and Python SDKs |
+
+## Measure
+
+```bash
+kestrel bench --assert-budgets                               # speed and memory
+kestrel eval --suite real-repo --models mock://eval-solver   # without a model
+kestrel eval --suite polyglot --models gemini/gemini-4-neon  # harder tasks, with a real one
+```
+
+## Release
+
+1. Set the new version in every `Cargo.toml` and `package.json`, in `pyproject.toml` and in `kestrel_sdk/__init__.py`, and give the unreleased notes in [CHANGELOG.md](CHANGELOG.md) that version.
+2. After the merge, push the tag `vX.Y.Z`. [release.yml](.github/workflows/release.yml) builds the programs, publishes the GitHub release and updates the Homebrew formula.
+3. Start **Publish Packages** ([publish.yml](.github/workflows/publish.yml)) on GitHub's Actions page with that tag. It does a trial run for crates.io, npm and PyPI unless you tick `publish`. A published version can never be replaced.
