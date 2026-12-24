@@ -1,0 +1,212 @@
+name: Publish Packages
+
+# Publishes the packages of a release that exists already. It is only ever started by hand, and does
+# a trial run unless `publish` is ticked. A version can never be published twice or replaced, so
+# packages that are there already are skipped, and a run that stopped half-way can be repeated.
+#
+# Logging in: crates.io and npm use the secrets CARGO_REGISTRY_TOKEN and NPM_TOKEN, which the first
+# version of a package needs. Without them, and always for PyPI, the registry has to trust this
+# workflow ("trusted publishing"): repository adeyemiadekunle/kestrel, workflow publish.yml,
+# environment registries.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release to publish, e.g. v0.8.0'
+        required: true
+        type: string
+      registry:
+        description: 'Where to publish'
+        type: choice
+        options: [all, crates.io, npm, PyPI]
+        default: all
+      publish:
+        description: 'Really publish. Leave this off for a trial run'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-packages
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: Build & Check All Packages
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@wasm-pack
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check That Every Package Has the Version of the Tag
+        id: version
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Not a release tag: $TAG" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | "\(.name) \(.version)"' > versions.txt
+          jq -r '"\(.name) \(.version)"' sdks/node/package.json crates/kestrel-wasm/package.json >> versions.txt
+          python -c 'import tomllib; p = tomllib.load(open("sdks/python/pyproject.toml", "rb"))["project"]; print(p["name"], p["version"])' >> versions.txt
+          cat versions.txt
+          if awk -v v="$VERSION" '$2 != v { bad = 1 } END { exit !bad }' versions.txt; then
+            echo "Not every package has version $VERSION" >&2
+            exit 1
+          fi
+          rm versions.txt
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Build the Crates as crates.io Would
+        run: cargo publish --workspace --dry-run --locked
+      - name: Pack the npm Packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build-wasm-npm.sh dist/wasm-npm
+          mkdir -p packages/npm
+          npm pack ./sdks/node --pack-destination packages/npm
+          npm pack ./dist/wasm-npm --pack-destination packages/npm
+      - name: Build the Python Package
+        run: |
+          python -m pip install --quiet build twine
+          python -m build sdks/python --outdir packages/pypi
+          python -m twine check --strict packages/pypi/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-npm
+          path: packages/npm
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-pypi
+          path: packages/pypi
+          if-no-files-found: error
+
+  crates:
+    name: Publish to crates.io
+    needs: check
+    if: inputs.publish && github.ref == 'refs/heads/main' && (inputs.registry == 'all' || inputs.registry == 'crates.io')
+    runs-on: ubuntu-latest
+    environment: registries
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          path: release
+          persist-credentials: false
+      # The tag may be older than the script. It is next to the release, because everything inside
+      # would become part of the crate.
+      - uses: actions/checkout@v4
+        with:
+          path: tools
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - id: secret
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: echo "found=$([ -n "$TOKEN" ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+      - id: login
+        if: steps.secret.outputs.found == 'no'
+        uses: rust-lang/crates-io-auth-action@v1
+      # They were compiled in the job before, so no build script runs here, next to the token.
+      - name: Publish in the Order of Their Dependencies
+        shell: bash
+        working-directory: release
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.login.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          for crate in kestrel-code-core kestrel-code kestrel-sdk kestrel-wasm; do
+            there="$(../tools/scripts/is-published.sh crates.io "$crate" "$VERSION")"
+            if [ "$there" = yes ]; then
+              echo "$crate $VERSION is there already"
+            else
+              cargo publish -p "$crate" --locked --no-verify
+            fi
+          done
+
+  npm:
+    name: Publish to npm
+    needs: check
+    if: inputs.publish && github.ref == 'refs/heads/main' && (inputs.registry == 'all' || inputs.registry == 'npm')
+    runs-on: ubuntu-latest
+    environment: registries
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24' # its npm supports trusted publishing
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-npm
+          path: packages
+      - name: Publish the SDK and the WebAssembly Package
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            # npm reads the variable itself, so the token is not written to the file.
+            echo '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > ~/.npmrc
+          fi
+          for name in sdk wasm; do
+            there="$(scripts/is-published.sh npm "@kestrel-code/$name" "$VERSION")"
+            if [ "$there" = yes ]; then
+              echo "@kestrel-code/$name $VERSION is there already"
+            else
+              npm publish --access public "./packages/kestrel-code-$name-$VERSION.tgz"
+            fi
+          done
+
+  pypi:
+    name: Publish to PyPI
+    needs: check
+    if: inputs.publish && github.ref == 'refs/heads/main' && (inputs.registry == 'all' || inputs.registry == 'PyPI')
+    runs-on: ubuntu-latest
+    environment: registries
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-pypi
+          path: packages
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages
+          skip-existing: true
