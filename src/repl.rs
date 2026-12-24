@@ -66,7 +66,7 @@ fn handle_line(
         return true;
     }
     if !input.starts_with('/') {
-        run_turn(input, harness, sink, queued);
+        run_turn(input, Vec::new(), harness, sink, queued);
         return true;
     }
     let outcome = handle_slash_command(input, harness, config).unwrap_or_else(|e| {
@@ -76,8 +76,8 @@ fn handle_line(
     match outcome {
         SlashOutcome::Continue => true,
         SlashOutcome::Quit => false,
-        SlashOutcome::RunPrompt(expanded) => {
-            run_turn(&expanded, harness, sink, queued);
+        SlashOutcome::RunPrompt(expanded, images) => {
+            run_turn(&expanded, images, harness, sink, queued);
             true
         }
     }
@@ -86,13 +86,14 @@ fn handle_line(
 /// Runs a turn. Meanwhile, lines that the user types go to the model, and Ctrl-C stops the turn.
 fn run_turn(
     prompt: &str,
+    images: Vec<crate::llm::types::ContentPart>,
     harness: &mut AgentHarness,
     sink: &TerminalEventSink,
     queued: &mut VecDeque<String>,
 ) {
     let control = harness.control.clone();
     let result = with_typing(&control, queued, || {
-        harness.run_prompt(prompt, Vec::new(), sink)
+        harness.run_prompt(prompt, images, sink)
     });
     if let Err(e) = &result {
         eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
@@ -191,7 +192,7 @@ fn typed_during_turn(line: String, control: &TurnControl, queued: &mut VecDeque<
 enum SlashOutcome {
     Continue,
     Quit,
-    RunPrompt(String),
+    RunPrompt(String, Vec<crate::llm::types::ContentPart>),
 }
 
 fn handle_slash_command(
@@ -528,11 +529,15 @@ fn handle_slash_command(
             println!("Cleared conversation history.");
         }
         other => {
-            if let Some((resolved, expanded)) =
-                harness.commands.expand_slash_input(input, &harness.skills)
+            if let Some((resolved, expanded, images)) =
+                harness.commands.expand_slash_input_with_parts(
+                    input,
+                    &harness.skills,
+                    Some(&harness.policy.canonical_root),
+                )?
             {
                 println!("\x1b[36m[/{resolved}]\x1b[0m expanding command/skill...");
-                return Ok(SlashOutcome::RunPrompt(expanded));
+                return Ok(SlashOutcome::RunPrompt(expanded, images));
             }
             println!(
                 "Unknown command `{other}`. Type `/help` or `/commands` for available commands."

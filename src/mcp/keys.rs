@@ -338,14 +338,27 @@ pub fn list(config: &HarnessConfig) -> Vec<String> {
         lines.push(server.name.clone());
         lines.push(format!("  {}", target.map_or("nothing", |t| t)));
         lines.push(format!("  key: {}", server.key_source()));
+        let mut problems = found.problems;
         if found.connected {
+            let mut resources = 0;
+            for client in &found.clients {
+                match client.list_resources() {
+                    Ok(list) => resources += list.len(),
+                    Err(e) => problems.push(format!("no resources: {e:#}")),
+                }
+                resources += client
+                    .list_resource_templates()
+                    .map_or(0, |list| list.len());
+            }
             lines.push(format!(
-                "  connected: {} tools, {} skills",
+                "  connected: {} tools, {} skills, {} resources, {} prompts",
                 found.tools.len(),
-                found.skills.len()
+                found.skills.len(),
+                resources,
+                found.prompts.len()
             ));
         }
-        lines.extend(found.problems.iter().map(|p| format!("  {p}")));
+        lines.extend(problems.iter().map(|p| format!("  {p}")));
     }
     lines
 }

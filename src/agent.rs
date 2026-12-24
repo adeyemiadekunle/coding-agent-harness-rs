@@ -763,10 +763,11 @@ impl AgentHarness {
             skills = skills.chosen(cfg);
         }
         self.skills = Arc::new(skills);
-        self.commands = Arc::new(crate::commands::CommandRegistry::discover(
-            &self.policy.canonical_root,
-            &cmd_dirs,
-        ));
+        let mcp_prompts = self.commands.mcp_prompt_bindings();
+        let mut commands =
+            crate::commands::CommandRegistry::discover(&self.policy.canonical_root, &cmd_dirs);
+        commands.add_mcp_prompts(mcp_prompts);
+        self.commands = Arc::new(commands);
         self.plugins = plugins;
     }
 
@@ -799,6 +800,44 @@ impl AgentHarness {
             all = all.chosen(cfg);
         }
         self.skills = Arc::new(all);
+    }
+
+    /// Runs the command or skill that `line` starts. A prompt of an MCP server is fetched as part of
+    /// the turn, so that it can be stopped.
+    pub fn run_command(&mut self, line: &str, sink: &dyn EventSink) -> Result<String> {
+        let turn = self.control.run();
+        self.was_stopped = false;
+        let expanded = {
+            let _joined = crate::turn::join(Some(turn.signal.clone()));
+            let (commands, skills) = (self.commands.clone(), self.skills.clone());
+            let root = self.policy.canonical_root.clone();
+            let line = line.to_string();
+            crate::turn::run_or_leave(move || {
+                commands.expand_slash_input_with_parts(&line, &skills, Some(&root))
+            })
+        };
+        let Some(expanded) = expanded else {
+            self.was_stopped = true;
+            sink.on_event(&HarnessEvent::TurnStopped);
+            return Ok(String::new());
+        };
+        match expanded? {
+            Some((_, prompt, images)) => self.run_prompt(&prompt, images, sink),
+            None => self.run_prompt(line, Vec::new(), sink),
+        }
+    }
+
+    /// Registers MCP server prompts as `/mcp:<server>:<prompt>` slash commands.
+    pub fn add_mcp_prompts(
+        &mut self,
+        prompts: Vec<(Arc<crate::mcp::McpClient>, crate::mcp::McpPromptSpec)>,
+    ) {
+        if prompts.is_empty() {
+            return;
+        }
+        let mut commands = (*self.commands).clone();
+        commands.add_mcp_prompts(prompts);
+        self.commands = Arc::new(commands);
     }
 
     pub fn set_subagent_presets(&mut self, presets: Vec<SubagentPreset>) {

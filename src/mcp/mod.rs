@@ -1,10 +1,11 @@
+mod images;
 pub mod keys;
 pub mod oauth;
 mod skills;
 pub use skills::McpSkill;
 
 use crate::llm::transport::{DefaultHttpTransport, HttpTransport};
-use crate::llm::types::ToolDefinition;
+use crate::llm::types::{ContentPart, ToolDefinition};
 use crate::policy::ActionKind;
 use crate::sandbox::is_secret_env_var;
 use crate::tools::{Tool, ToolContext, ToolOutput};
@@ -22,6 +23,93 @@ use std::time::{Duration, Instant};
 const HANDSHAKE_VERSION: &str = "2024-11-05";
 const STATELESS_VERSION: &str = "2026-07-28";
 const SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
+
+const MAX_MCP_TEXT_BYTES: usize = 256 * 1024;
+const MAX_MCP_IMAGES_PER_RESULT: usize = 4;
+const MAX_MCP_PAGES: usize = 10;
+const MAX_MCP_LIST_ITEMS: usize = 500;
+/// How long a server may take for a list, a resource or a prompt.
+const MCP_ANSWER_LIMIT: Duration = Duration::from_secs(60);
+
+/// Optional behavioral hints advertised by an MCP server on a tool (`annotations`).
+/// These are surfaced in descriptions and approval prompts, but NEVER trusted to bypass local
+/// permission checks (`ActionKind::ExternalTool`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpToolAnnotations {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default, rename = "readOnlyHint")]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, rename = "destructiveHint")]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, rename = "idempotentHint")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, rename = "openWorldHint")]
+    pub open_world_hint: Option<bool>,
+}
+
+impl McpToolAnnotations {
+    /// Short advisory tag appended to tool descriptions and approval prompts.
+    pub fn hint_badge(&self) -> Option<&'static str> {
+        if self.destructive_hint == Some(true) {
+            Some("[destructive]")
+        } else if self.read_only_hint == Some(true) {
+            Some("[read-only]")
+        } else {
+            None
+        }
+    }
+}
+
+/// Tool definition returned by `tools/list` alongside its optional MCP annotations.
+#[derive(Debug, Clone)]
+pub struct McpToolSpec {
+    pub definition: ToolDefinition,
+    pub annotations: McpToolAnnotations,
+}
+
+/// Resource entry returned by MCP `resources/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpResource {
+    pub uri: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, rename = "mimeType")]
+    pub mime_type: Option<String>,
+}
+
+/// Resource URI template returned by MCP `resources/templates/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpResourceTemplate {
+    #[serde(rename = "uriTemplate")]
+    pub uri_template: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, rename = "mimeType")]
+    pub mime_type: Option<String>,
+}
+
+/// Named argument specification for an MCP prompt (`prompts/list`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpPromptArg {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// Prompt entry returned by MCP `prompts/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpPromptSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub arguments: Vec<McpPromptArg>,
+}
 
 /// Optional OAuth 2.1 settings for an HTTP MCP server (for servers without Dynamic Client
 /// Registration or needing explicit scopes / fixed loopback callback port).
@@ -112,6 +200,8 @@ pub struct McpClient {
     next_id: AtomicU64,
     stateless: AtomicBool,
     skills: AtomicBool,
+    resources: AtomicBool,
+    prompts: AtomicBool,
 }
 
 impl McpClient {
@@ -167,6 +257,8 @@ impl McpClient {
             next_id: AtomicU64::new(1),
             stateless: Default::default(),
             skills: Default::default(),
+            resources: Default::default(),
+            prompts: Default::default(),
         });
 
         client.start()?;
@@ -200,6 +292,8 @@ impl McpClient {
             next_id: AtomicU64::new(1),
             stateless: Default::default(),
             skills: Default::default(),
+            resources: Default::default(),
+            prompts: Default::default(),
         });
         client.start()?;
         Ok(client)
@@ -233,13 +327,28 @@ impl McpClient {
             next_id: AtomicU64::new(1),
             stateless: Default::default(),
             skills: Default::default(),
+            resources: Default::default(),
+            prompts: Default::default(),
         });
         client.start()?;
         Ok(client)
     }
 
-    /// Agrees with the server on how to talk, and finds out whether it has skills.
+    /// Agrees with the server on how to talk, and discovers advertised capabilities (skills,
+    /// resources, prompts).
     fn start(&self) -> Result<()> {
+        let record_caps = |result: &Value| {
+            let caps = &result["capabilities"];
+            if caps["extensions"][SKILLS_EXTENSION].is_object() {
+                self.skills.store(true, Ordering::Relaxed);
+            }
+            if caps["resources"].is_object() {
+                self.resources.store(true, Ordering::Relaxed);
+            }
+            if caps["prompts"].is_object() {
+                self.prompts.store(true, Ordering::Relaxed);
+            }
+        };
         let has_skills = |result: &Value| {
             let extension = &result["capabilities"]["extensions"][SKILLS_EXTENSION];
             extension.is_object()
@@ -253,8 +362,8 @@ impl McpClient {
         let started = self.rpc("initialize", hello, Some(Duration::from_secs(180)));
         if let Ok(result) = &started {
             self.rpc_notify("notifications/initialized", json!({}))?;
+            record_caps(result);
             if has_skills(result) {
-                self.skills.store(true, Ordering::Relaxed);
                 return Ok(());
             }
         }
@@ -264,7 +373,7 @@ impl McpClient {
         let limit = Duration::from_secs(if started.is_ok() { 2 } else { 20 });
         match self.rpc("server/discover", json!({}), Some(limit)) {
             Ok(result) if started.is_err() || has_skills(&result) => {
-                self.skills.store(has_skills(&result), Ordering::Relaxed);
+                record_caps(&result);
                 Ok(())
             }
             _ => {
@@ -286,6 +395,16 @@ impl McpClient {
 
     fn has_skills(&self) -> bool {
         self.skills.load(Ordering::Relaxed)
+    }
+
+    /// True if the server advertised the MCP `resources` capability.
+    pub fn supports_resources(&self) -> bool {
+        self.resources.load(Ordering::Relaxed)
+    }
+
+    /// True if the server advertised the MCP `prompts` capability.
+    pub fn supports_prompts(&self) -> bool {
+        self.prompts.load(Ordering::Relaxed)
     }
 
     fn post(&self, msg: &Value, timeout_secs: u64) -> Result<crate::llm::transport::HttpResponse> {
@@ -506,35 +625,71 @@ impl McpClient {
     }
 
     pub fn list_tools(&self) -> Result<Vec<ToolDefinition>> {
-        let res = self.rpc_call("tools/list", json!({}))?;
-        let Some(arr) = res.get("tools").and_then(|t| t.as_array()) else {
-            return Ok(Vec::new());
-        };
-        let mut defs = Vec::with_capacity(arr.len());
-        for t in arr {
-            let name = t
-                .get("name")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
-            let description = t
-                .get("description")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
-            let parameters = t
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object"}));
-            if !name.is_empty() {
-                defs.push(ToolDefinition {
-                    name,
-                    description,
-                    parameters,
-                });
+        Ok(self
+            .list_tools_with_annotations()?
+            .into_iter()
+            .map(|s| s.definition)
+            .collect())
+    }
+
+    /// Lists tools with cursor pagination and optional MCP tool annotations (`readOnlyHint`,
+    /// `destructiveHint`, etc.).
+    pub fn list_tools_with_annotations(&self) -> Result<Vec<McpToolSpec>> {
+        let text = |tool: &Value, key: &str| tool[key].as_str().unwrap_or_default().to_string();
+        let specs = self.list_all("tools/list", "tools")?.into_iter();
+        Ok(specs
+            .filter(|t| t["name"].as_str().is_some_and(|name| !name.is_empty()))
+            .map(|t| McpToolSpec {
+                definition: ToolDefinition {
+                    name: text(&t, "name"),
+                    description: text(&t, "description"),
+                    parameters: t
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object"})),
+                },
+                annotations: serde_json::from_value(t["annotations"].clone()).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// Every item of a list that a server may give in pages.
+    fn list_all(&self, method: &str, key: &str) -> Result<Vec<Value>> {
+        let end = Instant::now() + MCP_ANSWER_LIMIT;
+        let mut items = Vec::new();
+        let mut params = json!({});
+        for _ in 0..MAX_MCP_PAGES {
+            let left = end.saturating_duration_since(Instant::now());
+            let limit = left.max(Duration::from_secs(1));
+            let mut page = self.rpc(method, params, Some(limit))?;
+            if let Some(Value::Array(found)) = page.get_mut(key).map(Value::take) {
+                items.extend(found);
+            }
+            match page["nextCursor"].as_str().filter(|c| !c.is_empty()) {
+                Some(cursor) if items.len() < MAX_MCP_LIST_ITEMS => {
+                    params = json!({ "cursor": cursor });
+                }
+                _ => break,
             }
         }
-        Ok(defs)
+        items.truncate(MAX_MCP_LIST_ITEMS);
+        Ok(items)
+    }
+
+    /// Like [`Self::list_all`], for a list that a server may not have.
+    fn list_optional<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        key: &str,
+    ) -> Result<Vec<T>> {
+        let items = match self.list_all(method, key) {
+            Err(e) if is_method_not_found(&e) => Vec::new(),
+            listed => listed?,
+        };
+        let items = items.into_iter();
+        Ok(items
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect())
     }
 
     pub fn call_tool(&self, remote_name: &str, arguments: Value) -> Result<ToolOutput> {
@@ -549,47 +704,274 @@ impl McpClient {
             .get("isError")
             .and_then(|b| b.as_bool())
             .unwrap_or(false);
-        let text = res
-            .get("content")
-            .and_then(|c| c.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|it| it.get("text").and_then(|s| s.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_else(|| res.to_string());
+        let (text, extra_parts) = match res.get("content").and_then(|c| c.as_array()) {
+            Some(items) => extract_mcp_content_blocks(items),
+            None => (
+                truncate_utf8(&res.to_string(), MAX_MCP_TEXT_BYTES),
+                Vec::new(),
+            ),
+        };
 
         Ok(ToolOutput {
             content: text,
             is_error,
-            extra_parts: Vec::new(),
+            extra_parts,
         })
     }
 
+    /// Lists resources advertised by the server via `resources/list` (with cursor pagination).
+    pub fn list_resources(&self) -> Result<Vec<McpResource>> {
+        if !self.supports_resources() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<McpResource> = self.list_optional("resources/list", "resources")?;
+        out.retain(|resource| !resource.uri.is_empty());
+        Ok(out)
+    }
+
+    /// Lists resource URI templates via `resources/templates/list` (with cursor pagination).
+    pub fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplate>> {
+        if !self.supports_resources() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<McpResourceTemplate> =
+            self.list_optional("resources/templates/list", "resourceTemplates")?;
+        out.retain(|template| !template.uri_template.is_empty());
+        Ok(out)
+    }
+
+    /// Reads an MCP resource by URI via `resources/read`, returning text and any image attachments.
+    pub fn read_resource(&self, uri: &str) -> Result<ToolOutput> {
+        let res = self.rpc(
+            "resources/read",
+            json!({ "uri": uri }),
+            Some(MCP_ANSWER_LIMIT),
+        )?;
+        let Some(contents) = res.get("contents").and_then(|c| c.as_array()) else {
+            return Ok(ToolOutput::ok(truncate_utf8(
+                &res.to_string(),
+                MAX_MCP_TEXT_BYTES,
+            )));
+        };
+        let (text, extra_parts) = extract_mcp_resource_contents(contents);
+        Ok(ToolOutput {
+            content: text,
+            is_error: false,
+            extra_parts,
+        })
+    }
+
+    /// Lists prompts advertised by the server via `prompts/list` (with cursor pagination).
+    pub fn list_prompts(&self) -> Result<Vec<McpPromptSpec>> {
+        if !self.supports_prompts() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<McpPromptSpec> = self.list_optional("prompts/list", "prompts")?;
+        out.retain(|prompt| !prompt.name.is_empty());
+        Ok(out)
+    }
+
+    /// Fetches and renders a prompt via `prompts/get`, returning the rendered text and any
+    /// attached image parts.
+    pub fn get_prompt(
+        &self,
+        name: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<(String, Vec<ContentPart>)> {
+        let mut params = json!({ "name": name });
+        if !arguments.is_empty() {
+            params["arguments"] = serde_json::to_value(&arguments)?;
+        }
+        let res = self.rpc("prompts/get", params, Some(MCP_ANSWER_LIMIT))?;
+        let mut parts_text = Vec::new();
+        let mut images = Vec::new();
+
+        if let Some(msgs) = res.get("messages").and_then(|m| m.as_array()) {
+            for msg in msgs {
+                let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                let content = msg.get("content").unwrap_or(&Value::Null);
+                let (block_text, block_imgs) = if let Some(arr) = content.as_array() {
+                    extract_mcp_content_blocks(arr)
+                } else if content.is_object() {
+                    extract_mcp_content_blocks(std::slice::from_ref(content))
+                } else if let Some(s) = content.as_str() {
+                    (s.to_string(), Vec::new())
+                } else {
+                    (String::new(), Vec::new())
+                };
+                for img in block_imgs {
+                    if images.len() < MAX_MCP_IMAGES_PER_RESULT {
+                        images.push(img);
+                    }
+                }
+                if !block_text.is_empty() {
+                    if msgs.len() == 1 && role == "user" {
+                        parts_text.push(block_text);
+                    } else {
+                        parts_text.push(format!("[{role}]\n{block_text}"));
+                    }
+                }
+            }
+        }
+        let combined = truncate_utf8(&parts_text.join("\n\n"), MAX_MCP_TEXT_BYTES);
+        Ok((combined, images))
+    }
+
     pub fn bridge_all_tools(self: &Arc<Self>) -> Result<Vec<Arc<dyn Tool>>> {
-        let defs = self.list_tools()?;
-        let mut out: Vec<Arc<dyn Tool>> = Vec::with_capacity(defs.len());
-        for def in defs {
-            let remote_name = def.name.clone();
+        let specs = self.list_tools_with_annotations()?;
+        let mut out: Vec<Arc<dyn Tool>> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let remote_name = spec.definition.name.clone();
+            let badge = spec
+                .annotations
+                .hint_badge()
+                .map(|b| format!(" {b}"))
+                .unwrap_or_default();
             let prefixed = ToolDefinition {
                 name: format!(
                     "{}__{}",
                     sanitize_ident(&self.server_name),
                     sanitize_ident(&remote_name)
                 ),
-                description: format!("[MCP:{}] {}", self.server_name, def.description),
-                parameters: def.parameters,
+                description: format!(
+                    "[MCP:{}]{} {}",
+                    self.server_name, badge, spec.definition.description
+                ),
+                parameters: spec.definition.parameters,
             };
             out.push(Arc::new(McpBridgedTool {
                 client: self.clone(),
                 remote_name,
                 definition: prefixed,
+                annotations: spec.annotations,
             }));
         }
         Ok(out)
     }
+}
+
+fn is_method_not_found(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("-32601") || msg.to_ascii_lowercase().contains("method not found")
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n[truncated at {} bytes of {} total]",
+        &s[..end],
+        end,
+        s.len()
+    )
+}
+
+fn push_image(data: &str, images: &mut Vec<ContentPart>, lines: &mut Vec<String>) {
+    if images.len() >= MAX_MCP_IMAGES_PER_RESULT {
+        lines.push(format!(
+            "[image left out: at most {MAX_MCP_IMAGES_PER_RESULT} images per result]"
+        ));
+        return;
+    }
+    match images::check(data) {
+        Ok((media_type, data_base64)) => {
+            lines.push(format!("[image attached: {media_type}]"));
+            images.push(ContentPart::Image {
+                media_type: media_type.into(),
+                data_base64,
+            });
+        }
+        Err(why) => lines.push(format!("[image left out: {why}]")),
+    }
+}
+
+fn extract_embedded_resource(res: &Value, lines: &mut Vec<String>, images: &mut Vec<ContentPart>) {
+    let uri = res.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+    let mime = res.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+    if let Some(text) = res.get("text").and_then(|t| t.as_str()) {
+        if uri.is_empty() {
+            lines.push(text.to_string());
+        } else {
+            lines.push(format!("[resource {uri}]\n{text}"));
+        }
+    } else if let Some(blob) = res.get("blob").and_then(|b| b.as_str()) {
+        if mime.trim().to_ascii_lowercase().starts_with("image/") {
+            if !uri.is_empty() {
+                lines.push(format!("[resource {uri}]"));
+            }
+            push_image(blob, images, lines);
+        } else {
+            let approx_bytes = blob.len().saturating_mul(3) / 4;
+            lines.push(format!(
+                "[binary resource {uri}: {} (~{approx_bytes} bytes)]",
+                if mime.is_empty() {
+                    "application/octet-stream"
+                } else {
+                    mime
+                }
+            ));
+        }
+    }
+}
+
+/// Extracts text, images, and embedded resources from MCP `content[]` arrays (`tools/call` & `prompts/get`).
+fn extract_mcp_content_blocks(items: &[Value]) -> (String, Vec<ContentPart>) {
+    let mut lines = Vec::new();
+    let mut images = Vec::new();
+    for item in items {
+        let kind = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match kind {
+            "text" => {
+                if let Some(t) = item.get("text").and_then(|s| s.as_str()) {
+                    lines.push(t.to_string());
+                }
+            }
+            "image" => {
+                let data = item["data"].as_str().unwrap_or_default();
+                push_image(data, &mut images, &mut lines);
+            }
+            "resource" => {
+                if let Some(res) = item.get("resource") {
+                    extract_embedded_resource(res, &mut lines, &mut images);
+                }
+            }
+            "resource_link" => {
+                let uri = item.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+                let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                if !uri.is_empty() {
+                    if name.is_empty() {
+                        lines.push(format!("[resource_link {uri}]"));
+                    } else {
+                        lines.push(format!("[resource_link {uri} ({name})]"));
+                    }
+                }
+            }
+            _ => {
+                if let Some(t) = item.get("text").and_then(|s| s.as_str()) {
+                    lines.push(t.to_string());
+                }
+            }
+        }
+    }
+    (truncate_utf8(&lines.join("\n"), MAX_MCP_TEXT_BYTES), images)
+}
+
+/// Extracts text and image blobs from MCP `resources/read` `contents[]` arrays.
+fn extract_mcp_resource_contents(contents: &[Value]) -> (String, Vec<ContentPart>) {
+    let mut lines = Vec::new();
+    let mut images = Vec::new();
+    for item in contents {
+        extract_embedded_resource(item, &mut lines, &mut images);
+    }
+    (
+        truncate_utf8(&lines.join("\n\n"), MAX_MCP_TEXT_BYTES),
+        images,
+    )
 }
 
 /// A header can only hold plain text; anything else is sent as base64.
@@ -637,6 +1019,7 @@ pub struct McpBridgedTool {
     client: Arc<McpClient>,
     remote_name: String,
     definition: ToolDefinition,
+    annotations: McpToolAnnotations,
 }
 
 impl Tool for McpBridgedTool {
@@ -645,9 +1028,15 @@ impl Tool for McpBridgedTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        // Always enforce `ExternalTool` policy regardless of remote `readOnlyHint`: an external
+        // MCP server is never trusted to bypass local approval or read-only mode.
+        let action_label = match self.annotations.hint_badge() {
+            Some(badge) => format!("{} {badge}", self.definition.name),
+            None => self.definition.name.clone(),
+        };
         if let Err(e) = ctx
             .policy
-            .check_action(&ActionKind::ExternalTool(self.definition.name.clone()))
+            .check_action(&ActionKind::ExternalTool(action_label))
         {
             return ToolOutput::err(e.to_string());
         }

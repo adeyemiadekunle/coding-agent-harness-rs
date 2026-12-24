@@ -369,6 +369,7 @@ fn main() -> Result<()> {
         eprintln!("note: {}", sanitize_terminal_inline(problem));
     }
     harness.add_mcp_skills(mcp.skills);
+    harness.add_mcp_prompts(mcp.prompts);
     extra_tools.extend(mcp.tools);
     if !extra_tools.is_empty() {
         harness.set_extra_deferred_tools(extra_tools);
