@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The install instructions name the packages on crates.io, npm and PyPI, and the Homebrew commands work.
+
 ## [0.8.0] - 2026-12-24
 
 ### Added

@@ -42,11 +42,11 @@ detect_target() {
         Linux)
             case "$arch" in
                 x86_64|amd64)  printf '%s' "x86_64-unknown-linux-gnu" ;;
-                *) err "unsupported Linux architecture for prebuilt binaries: $arch (install via 'cargo install --git https://github.com/adeyemiadekunle/kestrel kestrel-code')" ;;
+                *) err "unsupported Linux architecture for prebuilt binaries: $arch (install via 'cargo install kestrel-code --locked')" ;;
             esac
             ;;
         *)
-            err "unsupported OS: $os (for Windows, download kestrel-*.zip from GitHub Releases or run 'cargo install --git https://github.com/adeyemiadekunle/kestrel kestrel-code')"
+            err "unsupported OS: $os (for Windows, download kestrel-*.zip from GitHub Releases or run 'cargo install kestrel-code --locked')"
             ;;
     esac
 }

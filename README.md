@@ -15,20 +15,23 @@ A fast, zero-bloat coding agent harness written from scratch in Rust that suppor
 # 1. One-line SHA-256 verified installer (macOS ARM64/Intel & Linux x86_64)
 curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/kestrel/main/scripts/install.sh | sh
 
-# 2. Homebrew (macOS & Linux — prebuilt binaries on v0.6.0+ tags, or --HEAD from main)
+# 2. Homebrew (macOS & Linux; add --HEAD to the second command to build from main)
+brew tap adeyemiadekunle/kestrel https://github.com/adeyemiadekunle/kestrel
 brew install adeyemiadekunle/kestrel/kestrel
-# Or build from main prior to a tagged release:
-brew install --HEAD adeyemiadekunle/kestrel/kestrel
 
 # 3. Cargo (all platforms, from source; the `kestrel` crate on crates.io is a different project)
-cargo install --git https://github.com/adeyemiadekunle/kestrel kestrel-code
+cargo install kestrel-code --locked
+```
 
-# 4. WebAssembly (browsers & Edge runtimes), from a checkout
-./scripts/build-wasm-npm.sh
+On Windows, use Cargo, or download the `.zip` from the [latest release](https://github.com/adeyemiadekunle/kestrel/releases/latest).
 
-# 5. Official Node.js / TypeScript & Python SDKs (not on npm / PyPI yet)
-npm install ./sdks/node   # from a checkout
-pip install "git+https://github.com/adeyemiadekunle/kestrel#subdirectory=sdks/python"
+To use Kestrel from your own programs:
+
+```bash
+cargo add kestrel-sdk              # Rust
+npm install @kestrel-code/sdk      # Node.js and TypeScript; needs the `kestrel` program
+pip install kestrel-code-sdk       # Python; needs the `kestrel` program
+npm install @kestrel-code/wasm     # WebAssembly, for browsers and Edge runtimes
 ```
 
 Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `kestrel-wasm`) plus `SHA256SUMS.txt` are published automatically on every `v*.*.*` tag via [`.github/workflows/release.yml`](.github/workflows/release.yml).
