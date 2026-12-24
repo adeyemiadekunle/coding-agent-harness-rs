@@ -11,7 +11,7 @@
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {
-    "@kestrel-code/wasm": "^0.8.0",
+    "@kestrel-code/wasm": "^0.9.0",
     "just-bash": "^3.6.5"
   },
   "devDependencies": {
