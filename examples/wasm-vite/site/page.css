@@ -1,4 +1,4 @@
-/* The pages with text: docs, code, changelog and privacy. */
+/* The pages with text: docs, mcp, code, changelog and privacy. */
 html { scroll-padding-top: 24px; }
 .page { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 56px; }
 .sections {

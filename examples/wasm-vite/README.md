@@ -25,7 +25,7 @@ Do not share a key of your own with visitors. They would use up your credit, and
 
 ### The other pages
 
-[site](site) makes the instructions, code, changelog and privacy pages. Most of their text comes from this repository's `README.md`, `CHANGELOG.md` and SDK guides, so change it there.
+[site](site) makes the instructions, MCP, code, changelog and privacy pages. Most of their text comes from this repository's `README.md`, `CHANGELOG.md` and SDK guides, so change it there.
 
 ## What Kestrel does here
 
