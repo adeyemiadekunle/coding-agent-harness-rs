@@ -388,3 +388,33 @@ fn http_models_live_query_is_honoured() {
         "{body}"
     );
 }
+
+#[test]
+fn the_audit_log_does_not_store_keys_from_tool_arguments() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let key = "abcdef1234567890abcdef";
+    std::fs::write(dir.path().join(".env"), format!("API_TOKEN={key}\n")).unwrap();
+    let policy = WorkspacePolicy::new(dir.path().into(), PermissionMode::WorkspaceWrite).unwrap();
+    let client = LlmClient::from_spec("ollama/none", Default::default());
+    let h = AgentHarness::new(std::sync::Arc::new(client), policy, Default::default());
+
+    let args = json!({ "path": "note.txt", "content": format!("use {key}") });
+    let out = h.execute_tool("write_file", args);
+    assert!(!out.is_error, "{}", out.content);
+    h.execute_tool("write_file", json!(format!("note.txt {key}")));
+    let cut_off =
+        json!({ kestrel::llm::types::MALFORMED_ARGUMENTS_KEY: format!("{{\"path\": \"{key}") });
+    let out = h.execute_tool("write_file", cut_off);
+    assert!(out.content.contains("not valid JSON"), "{}", out.content);
+
+    // Only the log changes: the tool got what the model sent.
+    let note = std::fs::read_to_string(dir.path().join("note.txt")).unwrap();
+    assert_eq!(note, format!("use {key}"));
+    let log = std::fs::read_to_string(dir.path().join(".kestrel/audit.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 3, "{log}");
+    assert!(
+        log.contains("note.txt") && log.contains("[hidden by kestrel]"),
+        "{log}"
+    );
+    assert!(!log.contains(key), "{log}");
+}
