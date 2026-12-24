@@ -11,11 +11,11 @@ Then open http://localhost:5199. You need Node.js 22.18 or newer.
 
 ## Models
 
-The page starts with a **demo model**, which needs no key. Its replies are written in advance for two tasks, but the tool calls really run.
+Put a key in `.env` in this repository's main folder and start Vite. With `NVIDIA_API_KEY=…`, which is free from [build.nvidia.com](https://build.nvidia.com), the page starts with NVIDIA's Nemotron. `/models` lists what else you can use, and `/model <name>` chooses one. Ollama needs no key.
 
-For a real model, put its key in `.env` in this repository's main folder, such as `NVIDIA_API_KEY=…`, and restart Vite. `/models` lists what you can use, and `/model <name>` chooses one. Ollama needs no key.
+Without a key, the page uses a **demo model**. Its replies are written in advance for two tasks, but the tool calls really run.
 
-Vite adds the key to each request, so the page never gets it, and only answers this page on this computer. If you put the built page on a website, it only has the demo model: real ones need a server of your own that does what [model-proxy.ts](model-proxy.ts) does, and that checks who may use it.
+Vite adds the key to each request, so the page never gets it, and only answers this page on this computer. If you put the built page on a website, it only has the demo model: real ones need a server of your own that does what [model-proxy.ts](model-proxy.ts) does, and that checks who may use it. Read the provider's terms first: NVIDIA's free keys are only for your own testing, not for visitors.
 
 ## What Kestrel does here
 

@@ -6,11 +6,13 @@ import { providerModel, readyProviders, type Model } from "./models.ts";
 import { PROJECT } from "./project.ts";
 import { compare, Workspace, type Change, type ToolResult } from "./workspace.ts";
 
+/** Free with an NVIDIA key, so the page starts with it when there is one. */
+const FIRST_CHOICE = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const INSTALL = "curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/kestrel/main/scripts/install.sh | sh";
 
 const COMMANDS: Record<string, [usage: string, help: string, run: (rest: string) => unknown]> = {
   "/help": ["/help", "show this list", help],
-  "/model": ["/model <name>", "choose a model, such as nvidia/nemotron-3.5-super-vl-120b-a12b or demo", chooseModel],
+  "/model": ["/model <name>", `choose a model, such as ${FIRST_CHOICE} or demo`, chooseModel],
   "/models": ["/models", "list the models you can use", listModels],
   "/files": ["/files", "list the files", async () => note([...(await workspace.files()).keys()].join("\n"))],
   "/diff": ["/diff", "show what the last turn changed", showDiff],
@@ -45,18 +47,21 @@ function help() {
 
 function chooseModel(name: string) {
   if (!name) return note(`Using ${spec}. /models lists the others.`);
+  if (!useModel(name)) return problem("There is no key for that model. Add it to .env in the repository and restart Vite.");
+  agent.clear();
+  note(`Using ${spec}, in a new conversation.`);
+}
+
+function useModel(name: string): boolean {
   if (name === "demo") {
     [spec, model] = [name, demoModel];
   } else {
     const info = JSON.parse(kestrel.inspect_model(name));
-    if (!ready.includes(info.provider)) {
-      return problem(`There is no key for ${info.provider}. Add it to .env in the repository and restart Vite.`);
-    }
+    if (!ready.includes(info.provider)) return false;
     spec = name;
     model = providerModel(info.provider, info.spec.slice(info.spec.indexOf("/") + 1), info.capabilities.default_max_tokens);
   }
-  agent.clear();
-  note(`Using ${spec}, in a new conversation.`);
+  return true;
 }
 
 function listModels() {
@@ -91,6 +96,9 @@ function reset() {
   agent = new Agent(kestrel, workspace);
   log.replaceChildren();
   note("A small project with a failing test is ready. Type /help for commands.");
+  if (spec === "demo") {
+    note("There is no model key, so replies are written in advance. Add NVIDIA_API_KEY to .env in the repository for a real model.");
+  }
   suggest("Fix the failing test", "Find every TODO", "/models");
 }
 
@@ -304,6 +312,7 @@ try {
   await init({ module_or_path: wasmUrl });
   kestrel = new WasmHarness();
   ready = await readyProviders();
+  useModel(FIRST_CHOICE);
   reset();
   showStatus();
   input.disabled = false;
