@@ -15,7 +15,7 @@ Requires the [`kestrel` program](https://github.com/adeyemiadekunle/kestrel#inst
 ```python
 from kestrel_sdk import KestrelClient
 
-with KestrelClient(workspace=".", model="gemini/gemini-3.5-flash") as client:
+with KestrelClient(workspace=".", model="gemini/gemini-4-neon") as client:
     # read_only=True: changes nothing, so it runs without approval (the default is False).
     @client.tool(description="Look up internal ticket status by ID", read_only=True)
     def ticket_lookup(args: dict) -> str:

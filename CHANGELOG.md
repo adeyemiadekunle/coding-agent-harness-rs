@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.8.0] - 2026-12-24
 
+Kestrel now checks its own edits before it finishes, and you can steer, queue or stop its work while it runs. API keys are kept in your system's credential store. Eight skills are built in, and there is one way of working instead of three modes. Projects can no longer run programs or change permissions through their own settings until you trust them.
+
 ### Added
 - **Checked edits**: before finishing, Kestrel checks edited Rust, TypeScript, Go and Python code and sends errors back to the model. Set `verify_command` to use your own command, or `verify = false` to turn it off.
 - **Web access**: `web = true` lets the model read public web pages, and search with a Brave Search key. It is off by default.

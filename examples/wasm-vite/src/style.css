@@ -45,13 +45,14 @@ header {
   align-items: center;
   padding: 28px 0;
 }
-h1 { display: flex; gap: 8px; align-items: center; font-size: 15px; }
-h1 svg { width: 18px; fill: var(--accent); }
-nav { display: flex; gap: 20px; }
-nav a { text-decoration: none; }
+header :is(h1, .logo) { display: flex; gap: 8px; align-items: center; color: var(--text); font-size: 15px; font-weight: 700; text-decoration: none; }
+header svg { width: 18px; fill: var(--accent); }
+header nav { display: flex; gap: 20px; }
+header nav a { text-decoration: none; }
+header nav [aria-current] { color: var(--accent); }
 .actions { display: flex; gap: 10px; margin-left: auto; }
-.actions button { padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; }
-.actions button:hover { border-color: var(--accent); }
+.actions > * { padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; }
+.actions > :hover { border-color: var(--accent); }
 #open-key { color: var(--text); }
 
 header, main, #credit { width: min(880px, 100% - 48px); margin-inline: auto; }
@@ -185,11 +186,11 @@ dialog footer { display: flex; justify-content: space-between; margin-top: 18px;
 @keyframes blink { 50% { opacity: 0.2; } }
 @media (max-width: 600px) {
   header, main, #credit { width: calc(100% - 32px); }
-  header { padding: 20px 0; }
-  nav { margin-left: auto; }
-  .actions { width: 100%; }
-  .actions button { flex: 1; padding-block: 10px; }
-  nav a, #expand { padding-block: 8px; }
+  header { padding: 20px 0; column-gap: 10px; }
+  header nav { order: 1; width: 100%; justify-content: space-between; gap: 12px; }
+  .actions { gap: 8px; }
+  .actions > * { padding: 9px 8px; font-size: 13px; }
+  header nav a, #expand { padding-block: 8px; }
   .bar { padding: 4px 16px; }
   #screen { padding: 4px 16px 16px; }
   #suggestions button { padding: 8px 12px; }

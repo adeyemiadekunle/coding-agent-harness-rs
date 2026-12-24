@@ -23,6 +23,10 @@ Vite adds these keys to each request, so the page never gets them, and only answ
 
 Do not share a key of your own with visitors. They would use up your credit, and some terms forbid it: NVIDIA's free keys are only for your own testing.
 
+### The other pages
+
+[site](site) makes the instructions, code, changelog and privacy pages. Most of their text comes from this repository's `README.md`, `CHANGELOG.md` and SDK guides, so change it there.
+
 ## What Kestrel does here
 
 | In [src/agent.ts](src/agent.ts) | |

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import { modelProxy } from "./model-proxy.ts";
+import { site } from "./site/site.ts";
 
 const repository = fileURLToPath(new URL("../..", import.meta.url));
 // Made by scripts/build-wasm-npm.sh. Without it, the package comes from npm.
@@ -11,7 +12,7 @@ const useLocal = existsSync(`${localPackage}/kestrel_wasm.js`);
 export default defineConfig({
   // The built page also works in a folder of a website, as on GitHub Pages.
   base: "./",
-  plugins: [modelProxy(repository)],
+  plugins: [modelProxy(repository), site()],
   resolve: {
     alias: useLocal ? [{ find: /^@kestrel-code\/wasm/, replacement: localPackage }] : [],
   },
