@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- An example, `examples/wasm-vite`, runs Kestrel as a coding agent in the browser, with files and a shell in memory. Visitors can use their own OpenRouter key.
+- [Kestrel in your browser](https://adeyemiadekunle.github.io/kestrel/): the example in `examples/wasm-vite` is a coding agent on a web page, with files and a shell in memory. Visitors can use their own OpenRouter key.
 
 ### Fixed
 - `@kestrel-code/wasm`: `stream_filter_push` and `stream_filter_finish` return the filtered text. They always returned an empty list.

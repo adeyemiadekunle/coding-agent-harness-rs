@@ -25,7 +25,7 @@ else
       # No CI job reads these.
       README.md | CONTRIBUTING.md | CHANGELOG.md | LICENSE | kestrel.example.toml | Formula/*) ;;
       scripts/install.sh | scripts/update-formula.sh | scripts/build-wasm-npm.sh) ;;
-      .github/workflows/release.yml | .github/workflows/cross-platform.yml) ;;
+      .github/workflows/release.yml | .github/workflows/cross-platform.yml | .github/workflows/pages.yml) ;;
       # The core crate, Cargo files, ci.yml, this script, and anything new.
       *) everything ;;
     esac

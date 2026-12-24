@@ -2,6 +2,8 @@
 
 A fast coding agent for your terminal. It reads and edits your code, runs commands and checks its own work, with the AI model you choose: Claude, GPT, Gemini, Grok, DeepSeek, NVIDIA, Meta, or one on your own computer through Ollama.
 
+**[Try it in your browser](https://adeyemiadekunle.github.io/kestrel/)**, without installing anything.
+
 ## Install
 
 **macOS and Linux**

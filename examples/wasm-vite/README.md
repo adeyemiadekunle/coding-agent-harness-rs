@@ -19,7 +19,7 @@ Vite adds these keys to each request, so the page never gets them, and only answ
 
 ### On a website
 
-`npm run build` makes a page that needs no server. Visitors choose **use your key** and sign in with [OpenRouter](https://openrouter.ai), which has free models, or paste a key from there. The key stays in their tab until they close it, and is only sent to OpenRouter. An account that never paid gets 50 free requests a day, and a task takes about ten.
+`npm run build` makes a page that needs no server. [pages.yml](../../.github/workflows/pages.yml) puts it on GitHub Pages when a change to it reaches `main`. Visitors choose **use your key** and sign in with [OpenRouter](https://openrouter.ai), which has free models, or paste a key from there. The key stays in their tab until they close it, and is only sent to OpenRouter. An account that never paid gets 50 free requests a day, and a task takes about ten.
 
 Do not share a key of your own with visitors. They would use up your credit, and some terms forbid it: NVIDIA's free keys are only for your own testing.
 
