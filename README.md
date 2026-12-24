@@ -95,7 +95,7 @@ kestrel auth list               # shows where each key comes from
 kestrel auth logout anthropic
 ```
 
-Keys are saved in the macOS Keychain, Windows Credential Manager or Linux Secret Service. If there is none, they go into an unencrypted file that only your user account can read. A key in an environment variable or in the project's `.env` is used first.
+Keys are saved in the macOS Keychain, Windows Credential Manager or Linux Secret Service. If there is none, they go into an unencrypted file that only your user account can read. A key in an environment variable is used first, and so is one in the `.env` of a project that you trust. In other projects, a key in `.env` is only used when you have none of your own.
 
 ## What Kestrel may do
 
@@ -105,7 +105,7 @@ Keys are saved in the macOS Keychain, Windows Credential Manager or Linux Secret
 | `workspace-write` | Changes files in the project and runs commands, without asking (default) |
 | `interactive` | Asks before each change and command |
 
-Commands run in a sandbox where the system has one, and don't get to see your API keys. Every tool call is logged in `.kestrel/audit.jsonl`.
+On macOS, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network. They can still read most of your files. Windows has no sandbox yet, so consider `interactive` there. `kestrel doctor` shows whether yours works. Kestrel's API keys are kept from commands on every system. Every tool call is logged in `.kestrel/audit.jsonl`.
 
 A project's own `kestrel.toml` can start programs, so those settings stay off until you have read the file and run `kestrel trust` there.
 
@@ -154,7 +154,7 @@ name = "github"
 url = "https://api.githubcopilot.com/mcp/"
 ```
 
-`kestrel mcp login github` signs in to a server in your browser, or asks for a key if the server takes one. `kestrel mcp list` shows whether each server works. Kestrel can also read a server's resources, and its prompts are commands: `/mcp:<server>:<prompt>`. Signing in with a browser, resources and prompts need a version newer than 0.9.0. [More about MCP](https://adeyemiadekunle.github.io/kestrel/mcp/)
+In a project's own `kestrel.toml`, they stay off until you run `kestrel trust` there. `kestrel mcp login github` signs in to a server in your browser, or asks for a key if the server takes one. `kestrel mcp list` shows whether each server works. Kestrel can also read a server's resources, and its prompts are commands: `/mcp:<server>:<prompt>`. Signing in with a browser, resources and prompts need a version newer than 0.9.0. [More about MCP](https://adeyemiadekunle.github.io/kestrel/mcp/)
 
 **Plugins** bundle skills, commands, tools, hooks and MCP servers. Install one from a folder or a Git address with `kestrel plugin install <source>`, and allow it to run programs with `kestrel plugin trust <name>`.
 

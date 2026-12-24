@@ -481,11 +481,16 @@ pub fn key_source(provider: ProviderKind, base_url: &str) -> Option<String> {
         if std::env::var(var).is_ok_and(|v| !v.trim().is_empty()) {
             return Some(format!("{var} in the environment"));
         }
-        if get_env_var(var).is_some() {
+        if own_env_var(var).is_some() {
             return Some(format!("{var} in a .env file"));
         }
     }
-    crate::credentials::find(provider, base_url).map(|k| k.location)
+    let saved = crate::credentials::find(provider, base_url).map(|k| k.location);
+    saved.or_else(|| {
+        let mut vars = provider.env_api_key_vars().iter();
+        let var = vars.find(|var| get_env_var(var).is_some())?;
+        Some(format!("{var} in this project's .env file"))
+    })
 }
 
 /// True when requests to this model would fail for want of an API key.
@@ -828,6 +833,11 @@ pub fn list_provider_models(
 static DOTENV_VARS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, String>>> =
     std::sync::OnceLock::new();
 
+/// Credentials from the `.env` of a project that the user has not trusted. Used last, so that a
+/// project cannot replace the user's own key and get to see what is sent with it.
+static PROJECT_VARS: std::sync::Mutex<BTreeMap<String, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
 fn dotenv_store() -> &'static std::sync::Mutex<BTreeMap<String, String>> {
     DOTENV_VARS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
@@ -906,8 +916,37 @@ pub fn load_dotenv_filtered(path: &std::path::Path, accept: impl Fn(&str) -> boo
     rejected
 }
 
+/// Loads the credentials in the `.env` of a project that is not trusted, to be used where the user
+/// has none. Returns the names of the other entries, and those of the credentials.
+pub(crate) fn load_untrusted_dotenv(path: &std::path::Path) -> (Vec<String>, Vec<String>) {
+    let (mut rejected, mut credentials) = (Vec::new(), Vec::new());
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (rejected, credentials);
+    };
+    let mut project = PROJECT_VARS.lock().unwrap();
+    for (k, v) in parse_dotenv(&raw) {
+        let secret = crate::sandbox::is_secret_env_var(&k);
+        if secret {
+            crate::secrets::register(&v);
+        }
+        // Kestrel's own variables go before every saved key.
+        if !secret || k.starts_with("KESTREL_API") || k.starts_with("HARNESS_API") {
+            rejected.push(k);
+        } else {
+            project.insert(k.clone(), v);
+            credentials.push(k);
+        }
+    }
+    (rejected, credentials)
+}
+
 /// Reads a variable from OS env first, falling back to loaded `.env` entries.
 pub fn get_env_var(key: &str) -> Option<String> {
+    own_env_var(key).or_else(|| PROJECT_VARS.lock().unwrap().get(key).cloned())
+}
+
+/// Like [`get_env_var`], without what comes from a project that is not trusted.
+pub(crate) fn own_env_var(key: &str) -> Option<String> {
     if let Ok(v) = std::env::var(key) {
         let t = v.trim();
         if !t.is_empty() {
@@ -929,7 +968,7 @@ fn resolve_api_key(provider: ProviderKind, base_url: &str) -> Option<String> {
     if let Some(v) = provider
         .env_api_key_vars()
         .iter()
-        .find_map(|var| get_env_var(var))
+        .find_map(|var| own_env_var(var))
     {
         return Some(v);
     }
@@ -938,5 +977,8 @@ fn resolve_api_key(provider: ProviderKind, base_url: &str) -> Option<String> {
         Err(e) => (None, Some(format!("{e:#}"))),
     };
     *saved_key_problem().lock().unwrap() = problem;
-    key
+    key.or_else(|| {
+        let mut vars = provider.env_api_key_vars().iter();
+        vars.find_map(|var| get_env_var(var))
+    })
 }

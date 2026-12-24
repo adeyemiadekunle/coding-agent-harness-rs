@@ -13,11 +13,14 @@ use crate::skills::SkillRecord;
 use crate::tools::custom_tools::CustomToolConfig;
 use crate::tools::subagent_tool::SubagentPreset;
 use crate::tools::Tool;
-use crate::trust::{dotenv_key_is_credential, WorkspaceTrust};
+use crate::trust::WorkspaceTrust;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// The model before the user has chosen one. Every request to it fails and says what to do.
+pub const NO_MODEL: &str = "mock://unset";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelProfile {
@@ -141,7 +144,7 @@ pub struct HarnessConfig {
 }
 
 fn default_model_spec() -> String {
-    "mock://demo".to_string()
+    NO_MODEL.to_string()
 }
 
 fn default_max_steps() -> usize {
@@ -231,6 +234,21 @@ fn is_harness_env_setting(key: &str) -> bool {
         || key.ends_with("_BASE_URL")
         || key.starts_with("KESTREL_")
         || key.starts_with("HARNESS_")
+}
+
+/// Whether the user has a key of their own for the provider that uses this variable. Does not open
+/// the system's credential store.
+fn has_own_key_for(variable: &str) -> bool {
+    if crate::llm::own_env_var(variable).is_some() {
+        return true;
+    }
+    ProviderKind::all()
+        .iter()
+        .filter(|p| p.env_api_key_vars().contains(&variable))
+        .any(|p| {
+            let base_url = crate::llm::effective_base_url(*p, None);
+            crate::credentials::find(*p, &base_url).is_some()
+        })
 }
 
 fn runs_local_command(spec: &str) -> bool {
@@ -404,9 +422,17 @@ impl HarnessConfig {
         }
 
         let load_env = |dir: &Path, trusted: bool| {
-            crate::llm::load_dotenv_filtered(&dir.join(".env"), |k| {
-                trusted || dotenv_key_is_credential(k)
-            })
+            let file = dir.join(".env");
+            if trusted {
+                crate::llm::load_dotenv_path(&file);
+                return Vec::new();
+            }
+            let (mut ignored, credentials) = crate::llm::load_untrusted_dotenv(&file);
+            // Unrelated application settings are common in `.env`; only report ours.
+            ignored.retain(|key| is_harness_env_setting(key));
+            let replaced = credentials.into_iter().filter(|key| has_own_key_for(key));
+            ignored.extend(replaced.map(|key| format!("{key} (your own key is used)")));
+            ignored
         };
         if let Ok(cwd) = std::env::current_dir() {
             if cwd != workspace_root {
@@ -415,10 +441,7 @@ impl HarnessConfig {
         }
         let trusted = trust.is_trusted(workspace_root);
         for key in load_env(workspace_root, trusted) {
-            // Unrelated application settings are common in `.env`; only report ours.
-            if is_harness_env_setting(&key) {
-                cfg.ignored_workspace_settings.push(format!(".env: {key}"));
-            }
+            cfg.ignored_workspace_settings.push(format!(".env: {key}"));
         }
 
         // Load legacy local harness.toml first, then primary kestrel.toml.

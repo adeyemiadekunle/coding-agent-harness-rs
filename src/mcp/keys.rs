@@ -174,6 +174,14 @@ impl McpServerConfig {
     }
 }
 
+/// Name and target of the servers of a project that the user has not trusted.
+fn switched_off(config: &HarnessConfig) -> impl Iterator<Item = (&str, &str)> {
+    config
+        .ignored_workspace_settings
+        .iter()
+        .filter_map(|line| line.strip_prefix("mcp_server ")?.split_once(": "))
+}
+
 /// The server with this name, and its address.
 fn http_server<'a>(
     config: &'a HarnessConfig,
@@ -181,6 +189,11 @@ fn http_server<'a>(
 ) -> Result<(&'a McpServerConfig, &'a str)> {
     let server = config.mcp_servers.iter().find(|s| s.name == name);
     let server = server.with_context(|| {
+        if switched_off(config).any(|(off, _)| off == name) {
+            return format!(
+                "'{name}' is in this project's kestrel.toml, but stays off until you have read the file and run `kestrel trust`"
+            );
+        }
         let names: Vec<&str> = config.mcp_servers.iter().map(|s| s.name.as_str()).collect();
         format!(
             "there is no MCP server '{name}' in kestrel.toml{}",
@@ -330,8 +343,13 @@ pub fn logout(config: &HarnessConfig, name: &str) -> Result<()> {
 /// `kestrel mcp list`, by line. Servers wrote some of the text: clean it before printing.
 pub fn list(config: &HarnessConfig) -> Vec<String> {
     let mut lines = Vec::new();
-    if config.mcp_servers.is_empty() {
+    if config.mcp_servers.is_empty() && switched_off(config).next().is_none() {
         lines.push("No MCP servers. Add one with [[mcp_servers]] in kestrel.toml.".into());
+    }
+    for (name, target) in switched_off(config) {
+        lines.push(name.into());
+        lines.push(format!("  {target}"));
+        lines.push("  off: read this project's kestrel.toml, then run `kestrel trust`".into());
     }
     for (server, found) in config.mcp_servers.iter().zip(config.connect_each_mcp()) {
         let target = server.command.as_ref().or(server.url.as_ref());

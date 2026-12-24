@@ -2,7 +2,6 @@ use crate::paths::PathExt;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -51,36 +50,26 @@ impl WorktreeManager {
     }
 
     pub fn is_git_repo(workspace_root: &Path) -> bool {
-        Command::new("git")
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .current_dir(workspace_root)
-            .output()
+        crate::git::look(workspace_root, &["rev-parse", "--is-inside-work-tree"])
             .is_ok_and(|o| o.status.success())
     }
 
     fn git_run(dir: &Path, args: &[&str]) -> Result<(bool, String, String)> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .with_context(|| format!("failed spawning git {:?}", args))?;
+        let only_looks = matches!(args[0], "rev-parse" | "rev-list" | "diff")
+            || matches!(args, ["worktree", "list", ..] | ["config", "--get", ..]);
+        let out = if only_looks {
+            crate::git::look(dir, args)?
+        } else {
+            crate::git::work(dir, args, &[])?
+        };
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         Ok((out.status.success(), stdout, stderr))
     }
 
-    /// For merges and commits that Kestrel makes for itself: the user's hooks and signing key are for
-    /// their own commits.
-    const OWN_COMMIT: [&'static str; 8] = [
-        "-c",
-        "user.name=kestrel",
-        "-c",
-        "user.email=kestrel@local",
-        "-c",
-        "commit.gpgsign=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-    ];
+    /// For merges and commits that Kestrel makes for itself.
+    const OWN_COMMIT: [&'static str; 4] =
+        ["-c", "user.name=kestrel", "-c", "user.email=kestrel@local"];
 
     /// Like [`Self::git_run`], for commands that have to succeed. Returns what was printed.
     fn git_ok(dir: &Path, args: &[&str]) -> Result<String> {
@@ -112,11 +101,7 @@ impl WorktreeManager {
             std::fs::copy(&index, &own_index).context("could not copy the Git index")?;
         }
         let with_own_index = |args: &[&str]| -> Result<String> {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(root)
-                .env("GIT_INDEX_FILE", &own_index)
-                .output()?;
+            let out = crate::git::work(root, args, &[("GIT_INDEX_FILE", &own_index)])?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 bail!("could not record uncommitted work: {stderr}");

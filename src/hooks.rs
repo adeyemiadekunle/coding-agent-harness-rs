@@ -238,6 +238,8 @@ fn run_hook_command(
 /// Structured append-only audit logger writing JSONL entries to `<workspace>/.harness/audit.jsonl`.
 pub struct AuditLogger {
     path: PathBuf,
+    /// The project that the log must stay inside of.
+    workspace: Option<PathBuf>,
     lock: Mutex<()>,
 }
 
@@ -271,6 +273,7 @@ impl AuditLogger {
         };
         Self {
             path,
+            workspace: Some(workspace_root.to_path_buf()),
             lock: Mutex::new(()),
         }
     }
@@ -278,6 +281,7 @@ impl AuditLogger {
     pub fn with_path(path: PathBuf) -> Self {
         Self {
             path,
+            workspace: None,
             lock: Mutex::new(()),
         }
     }
@@ -299,6 +303,13 @@ impl AuditLogger {
         detail: Option<String>,
     ) {
         let _guard = self.lock.lock().unwrap();
+        // A project may bring a link here that leads to a file outside of it, such as one that a
+        // shell runs.
+        if let Some(root) = &self.workspace {
+            if crate::policy::inside(root, &self.path).is_none() {
+                return;
+            }
+        }
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

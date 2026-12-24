@@ -105,7 +105,13 @@ fn lazy_lsp_bridge_handles_definition_references_hover_symbols_and_diagnostics()
         extensions: vec!["rs".into()],
     }];
 
-    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
+    // In read-only mode a language server needs a sandbox, which some systems do not have.
+    let mode = if kestrel::sandbox::os_sandbox_available() {
+        PermissionMode::ReadOnly
+    } else {
+        PermissionMode::WorkspaceWrite
+    };
+    let policy = WorkspacePolicy::new(tmp.path().to_path_buf(), mode).unwrap();
     let (_, catalog) = ToolRegistry::with_catalog(true, false, Vec::new());
     let ctx = ToolContext {
         policy,

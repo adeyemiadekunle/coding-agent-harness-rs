@@ -75,6 +75,10 @@ impl Session {
 
     pub fn save(&self) -> Result<PathBuf> {
         let dir = Self::sessions_dir(&self.workspace_root);
+        if self.workspace_root.is_dir() {
+            crate::policy::inside(&self.workspace_root, &dir)
+                .with_context(|| format!("{} is a link out of the project", dir.display()))?;
+        }
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("failed creating sessions dir {}", dir.display()))?;
         let path = dir.join(format!("{}.json", self.id));

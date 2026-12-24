@@ -9,6 +9,7 @@ pub mod config;
 pub mod context;
 pub mod credentials;
 pub mod eval;
+mod git;
 pub mod hooks;
 pub mod intel;
 pub mod llm;

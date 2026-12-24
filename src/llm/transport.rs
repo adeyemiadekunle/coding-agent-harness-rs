@@ -30,6 +30,9 @@ pub enum LlmError {
 
     #[error("response parse error: {0}")]
     Parse(String),
+
+    #[error("{0}")]
+    NoModel(String),
 }
 
 impl LlmError {

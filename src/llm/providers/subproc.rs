@@ -115,6 +115,10 @@ impl LlmProvider for MockProvider {
         let cur = *step_guard;
         *step_guard += 1;
 
+        if self.mode == "unset" {
+            return Err(LlmError::NoModel(crate::auth::no_model_message()));
+        }
+
         if self.mode == "eval-solver" {
             let prompt_txt = prep
                 .request
@@ -183,7 +187,17 @@ return { files_scanned: files.length, test_passed: test_res.ok };
                     }
                 }
                 _ => {
-                    let msg = "Fixed the off-by-one bug in `src/lib.rs` (`a + b + 1` -> `a + b`) and verified `cargo test --offline` passed in a single Code Mode turn.";
+                    let worked = prep.request.messages.iter().rev().find_map(|m| {
+                        m.parts.iter().find_map(|part| match part {
+                            ContentPart::ToolResult(result) => Some(!result.is_error),
+                            _ => None,
+                        })
+                    });
+                    let msg = if cur == 1 && worked == Some(true) {
+                        "Fixed the off-by-one bug in `src/lib.rs` (`a + b + 1` -> `a + b`) and verified `cargo test --offline` passed in a single Code Mode turn. (This is the offline demo: a fixed script, not a model.)"
+                    } else {
+                        "This is the offline demo: a fixed script, not a model, so it cannot do what you ask, and nothing was changed. Choose a real model with `--model`, or press F2 in the terminal app."
+                    };
                     if let Some(ref mut cb) = on_event {
                         cb(StreamEvent::TextDelta(msg.into()));
                     }

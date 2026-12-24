@@ -252,6 +252,28 @@ fn channel_approval_handler_and_tui_modal_render_cleanly() {
         .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(rendered.contains("Interactive Approval Required"));
+    assert!(rendered.contains("allow this?"));
     assert!(rendered.contains("write file src/main.rs"));
+    assert!(rendered.contains("[a] Allow all file changes"));
+
+    // The end of a long command shows after scrolling, and the choices always do.
+    let (rtx, _rrx) = mpsc::channel();
+    app.pending_approval = Some(ApprovalRequest {
+        action_summary: format!("run command `{}THE-END`", "echo x; ".repeat(500)),
+        reply_tx: rtx,
+    });
+    let mut draw = |app: &mut TuiApp| {
+        terminal.draw(|f| app.render(f)).unwrap();
+        let cells = terminal.backend().buffer().content();
+        cells.iter().map(|cell| cell.symbol()).collect::<String>()
+    };
+    let start = draw(&mut app);
+    assert!(start.contains("run command") && !start.contains("THE-END"));
+    app.scroll_approval(1000);
+    let end = draw(&mut app);
+    assert!(end.contains("THE-END"));
+    for shown in [start, end] {
+        assert!(shown.contains("[y] Allow once") && shown.contains("[n / Esc] Deny"));
+        assert!(shown.contains("[a] Allow this exact command"));
+    }
 }
