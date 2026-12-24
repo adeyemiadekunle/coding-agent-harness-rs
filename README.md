@@ -33,6 +33,8 @@ pip install "git+https://github.com/adeyemiadekunle/kestrel#subdirectory=sdks/py
 
 Prebuilt release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `kestrel-wasm`) plus `SHA256SUMS.txt` are published automatically on every `v*.*.*` tag via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
+The crates and the npm and Python packages are published separately and by hand, with [`.github/workflows/publish.yml`](.github/workflows/publish.yml): start **Publish Packages** on GitHub's Actions page with a release tag. It does a trial run unless you tick `publish`, and skips packages that are published already. The file says how it logs in to each registry.
+
 ---
 
 ## Architecture Design
