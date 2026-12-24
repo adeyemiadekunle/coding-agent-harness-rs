@@ -160,6 +160,12 @@ pub enum Commands {
         action: AuthAction,
     },
 
+    /// List MCP servers, and save or remove their keys
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+
     /// Diagnose API keys, config files, and workspace status
     Doctor,
 
@@ -307,6 +313,26 @@ pub enum AuthAction {
 
     /// Remove a provider's saved keys, or only the one for --base-url
     Logout { provider: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpAction {
+    /// Show each MCP server in kestrel.toml, where its key comes from, and what it offers
+    List,
+    /// Save the key of an MCP server with a `url`. Reads it from a hidden prompt, or from stdin
+    /// when piped
+    Login {
+        /// Server name in kestrel.toml
+        name: String,
+        /// Save without trying the key
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// Remove the saved key of an MCP server
+    Logout {
+        /// Server name in kestrel.toml
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -484,7 +510,7 @@ pub enum WorktreeAction {
 
 #[derive(Debug, Subcommand)]
 pub enum SkillAction {
-    /// List all discovered SKILL.md agent skills
+    /// List all skills: built-in, your own, and those of plugins and MCP servers
     List,
     /// Show metadata, bundled resources, and full SKILL.md body for a skill
     Show {
@@ -501,6 +527,21 @@ pub enum SkillAction {
         /// Create in ~/.config/kestrel/skills/ instead of workspace .kestrel/skills/
         #[arg(long)]
         global: bool,
+    },
+    /// Turn a skill off in all projects
+    Disable {
+        /// Skill name
+        name: String,
+    },
+    /// Turn a skill on again
+    Enable {
+        /// Skill name
+        name: String,
+    },
+    /// Let Kestrel use a skill of an MCP server without asking, until the skill changes
+    Trust {
+        /// Skill name (`<server>:<skill>`)
+        name: String,
     },
 }
 

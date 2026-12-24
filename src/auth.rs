@@ -71,6 +71,16 @@ fn read_hidden(prompt: &str) -> Result<Option<String>> {
     Ok(entered.then_some(line))
 }
 
+/// Reads a key from a hidden prompt, or from stdin when it is piped in. `None` means cancelled.
+pub(crate) fn read_key(prompt: &str) -> Result<Option<String>> {
+    if both_terminals() {
+        return read_hidden(prompt);
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(Some(line))
+}
+
 fn ask(prompt: &str) -> Result<String> {
     print!("{prompt}");
     std::io::stdout().flush()?;
@@ -145,19 +155,10 @@ pub fn login(name: &str, base_url: Option<&str>, no_verify: bool) -> Result<()> 
     }
     let base_url = effective_base_url(provider, base_url);
     let interactive = both_terminals();
-    let raw = if interactive {
-        let prompt = format!("Paste the {provider} API key for {base_url} (hidden): ");
-        match read_hidden(&prompt)? {
-            Some(line) => line,
-            None => {
-                println!("Cancelled.");
-                return Ok(());
-            }
-        }
-    } else {
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
-        line
+    let prompt = format!("Paste the {provider} API key for {base_url} (hidden): ");
+    let Some(raw) = read_key(&prompt)? else {
+        println!("Cancelled.");
+        return Ok(());
     };
     let key = credentials::clean_key(&raw)?;
     if no_verify {

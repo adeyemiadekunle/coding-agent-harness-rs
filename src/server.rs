@@ -399,15 +399,21 @@ fn dispatch_shared_rpc(
         }
         "skills.load" => {
             let name = params.get("name").and_then(|s| s.as_str()).unwrap_or("");
-            match state.skills.get(name) {
-                Some(s) => json!({
+            let found = state.skills.get(name);
+            match found.map(|s| (s, state.skills.body(s))) {
+                Some((_, Err(e))) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32000, "message": format!("{e:#}") }
+                }),
+                Some((s, Ok(body))) => json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
                         "name": s.meta.name,
                         "description": s.meta.description,
                         "source": s.source.label(),
-                        "body": s.body,
+                        "body": body,
                         "resources": state.skills.list_resources(&s.meta.name).unwrap_or_default(),
                     }
                 }),
@@ -1408,7 +1414,7 @@ pub fn authorize_http_request(
     Ok(())
 }
 
-fn is_loopback_authority(authority: &str) -> bool {
+pub(crate) fn is_loopback_authority(authority: &str) -> bool {
     let host = if let Some(rest) = authority.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {

@@ -16,7 +16,7 @@ impl Tool for SkillListTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "skill_list".into(),
-            description: "List or search discovered SKILL.md agent skills (workspace, user, plugin, and read-only .agents/.claude roots).".into(),
+            description: "List or search discovered SKILL.md agent skills (built-in, workspace, user, plugin, MCP server, and read-only .agents/.claude roots).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -82,7 +82,7 @@ impl Tool for SkillLoadTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "skill_load".into(),
-            description: "Load a skill: instructions for a kind of task, written by the user or their team. With `path`, read a file that comes with the skill.".into(),
+            description: "Load a skill: instructions for a kind of task, from the user, their team, Kestrel, a plugin or an MCP server. With `path`, read a file that comes with the skill.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -117,6 +117,13 @@ impl Tool for SkillLoadTool {
                 "skill '{name}' not found (see <available_skills>, or search with `skill_list`)"
             ));
         };
+        if let Err(e) = ctx.skills.approve(rec, &ctx.policy) {
+            return ToolOutput::err(e.to_string());
+        }
+        let body = match ctx.skills.body(rec) {
+            Ok(body) => body,
+            Err(e) => return ToolOutput::err(format!("loading the skill failed: {e:#}")),
+        };
         let mut out = format!(
             "# Skill: {}\nSource: {}\nDescription: {}\n",
             truncate_chars(&rec.meta.name, 64),
@@ -131,9 +138,9 @@ impl Tool for SkillLoadTool {
             .and_then(|v| v.as_u64())
             .map(|n| (n as usize).clamp(512, MAX_SKILL_LOAD_CHARS))
             .unwrap_or(DEFAULT_SKILL_LOAD_CHARS);
-        let total_chars = rec.body.chars().count();
+        let total_chars = body.chars().count();
         let start = offset.min(total_chars);
-        let chunk: String = rec.body.chars().skip(start).take(max_chars).collect();
+        let chunk: String = body.chars().skip(start).take(max_chars).collect();
         let end = start + chunk.chars().count();
         out.push_str(&chunk);
         if end < total_chars {
@@ -187,6 +194,13 @@ impl Tool for SkillReadResourceTool {
         else {
             return ToolOutput::err("missing required argument: path");
         };
+        if let Some(Err(e)) = ctx
+            .skills
+            .get(name)
+            .map(|s| ctx.skills.approve(s, &ctx.policy))
+        {
+            return ToolOutput::err(e.to_string());
+        }
         match ctx.skills.read_resource(name, path) {
             Ok(content) => ToolOutput::ok(content),
             Err(e) => ToolOutput::err(format!("reading a file of the skill failed: {e}")),

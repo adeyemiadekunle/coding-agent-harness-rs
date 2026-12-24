@@ -406,3 +406,138 @@ fn tools_do_not_reveal_workspace_keys() {
         original.replace("3000", "4000")
     );
 }
+
+/// An MCP server that wants `key`, and records the keys it is sent.
+fn mcp_server(key: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let (mut length, mut sent) = (0, String::new());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                let (name, value) = line.split_once(':').unwrap_or_default();
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.trim().parse().unwrap(),
+                    "authorization" | "x-api-key" => sent = value.trim().to_string(),
+                    _ => {}
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            log.lock().unwrap().push(sent.clone());
+            let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let result = match request["method"].as_str().unwrap_or_default() {
+                "initialize" => json!({ "capabilities": { "tools": {} } }),
+                "tools/list" => json!({ "tools": [{ "name": "whoami" }] }),
+                _ => Value::Null,
+            };
+            let answer = if result.is_null() {
+                json!({ "id": request["id"], "error": { "code": -32601 } })
+            } else {
+                json!({ "id": request["id"], "result": result })
+            };
+            let ok = sent.trim_start_matches("Bearer ") == key;
+            let status = if ok { "200 OK" } else { "401 Unauthorized" };
+            let answer = if ok { answer.to_string() } else { "no".into() };
+            let _ = write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    (url, seen)
+}
+
+#[test]
+fn an_mcp_server_gets_its_own_key_and_nobody_elses() {
+    const KEY: &str = "acme-key-1234567890";
+    let (url, seen) = mcp_server(KEY);
+    let (other_url, other_seen) = mcp_server("something-else-1");
+    let home = Home::new();
+    let settings = |text: &str| {
+        let file = home.home.path().join("settings.toml");
+        std::fs::write(&file, text).unwrap();
+        file.to_string_lossy().to_string()
+    };
+    let config = settings(&format!(
+        "[[mcp_servers]]\nname = \"acme\"\nurl = \"{url}\"\n\
+         [[mcp_servers]]\nname = \"other\"\nurl = \"{other_url}\"\n\
+         [[mcp_servers]]\nname = \"far\"\nurl = \"http://mcp.example.test/\"\n"
+    ));
+    let run = |args: &[&str], stdin: &str| {
+        let out = home.run(&[args, &["--config", &config]].concat(), stdin);
+        assert!(!text(&out).contains(KEY), "{}", text(&out));
+        (out.status.success(), text(&out))
+    };
+
+    let (_, shown) = run(&["mcp", "list"], "");
+    assert!(shown.contains("needs a key (HTTP 401)"), "{shown}");
+    assert!(shown.contains("kestrel mcp login acme"), "{shown}");
+
+    let (ok, shown) = run(&["mcp", "login", "acme"], "wrong-key-1234\n");
+    assert!(!ok && shown.contains("refused the key"), "{shown}");
+    assert!(!home.key_file().exists());
+    let (ok, shown) = run(&["mcp", "login", "far"], &format!("{KEY}\n"));
+    assert!(!ok && shown.contains("unencrypted"), "{shown}");
+    assert!(!run(&["mcp", "login", "nobody"], KEY).0);
+
+    let (ok, shown) = run(&["mcp", "login", "acme"], &format!("{KEY}\n"));
+    assert!(ok, "{shown}");
+    let mode = std::fs::metadata(home.key_file()).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+    seen.lock().unwrap().clear();
+    let (_, shown) = run(&["mcp", "list"], "");
+    assert!(shown.contains("connected: 1 tools"), "{shown}");
+    let sent = seen.lock().unwrap().clone();
+    assert!(
+        sent.iter().all(|k| *k == format!("Bearer {KEY}")),
+        "{sent:?}"
+    );
+    let sent = other_seen.lock().unwrap().clone();
+    assert!(
+        !sent.is_empty() && sent.iter().all(String::is_empty),
+        "{sent:?}"
+    );
+
+    let (ok, _) = run(&["mcp", "logout", "acme"], "");
+    assert!(ok);
+    let (_, shown) = run(&["mcp", "list"], "");
+    assert!(!shown.contains("connected: 1"), "{shown}");
+}
+
+#[test]
+fn an_mcp_server_can_get_its_key_from_a_variable() {
+    let (url, seen) = mcp_server("acme-key-1234567890");
+    let home = Home::new().env("ACME_TOKEN", "acme-key-1234567890");
+    let list = |settings: &str| {
+        let file = home.home.path().join("settings.toml");
+        let head = "[[mcp_servers]]\nname = \"acme\"\n";
+        std::fs::write(&file, format!("{head}{settings}")).unwrap();
+        text(&home.run(&["mcp", "list", "--config", file.to_str().unwrap()], ""))
+    };
+    let shown = list(&format!("url = \"{url}\"\napi_key_env = \"ACME_TOKEN\"\n"));
+    assert!(shown.contains("connected: 1 tools"), "{shown}");
+    assert!(shown.contains("key: ACME_TOKEN"), "{shown}");
+    let shown = list(&format!(
+        "url = \"{url}\"\nheaders = {{ X-Api-Key = \"${{ACME_TOKEN}}\" }}\n"
+    ));
+    assert!(shown.contains("connected: 1 tools"), "{shown}");
+
+    seen.lock().unwrap().clear();
+    let shown = list(&format!(
+        "url = \"{url}\"\nheaders = {{ X-Api-Key = \"${{NOT_SET}}\" }}\n"
+    ));
+    assert!(shown.contains("NOT_SET is not set"), "{shown}");
+    assert!(seen.lock().unwrap().is_empty());
+    let shown =
+        list("url = \"http://mcp.example.test/\"\nheaders = { X-Api-Key = \"${ACME_TOKEN}\" }\n");
+    assert!(shown.contains("unencrypted"), "{shown}");
+}

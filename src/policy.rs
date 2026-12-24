@@ -42,6 +42,11 @@ pub enum ActionKind {
 
 pub trait ApprovalHandler: Send + Sync {
     fn confirm(&self, action_summary: &str) -> bool;
+
+    /// Whether there is somebody to ask.
+    fn can_ask(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +64,10 @@ impl ApprovalHandler for AutoApprovalHandler {
 pub struct StdinApprovalHandler;
 
 impl ApprovalHandler for StdinApprovalHandler {
+    fn can_ask(&self) -> bool {
+        io::IsTerminal::is_terminal(&io::stdin())
+    }
+
     fn confirm(&self, action_summary: &str) -> bool {
         eprint!("[approval] Allow {action_summary}? [y/N]: ");
         let _ = io::stderr().flush();
@@ -107,10 +116,10 @@ impl ChannelApprovalHandler {
         }
     }
 
-    /// "Always allow" category. External tools are categorised per tool, so approving one never
-    /// approves the others.
+    /// "Always allow" category. External tools and skills each have their own, so approving one
+    /// never approves the others.
     pub fn category_for_summary(summary: &str) -> String {
-        if summary.starts_with("use external tool ") {
+        if summary.starts_with("use external tool ") || summary.starts_with("load skill ") {
             return summary.to_ascii_lowercase();
         }
         summary

@@ -208,6 +208,12 @@ impl CommandRegistry {
             } else {
                 format!("User request: {args}")
             };
+            if skill.remote.is_some() {
+                // `skill_load` asks the user before it lets the server's text in.
+                let name = &skill.meta.name;
+                let prompt = format!("Load the skill `{name}` with `skill_load`. {request}");
+                return Some((name.clone(), prompt));
+            }
             let prompt = format!(
                 "<active_skill name=\"{}\" source=\"{}\">\n{}{}\n</active_skill>\n\n{request}",
                 skill.meta.name,

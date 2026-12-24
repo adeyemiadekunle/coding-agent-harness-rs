@@ -19,11 +19,21 @@ planner_model = "openai/gpt-6.3-astra"
 fast_model = "anthropic/claude-haiku-5-5"
 fallback_models = ["openai/gpt-6.2-sol", "ollama/qwen4:35b-a3b"]
 
-# Optional MCP servers bridged into Code Mode (deferred in ToolCatalog)
+# Turn off skills by name, or all that come with Kestrel
+# disabled_skills = ["testing"]
+# builtin_skills = false
+
+# Optional MCP servers. Their tools are found with tool_search; Kestrel asks before using their skills
 # [[mcp_servers]]
 # name = "filesystem"
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+#
+# On the web. Save its key with `kestrel mcp login github`, or name a variable
+# [[mcp_servers]]
+# name = "github"
+# url = "https://api.githubcopilot.com/mcp/"
+# api_key_env = "GITHUB_TOKEN"
 
 # Custom profile for a local vLLM / llama.cpp / LM Studio server
 [profiles.local-qwen]

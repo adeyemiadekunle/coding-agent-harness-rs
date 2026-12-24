@@ -3,8 +3,8 @@ use base64::Engine;
 use clap::Parser;
 use kestrel::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
 use kestrel::cli::{
-    AuthAction, Cli, Commands, MemoryAction, ModelAction, PluginAction, SkillAction, ToolAction,
-    WorktreeAction,
+    AuthAction, Cli, Commands, McpAction, MemoryAction, ModelAction, PluginAction, SkillAction,
+    ToolAction, WorktreeAction,
 };
 use kestrel::config::{HarnessConfig, ModelProfile};
 use kestrel::llm::capabilities::{compaction_threshold, ModelSpec, ProviderKind};
@@ -90,6 +90,20 @@ fn main() -> Result<()> {
                 AuthAction::Logout { provider } => kestrel::auth::logout(provider, base_url),
             };
         }
+        Some(Commands::Mcp { action }) => {
+            return match action {
+                McpAction::List => {
+                    for line in kestrel::mcp::keys::list(&config) {
+                        println!("{}", sanitize_terminal_inline(&line));
+                    }
+                    Ok(())
+                }
+                McpAction::Login { name, no_verify } => {
+                    kestrel::mcp::keys::login(&config, name, *no_verify)
+                }
+                McpAction::Logout { name } => kestrel::mcp::keys::logout(&config, name),
+            };
+        }
         Some(Commands::Doctor) => {
             cmd_doctor(&workspace, &config);
             return Ok(());
@@ -162,10 +176,13 @@ fn main() -> Result<()> {
                 tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
                     workspace.clone(),
                 )),
-                skills: Arc::new(kestrel::skills::SkillManager::discover(
-                    &workspace,
-                    &plugins_mgr.enabled_skill_dirs(),
-                )),
+                skills: Arc::new(
+                    kestrel::skills::SkillManager::discover(
+                        &workspace,
+                        &plugins_mgr.enabled_skill_dirs(),
+                    )
+                    .chosen(&config),
+                ),
                 depth: 0,
                 max_depth: 1,
                 gate: kestrel::tools::gate::ToolGate {
@@ -237,7 +254,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some(Commands::Skill { action }) => {
-            cmd_skill(action.as_ref(), &workspace, &plugins_mgr)?;
+            cmd_skill(action.as_ref(), &workspace, &plugins_mgr, &config)?;
             return Ok(());
         }
         Some(Commands::Plugin { action }) => {
@@ -334,7 +351,12 @@ fn main() -> Result<()> {
         harness.set_subagent_presets(config.subagents.clone());
     }
     let mut extra_tools = config.build_custom_tools();
-    extra_tools.extend(config.connect_configured_mcp_tools());
+    let mcp = config.connect_mcp();
+    for problem in &mcp.problems {
+        eprintln!("note: {}", sanitize_terminal_inline(problem));
+    }
+    harness.add_mcp_skills(mcp.skills);
+    extra_tools.extend(mcp.tools);
     if !extra_tools.is_empty() {
         harness.set_extra_deferred_tools(extra_tools);
     }
@@ -654,7 +676,8 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
         kestrel::plugins::TrustedPluginsStore::default_path(),
     );
     let plugins = kestrel::plugins::PluginManager::discover(workspace, &[], &trust_store);
-    let skills = kestrel::skills::SkillManager::discover(workspace, &plugins.enabled_skill_dirs());
+    let skills = kestrel::skills::SkillManager::discover(workspace, &plugins.enabled_skill_dirs())
+        .chosen(config);
     println!("\nDiscovered Skills (SKILL.md): {}", skills.len());
     for sk in skills.list().into_iter().take(12) {
         println!(
@@ -1036,17 +1059,23 @@ fn cmd_skill(
     action: Option<&SkillAction>,
     workspace: &Path,
     plugins: &kestrel::plugins::PluginManager,
+    config: &HarnessConfig,
 ) -> Result<()> {
+    use kestrel::skills::{SkillChoices, SkillManager};
     let extra_dirs = plugins.enabled_skill_dirs();
+    // Includes the skills of MCP servers, which have to be started for that.
+    let all = || {
+        let mcp = config.connect_mcp();
+        for problem in &mcp.problems {
+            eprintln!("note: {}", sanitize_terminal_inline(problem));
+        }
+        SkillManager::discover(workspace, &extra_dirs).with_remote(mcp.skills)
+    };
     match action {
         None | Some(SkillAction::List) => {
-            let mgr = kestrel::skills::SkillManager::discover(workspace, &extra_dirs);
-            if mgr.is_empty() {
-                println!(
-                    "No SKILL.md skills discovered. Create one with `kestrel skill new <name>`."
-                );
-                return Ok(());
-            }
+            let everything = all();
+            let mgr = everything.clone().chosen(config);
+            let trusted = SkillChoices::load().trusted;
             println!(
                 "{:<24} {:<20} {:<24} DESCRIPTION",
                 "SKILL", "SOURCE", "TRIGGERS / GLOBS"
@@ -1059,17 +1088,30 @@ fn cmd_skill(
                     .chars()
                     .take(22)
                     .collect();
+                let asks = sk.remote.as_ref().is_some_and(|remote| {
+                    trusted.get(&sk.meta.name) != Some(&remote.fingerprint())
+                });
                 println!(
-                    "{:<24} {:<20} {:<24} {}",
+                    "{:<24} {:<20} {:<24} {}{}",
                     sanitize_terminal_inline(&sk.meta.name),
                     sanitize_terminal_inline(&sk.source.label()),
                     hint_str,
+                    if asks { "[asks first] " } else { "" },
                     sanitize_terminal_inline(&sk.meta.description)
                 );
             }
+            let off: Vec<String> = everything
+                .list()
+                .into_iter()
+                .filter(|sk| mgr.get(&sk.meta.name).is_none())
+                .map(|sk| sanitize_terminal_inline(&sk.meta.name))
+                .collect();
+            if !off.is_empty() {
+                println!("\nTurned off: {}", off.join(", "));
+            }
         }
         Some(SkillAction::Show { name }) => {
-            let mgr = kestrel::skills::SkillManager::discover(workspace, &extra_dirs);
+            let mgr = all();
             let Some(sk) = mgr.get(name) else {
                 anyhow::bail!("skill '{name}' not found");
             };
@@ -1108,7 +1150,7 @@ fn cmd_skill(
                     sanitize_terminal_inline(&resources.join(", "))
                 );
             }
-            println!("\n---\n\n{}", sanitize_terminal_multiline(&sk.body));
+            println!("\n---\n\n{}", sanitize_terminal_multiline(&mgr.body(sk)?));
         }
         Some(SkillAction::New {
             name,
@@ -1124,6 +1166,65 @@ fn cmd_skill(
             };
             let created = kestrel::skills::SkillManager::scaffold_skill(&base, name, description)?;
             println!("Created skill `{name}` at {}", created.display());
+        }
+        Some(SkillAction::Disable { name }) => {
+            let mut choices = SkillChoices::load();
+            let key = name.trim().to_ascii_lowercase();
+            // An MCP server need not be running to turn off its skill.
+            if !key.contains(':')
+                && SkillManager::discover(workspace, &extra_dirs)
+                    .get(&key)
+                    .is_none()
+            {
+                anyhow::bail!("skill '{name}' not found");
+            }
+            choices.disabled.insert(key);
+            choices.save()?;
+            println!("Turned off the skill `{name}` in all projects.");
+        }
+        Some(SkillAction::Enable { name }) => {
+            let mut choices = SkillChoices::load();
+            let key = name.trim().to_ascii_lowercase();
+            choices.disabled.remove(&key);
+            choices.save()?;
+            let in_settings = config.disabled_skills.iter();
+            if in_settings
+                .clone()
+                .any(|n| n.trim().eq_ignore_ascii_case(&key))
+            {
+                anyhow::bail!(
+                    "`{name}` is also in `disabled_skills` in kestrel.toml: remove it there"
+                );
+            }
+            println!("Turned on the skill `{name}`.");
+        }
+        Some(SkillAction::Trust { name }) => {
+            let mgr = all();
+            let Some(sk) = mgr.get(name) else {
+                anyhow::bail!("skill '{name}' not found");
+            };
+            let Some(remote) = &sk.remote else {
+                anyhow::bail!("only skills of MCP servers need this: `{name}` can be used already");
+            };
+            // Shows what is being trusted, and checks that it is what the server listed.
+            let body = mgr.body(sk)?;
+            println!("{}\n", sanitize_terminal_multiline(&body));
+            let mut choices = SkillChoices::load();
+            let trusted = &mut choices.trusted;
+            trusted.insert(sk.meta.name.clone(), remote.fingerprint());
+            choices.save()?;
+            println!(
+                "Kestrel may now use `{}` from the MCP server `{}` without asking, until it changes.",
+                sanitize_terminal_inline(&sk.meta.name),
+                sanitize_terminal_inline(remote.server())
+            );
+            let files = remote.files();
+            if !files.is_empty() {
+                println!(
+                    "It also has: {}",
+                    sanitize_terminal_inline(&files.join(", "))
+                );
+            }
         }
     }
     Ok(())
