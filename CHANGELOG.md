@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-24
+
+Commands can use the network when you allow it, Kestrel works inside your editor, and long tasks no longer lose work.
+
 ### Added
 - **Commands can use the network when you allow it**, such as `npm install`. Kestrel asks first, and the sandbox still keeps them from changing files elsewhere. They used to have no network at all.
 - **Rules for individual commands**: `kestrel rules add "npm install *" --network` allows a command, and `--ask` and `--deny` restrict one. When Kestrel asks about a command, you can also answer that it is always allowed in this project.
@@ -25,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/clear` starts a new session. The earlier conversation stays saved, and `--continue` does not bring it back.
 - `--json-events` has a new event, `reply_discarded`: the text of the current reply is void, as it starts again.
 - For Rust programs: `HarnessConfig` has a new field, `unknown_settings`, and `Session` has `after_clear` and `commands`. `HarnessEvent::ReplyDiscarded` and `StreamEvent::Restarted` are new.
+- For Rust programs: `ApprovalDecision` has a new variant, `AlwaysSave`, `WorkspacePolicy` has `rules` and `rules_file`, and the reports of `eval` have new fields.
 - For Rust programs: `TokenUsage` has a new field, `cache_write_tokens`, and `FileSnapshot` and `TurnCheckpoint` have new fields too, and so has `ToolGate`.
 
 ### Security
