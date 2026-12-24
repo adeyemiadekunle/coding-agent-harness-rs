@@ -367,6 +367,33 @@ fn environment_of(pid: u32) -> Vec<u8> {
 
 // ---- The sandbox ----
 
+/// The other tests skip what needs a sandbox where there is none. Set this where there must be one.
+#[test]
+fn there_is_a_sandbox_where_one_is_expected() {
+    if std::env::var_os("KESTREL_TEST_EXPECT_SANDBOX").is_some() {
+        assert!(os_sandbox_available());
+    }
+}
+
+/// Runs only where the sandbox is made with bubblewrap.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_commands_see_no_other_programs() {
+    if !os_sandbox_available() {
+        return;
+    }
+    let ws = TempDir::new().unwrap();
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    let script = format!("test ! -e /proc/{}/environ && ls /proc/self", other.id());
+    let out = build_sandboxed_command(&script, ws.path(), ws.path(), SandboxMode::Auto, &[])
+        .unwrap()
+        .output()
+        .unwrap();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+}
+
 #[cfg(unix)]
 #[test]
 fn sandboxed_commands_cannot_change_git_settings_or_hooks() {
