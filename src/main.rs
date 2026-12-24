@@ -584,7 +584,7 @@ fn cmd_models(
                     }
                     if hidden > 0 {
                         println!(
-                            "  ({hidden} non-coding modality model(s) hidden; pass --all to include TTS/image/embed/etc.)"
+                            "  ({hidden} model(s) that do not suit coding hidden, such as speech and image models; pass --all to list them)"
                         );
                     }
                 }

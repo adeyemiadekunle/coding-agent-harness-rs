@@ -4,8 +4,8 @@ use std::fmt;
 
 /// Supported LLM wire protocols and provider backends.
 ///
-/// Streamlined around 7 core providers (Gemini, OpenAI, Anthropic, Grok/xAI,
-/// NVIDIA NIM, Meta Llama API, DeepSeek) plus local/custom backends (`Ollama`,
+/// Seven companies' own APIs (Gemini, OpenAI, Anthropic, Grok/xAI, NVIDIA NIM, Meta Llama API,
+/// DeepSeek), OpenRouter, which offers models from most of them and many others, plus local/custom backends (`Ollama`,
 /// `OpenAiCompatible`, `Command`, `Mock`) for user-added models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -18,6 +18,8 @@ pub enum ProviderKind {
     Nvidia,
     Meta,
     DeepSeek,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
     Ollama,
     OpenAiCompatible,
     Command,
@@ -35,6 +37,7 @@ impl ProviderKind {
             Self::Nvidia,
             Self::Meta,
             Self::DeepSeek,
+            Self::OpenRouter,
             Self::Ollama,
             Self::OpenAiCompatible,
             Self::Command,
@@ -52,6 +55,7 @@ impl ProviderKind {
             Self::Nvidia => "nvidia",
             Self::Meta => "meta",
             Self::DeepSeek => "deepseek",
+            Self::OpenRouter => "openrouter",
             Self::Ollama => "ollama",
             Self::OpenAiCompatible => "compatible",
             Self::Command => "cmd",
@@ -68,6 +72,7 @@ impl ProviderKind {
             Self::Nvidia => Some("https://integrate.api.nvidia.com/v1"),
             Self::Meta => Some("https://api.meta.ai/v1"),
             Self::DeepSeek => Some("https://api.deepseek.com/v1"),
+            Self::OpenRouter => Some("https://openrouter.ai/api/v1"),
             Self::Ollama => Some("http://127.0.0.1:11434"),
             Self::OpenAiCompatible => Some("http://127.0.0.1:8080/v1"),
             Self::Command | Self::Mock => None,
@@ -83,6 +88,7 @@ impl ProviderKind {
             Self::Nvidia => &["NVIDIA_API_KEY", "NGC_API_KEY"],
             Self::Meta => &["META_API_KEY", "MODEL_API_KEY"],
             Self::DeepSeek => &["DEEPSEEK_API_KEY"],
+            Self::OpenRouter => &["OPENROUTER_API_KEY"],
             Self::Ollama => &[],
             // Not `OPENAI_API_KEY`: these endpoints can be anyone's server.
             Self::OpenAiCompatible => &["LLM_API_KEY", "API_KEY"],
@@ -100,6 +106,7 @@ impl ProviderKind {
             "nvidia" | "nim" | "nv" => Some(Self::Nvidia),
             "meta" | "llama" => Some(Self::Meta),
             "deepseek" | "openseek" => Some(Self::DeepSeek),
+            "openrouter" => Some(Self::OpenRouter),
             "ollama" => Some(Self::Ollama),
             "compatible" | "custom" | "local" | "vllm" | "lmstudio" | "llamacpp" => {
                 Some(Self::OpenAiCompatible)
@@ -181,6 +188,12 @@ impl ModelSpec {
                     && !rest.contains('/')
                 {
                     format!("nvidia/{rest}")
+                } else if provider == ProviderKind::OpenRouter
+                    && !rest.is_empty()
+                    && !rest.contains('/')
+                {
+                    // Its own models, such as `openrouter/free`, carry its name.
+                    format!("openrouter/{rest}")
                 } else {
                     rest.to_string()
                 };
@@ -362,6 +375,7 @@ impl ModelCapabilities {
             | ProviderKind::Xai
             | ProviderKind::Nvidia
             | ProviderKind::Meta
+            | ProviderKind::OpenRouter
             | ProviderKind::OpenAiCompatible => Self {
                 provider: spec.provider,
                 tool_call_mode: ToolCallMode::Auto,
@@ -392,9 +406,10 @@ impl ModelCapabilities {
                 context_window: context_window(spec.provider, &m),
                 default_max_tokens: match spec.provider {
                     // Their current models all think before they answer.
-                    ProviderKind::Xai | ProviderKind::Nvidia | ProviderKind::Meta => {
-                        THINKING_MAX_TOKENS
-                    }
+                    ProviderKind::Xai
+                    | ProviderKind::Nvidia
+                    | ProviderKind::Meta
+                    | ProviderKind::OpenRouter => THINKING_MAX_TOKENS,
                     _ => 8_192,
                 },
             },
@@ -456,6 +471,9 @@ fn context_window(provider: ProviderKind, model: &str) -> usize {
         {
             return MILLION
         }
+        // Only for when OpenRouter's own list cannot be reached.
+        ProviderKind::OpenRouter if name.contains("nemotron-3.5") => return 1_000_000,
+        ProviderKind::OpenRouter if name.contains("glm-5.3") => return MILLION,
         _ => {}
     }
 
@@ -683,6 +701,34 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             "Larger V4 model for harder tasks",
         ),
         entry(
+            "openrouter/nvidia/nemotron-3.5-super-vl:free",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            1_000_000,
+            "Free with a daily limit; prompts may be kept and trained on",
+        ),
+        entry(
+            "openrouter/z-ai/glm-5.3",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            1_048_576,
+            "Strong open coding model at a low price",
+        ),
+        entry(
+            "openrouter/anthropic/claude-opus-5.6",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            1_000_000,
+            "Claude without an Anthropic account",
+        ),
+        entry(
+            "openrouter/openai/gpt-6.2-sol",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            922_000,
+            "GPT without an OpenAI account",
+        ),
+        entry(
             "ollama/qwen4:35b-a3b",
             ProviderKind::Ollama,
             "Ollama Local",
@@ -755,8 +801,11 @@ fn claude_rates(model: &str, prompt_tokens: u64) -> (f64, f64, f64) {
 /// Estimates USD cost from `ModelSpec` and `TokenUsage` using published list rates
 /// ($ per 1M input / output tokens). Returns `0.0` for local/offline models.
 /// Cache reads are discounted for Claude; for other providers they are counted at the full input
-/// rate, so the estimate is an upper bound.
+/// rate, so the estimate is an upper bound. A cost that the provider reported is returned as is.
 pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
+    if let Some(cost) = usage.cost_usd {
+        return cost;
+    }
     let m = spec.model.to_ascii_lowercase();
     let (in_per_m, out_per_m) = match spec.provider {
         ProviderKind::Ollama | ProviderKind::Command | ProviderKind::Mock => (0.0, 0.0),
@@ -791,6 +840,8 @@ pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
         ProviderKind::Meta if m.contains("ember") => (0.07, 0.35),
         ProviderKind::Meta => (1.25, 4.25),
         ProviderKind::Nvidia => (0.40, 1.20),
+        // It reports what each request cost, so this is only for a reply that was cut off.
+        ProviderKind::OpenRouter if m.ends_with(":free") || m == "openrouter/free" => (0.0, 0.0),
         _ => (1.0, 3.0),
     };
     (usage.input_tokens as f64 / 1_000_000.0) * in_per_m

@@ -29,6 +29,7 @@ fn scripted_resp(parts: Vec<ContentPart>) -> CompletionResponse {
             output_tokens: 20,
             reasoning_tokens: 0,
             cached_tokens: 0,
+            cost_usd: None,
         },
         model: "scripted".into(),
         raw_provider: "mock".into(),

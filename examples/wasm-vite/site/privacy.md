@@ -1,0 +1,41 @@
+Last changed on 24 December 2026.
+
+In short: Kunemi Technology Limited, which makes Kestrel, receives nothing from this website or from the program. There are no accounts, no analytics and no advertising. What you type goes to the AI model you choose.
+
+## This website
+
+- **The demo** keeps its files, its shell and your conversation in the page's memory. They are gone when you close or reload the page.
+- **With the demo model**, which is what you get at first, nothing you type leaves your browser.
+- **With your own OpenRouter key**, your messages and what the model looks at in the demo's files go from your browser to [OpenRouter](https://openrouter.ai/privacy), and from there to the company that runs the model. Companies that offer free models may keep what you send and learn from it, so leave out anything private.
+- **Your key** is kept in that browser tab only, is only sent to OpenRouter, and is removed when you close the tab or choose "Forget the key". The key still exists in your OpenRouter account until it expires or you delete it there.
+- **Cookies**: the site sets none.
+- **GitHub** hosts the site, and [records the IP addresses of visitors](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages#data-collection) for security.
+
+## The program: what it sends
+
+Kestrel talks straight to the services that you set up:
+
+- **The model you choose** gets your messages, the parts of files that Kestrel reads, the output of commands, your project's instructions such as `AGENTS.md`, the full path of the project's folder, which can contain your user name, and its Git branch and list of changed files. The provider's own terms say what happens to it. With a model on your own computer, through Ollama, it stays there.
+- **Web pages**, and Brave Search if you give it a key, are only used if you set `web = true`.
+- **MCP servers, plugins, hooks and your own tools** get what they are called with. You choose which ones to add.
+- **Commands** that Kestrel runs for you, such as `npm install`, can use the network themselves.
+
+Kestrel replaces the API keys it knows, and the values in `.env` files, before the model sees the output of a tool. This stops accidents, but it cannot find every secret.
+
+It does not report how you use it, send crash reports or look for updates.
+
+## The program: what it keeps on your computer
+
+| What | Where |
+|---|---|
+| API keys | macOS Keychain, Windows Credential Manager or Linux Secret Service. If there is none, a file that only your user account can read |
+| Conversations, with the text of files that the model read | `.kestrel/sessions/` in your project |
+| A log of each tool call, with the start of what it was called with | `.kestrel/audit.jsonl` in your project |
+| Things you asked it to remember | `.kestrel/memory.json` in your project, or `memory.json` in the settings folder |
+| Settings, and which projects and plugins you trust | The settings folder, which `kestrel doctor` shows |
+
+Add `.kestrel/` to your project's `.gitignore`, so that conversations are not committed. To remove what Kestrel kept, delete that folder, and use `kestrel auth logout <provider>` for a key.
+
+## Questions
+
+[Open an issue on GitHub](https://github.com/adeyemiadekunle/kestrel/issues), which is public, or find Kunemi Technology Limited at [kunemi.com](https://kunemi.com). If this page changes, its [history](https://github.com/adeyemiadekunle/kestrel/commits/main/examples/wasm-vite/site/privacy.md) shows how.

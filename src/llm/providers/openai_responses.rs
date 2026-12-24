@@ -268,6 +268,7 @@ fn parse_responses_usage(u_opt: Option<&Value>) -> TokenUsage {
             .and_then(|d| d.get("cached_tokens"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
+        cost_usd: None,
     }
 }
 

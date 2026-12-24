@@ -17,6 +17,7 @@ use crate::policy::{PermissionMode, WorkspacePolicy};
 use crate::repeats::Repeats;
 use crate::router::{ModelRole, ModelRouter};
 use crate::session::{PlanStep, Session};
+use crate::status::{self, Activity};
 use crate::tools::subagent_tool::{SubagentPreset, SubagentRunner, SubagentSpec};
 use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
 use crate::turn::{StopSignal, TurnControl};
@@ -33,6 +34,11 @@ pub enum HarnessEvent {
         step: usize,
         max_steps: usize,
         model: String,
+    },
+    /// What the agent does from now on. `detail` names the model or says what a tool does.
+    Status {
+        activity: Activity,
+        detail: String,
     },
     ThinkingDelta(String),
     TextDelta(String),
@@ -138,6 +144,10 @@ impl Serialize for HarnessEvent {
                 max_steps: usize,
                 model: &'a str,
             },
+            Status {
+                activity: Activity,
+                detail: &'a str,
+            },
             ThinkingDelta {
                 text: &'a str,
             },
@@ -208,6 +218,10 @@ impl Serialize for HarnessEvent {
                 step: *step,
                 max_steps: *max_steps,
                 model,
+            },
+            Self::Status { activity, detail } => Wire::Status {
+                activity: *activity,
+                detail,
             },
             Self::ThinkingDelta(text) => Wire::ThinkingDelta { text },
             Self::TextDelta(text) => Wire::TextDelta { text },
@@ -296,7 +310,9 @@ struct SubagentSink {
 impl EventSink for SubagentSink {
     fn on_event(&self, event: &HarnessEvent) {
         let event = match event {
-            HarnessEvent::TextDelta(_) | HarnessEvent::ThinkingDelta(_) => return,
+            HarnessEvent::TextDelta(_)
+            | HarnessEvent::ThinkingDelta(_)
+            | HarnessEvent::Status { .. } => return,
             HarnessEvent::Subagent { .. } => event.clone(),
             _ => HarnessEvent::Subagent {
                 id: self.id,
@@ -308,9 +324,10 @@ impl EventSink for SubagentSink {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TerminalEventSink {
     pub show_thinking: bool,
+    style: status::Style,
     state: Mutex<TerminalPrintState>,
 }
 
@@ -318,8 +335,22 @@ impl TerminalEventSink {
     pub fn new(show_thinking: bool) -> Self {
         Self {
             show_thinking,
+            style: status::Style::for_stderr(),
             state: Mutex::new(TerminalPrintState::default()),
         }
+    }
+
+    /// For when the user types while the agent works: what they type and a line that changes in
+    /// place would overwrite each other.
+    pub(crate) fn while_typing(mut self) -> Self {
+        self.style = status::Style::Notes;
+        self
+    }
+}
+
+impl Default for TerminalEventSink {
+    fn default() -> Self {
+        Self::new(false)
     }
 }
 
@@ -343,8 +374,24 @@ fn terminal_safe(s: &str) -> std::borrow::Cow<'_, str> {
 impl EventSink for TerminalEventSink {
     fn on_event(&self, event: &HarnessEvent) {
         let mut st = self.state.lock().unwrap();
+        let _hold = status::hold();
         match event {
             HarnessEvent::StepStarted { .. } => {}
+            HarnessEvent::Status { activity, detail } => {
+                let on_screen = *activity == Activity::Thinking && self.show_thinking;
+                let label = activity.label(detail).filter(|_| !on_screen);
+                if label.is_some() {
+                    if st.in_thinking {
+                        eprintln!("\x1b[0m");
+                        st.in_thinking = false;
+                    }
+                    if st.in_text {
+                        println!();
+                        st.in_text = false;
+                    }
+                }
+                status::show(label, self.style);
+            }
             HarnessEvent::ThinkingDelta(d) => {
                 if self.show_thinking {
                     if !st.in_thinking {
@@ -456,8 +503,12 @@ impl EventSink for TerminalEventSink {
             HarnessEvent::SteeringBlocked { reason } => {
                 eprintln!("\x1b[33m[you]\x1b[0m your message was blocked: {reason}")
             }
-            HarnessEvent::TurnStopped => eprintln!("\n\x1b[33m[stopped]\x1b[0m"),
+            HarnessEvent::TurnStopped => {
+                status::show(None, self.style);
+                eprintln!("\n\x1b[33m[stopped]\x1b[0m")
+            }
             HarnessEvent::TurnFinished { steps, usage } => {
+                status::show(None, self.style);
                 if st.in_thinking {
                     eprintln!("\x1b[0m");
                     st.in_thinking = false;
@@ -864,7 +915,7 @@ impl AgentHarness {
             sink.on_event(&HarnessEvent::TurnStopped);
             self.close_stopped_turn(&progress)
         } else {
-            result?
+            result.inspect_err(|_| set_status(sink, Activity::Idle, ""))?
         };
 
         self.session.turns_completed += 1;
@@ -1003,6 +1054,7 @@ impl AgentHarness {
             );
             anyhow::bail!("PrePrompt hook blocked turn: {reason}");
         }
+        let asks_something = crate::context::has_question(user_prompt);
         let prompt_with_hook_ctx = match pre_prompt.additional_context {
             Some(ctx) => format!("{user_prompt}\n\n<hook_context>\n{ctx}\n</hook_context>"),
             None => user_prompt.to_string(),
@@ -1076,6 +1128,7 @@ impl AgentHarness {
                 plan_req.stream = false;
                 // Leaves room for models that think before they answer.
                 plan_req.max_tokens = Some(4096);
+                set_status(sink, Activity::Planning, short_name(planner));
                 if let Ok((plan_resp, _)) = planner.complete(&plan_req, None) {
                     self.session.total_usage.accumulate(&plan_resp.usage);
                     self.session.total_cost_usd += planner.estimate_cost_usd(&plan_resp.usage);
@@ -1123,6 +1176,8 @@ impl AgentHarness {
         let mut repeats = Repeats::default();
         let mut failed_commands = 0usize;
         let mut check_rounds = 0usize;
+        // Models like to fix what they were only asked about, so the first edit is held back once.
+        let mut confirm_edits = self.depth == 0 && asks_something;
         let mut broken_replies = 0usize;
         // The start of an answer that was cut off by the output limit.
         let mut answer_so_far = String::new();
@@ -1278,7 +1333,24 @@ impl AgentHarness {
             }
 
             let edits_before = self.checkpoints.edit_count();
-            let refused = self.pointless_calls(&tool_calls, &repeats);
+            let mut refused = self.pointless_calls(&tool_calls, &repeats);
+            if confirm_edits {
+                let is_edit = |call: &ToolCall| {
+                    matches!(
+                        call.name.as_str(),
+                        "edit_file" | "write_file" | "apply_patch"
+                    )
+                };
+                if let Some(first) = tool_calls.iter().position(is_edit) {
+                    confirm_edits = false;
+                    // What follows, such as a commit, may count on the edit.
+                    for (call, refused) in tool_calls.iter().zip(&mut refused).skip(first) {
+                        if !self.find_tool(&call.name).is_some_and(|t| t.is_read_only()) {
+                            *refused = Some(Refusal::Unconfirmed);
+                        }
+                    }
+                }
+            }
             let mut outputs = self.execute_tool_calls(&tool_calls, &refused, sink);
             if self.checkpoints.edit_count() != edits_before {
                 if let (Some(problems), Some(last)) = (self.syntax_errors(), outputs.last_mut()) {
@@ -1294,14 +1366,14 @@ impl AgentHarness {
 
             for ((tc, mut out), refused) in tool_calls.into_iter().zip(outputs).zip(refused) {
                 let mut same_before = 0;
-                if !refused && !signal.is_stopped() {
+                if refused.is_none() && !signal.is_stopped() {
                     let read_only = self.find_tool(&tc.name).is_some_and(|t| t.is_read_only());
                     let edits = self.checkpoints.edit_count();
                     same_before = repeats.record(&tc, &out.content, edits, read_only, || {
                         self.checkpoints.project_state(&self.policy.canonical_root)
                     });
                 }
-                if out.is_error && !refused && !signal.is_stopped() {
+                if out.is_error && refused.is_none() && !signal.is_stopped() {
                     // Trying again after an edit is progress, so only count failures since then.
                     let failure = (
                         self.checkpoints.edit_count(),
@@ -1348,7 +1420,10 @@ impl AgentHarness {
                 }
                 if out.is_error && matches!(tc.name.as_str(), "bash" | "code_execute") {
                     failed_commands += 1;
-                    if failed_commands.is_multiple_of(3) && !refused && !signal.is_stopped() {
+                    if failed_commands.is_multiple_of(3)
+                        && refused.is_none()
+                        && !signal.is_stopped()
+                    {
                         out.content.push_str(&format!(
                             "\n[harness hint: {failed_commands} commands or scripts in a row have \
                              failed. Do not send another version of the same thing. To change \
@@ -1407,7 +1482,7 @@ impl AgentHarness {
     }
 
     /// Which calls to refuse, because they keep giving the same result and nothing has changed.
-    fn pointless_calls(&self, calls: &[ToolCall], repeats: &Repeats) -> Vec<bool> {
+    fn pointless_calls(&self, calls: &[ToolCall], repeats: &Repeats) -> Vec<Option<Refusal>> {
         let edits = self.checkpoints.edit_count();
         // A background task may be what the model is waiting for.
         let mut may_change = self.tasks.running_count() > 0;
@@ -1421,7 +1496,7 @@ impl AgentHarness {
                 // What runs before a call in the same reply can change its result.
                 may_change |=
                     !refuse && !self.find_tool(&call.name).is_some_and(|t| t.is_read_only());
-                refuse
+                refuse.then_some(Refusal::Repeat)
             })
             .collect()
     }
@@ -1456,6 +1531,7 @@ impl AgentHarness {
         if !self.config.verify || files.is_empty() || self.policy.mode == PermissionMode::ReadOnly {
             return None;
         }
+        set_status(sink, Activity::CheckingEdits, "");
         let problems = match &self.config.verify_command {
             Some(command) => crate::verify::configured_failure(&self.policy, command)?,
             None => {
@@ -1529,6 +1605,7 @@ impl AgentHarness {
         if self.context_tokens() <= threshold {
             return Ok(());
         }
+        set_status(sink, Activity::Compacting, "");
         // Aim well below the threshold: each compaction also discards the provider's prompt cache.
         let (before, after) = self.compact_now(threshold / 4 * 3)?;
         self.compact_floor = after / 4 * 5;
@@ -1657,12 +1734,28 @@ impl AgentHarness {
         let mut attempt = 0usize;
         loop {
             let streamed_text = std::cell::Cell::new(false);
+            set_status(sink, Activity::Waiting, short_name(&self.client));
+            let mut activity = Activity::Waiting;
+            let mut now = |new: Activity, detail: &str| {
+                // A later tool call may do something else than the one before it.
+                if new != activity || new == Activity::PreparingTool {
+                    activity = new;
+                    set_status(sink, new, detail);
+                }
+            };
             let mut stream_cb = |ev: StreamEvent| match ev {
                 StreamEvent::TextDelta(t) => {
+                    now(Activity::Answering, "");
                     streamed_text.set(true);
                     sink.on_event(&HarnessEvent::TextDelta(t));
                 }
-                StreamEvent::ThinkingDelta(t) => sink.on_event(&HarnessEvent::ThinkingDelta(t)),
+                StreamEvent::ThinkingDelta(t) => {
+                    now(Activity::Thinking, "");
+                    sink.on_event(&HarnessEvent::ThinkingDelta(t));
+                }
+                StreamEvent::ToolCallStart { name, .. } => {
+                    now(Activity::PreparingTool, status::preparing(&name));
+                }
                 _ => {}
             };
 
@@ -1834,7 +1927,7 @@ impl AgentHarness {
     fn execute_tool_calls(
         &self,
         calls: &[ToolCall],
-        refused: &[bool],
+        refused: &[Option<Refusal>],
         sink: &dyn EventSink,
     ) -> Vec<ToolOutput> {
         use std::sync::mpsc::{channel, Sender};
@@ -1866,19 +1959,23 @@ impl AgentHarness {
                 }
             });
             let ctx = self.tool_context(Some(report));
-            if !refused.contains(&true) {
+            if refused.iter().all(Option::is_none) {
                 return self.run_tool_calls(calls, sink, ctx);
             }
-            let allowed = calls.iter().zip(refused).filter(|(_, refused)| !**refused);
+            let allowed = calls
+                .iter()
+                .zip(refused)
+                .filter(|(_, refused)| refused.is_none());
             let allowed: Vec<ToolCall> = allowed.map(|(call, _)| call.clone()).collect();
             let mut ran = self.run_tool_calls(&allowed, sink, ctx).into_iter();
-            let outputs = calls.iter().zip(refused).map(|(call, refused)| {
-                if *refused {
-                    refuse_repeat(call, sink)
-                } else {
-                    ran.next().expect("one output per call")
-                }
-            });
+            let outputs = calls
+                .iter()
+                .zip(refused)
+                .map(|(call, refused)| match refused {
+                    Some(Refusal::Repeat) => refuse_repeat(call, sink),
+                    Some(Refusal::Unconfirmed) => ToolOutput::ok(CONFIRM_EDIT),
+                    None => ran.next().expect("one output per call"),
+                });
             outputs.collect()
         })
     }
@@ -1905,6 +2002,7 @@ impl AgentHarness {
                 .all(|tc| self.find_tool(&tc.name).is_some_and(|t| t.is_read_only()));
 
         if all_read_only {
+            set_status(sink, Activity::RunningTool, &status::running(calls));
             let turn = crate::turn::current();
             let results: Vec<(ToolOutput, u64)> = std::thread::scope(|s| {
                 let handles: Vec<_> = calls
@@ -1941,6 +2039,11 @@ impl AgentHarness {
 
         let mut outputs = Vec::with_capacity(calls.len());
         for tc in calls {
+            set_status(
+                sink,
+                Activity::RunningTool,
+                &status::running(std::slice::from_ref(tc)),
+            );
             let start = Instant::now();
             let mut out = ctx
                 .gate
@@ -1967,6 +2070,34 @@ impl AgentHarness {
         outputs
     }
 }
+
+fn set_status(sink: &dyn EventSink, activity: Activity, detail: &str) {
+    sink.on_event(&HarnessEvent::Status {
+        activity,
+        detail: detail.to_string(),
+    });
+}
+
+/// The model's own name, without the companies in front of it.
+fn short_name(client: &LlmClient) -> &str {
+    let model = client.spec.model.as_str();
+    match client.spec.provider {
+        ProviderKind::Command => "the command",
+        _ => model.rsplit('/').next().unwrap_or(model),
+    }
+}
+
+/// Why a call is not run.
+#[derive(Clone, Copy)]
+enum Refusal {
+    Repeat,
+    Unconfirmed,
+}
+
+const CONFIRM_EDIT: &str = "[harness: not run yet. The user's message has a question in it. If it only \
+    asks something, such as why something fails, whether it is right or how you would do it, change \
+    nothing: answer now, describe the change, and offer to make it. If the user asks for the change \
+    itself, send this call again.]";
 
 fn refuse_repeat(call: &ToolCall, sink: &dyn EventSink) -> ToolOutput {
     let out = ToolOutput::err(

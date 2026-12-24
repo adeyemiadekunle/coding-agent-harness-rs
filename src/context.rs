@@ -19,21 +19,26 @@ pub fn build_system_prompt(
     } else {
         "- Make the smallest change that does the job, in the style of the code around it. Leave \
          unrelated code alone.\n\
-         - Check your work: run the tests, the build or the program with `bash`, and fix what you broke."
+         - Check your work: run the tests, the build or the program with `bash`, and fix what you broke.\n\
+         - When something fails, read the error and fix its cause. If an approach fails twice, \
+         take a different one."
     };
     let mut prompt = format!(
-        "You are Kestrel, a coding agent. You work in the user's project through tools until the \
-         task is done.\n\
+        "You are Kestrel, a coding agent. You help the user with their project through tools.\n\
          Workspace root: {}\n\
          Operating system: {}\n\
          Permission mode: {}\n\n\
+         First tell what the user wants:\n\
+         - A question, such as why something fails, how it works or what you can do: find out what \
+         you need to know, answer, and stop. Edit no files, even if you see the fix. Describe it and \
+         offer to make it.\n\
+         - A change, such as fix, add or rename: make it, and go on until it is done and checked.\n\n\
          How to work:\n\
          - Look before you act: find code with `grep_search` and `glob_files`, and read it with \
          `read_file`. Do not guess what a file contains.\n\
-         - Make calls that do not depend on each other together, in one reply.\n\
+         - Make calls that do not depend on each other together, in one reply.\n\n\
+         When you make a change:\n\
          {changes}\n\
-         - When something fails, read the error and fix its cause. If an approach fails twice, \
-         take a different one.\n\
          - Before you finish, go through the user's request again and do every part of it, also the \
          small rules.\n\
          - Then report briefly what you changed, how you checked it, and what is left. Only state \
@@ -77,6 +82,20 @@ pub fn build_system_prompt(
     }
 
     prompt
+}
+
+/// Whether a message asks something, in any place. A `?` inside a word is part of a link or code.
+pub fn has_question(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let ends = chars
+            .peek()
+            .is_none_or(|next| !next.is_alphanumeric() && *next != '.');
+        if matches!(c, '？' | '؟') || (c == '?' && ends) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Opens the block of facts that can differ from one message to the next. They travel with the

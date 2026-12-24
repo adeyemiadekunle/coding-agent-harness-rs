@@ -273,6 +273,7 @@ fn parse_gemini_usage(u_opt: Option<&Value>) -> TokenUsage {
             .get("cachedContentTokenCount")
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
+        cost_usd: None,
     }
 }
 

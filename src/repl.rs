@@ -22,7 +22,7 @@ pub fn run_repl(
     );
     println!("Type a coding prompt or `/help` for commands. `/quit` to exit.\n");
 
-    let sink = TerminalEventSink::new(show_thinking);
+    let sink = TerminalEventSink::new(show_thinking).while_typing();
     // Lines typed during a turn that run after it.
     let mut queued: VecDeque<String> = VecDeque::new();
 
@@ -309,7 +309,7 @@ fn handle_slash_command(
                                 }
                                 if hidden > 0 {
                                     println!(
-                                        "  ({hidden} non-coding modality model(s) hidden; pass --all to show)"
+                                        "  ({hidden} model(s) that do not suit coding hidden; pass --all to show)"
                                     );
                                 }
                             }
