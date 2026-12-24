@@ -1,4 +1,3 @@
-mod images;
 pub mod keys;
 pub mod oauth;
 mod skills;
@@ -878,7 +877,7 @@ fn push_image(data: &str, images: &mut Vec<ContentPart>, lines: &mut Vec<String>
         ));
         return;
     }
-    match images::check(data) {
+    match crate::images::check(data) {
         Ok((media_type, data_base64)) => {
             lines.push(format!("[image attached: {media_type}]"));
             images.push(ContentPart::Image {

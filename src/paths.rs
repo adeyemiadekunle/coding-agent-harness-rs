@@ -40,6 +40,29 @@ fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+/// The local file that a `file://` address names.
+pub(crate) fn from_file_url(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    let path = path.split(['?', '#']).next()?;
+    // A plus is not a space here, as it is in a form.
+    let path = crate::mcp::oauth::percent_decode(&path.replace('+', "%2B"));
+    let windows = path.as_bytes().get(2) == Some(&b':');
+    Some(PathBuf::from(if windows { &path[1..] } else { &path }))
+}
+
+/// The `file://` address of a local file.
+#[cfg(test)]
+pub(crate) fn to_file_url(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let encoded: Vec<_> = path
+        .split('/')
+        .map(crate::mcp::oauth::percent_encode)
+        .collect();
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    format!("file://{slash}{}", encoded.join("/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

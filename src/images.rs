@@ -1,12 +1,108 @@
-//! Checks images from MCP servers. An image stays in the conversation, so one that a model provider
+//! Checks images from the user and from MCP servers. An image stays in the conversation, so one that a model provider
 //! refuses would make every later request fail.
 
+use crate::llm::types::ContentPart;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
+use std::path::{Path, PathBuf};
 
 /// What the strictest provider takes: the size as base64, and the pixels on each side.
 const MAX_BASE64: usize = 5_000_000;
 const MAX_SIDE: u32 = 8000;
+
+/// An image file, ready to send.
+pub fn from_file(path: &Path) -> Result<ContentPart, String> {
+    let size = path.metadata().map_err(|e| e.to_string())?.len();
+    if size > MAX_BASE64 as u64 {
+        return Err("it is too large".into());
+    }
+    from_bytes(&std::fs::read(path).map_err(|e| e.to_string())?)
+}
+
+pub fn from_bytes(bytes: &[u8]) -> Result<ContentPart, String> {
+    let (media_type, data_base64) = check(&STANDARD.encode(bytes))?;
+    Ok(ContentPart::Image {
+        media_type: media_type.into(),
+        data_base64,
+    })
+}
+
+/// The image in the user's clipboard, if there is one.
+pub fn from_clipboard() -> Result<ContentPart, String> {
+    let output = |program: &str, args: &[&str]| {
+        let run = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output();
+        run.ok()
+            .filter(|o| o.status.success() && !o.stdout.is_empty())
+            .map(|o| o.stdout)
+    };
+    let none = || "there is no image in the clipboard".to_string();
+    if cfg!(target_os = "macos") {
+        let text = output(
+            "/usr/bin/osascript",
+            &["-e", "the clipboard as «class PNGf»"],
+        );
+        let text = String::from_utf8(text.ok_or_else(none)?).map_err(|_| none())?;
+        from_bytes(&bytes_in_applescript(&text).ok_or_else(none)?)
+    } else if cfg!(windows) {
+        let script = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
+             $i = [Windows.Forms.Clipboard]::GetImage(); if ($i) { \
+             $m = New-Object IO.MemoryStream; $i.Save($m, [Drawing.Imaging.ImageFormat]::Png); \
+             [Convert]::ToBase64String($m.ToArray()) }";
+        let args = ["-NoProfile", "-STA", "-Command", script];
+        let text = output("powershell", &args).ok_or_else(none)?;
+        let (media_type, data_base64) = check(&String::from_utf8_lossy(&text))?;
+        Ok(ContentPart::Image {
+            media_type: media_type.into(),
+            data_base64,
+        })
+    } else {
+        let bytes = output("wl-paste", &["--type", "image/png"]).or_else(|| {
+            let args = ["-selection", "clipboard", "-t", "image/png", "-o"];
+            output("xclip", &args)
+        });
+        let hint =
+            || "there is no image in the clipboard, or neither wl-paste nor xclip is installed";
+        from_bytes(&bytes.ok_or_else(|| hint().to_string())?)
+    }
+}
+
+/// AppleScript prints data as `«data PNGf89504E47…»`.
+fn bytes_in_applescript(text: &str) -> Option<Vec<u8>> {
+    let hex = text.trim().strip_prefix("«data PNGf")?.strip_suffix('»')?;
+    let digits: Option<Vec<u32>> = hex.chars().map(|c| c.to_digit(16)).collect();
+    let digits = digits.filter(|d| d.len() % 2 == 0)?;
+    Some(digits.chunks(2).map(|d| (d[0] * 16 + d[1]) as u8).collect())
+}
+
+/// The image file that a pasted text names. Terminals paste the path of a file dropped on them.
+pub fn dropped_file(text: &str) -> Option<PathBuf> {
+    let text = text.trim();
+    if text.is_empty() || text.contains('\n') {
+        return None;
+    }
+    let quoted = |q: char| text.strip_prefix(q)?.strip_suffix(q);
+    let path = match quoted('\'').or_else(|| quoted('"')) {
+        Some(inside) => inside.to_string(),
+        None if text.starts_with("file://") => crate::paths::from_file_url(text)?.to_str()?.into(),
+        // A shell would need these before spaces and the like.
+        None if cfg!(unix) => {
+            let mut out = String::new();
+            let mut chars = text.chars();
+            while let Some(c) = chars.next() {
+                out.extend(if c == '\\' { chars.next() } else { Some(c) });
+            }
+            out
+        }
+        None => text.to_string(),
+    };
+    let path = PathBuf::from(path);
+    let kind = path.extension()?.to_str()?.to_ascii_lowercase();
+    let known = ["png", "jpg", "jpeg", "gif", "webp"].contains(&kind.as_str());
+    (known && path.is_absolute() && path.is_file()).then_some(path)
+}
 
 /// The media type and the base64 text to send, or why it cannot be sent.
 pub fn check(data: &str) -> Result<(&'static str, String), String> {
@@ -93,6 +189,17 @@ fn inspect(b: &[u8]) -> Option<(&'static str, (u32, u32))> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applescript_data_is_read() {
+        assert_eq!(
+            bytes_in_applescript("«data PNGf89504E47»\n"),
+            Some(b"\x89PNG".to_vec())
+        );
+        for text in ["", "hello", "«data PNGf895»", "«data PNGfééé»"] {
+            assert_eq!(bytes_in_applescript(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn only_whole_images_of_a_known_type_and_size_pass() {

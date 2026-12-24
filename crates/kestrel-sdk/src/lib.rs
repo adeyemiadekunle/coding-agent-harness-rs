@@ -379,7 +379,7 @@ impl HeadlessHarnessBuilder {
         let perm_mode = self.permission_mode.unwrap_or(config.default_mode);
         let mut policy = WorkspacePolicy::new(self.workspace.clone(), perm_mode)?;
         policy.sandbox_mode = self.sandbox_mode.unwrap_or(config.sandbox_mode);
-        policy.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
+        policy.use_config(&config);
 
         let agent_cfg = AgentConfig {
             max_steps: self.max_steps.unwrap_or(config.max_steps),

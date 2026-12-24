@@ -37,6 +37,17 @@ kestrel eval --suite real-repo --models mock://eval-solver   # without a model
 kestrel eval --suite polyglot --models gemini/gemini-4-neon  # harder tasks, with a real one
 ```
 
+To see whether a change makes Kestrel better, run the same tasks with the version before and the one after it. A model does not answer the same way twice, so repeat each task:
+
+```bash
+git switch main && cargo build --release
+./target/release/kestrel eval --suite all --models <model> --repeat 5 --json > before.json
+git switch my-change && cargo build --release
+./target/release/kestrel eval --suite all --models <model> --repeat 5 --compare before.json
+```
+
+It says `better`, `worse` or `no clear difference`, and how often chance alone would make such a difference. Many runs are needed to show a small one.
+
 ## Release
 
 1. Set the new version in every `Cargo.toml` and `package.json`, in `pyproject.toml` and in `kestrel_sdk/__init__.py`, and give the unreleased notes in [CHANGELOG.md](CHANGELOG.md) that version.

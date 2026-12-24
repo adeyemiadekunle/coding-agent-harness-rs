@@ -163,6 +163,12 @@ pub enum Commands {
         all: bool,
     },
 
+    /// Decide in advance about individual commands: allow, ask or deny
+    Rules {
+        #[command(subcommand)]
+        action: Option<RulesAction>,
+    },
+
     /// Save, list or remove provider API keys
     Auth {
         #[command(subcommand)]
@@ -242,6 +248,9 @@ pub enum Commands {
         http: Option<String>,
     },
 
+    /// Work inside an editor that speaks the Agent Client Protocol, such as Zed or a JetBrains IDE
+    Acp,
+
     /// Run executable multi-model coding task evaluation matrix
     Eval {
         /// Comma-separated model specs (default: mock://eval-solver)
@@ -259,6 +268,14 @@ pub enum Commands {
         /// Attempts per task for Pass@k scoring (default 1, max 5)
         #[arg(long, default_value_t = 1)]
         attempts: usize,
+
+        /// Run each task this many times, also after it passed, to see how reliably it passes
+        #[arg(long, conflicts_with = "attempts")]
+        repeat: Option<usize>,
+
+        /// Compare with an earlier --json report, and say whether this version is better
+        #[arg(long)]
+        compare: Option<PathBuf>,
 
         /// Write a Markdown leaderboard report to this file path
         #[arg(long)]
@@ -625,5 +642,37 @@ pub enum PluginAction {
         /// Create in ~/.config/kestrel/plugins/ instead of workspace .kestrel/plugins/
         #[arg(long)]
         global: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RulesAction {
+    /// List the rules that apply in this project
+    List,
+    /// Add a rule. Without --ask or --deny, it allows the command
+    Add {
+        /// The whole command, or its start and a star, such as "npm install *"
+        command: String,
+
+        /// Also let the command use the network
+        #[arg(long, conflicts_with_all = ["ask", "deny"])]
+        network: bool,
+
+        /// Ask before running it
+        #[arg(long, conflicts_with = "deny")]
+        ask: bool,
+
+        /// Never run it
+        #[arg(long)]
+        deny: bool,
+
+        /// For all your projects, not only this one
+        #[arg(long)]
+        everywhere: bool,
+    },
+    /// Remove the rule for a command
+    Remove {
+        /// As `kestrel rules` shows it
+        command: String,
     },
 }

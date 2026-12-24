@@ -2,6 +2,7 @@ use crate::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent}
 use crate::bench::current_peak_rss_mb;
 use crate::config::HarnessConfig;
 use crate::context::estimate_messages_tokens;
+use crate::llm::transport::LlmError;
 use crate::llm::types::Role;
 use crate::llm::LlmClient;
 use crate::policy::{PermissionMode, WorkspacePolicy};
@@ -36,7 +37,30 @@ pub struct EvalTask {
     pub requires: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// One run of a task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalTry {
+    pub passed: bool,
+    /// The provider was down or refused to serve more, which says nothing about Kestrel.
+    #[serde(default)]
+    pub unavailable: bool,
+    pub wall_ms: f64,
+    pub steps: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub error: Option<String>,
+}
+
+/// How often each task runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalRuns {
+    /// Until it passes, but at most so often.
+    UntilPassed(usize),
+    /// Always so often, to see how reliably it passes.
+    Always(usize),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalTaskOutcome {
     pub id: String,
     pub passed: bool,
@@ -50,9 +74,14 @@ pub struct EvalTaskOutcome {
     pub checks_failed: usize,
     /// Why the last attempt broke off, such as a provider error. The task then counts as failed.
     pub error: Option<String>,
+    #[serde(default)]
+    pub tries: Vec<EvalTry>,
+    /// Changes with the task, so that only the same tasks are compared.
+    #[serde(default)]
+    pub digest: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalRunRow {
     pub model: String,
     pub tasks_passed: usize,
@@ -70,9 +99,12 @@ pub struct EvalRunRow {
     pub task_outcomes: Vec<EvalTaskOutcome>,
     /// Tasks left out because this machine lacks what they need.
     pub skipped: Vec<String>,
+    /// Whether each task ran `attempts_k` times, also after it had passed.
+    #[serde(default)]
+    pub repeated: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSuiteReport {
     pub rows: Vec<EvalRunRow>,
 }
@@ -494,7 +526,22 @@ pub fn run_eval_suite_k(
     config: &HarnessConfig,
     attempts_k: usize,
 ) -> EvalSuiteReport {
-    let attempts_k = attempts_k.clamp(1, 5);
+    let runs = EvalRuns::UntilPassed(attempts_k.clamp(1, 5));
+    run_eval_suite_with(models, tasks, config, runs, &|_| ())
+}
+
+/// Runs the tasks and tells `progress` about each run.
+pub fn run_eval_suite_with(
+    models: &[String],
+    tasks: &[EvalTask],
+    config: &HarnessConfig,
+    runs: EvalRuns,
+    progress: &dyn Fn(&str),
+) -> EvalSuiteReport {
+    let (attempts_k, repeated) = match runs {
+        EvalRuns::UntilPassed(n) => (n.max(1), false),
+        EvalRuns::Always(n) => (n.max(1), true),
+    };
     let (tasks, skipped): (Vec<&EvalTask>, Vec<&EvalTask>) =
         tasks.iter().partition(|task| can_run(task));
     let skipped: Vec<String> = skipped.into_iter().map(|task| task.id.clone()).collect();
@@ -519,6 +566,7 @@ pub fn run_eval_suite_k(
             let mut task_cost_total = 0.0f64;
             let mut checks_failed = 0usize;
             let mut error = None;
+            let mut tries = Vec::new();
 
             for attempt in 1..=attempts_k {
                 attempts_used = attempt;
@@ -561,7 +609,12 @@ pub fn run_eval_suite_k(
                 let t0 = Instant::now();
                 let run = harness.run_prompt(&task.prompt, Vec::new(), &sink);
                 let run_ok = run.is_ok();
-                error = run.err().map(|e| format!("{e:#}"));
+                let failure = run.err();
+                let unavailable = failure.as_ref().is_some_and(|e| {
+                    let mut causes = e.chain().filter_map(|c| c.downcast_ref::<LlmError>());
+                    causes.any(LlmError::is_unavailable)
+                });
+                error = failure.map(|e| format!("{e:#}"));
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 task_wall_ms += elapsed_ms;
 
@@ -641,10 +694,35 @@ pub fn run_eval_suite_k(
                 };
 
                 let _ = std::fs::remove_dir_all(&dir);
-                if verify_ok {
-                    task_passed = true;
+                progress(&format!(
+                    "{model_req}, {}, run {attempt} of {attempts_k}: {} ({:.0}s)",
+                    task.id,
+                    match (verify_ok, unavailable) {
+                        (true, _) => "passed",
+                        (_, true) => "not counted, the provider was not available",
+                        _ => "failed",
+                    },
+                    elapsed_ms / 1000.0
+                ));
+                tries.push(EvalTry {
+                    passed: verify_ok,
+                    unavailable,
+                    wall_ms: elapsed_ms,
+                    steps: step_count,
+                    input_tokens: task_in,
+                    output_tokens: task_out,
+                    error: error.clone(),
+                });
+                if verify_ok && !repeated {
                     break;
                 }
+            }
+            let mut counted = tries.iter().filter(|t| !t.unavailable).peekable();
+            if repeated {
+                // Reliable means every time.
+                task_passed = counted.peek().is_some() && counted.all(|t| t.passed);
+            } else {
+                task_passed |= tries.iter().any(|t| t.passed);
             }
 
             if task_passed {
@@ -666,6 +744,8 @@ pub fn run_eval_suite_k(
                 est_cost_usd: task_cost_total,
                 checks_failed,
                 error,
+                tries,
+                digest: digest(task),
             });
         }
 
@@ -685,7 +765,7 @@ pub fn run_eval_suite_k(
             model: model_req.clone(),
             tasks_passed: passed,
             tasks_total,
-            pass_rate_pct: (passed as f64 / tasks_total as f64) * 100.0,
+            pass_rate_pct: pass_rate(&outcomes, repeated),
             attempts_k,
             avg_ttft_ms,
             total_wall_ms,
@@ -697,10 +777,28 @@ pub fn run_eval_suite_k(
             steps: outcomes.iter().map(|o| o.steps).sum(),
             task_outcomes: outcomes,
             skipped: skipped.clone(),
+            repeated,
         });
     }
 
     EvalSuiteReport { rows }
+}
+
+/// In percent: of the tasks, or of the runs if each task ran several times.
+fn pass_rate(outcomes: &[EvalTaskOutcome], repeated: bool) -> f64 {
+    let passed: Vec<bool> = match repeated {
+        true => outcomes
+            .iter()
+            .flat_map(|o| o.tries.iter().filter(|t| !t.unavailable).map(|t| t.passed))
+            .collect(),
+        false => outcomes.iter().map(|o| o.passed).collect(),
+    };
+    100.0 * passed.iter().filter(|p| **p).count() as f64 / passed.len().max(1) as f64
+}
+
+fn digest(task: &EvalTask) -> String {
+    let text = serde_json::to_vec(task).unwrap_or_default();
+    crate::plugins::sha256_hex(&text)[..16].to_string()
 }
 
 pub fn format_eval_report(report: &EvalSuiteReport) -> String {
@@ -709,7 +807,10 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
     let k_label = report
         .rows
         .first()
-        .map(|r| format!("PASS@{}", r.attempts_k))
+        .map(|r| match r.repeated {
+            true => "ALWAYS".into(),
+            false => format!("PASS@{}", r.attempts_k),
+        })
         .unwrap_or_else(|| "PASS@1".into());
     out.push_str(&format!(
         "{:<22} {:>7} {:>8} {:>9} {:>9} {:>10} {:>8} {:>9} {:>6} {:>8}\n",
@@ -740,6 +841,23 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
             r.steps,
             r.peak_rss_mb
         ));
+    }
+    for r in report.rows.iter().filter(|r| r.repeated) {
+        out.push_str(&format!(
+            "{} passed, of {} runs each:\n",
+            r.model, r.attempts_k
+        ));
+        for t in &r.task_outcomes {
+            let passed = t.tries.iter().filter(|t| t.passed).count();
+            let unavailable = t.tries.iter().filter(|t| t.unavailable).count();
+            out.push_str(&format!("  {:<28} {passed}", t.id));
+            if unavailable > 0 {
+                out.push_str(&format!(
+                    " ({unavailable} not counted, the provider was not available)"
+                ));
+            }
+            out.push('\n');
+        }
     }
     for r in &report.rows {
         for t in &r.task_outcomes {

@@ -42,6 +42,7 @@ detect_target() {
         Linux)
             case "$arch" in
                 x86_64|amd64)  printf '%s' "x86_64-unknown-linux-gnu" ;;
+                arm64|aarch64) printf '%s' "aarch64-unknown-linux-gnu" ;;
                 *) err "unsupported Linux architecture for prebuilt binaries: $arch (install via 'cargo install kestrel-code --locked')" ;;
             esac
             ;;
@@ -107,7 +108,8 @@ main() {
     trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
 
     say "Installing Kestrel ${version} (${target})..."
-    curl -fsSL "${base_url}/${archive_name}" -o "${tmp_dir}/${archive_name}"
+    curl -fsSL "${base_url}/${archive_name}" -o "${tmp_dir}/${archive_name}" ||
+        err "could not download ${archive_name}. Kestrel ${version} may have no ready-made program for this computer: run 'cargo install kestrel-code --locked'"
     curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
 
     say "Verifying SHA-256 checksum..."

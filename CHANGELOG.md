@@ -8,11 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Commands can use the network when you allow it**, such as `npm install`. Kestrel asks first, and the sandbox still keeps them from changing files elsewhere. They used to have no network at all.
+- **Rules for individual commands**: `kestrel rules add "npm install *" --network` allows a command, and `--ask` and `--deny` restrict one. When Kestrel asks about a command, you can also answer that it is always allowed in this project.
+- **Kestrel in your editor**: `kestrel acp` works in Zed, JetBrains IDEs and other editors that speak the Agent Client Protocol.
+- **Images in the terminal app**: press Ctrl+V, drop an image file on the terminal, or type `/image <file>`.
+- A ready-made program for Linux on ARM, such as a Raspberry Pi or AWS Graviton.
+- `kestrel eval --repeat 5` runs each task several times, and `--compare before.json` says whether a version is better than an earlier one, or whether the difference may be chance.
 - `kestrel --continue` (`-c`) goes on with the last session of the project.
 - A session that goes on shows the earlier conversation. The screen used to stay empty.
 - Kestrel names settings that it does not know, and what you probably meant: ``defualt_model (did you mean `default_model`?)``. They used to be ignored without a word.
 
 ### Changed
+- `kestrel run --image` refuses a damaged or too large image, instead of sending it to the model.
+- The downloads for Linux run on older systems, from Ubuntu 22.04 and Debian 12 on.
 - `kestrel repl` saves the conversation after each turn. Before, only `/save` did.
 - `/clear` starts a new session. The earlier conversation stays saved, and `--continue` does not bring it back.
 - `--json-events` has a new event, `reply_discarded`: the text of the current reply is void, as it starts again.
@@ -24,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Undoing, or rolling back a script that failed, no longer writes outside of the project when a command has put a link in place of a file or folder.
 
 ### Fixed
+- Errors of compilers that print in color, as with `CARGO_TERM_COLOR=always`, are found when Kestrel checks its edits. The edits used to pass as fine.
 - The terminal app no longer shows an answer twice when the model said something before using a tool, when a reply broke off and started again, or when it reached the output limit. If a fallback model takes over in the middle of an answer, only its own answer is shown.
 - The lists of models and commands scroll with the selection. PgUp and PgDn move ten rows.
 - Messages and tool descriptions name `kestrel.toml` and `.kestrel` instead of the old `harness.toml` and `.harness`. The old files still work.

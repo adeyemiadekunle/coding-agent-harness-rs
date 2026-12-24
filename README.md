@@ -52,12 +52,39 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `Enter` while it works | Send a message that the model sees at its next step |
 | `Tab` while it works | Queue a message for when it is done |
 | `Esc` while it works | Stop. Finished edits stay |
+| `Ctrl+V` | Attach the image in the clipboard. You can also drop an image file on the terminal, or use `/image <file>` |
 | `/undo` | Take back the file changes of the last turn |
 | `/mode <mode>` | Change what Kestrel may do |
 | `/review`, `/fix`, `/test`, `/refactor` | Common tasks |
 | `/help` | Everything else |
 
 `kestrel repl` is a plain, line-by-line version. `kestrel --continue` goes on with your last conversation in the project. `kestrel sessions` lists earlier ones, and `kestrel --resume <id>` continues one of them.
+
+### In your editor
+
+`kestrel acp` works inside editors that speak the [Agent Client Protocol](https://agentclientprotocol.com). Start `kestrel` once in a terminal first, to choose a model and save its key. Then add Kestrel to the settings of the editor.
+
+**Zed**, in `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "Kestrel": { "type": "custom", "command": "kestrel", "args": ["acp"] }
+  }
+}
+```
+
+**JetBrains IDEs**, in the `acp.json` file that **Add Custom Agent** in the menu of AI Chat opens:
+
+```json
+{
+  "agent_servers": {
+    "Kestrel": { "command": "/full/path/to/kestrel", "args": ["acp"] }
+  }
+}
+```
+
+The editor shows each change and command, and asks you when Kestrel needs your approval. You can change the model and the mode there, go on with earlier sessions, and use `/undo`.
 
 ## Choose a model
 
@@ -102,10 +129,22 @@ Keys are saved in the macOS Keychain, Windows Credential Manager or Linux Secret
 | Mode | |
 |---|---|
 | `read-only` | Reads files, and changes and runs nothing |
-| `workspace-write` | Changes files in the project and runs commands, without asking (default) |
+| `workspace-write` | Changes files in the project and runs commands, without asking (default). Asks before a command uses the network |
 | `interactive` | Asks before each change and command |
 
-On macOS, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network. They can still read most of your files. Windows has no sandbox yet, so consider `interactive` there. `kestrel doctor` shows whether yours works. Kestrel's API keys are kept from commands on every system. Every tool call is logged in `.kestrel/audit.jsonl`.
+On macOS, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network unless you allow it. They can still read most of your files. Windows has no sandbox yet, so consider `interactive` there. `kestrel doctor` shows whether yours works. Kestrel's API keys are kept from commands on every system. Every tool call is logged in `.kestrel/audit.jsonl`.
+
+When a command needs the network, such as `npm install`, Kestrel asks you. Without anyone to ask, as with `kestrel run` in a script, it is refused. You can decide in advance about individual commands:
+
+```bash
+kestrel rules add "npm install *" --network   # allow it, with network, in this project
+kestrel rules add "git push *" --ask --everywhere
+kestrel rules add "terraform destroy *" --deny
+kestrel rules                                 # list them
+kestrel rules remove "npm install *"
+```
+
+A command with network access can also send away what it can read, and reach other programs on your computer, so allow only those you know.
 
 A project's own `kestrel.toml` can start programs, so those settings stay off until you have read the file and run `kestrel trust` there.
 

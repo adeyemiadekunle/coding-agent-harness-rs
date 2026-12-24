@@ -288,6 +288,7 @@ impl LspSession {
                 writable: !only_reads,
                 also_writable: Vec::new(),
                 protect_git: true,
+                network: false,
             };
             let args: Vec<&str> = cfg.args.iter().map(String::as_str).collect();
             let mut cmd = sandbox::confined(&cfg.command, &args, workspace_root, &access)?;

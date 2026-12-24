@@ -811,6 +811,13 @@ impl AgentHarness {
         self.skills = Arc::new(all);
     }
 
+    /// Goes on with a session that was saved.
+    pub fn resume(&mut self, earlier: Session) {
+        *self.plan.lock().unwrap() = earlier.plan.clone();
+        *self.vm_state.lock().unwrap() = earlier.vm_state.clone();
+        self.session = earlier;
+    }
+
     /// Starts a new session. The conversation so far stays saved as the old one.
     pub fn clear_conversation(&mut self) -> Result<()> {
         if !self.session.has_messages() {
@@ -834,6 +841,16 @@ impl AgentHarness {
     /// Runs the command or skill that `line` starts. A prompt of an MCP server is fetched as part of
     /// the turn, so that it can be stopped.
     pub fn run_command(&mut self, line: &str, sink: &dyn EventSink) -> Result<String> {
+        self.run_command_with(line, Vec::new(), sink)
+    }
+
+    /// The same, with images of the user.
+    pub fn run_command_with(
+        &mut self,
+        line: &str,
+        mut own_images: Vec<ContentPart>,
+        sink: &dyn EventSink,
+    ) -> Result<String> {
         let turn = self.control.run();
         self.was_stopped = false;
         let expanded = {
@@ -853,9 +870,10 @@ impl AgentHarness {
         match expanded? {
             Some((_, prompt, images)) => {
                 self.session.remember_command(line, &prompt);
-                self.run_prompt(&prompt, images, sink)
+                own_images.extend(images);
+                self.run_prompt(&prompt, own_images, sink)
             }
-            None => self.run_prompt(line, Vec::new(), sink),
+            None => self.run_prompt(line, own_images, sink),
         }
     }
 
@@ -2373,6 +2391,8 @@ impl SubagentRunner for HarnessSubagentSpawner {
             p.sandbox_mode = self.policy.sandbox_mode;
             p.sandbox_passthrough_env = self.policy.sandbox_passthrough_env.clone();
             p.approval = self.policy.approval.clone();
+            p.rules = self.policy.rules.clone();
+            p.rules_file = self.policy.rules_file.clone();
             p
         } else {
             self.policy.clone()

@@ -633,6 +633,28 @@ fn errors_in_tests_are_found() {
     assert!(problem.unwrap().contains("mismatched types"));
 }
 
+#[cfg(unix)]
+#[test]
+fn errors_in_color_are_found_too() {
+    let dir = TempDir::new().unwrap();
+    let policy = WorkspacePolicy::new(dir.path().into(), PermissionMode::WorkspaceWrite).unwrap();
+    let check = kestrel::verify::Check {
+        command: "printf '\\033[1msrc/a.rs:2:3\\033[0m: \\033[1m\\033[91merror[E0308]\\033[0m: mismatched types\\n'; exit 1"
+.into(),
+        dir: policy.canonical_root.clone(),
+    };
+    let (_, problem) = kestrel::verify::first_failure(&policy, &[check]);
+    let problem = problem.expect("the error is found");
+    assert!(
+        problem.contains("error[E0308]: mismatched types"),
+        "{problem}"
+    );
+    assert!(!problem
+        .split('\n')
+        .skip(1)
+        .any(|line| line.contains('\x1b')));
+}
+
 #[test]
 fn a_config_that_only_refers_to_others_is_not_taken_for_a_check() {
     let dir = TempDir::new().unwrap();

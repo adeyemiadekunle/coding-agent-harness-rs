@@ -8,6 +8,7 @@ use crate::llm::ClientOptions;
 use crate::mcp::{McpClient, McpPromptSpec, McpServerConfig};
 use crate::policy::PermissionMode;
 use crate::router::RouterConfig;
+use crate::rules::{CommandRule, RuleAction};
 use crate::sandbox::SandboxMode;
 use crate::skills::SkillRecord;
 use crate::tools::custom_tools::CustomToolConfig;
@@ -126,6 +127,7 @@ pub struct HarnessConfig {
     pub mcp_servers: Vec<McpServerConfig>,
     #[serde(default)]
     pub custom_tools: Vec<CustomToolConfig>,
+    pub command_rules: Vec<CommandRule>,
     #[serde(default)]
     pub subagents: Vec<SubagentPreset>,
     #[serde(default)]
@@ -185,6 +187,7 @@ impl Default for HarnessConfig {
             router: RouterConfig::default(),
             mcp_servers: Vec::new(),
             custom_tools: Vec::new(),
+            command_rules: Vec::new(),
             subagents: Vec::new(),
             lsp_servers: Vec::new(),
             hooks: Vec::new(),
@@ -222,6 +225,8 @@ struct PartialHarnessConfig {
     custom_tools: Vec<CustomToolConfig>,
     #[serde(default)]
     subagents: Vec<SubagentPreset>,
+    #[serde(default)]
+    command_rules: Vec<CommandRule>,
     #[serde(default)]
     lsp_servers: Vec<LspServerConfig>,
     #[serde(default)]
@@ -360,6 +365,13 @@ impl PartialHarnessConfig {
             let target = t.command.or(t.http_url).unwrap_or_default();
             ignored.push(format!("custom_tool {}: {target}", t.name));
         }
+        self.command_rules.retain(|rule| {
+            let keep = rule.action != RuleAction::Allow;
+            if !keep {
+                ignored.push(format!("command_rule: {}", rule.describe()));
+            }
+            keep
+        });
         for l in std::mem::take(&mut self.lsp_servers) {
             ignored.push(format!(
                 "lsp_server {}: {} {}",
@@ -580,6 +592,7 @@ impl HarnessConfig {
             self.router.fallback_models = parsed.router.fallback_models;
         }
         self.mcp_servers.extend(parsed.mcp_servers);
+        self.command_rules.extend(parsed.command_rules);
         for ct in parsed.custom_tools {
             self.custom_tools
                 .retain(|existing| existing.name != ct.name);
@@ -624,54 +637,34 @@ impl HarnessConfig {
         tools
     }
 
-    /// Persists a user-defined declarative tool into `[[custom_tools]]` in `harness.toml`.
+    /// Persists a user-defined declarative tool into `[[custom_tools]]`.
     pub fn add_custom_tool(path: &Path, tool: CustomToolConfig) -> Result<()> {
-        let mut doc = read_document(path)?;
-
-        let table = toml_edit::ser::to_document(&tool)
-            .context("failed serializing custom tool to TOML")?
-            .into_table();
-        let list = doc
-            .entry("custom_tools")
-            .or_insert(toml_edit::Item::ArrayOfTables(Default::default()));
-        if list.as_array().is_some_and(|list| list.is_empty()) {
-            *list = toml_edit::Item::ArrayOfTables(Default::default());
-        }
-        // A list can also be written as `custom_tools = [{ … }]`.
-        if let Some(list) = list.as_array_mut() {
-            list.retain(|item| named_value(item) != Some(tool.name.as_str()));
-            list.push(table.into_inline_table());
-        } else {
-            let list = list
-                .as_array_of_tables_mut()
-                .with_context(|| format!("custom_tools in {} is not a list", path.display()))?;
-            list.retain(|item| named(item) != Some(tool.name.as_str()));
-            list.push(table);
-        }
-
-        write_document(path, &doc)
+        put_in_list(path, "custom_tools", &tool, |old| {
+            text(old, "name") == Some(&tool.name)
+        })
     }
 
-    /// Removes a declarative tool by name from `[[custom_tools]]` in `harness.toml`.
+    /// Removes a declarative tool by name from `[[custom_tools]]`.
     pub fn remove_custom_tool(path: &Path, name: &str) -> Result<bool> {
-        let mut doc = read_document(path)?;
-        let removed = match doc.get_mut("custom_tools") {
-            Some(toml_edit::Item::ArrayOfTables(list)) => {
-                let before = list.len();
-                list.retain(|item| named(item) != Some(name));
-                list.len() != before
-            }
-            Some(toml_edit::Item::Value(toml_edit::Value::Array(list))) => {
-                let before = list.len();
-                list.retain(|item| named_value(item) != Some(name));
-                list.len() != before
-            }
-            _ => false,
-        };
-        if removed {
-            write_document(path, &doc)?;
-        }
-        Ok(removed)
+        remove_from_list(path, "custom_tools", |old| text(old, "name") == Some(name))
+    }
+
+    /// Saves a rule for a command. It replaces the one for the same command in the same place.
+    pub fn add_command_rule(path: &Path, rule: &CommandRule) -> Result<()> {
+        let project = rule.project.as_ref().map(|p| p.to_string_lossy());
+        put_in_list(path, "command_rules", rule, |old| {
+            text(old, "command") == Some(&rule.command)
+                && text(old, "project") == project.as_deref()
+        })
+    }
+
+    /// Removes the rules for a command. Those for other projects stay.
+    pub fn remove_command_rule(path: &Path, command: &str, project: &Path) -> Result<bool> {
+        let project = project.to_string_lossy();
+        remove_from_list(path, "command_rules", |old| {
+            text(old, "command") == Some(command)
+                && text(old, "project").is_none_or(|place| place == project)
+        })
     }
 
     /// Starts or connects to the `[[mcp_servers]]`, all at the same time.
@@ -1021,12 +1014,64 @@ fn write_document(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
         .with_context(|| format!("failed writing {}", path.display()))
 }
 
-fn named(table: &toml_edit::Table) -> Option<&str> {
-    table.get("name").and_then(|name| name.as_str())
+fn text<'a>(item: &'a dyn toml_edit::TableLike, key: &str) -> Option<&'a str> {
+    item.get(key)?.as_str()
 }
 
-fn named_value(value: &toml_edit::Value) -> Option<&str> {
-    value.as_inline_table()?.get("name")?.as_str()
+/// Puts an entry in a list of the settings file, in place of those that are the `same`. A list can
+/// be written as `[[name]]` or as `name = [{ … }]`.
+fn put_in_list(
+    path: &Path,
+    name: &str,
+    entry: &impl Serialize,
+    same: impl Fn(&dyn toml_edit::TableLike) -> bool,
+) -> Result<()> {
+    let mut doc = read_document(path)?;
+    let table = toml_edit::ser::to_document(entry)
+        .with_context(|| format!("failed writing an entry of {name}"))?
+        .into_table();
+    let list = doc
+        .entry(name)
+        .or_insert(toml_edit::Item::ArrayOfTables(Default::default()));
+    if list.as_array().is_some_and(|list| list.is_empty()) {
+        *list = toml_edit::Item::ArrayOfTables(Default::default());
+    }
+    if let Some(list) = list.as_array_mut() {
+        list.retain(|item| !item.as_inline_table().is_some_and(|t| same(t)));
+        list.push(table.into_inline_table());
+    } else {
+        let list = list
+            .as_array_of_tables_mut()
+            .with_context(|| format!("{name} in {} is not a list", path.display()))?;
+        list.retain(|item| !same(item));
+        list.push(table);
+    }
+    write_document(path, &doc)
+}
+
+fn remove_from_list(
+    path: &Path,
+    name: &str,
+    unwanted: impl Fn(&dyn toml_edit::TableLike) -> bool,
+) -> Result<bool> {
+    let mut doc = read_document(path)?;
+    let removed = match doc.get_mut(name) {
+        Some(toml_edit::Item::ArrayOfTables(list)) => {
+            let before = list.len();
+            list.retain(|item| !unwanted(item));
+            list.len() != before
+        }
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(list))) => {
+            let before = list.len();
+            list.retain(|item| !item.as_inline_table().is_some_and(|t| unwanted(t)));
+            list.len() != before
+        }
+        _ => false,
+    };
+    if removed {
+        write_document(path, &doc)?;
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

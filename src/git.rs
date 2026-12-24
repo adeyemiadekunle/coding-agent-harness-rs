@@ -138,6 +138,7 @@ pub(crate) fn work(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<O
             writable: true,
             also_writable: repository_dirs(&dir),
             protect_git: false,
+            network: false,
         };
         let mut cmd = sandbox::confined("git", &all, &dir, &access)?;
         cmd.current_dir(&dir);

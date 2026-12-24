@@ -34,6 +34,17 @@ SHA_MAC_ARM="$(extract_sha aarch64-apple-darwin)"
 SHA_MAC_X64="$(extract_sha x86_64-apple-darwin)"
 SHA_LINUX_X64="$(extract_sha x86_64-unknown-linux-gnu)"
 
+# Releases up to 0.9.1 have no program for Linux on ARM.
+LINUX_ARM=""
+if grep -q "kestrel-v${VERSION}-aarch64-unknown-linux-gnu.tar.gz" "$SUMS_FILE"; then
+    SHA_LINUX_ARM="$(extract_sha aarch64-unknown-linux-gnu)"
+    LINUX_ARM="
+    on_arm do
+      url \"https://github.com/adeyemiadekunle/kestrel/releases/download/v#{version}/kestrel-v#{version}-aarch64-unknown-linux-gnu.tar.gz\"
+      sha256 \"${SHA_LINUX_ARM}\"
+    end"
+fi
+
 cat > "$FORMULA_PATH" <<EOF
 class Kestrel < Formula
   desc "Universal Rust coding agent harness with Code Mode, TUI, WASM, and Headless SDK"
@@ -61,7 +72,7 @@ class Kestrel < Formula
     on_intel do
       url "https://github.com/adeyemiadekunle/kestrel/releases/download/v#{version}/kestrel-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "${SHA_LINUX_X64}"
-    end
+    end${LINUX_ARM}
   end
 
   def install
