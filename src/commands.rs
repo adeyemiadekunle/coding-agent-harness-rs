@@ -1,9 +1,13 @@
+use crate::llm::types::ContentPart;
+use crate::mcp::{McpClient, McpPromptArg, McpPromptSpec};
 use crate::paths::PathExt;
 use crate::skills::SkillManager;
+use anyhow::{bail, Result};
 use kestrel_core::skills::parse_skill_markdown;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Origin of a discovered slash command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +15,7 @@ use std::path::{Path, PathBuf};
 pub enum CommandSource {
     Workspace,
     Plugin(String),
+    Mcp(String),
     User,
     Builtin,
 }
@@ -20,13 +25,30 @@ impl CommandSource {
         match self {
             Self::Workspace => "workspace".into(),
             Self::Plugin(name) => format!("plugin:{name}"),
+            Self::Mcp(name) => format!("mcp:{name}"),
             Self::User => "user".into(),
             Self::Builtin => "built-in".into(),
         }
     }
 }
 
-/// Custom or built-in Markdown slash command (`/<name> [arguments]`).
+/// Live binding to a remote MCP prompt (`prompts/get`).
+#[derive(Clone)]
+pub struct McpPromptBinding {
+    pub client: Arc<McpClient>,
+    pub spec: McpPromptSpec,
+}
+
+impl std::fmt::Debug for McpPromptBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpPromptBinding")
+            .field("server", &self.client.server_name)
+            .field("prompt", &self.spec.name)
+            .finish()
+    }
+}
+
+/// Custom, MCP, or built-in Markdown slash command (`/<name> [arguments]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlashCommand {
     pub name: String,
@@ -34,6 +56,10 @@ pub struct SlashCommand {
     pub template: String,
     pub source: CommandSource,
     pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<McpPromptArg>,
+    #[serde(skip)]
+    pub mcp_prompt: Option<McpPromptBinding>,
 }
 
 /// Registry of slash commands discovered across workspace `.kestrel/commands/`,
@@ -157,6 +183,8 @@ impl CommandRegistry {
                     template: template.clone(),
                     source: source.clone(),
                     path: Some(file_canon.clone()),
+                    arguments: Vec::new(),
+                    mcp_prompt: None,
                 });
             }
 
@@ -167,8 +195,68 @@ impl CommandRegistry {
                 template,
                 source: source.clone(),
                 path: Some(file_canon),
+                arguments: Vec::new(),
+                mcp_prompt: None,
             });
         }
+    }
+
+    /// Registers MCP server prompts as `/mcp:<server>:<prompt>` slash commands.
+    /// Existing workspace/plugin/user/built-in commands take precedence and are never overwritten.
+    pub fn add_mcp_prompts(&mut self, prompts: Vec<(Arc<McpClient>, McpPromptSpec)>) {
+        for (client, spec) in prompts {
+            let server = client.server_name.trim().to_string();
+            let prompt_name = spec.name.trim();
+            if server.is_empty() || prompt_name.is_empty() {
+                continue;
+            }
+            let cmd_name = format!("mcp:{server}:{prompt_name}");
+            let key = cmd_name.to_ascii_lowercase();
+            let base_desc = spec
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("MCP server prompt");
+            let desc = if spec.arguments.is_empty() {
+                base_desc.to_string()
+            } else {
+                let arg_list: Vec<String> = spec
+                    .arguments
+                    .iter()
+                    .map(|a| {
+                        if a.required {
+                            a.name.clone()
+                        } else {
+                            format!("{}?", a.name)
+                        }
+                    })
+                    .collect();
+                format!("{base_desc} (args: {})", arg_list.join(", "))
+            };
+            self.commands.entry(key).or_insert_with(|| SlashCommand {
+                name: cmd_name,
+                description: desc,
+                template: String::new(),
+                source: CommandSource::Mcp(server),
+                path: None,
+                arguments: spec.arguments.clone(),
+                mcp_prompt: Some(McpPromptBinding { client, spec }),
+            });
+        }
+    }
+
+    /// Returns all currently registered MCP prompt bindings so they can be preserved across
+    /// plugin/command reloads.
+    pub fn mcp_prompt_bindings(&self) -> Vec<(Arc<McpClient>, McpPromptSpec)> {
+        self.commands
+            .values()
+            .filter_map(|c| {
+                c.mcp_prompt
+                    .as_ref()
+                    .map(|b| (b.client.clone(), b.spec.clone()))
+            })
+            .collect()
     }
 
     pub fn list(&self) -> Vec<&SlashCommand> {
@@ -180,24 +268,42 @@ impl CommandRegistry {
         self.commands.get(&key)
     }
 
-    /// Expands a slash input (`/<cmd> [args]`) against registered commands first, then falls back
-    /// to discovered skills (`/<skill> [args]`). Returns `Some((resolved_name, expanded_prompt))`.
-    pub fn expand_slash_input(
+    /// Expands a slash input (`/<cmd> [args]`) against registered commands (including MCP
+    /// `/mcp:<server>:<prompt>` prompts) first, then falls back to discovered skills.
+    /// Returns `Ok(Some((resolved_name, expanded_prompt, extra_parts)))` on match.
+    pub fn expand_slash_input_with_parts(
         &self,
         input: &str,
         skills: &SkillManager,
-    ) -> Option<(String, String)> {
+        workspace_root: Option<&Path>,
+    ) -> Result<Option<(String, String, Vec<ContentPart>)>> {
         let trimmed = input.trim();
-        let rest = trimmed.strip_prefix('/')?;
+        let Some(rest) = trimmed.strip_prefix('/') else {
+            return Ok(None);
+        };
         let mut parts = rest.splitn(2, char::is_whitespace);
-        let name = parts.next()?.trim();
-        if name.is_empty() {
-            return None;
-        }
+        let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
         let args = parts.next().unwrap_or("").trim();
 
         if let Some(cmd) = self.get(name) {
-            return Some((cmd.name.clone(), expand_template(&cmd.template, args)));
+            if let Some(binding) = &cmd.mcp_prompt {
+                let arg_map = parse_mcp_prompt_args(&binding.spec, args)?;
+                let (mut rendered, images) =
+                    binding.client.get_prompt(&binding.spec.name, arg_map)?;
+                if let Some(root) = workspace_root {
+                    if let Some(redacted) = crate::secrets::redact(&rendered, root) {
+                        rendered = redacted;
+                    }
+                }
+                return Ok(Some((cmd.name.clone(), rendered, images)));
+            }
+            return Ok(Some((
+                cmd.name.clone(),
+                expand_template(&cmd.template, args),
+                Vec::new(),
+            )));
         }
         if let Some(skill) = skills.get(name) {
             let request = if args.is_empty() {
@@ -212,7 +318,7 @@ impl CommandRegistry {
                 // `skill_load` asks the user before it lets the server's text in.
                 let name = &skill.meta.name;
                 let prompt = format!("Load the skill `{name}` with `skill_load`. {request}");
-                return Some((name.clone(), prompt));
+                return Ok(Some((name.clone(), prompt, Vec::new())));
             }
             let prompt = format!(
                 "<active_skill name=\"{}\" source=\"{}\">\n{}{}\n</active_skill>\n\n{request}",
@@ -221,10 +327,137 @@ impl CommandRegistry {
                 skills.details(skill),
                 skill.body
             );
-            return Some((skill.meta.name.clone(), prompt));
+            return Ok(Some((skill.meta.name.clone(), prompt, Vec::new())));
         }
-        None
+        Ok(None)
     }
+
+    /// Backwards-compatible wrapper around [`Self::expand_slash_input_with_parts`] returning the
+    /// expanded prompt text when a command or skill matches.
+    pub fn expand_slash_input(
+        &self,
+        input: &str,
+        skills: &SkillManager,
+    ) -> Option<(String, String)> {
+        self.expand_slash_input_with_parts(input, skills, None)
+            .ok()
+            .flatten()
+            .map(|(name, text, _)| (name, text))
+    }
+}
+
+/// Tokenizes a slash-command argument line respecting single and double quotes.
+fn split_shell_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    let mut in_token = false;
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+            }
+            Some('"') if c == '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                in_token = true;
+            }
+            None if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Parses positional and `key=value` arguments for an MCP prompt (`prompts/get`).
+pub fn parse_mcp_prompt_args(
+    spec: &McpPromptSpec,
+    raw_args: &str,
+) -> Result<BTreeMap<String, String>> {
+    let trimmed = raw_args.trim();
+    let mut out = BTreeMap::new();
+
+    if !trimmed.is_empty() {
+        // Ergonomic single-argument shortcut: if the prompt has exactly 1 argument and the user
+        // didn't write `name=value`, pass the entire trimmed text to that argument.
+        if spec.arguments.len() == 1 {
+            let only = &spec.arguments[0].name;
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == only {
+                    let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                    out.insert(only.clone(), val.to_string());
+                } else {
+                    out.insert(only.clone(), trimmed.to_string());
+                }
+            } else {
+                out.insert(only.clone(), trimmed.to_string());
+            }
+        } else {
+            let tokens = split_shell_tokens(trimmed);
+            let mut positional = Vec::new();
+            for tok in tokens {
+                if let Some((k, v)) = tok.split_once('=') {
+                    let key = k.trim();
+                    if !key.is_empty()
+                        && (spec.arguments.is_empty()
+                            || spec.arguments.iter().any(|a| a.name == key))
+                    {
+                        out.insert(key.to_string(), v.to_string());
+                        continue;
+                    }
+                }
+                positional.push(tok);
+            }
+            let mut pos_iter = positional.into_iter();
+            for arg in &spec.arguments {
+                if !out.contains_key(&arg.name) {
+                    if let Some(val) = pos_iter.next() {
+                        out.insert(arg.name.clone(), val);
+                    }
+                }
+            }
+        }
+    }
+
+    let missing: Vec<&str> = spec
+        .arguments
+        .iter()
+        .filter(|a| a.required && out.get(&a.name).is_none_or(|v| v.is_empty()))
+        .map(|a| a.name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "MCP prompt `{}` requires argument(s): {} (usage: /mcp:<server>:{} {})",
+            spec.name,
+            missing.join(", "),
+            spec.name,
+            spec.arguments
+                .iter()
+                .map(|a| format!("{}=<value>", a.name))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+
+    Ok(out)
 }
 
 /// Expands `$ARGUMENTS` and positional `$1`, `$2`, ... placeholders inside a command template
@@ -295,6 +528,8 @@ pub fn builtin_starter_commands() -> Vec<SlashCommand> {
                        Target: $ARGUMENTS".into(),
             source: CommandSource::Builtin,
             path: None,
+            arguments: Vec::new(),
+            mcp_prompt: None,
         },
         SlashCommand {
             name: "fix".into(),
@@ -303,6 +538,8 @@ pub fn builtin_starter_commands() -> Vec<SlashCommand> {
                        Issue: $ARGUMENTS".into(),
             source: CommandSource::Builtin,
             path: None,
+            arguments: Vec::new(),
+            mcp_prompt: None,
         },
         SlashCommand {
             name: "test".into(),
@@ -311,6 +548,8 @@ pub fn builtin_starter_commands() -> Vec<SlashCommand> {
                        Target: $ARGUMENTS".into(),
             source: CommandSource::Builtin,
             path: None,
+            arguments: Vec::new(),
+            mcp_prompt: None,
         },
         SlashCommand {
             name: "refactor".into(),
@@ -319,6 +558,8 @@ pub fn builtin_starter_commands() -> Vec<SlashCommand> {
                        Target: $ARGUMENTS".into(),
             source: CommandSource::Builtin,
             path: None,
+            arguments: Vec::new(),
+            mcp_prompt: None,
         },
     ]
 }

@@ -476,16 +476,25 @@ fn dispatch_shared_rpc(
         }
         "commands.expand" => {
             let input = params.get("input").and_then(|s| s.as_str()).unwrap_or("");
-            match state.commands.expand_slash_input(input, &state.skills) {
-                Some((name, prompt)) => json!({
+            match state.commands.expand_slash_input_with_parts(
+                input,
+                &state.skills,
+                Some(&state.workspace_root),
+            ) {
+                Ok(Some((name, prompt, _))) => json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": { "name": name, "prompt": prompt }
                 }),
-                None => json!({
+                Ok(None) => json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": { "code": -32004, "message": format!("no command or skill matched '{input}'") }
+                }),
+                Err(e) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32000, "message": format!("{e:#}") }
                 }),
             }
         }
@@ -849,14 +858,28 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                         .get("expand_commands")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                    let prompt = if expand_cmds && raw_prompt.trim().starts_with('/') {
-                        harness
-                            .commands
-                            .expand_slash_input(raw_prompt, &harness.skills)
-                            .map(|(_, exp)| exp)
-                            .unwrap_or_else(|| raw_prompt.to_string())
+                    let (prompt, extra_parts) = if expand_cmds && raw_prompt.trim().starts_with('/')
+                    {
+                        match harness.commands.expand_slash_input_with_parts(
+                            raw_prompt,
+                            &harness.skills,
+                            Some(&harness.policy.canonical_root),
+                        ) {
+                            Ok(Some((_, exp, imgs))) => (exp, imgs),
+                            Ok(None) => (raw_prompt.to_string(), Vec::new()),
+                            Err(e) => {
+                                let err_resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": { "code": -32000, "message": format!("{e:#}") }
+                                });
+                                let mut out = stdout.lock().unwrap();
+                                let _ = write_jsonrpc_message(&mut *out, &err_resp, use_cl);
+                                continue;
+                            }
+                        }
                     } else {
-                        raw_prompt.to_string()
+                        (raw_prompt.to_string(), Vec::new())
                     };
                     let sink = StdioJsonRpcSink {
                         out: stdout.clone(),
@@ -864,7 +887,7 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                     };
                     let run_res = {
                         let _guard = InFlightGuard::new(&in_flight);
-                        harness.run_prompt(&prompt, Vec::new(), &sink)
+                        harness.run_prompt(&prompt, extra_parts, &sink)
                     };
                     let unsent = harness.control.take_unsent();
                     match run_res {
@@ -1177,17 +1200,27 @@ pub fn handle_http_daemon_request(
                 .get("expand_commands")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let prompt = if expand_cmds && raw_prompt.trim().starts_with('/') {
-                harness
-                    .commands
-                    .expand_slash_input(raw_prompt, &harness.skills)
-                    .map(|(_, exp)| exp)
-                    .unwrap_or_else(|| raw_prompt.to_string())
+            let (prompt, extra_parts) = if expand_cmds && raw_prompt.trim().starts_with('/') {
+                match harness.commands.expand_slash_input_with_parts(
+                    raw_prompt,
+                    &harness.skills,
+                    Some(&harness.policy.canonical_root),
+                ) {
+                    Ok(Some((_, exp, imgs))) => (exp, imgs),
+                    Ok(None) => (raw_prompt.to_string(), Vec::new()),
+                    Err(e) => {
+                        return (
+                            400,
+                            "application/json",
+                            json!({ "error": format!("{e:#}") }).to_string(),
+                        );
+                    }
+                }
             } else {
-                raw_prompt.to_string()
+                (raw_prompt.to_string(), Vec::new())
             };
             let sink = CollectingEventSink::default();
-            match harness.run_prompt(&prompt, Vec::new(), &sink) {
+            match harness.run_prompt(&prompt, extra_parts, &sink) {
                 Ok(reply) => {
                     if accept_sse {
                         let mut sse = String::new();
@@ -1296,17 +1329,26 @@ pub fn handle_http_daemon_request(
         ("POST", "/v1/commands/expand") => {
             let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             let input = args.get("input").and_then(|s| s.as_str()).unwrap_or("");
-            match harness.commands.expand_slash_input(input, &harness.skills) {
-                Some((name, prompt)) => (
+            match harness.commands.expand_slash_input_with_parts(
+                input,
+                &harness.skills,
+                Some(&harness.policy.canonical_root),
+            ) {
+                Ok(Some((name, prompt, _))) => (
                     200,
                     "application/json",
                     json!({ "name": name, "prompt": prompt }).to_string(),
                 ),
-                None => (
+                Ok(None) => (
                     404,
                     "application/json",
                     json!({ "error": format!("no command or skill matched '{input}'") })
                         .to_string(),
+                ),
+                Err(e) => (
+                    400,
+                    "application/json",
+                    json!({ "error": format!("{e:#}") }).to_string(),
                 ),
             }
         }

@@ -1514,13 +1514,13 @@ fn submit(
     worker_rx: &mut Option<Receiver<WorkerMsg>>,
     config: &mut HarnessConfig,
 ) {
-    let prompt_to_run = if line.starts_with('/') {
+    let (prompt_to_run, images_to_run) = if line.starts_with('/') {
         match handle_tui_slash(app, &line, harness_slot, config) {
             Some(expanded) => expanded,
             None => return,
         }
     } else {
-        line.clone()
+        (line.clone(), Vec::new())
     };
 
     if let Some(mut h) = harness_slot.take() {
@@ -1535,7 +1535,7 @@ fn submit(
         std::thread::spawn(move || {
             let sink = ChannelEventSink(tx.clone());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                h.run_prompt(&prompt_to_run, Vec::new(), &sink)
+                h.run_prompt(&prompt_to_run, images_to_run, &sink)
                     .map_err(|e| format!("{e:#}"))
             }))
             .unwrap_or_else(|_| Err("internal error: the agent crashed".into()));
@@ -1549,7 +1549,7 @@ fn handle_tui_slash(
     line: &str,
     harness_slot: &mut Option<AgentHarness>,
     config: &mut HarnessConfig,
-) -> Option<String> {
+) -> Option<(String, Vec<crate::llm::types::ContentPart>)> {
     let mut parts = line.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
@@ -1732,9 +1732,20 @@ fn handle_tui_slash(
         }
         _ => {
             if let Some(h) = harness_slot.as_ref() {
-                if let Some((resolved, expanded)) = h.commands.expand_slash_input(line, &h.skills) {
-                    app.status_message = format!("Running /{resolved}...");
-                    return Some(expanded);
+                match h.commands.expand_slash_input_with_parts(
+                    line,
+                    &h.skills,
+                    Some(&h.policy.canonical_root),
+                ) {
+                    Ok(Some((resolved, expanded, images))) => {
+                        app.status_message = format!("Running /{resolved}...");
+                        return Some((expanded, images));
+                    }
+                    Err(e) => {
+                        app.chat.push(ChatEntry::Error(format!("{e:#}")));
+                        return None;
+                    }
+                    Ok(None) => {}
                 }
             }
             app.chat.push(ChatEntry::System(format!(

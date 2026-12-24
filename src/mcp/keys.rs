@@ -326,9 +326,11 @@ pub fn list(config: &HarnessConfig) -> Vec<String> {
         lines.push(format!("  key: {}", server.key_source()));
         if found.connected {
             lines.push(format!(
-                "  connected: {} tools, {} skills",
+                "  connected: {} tools, {} skills, {} resources, {} prompts",
                 found.tools.len(),
-                found.skills.len()
+                found.skills.len(),
+                found.resource_count,
+                found.prompt_count
             ));
         }
         lines.extend(found.problems.iter().map(|p| format!("  {p}")));

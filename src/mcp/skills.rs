@@ -79,7 +79,7 @@ impl McpSkill {
         if let Some(bytes) = self.fetched.lock().unwrap().get(path) {
             return Ok(bytes.clone());
         }
-        let bytes = Arc::new(self.client.read_resource(&file.uri)?);
+        let bytes = Arc::new(self.client.read_skill_resource_bytes(&file.uri)?);
         if bytes.len() as u64 != file.size || sha256_hex(&bytes) != file.digest {
             bail!(
                 "'{path}' is not what the MCP server `{}` listed: it changed since Kestrel \
@@ -176,7 +176,7 @@ impl McpSkill {
 }
 
 impl McpClient {
-    fn read_resource(&self, uri: &str) -> Result<Vec<u8>> {
+    fn read_skill_resource_bytes(&self, uri: &str) -> Result<Vec<u8>> {
         let limit = Some(Duration::from_secs(60));
         let result = self.rpc("resources/read", json!({ "uri": uri }), limit)?;
         let contents = result["contents"].as_array();

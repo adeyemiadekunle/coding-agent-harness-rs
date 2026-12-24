@@ -712,10 +712,11 @@ impl AgentHarness {
             skills = skills.chosen(cfg);
         }
         self.skills = Arc::new(skills);
-        self.commands = Arc::new(crate::commands::CommandRegistry::discover(
-            &self.policy.canonical_root,
-            &cmd_dirs,
-        ));
+        let mcp_prompts = self.commands.mcp_prompt_bindings();
+        let mut commands =
+            crate::commands::CommandRegistry::discover(&self.policy.canonical_root, &cmd_dirs);
+        commands.add_mcp_prompts(mcp_prompts);
+        self.commands = Arc::new(commands);
         self.plugins = plugins;
     }
 
@@ -748,6 +749,19 @@ impl AgentHarness {
             all = all.chosen(cfg);
         }
         self.skills = Arc::new(all);
+    }
+
+    /// Registers MCP server prompts as `/mcp:<server>:<prompt>` slash commands.
+    pub fn add_mcp_prompts(
+        &mut self,
+        prompts: Vec<(Arc<crate::mcp::McpClient>, crate::mcp::McpPromptSpec)>,
+    ) {
+        if prompts.is_empty() {
+            return;
+        }
+        let mut commands = (*self.commands).clone();
+        commands.add_mcp_prompts(prompts);
+        self.commands = Arc::new(commands);
     }
 
     pub fn set_subagent_presets(&mut self, presets: Vec<SubagentPreset>) {

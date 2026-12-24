@@ -353,12 +353,14 @@ url = "https://api.githubcopilot.com/mcp/"
 ```
 
 ```bash
-kestrel mcp login github    # asks for the key, tries it, and saves it
-kestrel mcp list            # shows each server, where its key comes from, and what it offers
+kestrel mcp login github    # auto-detects OAuth 2.1 browser sign-in or static API key
+kestrel mcp list            # shows each server, auth source, and tools/skills/resources/prompts
 kestrel mcp logout github
 ```
 
-Saved keys go where `kestrel auth login` puts them (the macOS Keychain, Windows Credential Manager or Linux Secret Service). Each is sent only to the address it was saved for, never unencrypted to another computer, and is hidden from the model. Servers that only let you sign in through a browser (OAuth) are not supported yet.
+Saved keys and OAuth 2.1 sessions go where `kestrel auth login` puts them (the macOS Keychain, Windows Credential Manager or Linux Secret Service). Each is sent only to the address it was saved for, never unencrypted to another computer, and is hidden from the model. OAuth 2.1 supports RFC 9728 / RFC 8414 / OIDC discovery, PKCE (`S256`), Dynamic Client Registration (RFC 7591), optional `[mcp_servers.oauth]` settings (`client_id`, `client_secret_env`, `scopes`, `redirect_port`), `--oauth` / `--token` / `--no-browser` overrides, and automatic silent token refresh.
+
+MCP resources are exposed on demand via `mcp_list_resources` and `mcp_read_resource` (with image and embedded resource support), and MCP prompts appear as `/mcp:<server>:<prompt> [args]` slash commands in the TUI (`F3` palette), REPL, JSON-RPC/HTTP daemon, and SDKs.
 
 Programs that use the Rust SDK connect to the same servers. `.mcp_server(...)` adds one, `.connect_mcp(false)` connects to none, and `mcp_problems()` says what did not work.
 

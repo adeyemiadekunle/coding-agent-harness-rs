@@ -417,6 +417,7 @@ impl HeadlessHarnessBuilder {
             Default::default()
         };
         harness.add_mcp_skills(mcp.skills);
+        harness.add_mcp_prompts(mcp.prompts);
         let mut all_extra = config.build_custom_tools();
         all_extra.extend(mcp.tools);
         all_extra.extend(self.custom_tools);
@@ -649,11 +650,19 @@ impl HeadlessHarness {
         self.inner.commands.clone()
     }
 
-    /// Expands a `/command [args]` or `/skill [args]` input into its rendered prompt.
+    /// Expands a `/command [args]`, `/mcp:<server>:<prompt> [args]`, or `/skill [args]` input
+    /// into its rendered prompt.
     pub fn expand_command(&self, input: &str) -> Option<(String, String)> {
         self.inner
             .commands
-            .expand_slash_input(input, &self.inner.skills)
+            .expand_slash_input_with_parts(
+                input,
+                &self.inner.skills,
+                Some(&self.inner.policy.canonical_root),
+            )
+            .ok()
+            .flatten()
+            .map(|(name, text, _)| (name, text))
     }
 }
 

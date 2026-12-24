@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **MCP OAuth 2.1 browser sign-in & silent refresh**: `kestrel mcp login <name>` auto-detects OAuth 2.1 (RFC 9728 Protected Resource Metadata, RFC 8414 / OIDC discovery, PKCE `S256`, RFC 7591 Dynamic Client Registration, RFC 8707 `resource` indicator, loopback callback) or falls back to a static Bearer key prompt, with `--oauth`, `--token`, and `--no-browser` flags and optional `[mcp_servers.oauth]` settings (`client_id`, `client_secret_env`, `scopes`, `redirect_port`). Sessions are saved in the OS credential store (or owner-only fallback), redacted from outputs/audit logs, and silently refreshed on expiry or HTTP 401.
+- **MCP Resources**: `resources/list`, `resources/templates/list`, and `resources/read` (with cursor pagination, size caps, and image attachments) exposed via read-only deferred tools `mcp_list_resources` and `mcp_read_resource`.
+- **MCP Prompts**: `prompts/list` and `prompts/get` surfaced as `/mcp:<server>:<prompt> [args]` slash commands (supporting positional, `key=value`, and quoted arguments) in the TUI (`F3` palette), REPL, JSON-RPC/HTTP daemon, and Rust SDK.
+- **Rich MCP Content & Tool Annotations**: `tools/call`, `resources/read`, and `prompts/get` now preserve image attachments and embedded resources (with size caps and secret redaction), and MCP tool `annotations` (`readOnlyHint`, `destructiveHint`) are shown in tool descriptions and approval prompts while keeping remote tools strictly gated under `ExternalTool` policy. `kestrel mcp list` now reports tools, skills, resources, and prompts counts.
+
 ## [0.8.0] - 2026-12-24
 
 ### Added
