@@ -246,6 +246,8 @@ fn servers_of_a_project_that_is_not_trusted_are_shown_as_off() {
 
 // ---- Keys ----
 
+/// Not on Windows, where the folder with the user's settings cannot be moved for a test.
+#[cfg(unix)]
 #[test]
 fn a_project_cannot_replace_the_users_key() {
     let user = User::new();
