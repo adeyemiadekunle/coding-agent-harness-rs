@@ -15,5 +15,5 @@
     "resolveJsonModule": true,
     "skipLibCheck": true
   },
-  "include": ["src", "test", "vite.config.ts", "model-proxy.ts", "measure.ts"]
+  "include": ["src", "site", "test", "vite.config.ts", "model-proxy.ts", "measure.ts"]
 }

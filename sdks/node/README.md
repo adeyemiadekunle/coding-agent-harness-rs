@@ -17,7 +17,7 @@ import { KestrelClient } from "@kestrel-code/sdk";
 
 const client = await KestrelClient.connect({
   workspace: ".",
-  model: "gemini/gemini-3.5-flash",
+  model: "gemini/gemini-4-neon",
 });
 
 // Register a native JS/TS tool callable by the LLM & inside Code Mode!

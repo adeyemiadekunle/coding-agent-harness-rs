@@ -6,6 +6,9 @@ on:
     branches: [main]
     paths:
       - 'examples/wasm-vite/**'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'sdks/*/README.md'
       - 'crates/kestrel-wasm/**'
       - 'crates/kestrel-core/**'
       - 'Cargo.lock'

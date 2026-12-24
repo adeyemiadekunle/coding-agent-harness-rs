@@ -279,7 +279,7 @@ const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 /** The released program's numbers were measured with measure.ts. The page's own are from this visit. */
 function showFacts(wasmBytes: number, loadMs: number) {
   const notes = document.createElement("a");
-  notes.href = `https://github.com/adeyemiadekunle/kestrel/releases/tag/v${release.version}`;
+  notes.href = "./changelog/";
   notes.textContent = "release notes";
   const fact = (name: string, value: string, detail: string | Node) => {
     const [group, term, number, about] = ["div", "dt", "dd", "dd"].map((tag) => document.createElement(tag));

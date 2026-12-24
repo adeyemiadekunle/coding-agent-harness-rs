@@ -55,9 +55,11 @@
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 4l7 3 7-3-5 6-2 4-2-4z" /></svg>
         kestrel
       </h1>
-      <nav>
-        <a href="https://github.com/adeyemiadekunle/kestrel">source</a>
-        <a href="https://www.npmjs.com/package/@kestrel-code/wasm">npm</a>
+      <nav aria-label="Site">
+        <a href="./docs/">docs</a>
+        <a href="./code/">code</a>
+        <a href="./changelog/">changelog</a>
+        <a href="https://github.com/adeyemiadekunle/kestrel">github</a>
       </nav>
       <div class="actions">
         <button id="open-key" type="button">use your key</button>
@@ -91,7 +93,7 @@
     </main>
     <footer id="credit">
       <span>Developed by Kunemi Technology Limited</span>
-      <a href="https://kunemi.com">kunemi.com</a>
+      <span><a href="./privacy/">Privacy</a> · <a href="https://kunemi.com">kunemi.com</a></span>
     </footer>
     <dialog id="key-dialog" aria-labelledby="key-title">
       <h2 id="key-title">Use a real model</h2>
@@ -109,7 +111,7 @@
         </div>
         <p id="key-error" role="alert"></p>
       </form>
-      <p>The key stays in this tab, is only sent to OpenRouter, and is gone when you close the tab.</p>
+      <p>The key stays in this tab, is only sent to OpenRouter, and is gone when you close the tab. <a href="./privacy/">Privacy</a></p>
       <footer>
         <button id="forget" type="button">Forget the key</button>
         <button id="key-close" type="button">Close</button>
