@@ -6,8 +6,44 @@
     <!-- Scripts only from this page, and connections only to it and OpenRouter: a key is in here. -->
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self' https://openrouter.ai; base-uri 'none'; form-action 'none'" />
     <meta name="color-scheme" content="dark light" />
-    <meta name="description" content="Kestrel, a coding agent, running in your browser with WebAssembly." />
-    <title>Kestrel in the browser</title>
+    <title>Kestrel: a coding agent for your terminal</title>
+    <meta name="description" content="Kestrel is a fast, open-source coding agent for your terminal. It edits code, runs commands and checks its work, with the AI model you choose. Try it in your browser." />
+    <link rel="canonical" href="https://adeyemiadekunle.github.io/kestrel/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Kestrel" />
+    <meta property="og:title" content="Kestrel: a coding agent for your terminal" />
+    <meta property="og:description" content="Kestrel is a fast, open-source coding agent for your terminal. It edits code, runs commands and checks its work, with the AI model you choose. Try it in your browser." />
+    <meta property="og:url" content="https://adeyemiadekunle.github.io/kestrel/" />
+    <meta property="og:image" content="https://adeyemiadekunle.github.io/kestrel/share.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Kestrel, a coding agent, fixing a failing test in a terminal" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Kestrel",
+        "url": "https://adeyemiadekunle.github.io/kestrel/",
+        "description": "Kestrel is a fast, open-source coding agent for your terminal. It edits code, runs commands and checks its work, with the AI model you choose. Try it in your browser.",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "macOS, Linux, Windows",
+        "license": "https://opensource.org/license/mit",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "author": {
+          "@type": "Organization",
+          "name": "Kunemi Technology Limited",
+          "url": "https://kunemi.com"
+        },
+        "sameAs": [
+          "https://github.com/adeyemiadekunle/kestrel"
+        ]
+      }
+    </script>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="icon" href="/favicon.png" type="image/png" sizes="96x96" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -30,10 +66,11 @@
     </header>
     <main>
       <p class="about">
-        Kestrel's core runs here as WebAssembly. Files and shell are in this page's memory, so nothing
-        touches your computer.
+        Kestrel is a fast coding agent for your terminal. Try it here: its core runs as WebAssembly, with
+        files and a shell in this page's memory, so nothing touches your computer.
       </p>
       <dl id="facts"></dl>
+      <noscript><p class="about">This page needs JavaScript.</p></noscript>
       <section id="terminal" aria-label="Terminal">
         <div class="bar">
           <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
