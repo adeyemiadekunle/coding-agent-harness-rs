@@ -132,6 +132,34 @@ fn python_available() -> bool {
 }
 
 #[test]
+fn a_question_holds_the_first_edit_back_once() {
+    let edit = || write("a.txt", "new");
+    for (prompt, replies, edited) in [
+        ("Why is a.txt old?", vec![edit(), Say("Because")], false),
+        (
+            "Can you update a.txt?",
+            vec![edit(), edit(), Say("Done")],
+            true,
+        ),
+        (
+            "Update a.txt from x.com/?q=1",
+            vec![edit(), Say("Done")],
+            true,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let requests = replies.len();
+        let (provider, mut h) = harness(dir.path(), replies, AgentConfig::default());
+        let sink = CollectingEventSink::default();
+        h.run_prompt(prompt, Vec::new(), &sink).unwrap();
+        assert_eq!(provider.count(), requests, "{prompt}");
+        assert_eq!(dir.path().join("a.txt").exists(), edited, "{prompt}");
+        let held = provider.last_message(1).contains("not run yet");
+        assert_eq!(held, prompt.ends_with('?'), "{prompt}");
+    }
+}
+
+#[test]
 fn broken_edits_go_back_to_the_model() {
     if !python_available() {
         return;

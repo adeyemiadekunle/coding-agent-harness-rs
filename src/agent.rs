@@ -1175,6 +1175,8 @@ impl AgentHarness {
         let mut repeats = Repeats::default();
         let mut failed_commands = 0usize;
         let mut check_rounds = 0usize;
+        // Models like to fix what they were only asked about, so the first edit is held back once.
+        let mut confirm_edits = self.depth == 0 && crate::context::has_question(user_prompt);
         let mut broken_replies = 0usize;
         // The start of an answer that was cut off by the output limit.
         let mut answer_so_far = String::new();
@@ -1330,7 +1332,18 @@ impl AgentHarness {
             }
 
             let edits_before = self.checkpoints.edit_count();
-            let refused = self.pointless_calls(&tool_calls, &repeats);
+            let mut refused = self.pointless_calls(&tool_calls, &repeats);
+            if confirm_edits {
+                for (call, refused) in tool_calls.iter().zip(&mut refused) {
+                    if matches!(
+                        call.name.as_str(),
+                        "edit_file" | "write_file" | "apply_patch"
+                    ) {
+                        *refused = Some(Refusal::Unconfirmed);
+                        confirm_edits = false;
+                    }
+                }
+            }
             let mut outputs = self.execute_tool_calls(&tool_calls, &refused, sink);
             if self.checkpoints.edit_count() != edits_before {
                 if let (Some(problems), Some(last)) = (self.syntax_errors(), outputs.last_mut()) {
@@ -1346,14 +1359,14 @@ impl AgentHarness {
 
             for ((tc, mut out), refused) in tool_calls.into_iter().zip(outputs).zip(refused) {
                 let mut same_before = 0;
-                if !refused && !signal.is_stopped() {
+                if refused.is_none() && !signal.is_stopped() {
                     let read_only = self.find_tool(&tc.name).is_some_and(|t| t.is_read_only());
                     let edits = self.checkpoints.edit_count();
                     same_before = repeats.record(&tc, &out.content, edits, read_only, || {
                         self.checkpoints.project_state(&self.policy.canonical_root)
                     });
                 }
-                if out.is_error && !refused && !signal.is_stopped() {
+                if out.is_error && refused.is_none() && !signal.is_stopped() {
                     // Trying again after an edit is progress, so only count failures since then.
                     let failure = (
                         self.checkpoints.edit_count(),
@@ -1400,7 +1413,10 @@ impl AgentHarness {
                 }
                 if out.is_error && matches!(tc.name.as_str(), "bash" | "code_execute") {
                     failed_commands += 1;
-                    if failed_commands.is_multiple_of(3) && !refused && !signal.is_stopped() {
+                    if failed_commands.is_multiple_of(3)
+                        && refused.is_none()
+                        && !signal.is_stopped()
+                    {
                         out.content.push_str(&format!(
                             "\n[harness hint: {failed_commands} commands or scripts in a row have \
                              failed. Do not send another version of the same thing. To change \
@@ -1459,7 +1475,7 @@ impl AgentHarness {
     }
 
     /// Which calls to refuse, because they keep giving the same result and nothing has changed.
-    fn pointless_calls(&self, calls: &[ToolCall], repeats: &Repeats) -> Vec<bool> {
+    fn pointless_calls(&self, calls: &[ToolCall], repeats: &Repeats) -> Vec<Option<Refusal>> {
         let edits = self.checkpoints.edit_count();
         // A background task may be what the model is waiting for.
         let mut may_change = self.tasks.running_count() > 0;
@@ -1473,7 +1489,7 @@ impl AgentHarness {
                 // What runs before a call in the same reply can change its result.
                 may_change |=
                     !refuse && !self.find_tool(&call.name).is_some_and(|t| t.is_read_only());
-                refuse
+                refuse.then_some(Refusal::Repeat)
             })
             .collect()
     }
@@ -1904,7 +1920,7 @@ impl AgentHarness {
     fn execute_tool_calls(
         &self,
         calls: &[ToolCall],
-        refused: &[bool],
+        refused: &[Option<Refusal>],
         sink: &dyn EventSink,
     ) -> Vec<ToolOutput> {
         use std::sync::mpsc::{channel, Sender};
@@ -1936,19 +1952,23 @@ impl AgentHarness {
                 }
             });
             let ctx = self.tool_context(Some(report));
-            if !refused.contains(&true) {
+            if refused.iter().all(Option::is_none) {
                 return self.run_tool_calls(calls, sink, ctx);
             }
-            let allowed = calls.iter().zip(refused).filter(|(_, refused)| !**refused);
+            let allowed = calls
+                .iter()
+                .zip(refused)
+                .filter(|(_, refused)| refused.is_none());
             let allowed: Vec<ToolCall> = allowed.map(|(call, _)| call.clone()).collect();
             let mut ran = self.run_tool_calls(&allowed, sink, ctx).into_iter();
-            let outputs = calls.iter().zip(refused).map(|(call, refused)| {
-                if *refused {
-                    refuse_repeat(call, sink)
-                } else {
-                    ran.next().expect("one output per call")
-                }
-            });
+            let outputs = calls
+                .iter()
+                .zip(refused)
+                .map(|(call, refused)| match refused {
+                    Some(Refusal::Repeat) => refuse_repeat(call, sink),
+                    Some(Refusal::Unconfirmed) => ToolOutput::ok(CONFIRM_EDIT),
+                    None => ran.next().expect("one output per call"),
+                });
             outputs.collect()
         })
     }
@@ -2059,6 +2079,18 @@ fn short_name(client: &LlmClient) -> &str {
         _ => model.rsplit('/').next().unwrap_or(model),
     }
 }
+
+/// Why a call is not run.
+#[derive(Clone, Copy)]
+enum Refusal {
+    Repeat,
+    Unconfirmed,
+}
+
+const CONFIRM_EDIT: &str = "[harness: not run yet. The user's message has a question in it. If it only \
+    asks something, such as why something fails, whether it is right or how you would do it, change \
+    nothing: answer now, describe the change, and offer to make it. If the user asks for the change \
+    itself, send this call again.]";
 
 fn refuse_repeat(call: &ToolCall, sink: &dyn EventSink) -> ToolOutput {
     let out = ToolOutput::err(
