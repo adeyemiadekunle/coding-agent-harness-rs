@@ -100,7 +100,7 @@ export function html(path: string): string {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'" />
     <meta name="color-scheme" content="dark light" />
     <title>${title} · Kestrel</title>
     <meta name="description" content="${escape(description)}" />
@@ -112,7 +112,9 @@ export function html(path: string): string {
     <meta property="og:url" content="${ADDRESS}${path}/" />
     <meta property="og:image" content="${ADDRESS}share.png" />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <!-- In the page itself, because some browsers do not load it from a file. -->
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0.5 1.5 15 15'%3E%3Cpath fill='%23e07a42' d='M1 4l7 3 7-3-5 6-2 4-2-4z'/%3E%3C/svg%3E" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.ico" sizes="96x96" />
     <link rel="icon" href="/favicon.png" type="image/png" sizes="96x96" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="stylesheet" href="/src/style.css" />
