@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- An example, `examples/wasm-vite`, runs Kestrel as a coding agent in the browser, with files and a shell in memory.
+
 ### Fixed
+- `@kestrel-code/wasm`: `stream_filter_push` and `stream_filter_finish` return the filtered text. They always returned an empty list.
 - The install instructions name the packages on crates.io, npm and PyPI, and the Homebrew commands work.
 
 ## [0.8.0] - 2026-12-24
