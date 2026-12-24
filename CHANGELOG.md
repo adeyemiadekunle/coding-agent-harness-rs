@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Sign in to MCP servers in your browser**: `kestrel mcp login <server>` now does this for servers with OAuth, and Kestrel renews the sign-in by itself. `--no-browser` only prints the link, and `--token` asks for a key instead. A server that gives sign-in details of another server is refused.
+
 ## [0.9.0] - 2026-12-24
 
 One OpenRouter key now gives Kestrel hundreds of models from many companies, and a live status shows what Kestrel is doing while you wait. You can also try Kestrel in your browser.

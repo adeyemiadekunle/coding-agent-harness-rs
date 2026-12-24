@@ -68,6 +68,16 @@ struct OAuthRuntime {
     persist: bool,
 }
 
+impl OAuthRuntime {
+    fn refresh(&mut self, transport: &dyn HttpTransport) -> Result<()> {
+        if self.persist {
+            oauth::refresh_saved_bundle(transport, &self.server_url, &mut self.bundle)
+        } else {
+            oauth::refresh_access_token(transport, &mut self.bundle)
+        }
+    }
+}
+
 enum McpTransport {
     Stdio(Mutex<StdioSession>),
     Http {
@@ -264,6 +274,16 @@ impl McpClient {
         }
     }
 
+    /// The sign-in as it is now: the server may have renewed it since.
+    pub(crate) fn oauth_bundle(&self) -> Option<oauth::OAuthTokenBundle> {
+        match &self.transport {
+            McpTransport::Http { oauth, .. } => {
+                Some(oauth.as_ref()?.lock().unwrap().bundle.clone())
+            }
+            McpTransport::Stdio(_) => None,
+        }
+    }
+
     fn has_skills(&self) -> bool {
         self.skills.load(Ordering::Relaxed)
     }
@@ -292,12 +312,13 @@ impl McpClient {
         // Proactively refresh an expiring OAuth token before sending the request.
         let mut oauth_auth_header: Option<String> = if let Some(rt_lock) = oauth {
             let mut rt = rt_lock.lock().unwrap();
-            if rt.bundle.needs_refresh()
-                && rt.bundle.refresh_token.is_some()
-                && oauth::refresh_access_token(transport.as_ref(), &mut rt.bundle).is_ok()
-                && rt.persist
-            {
-                let _ = oauth::save_bundle(&rt.server_url, &rt.bundle);
+            if rt.bundle.needs_refresh() && rt.bundle.refresh_token.is_some() {
+                // Without a new one, the old token may still work. If not, the answer below says so.
+                if let Err(e) = rt.refresh(transport.as_ref()) {
+                    if !rt.bundle.needs_refresh() {
+                        return Err(e);
+                    }
+                }
             }
             Some(format!("Bearer {}", rt.bundle.access_token))
         } else {
@@ -334,11 +355,8 @@ impl McpClient {
                 if let Some(rt_lock) = oauth {
                     let mut rt = rt_lock.lock().unwrap();
                     if rt.bundle.refresh_token.is_some() {
-                        match oauth::refresh_access_token(transport.as_ref(), &mut rt.bundle) {
+                        match rt.refresh(transport.as_ref()) {
                             Ok(()) => {
-                                if rt.persist {
-                                    let _ = oauth::save_bundle(&rt.server_url, &rt.bundle);
-                                }
                                 oauth_auth_header =
                                     Some(format!("Bearer {}", rt.bundle.access_token));
                                 retried_refresh = true;
@@ -346,7 +364,7 @@ impl McpClient {
                             }
                             Err(e) => {
                                 bail!(
-                                    "OAuth session for '{}' expired and refresh failed ({e}). \
+                                    "OAuth session for '{}' expired and refresh failed ({e:#}). \
                                      Run `kestrel mcp login {}` to sign in again",
                                     self.server_name,
                                     self.server_name
