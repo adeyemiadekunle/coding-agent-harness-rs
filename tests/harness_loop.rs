@@ -1,7 +1,6 @@
 //! The agent loop: what the model is told, and when a turn may end.
 
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
-use kestrel::codemode::ExecutionMode;
 use kestrel::llm::capabilities::{ModelCapabilities, ModelSpec};
 use kestrel::llm::normalize::PreparedRequest;
 use kestrel::llm::transport::{classify_http_error, LlmError};
@@ -93,7 +92,6 @@ fn harness(dir: &Path, replies: Vec<Reply>, config: AgentConfig) -> (Arc<Scripte
     let policy = WorkspacePolicy::new(dir.into(), PermissionMode::WorkspaceWrite).unwrap();
     let config = AgentConfig {
         stream: false,
-        execution_mode: ExecutionMode::Classic,
         ..config
     };
     (
@@ -522,12 +520,16 @@ fn a_reply_cut_off_by_the_output_limit_is_continued() {
 #[test]
 fn a_tool_call_the_provider_cannot_read_is_tried_again() {
     let dir = TempDir::new().unwrap();
-    // As sent by Ollama for two kinds of models, and by Groq.
+    // As sent by Ollama for three kinds of models, and by Groq.
     for (status, error) in [
         (400, "XML syntax error on line 5: unexpected EOF"),
         (
             500,
             "error parsing tool call: raw='{\"a' err=unexpected end of JSON input",
+        ),
+        (
+            400,
+            "invalid arguments in call to tool \"write_file\": invalid character 'p' looking for beginning of object key string",
         ),
         (400, "Failed to call a function. Please adjust your prompt."),
     ] {
@@ -562,62 +564,6 @@ fn tool_names(h: &AgentHarness) -> Vec<String> {
 }
 
 #[test]
-fn old_hybrid_configs_mean_code_mode() {
-    assert_eq!(ExecutionMode::parse("Hybrid"), Some(ExecutionMode::Code));
-    assert_eq!(
-        ExecutionMode::parse("classic"),
-        Some(ExecutionMode::Classic)
-    );
-    assert_eq!(ExecutionMode::parse("turbo"), None);
-    let old: ExecutionMode = serde_json::from_str("\"hybrid\"").unwrap();
-    assert_eq!(serde_json::to_string(&old).unwrap(), "\"code\"");
-}
-
-#[test]
-fn code_mode_offers_direct_file_and_shell_tools() {
-    let dir = TempDir::new().unwrap();
-    let (_, mut h) = harness(dir.path(), Vec::new(), AgentConfig::default());
-    h.set_execution_mode(ExecutionMode::Code);
-    assert_eq!(
-        tool_names(&h),
-        [
-            "bash",
-            "code_execute",
-            "edit_file",
-            "read_file",
-            "tool_search",
-            "write_file"
-        ]
-    );
-    h.set_permission_mode(PermissionMode::ReadOnly);
-    assert_eq!(tool_names(&h), ["code_execute", "read_file", "tool_search"]);
-}
-
-#[test]
-fn classic_mode_loads_rare_tools_when_they_are_searched_for() {
-    let dir = TempDir::new().unwrap();
-    let (provider, mut h) = harness(
-        dir.path(),
-        vec![
-            Call("tool_search", json!({ "query": "background task" })),
-            Say("Done"),
-        ],
-        AgentConfig::default(),
-    );
-    let before = tool_names(&h);
-    assert!(before.contains(&"grep_search".into()) && before.contains(&"memory_save".into()));
-    assert!(!before.contains(&"task_start".into()) && !before.contains(&"worktree_create".into()));
-    h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
-        .unwrap();
-    assert!(tool_names(&h).contains(&"task_start".into()));
-    let requests = provider.requests.lock().unwrap();
-    assert!(
-        requests[1].1 > requests[0].1,
-        "the next request offers them"
-    );
-}
-
-#[test]
 fn a_call_that_keeps_giving_the_same_result_is_pointed_out() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
@@ -644,7 +590,6 @@ fn a_call_that_keeps_giving_the_same_result_is_pointed_out() {
         ],
         AgentConfig::default(),
     );
-    h.set_execution_mode(ExecutionMode::Code);
     h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
         .unwrap();
     let hinted: Vec<bool> = (1..provider.count())
@@ -700,4 +645,303 @@ fn script_mistakes_come_with_advice() {
     assert!(bare.contains("tools.write_file({ ... })"), "{bare}");
     let long = run("const text = 'one");
     assert!(long.contains("call the write_file tool directly"), "{long}");
+}
+
+/// What Qwen did 48 times in a row: the pattern matches nothing, but the script says "Updated".
+#[cfg(unix)]
+const IDLE_SCRIPT: &str = r#"cat > fix.sh.tmp <<'EOF'
+sed "s/'' + name + ''/?/" store.py > store.tmp && cat store.tmp > store.py && rm store.tmp
+echo "Updated store.py"
+EOF
+sh fix.sh.tmp; rm fix.sh.tmp"#;
+
+#[cfg(unix)]
+fn shell(command: &str) -> Reply {
+    Call("bash", json!({ "command": command }))
+}
+
+#[cfg(unix)]
+fn run_replies(dir: &Path, mut replies: Vec<Reply>) -> Vec<String> {
+    replies.push(Say("Done"));
+    let config = AgentConfig {
+        verify: false,
+        ..Default::default()
+    };
+    let (provider, mut h) = harness(dir, replies, config);
+    h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    (1..provider.count())
+        .map(|i| provider.last_message(i))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_that_only_claims_to_edit_is_caught_and_then_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = "rows = db.query(\"SELECT * FROM t WHERE name = '\" + name + \"'\")\n";
+    std::fs::write(dir.path().join("store.py"), store).unwrap();
+    let mut replies = vec![shell(IDLE_SCRIPT); 7];
+    replies.push(shell(
+        "sed -i.bak s/rows/lines/ store.py && rm store.py.bak",
+    ));
+    replies.push(shell(IDLE_SCRIPT));
+    let seen = run_replies(dir.path(), replies);
+    assert!(
+        seen[0].contains("Updated store.py") && seen[0].contains("[no project file changed"),
+        "{}",
+        seen[0]
+    );
+    let with = |text: &str| -> Vec<usize> {
+        (0..seen.len())
+            .filter(|i| seen[*i].contains(text))
+            .collect()
+    };
+    assert_eq!(with("harness hint"), [2, 3]);
+    assert_eq!(with("harness: not run"), [4, 5, 6]);
+    assert!(seen[4].contains("edit_file"), "{}", seen[4]);
+    // A real change, even one made by a shell command, starts the count again.
+    assert!(
+        seen[7].contains("[1 project file(s) changed while this ran: store.py]"),
+        "{}",
+        seen[7]
+    );
+    assert!(seen[8].contains("Updated store.py"), "{}", seen[8]);
+}
+
+#[cfg(unix)]
+#[test]
+fn repeats_that_may_end_differently_are_not_refused() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let not_refused = |replies: Vec<Reply>| {
+        let seen = run_replies(dir.path(), replies);
+        assert!(!seen.iter().any(|s| s.contains("not run")), "{seen:#?}");
+    };
+    // Waiting for something.
+    not_refused(vec![shell("sleep 0; echo not ready"); 7]);
+    // Another command ran since, which may have changed something outside the project.
+    let mut replies = Vec::new();
+    for i in 0..6 {
+        replies.push(shell("cat a.txt"));
+        replies.push(shell(&format!("echo step {i}")));
+    }
+    not_refused(replies);
+    // A background task is running.
+    let mut replies = vec![Call("task_start", json!({ "command": "sleep 5" }))];
+    replies.extend(vec![shell("cat a.txt"); 6]);
+    not_refused(replies);
+}
+
+#[test]
+fn an_edit_by_someone_else_lets_a_call_run_again() {
+    struct EditBeforeSixth(std::path::PathBuf);
+    impl kestrel::agent::EventSink for EditBeforeSixth {
+        fn on_event(&self, event: &HarnessEvent) {
+            if let HarnessEvent::StepStarted { step: 6, .. } = event {
+                std::fs::write(&self.0, "one two\n").unwrap();
+            }
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    let look = Call("read_file", json!({ "path": "a.txt" }));
+    let mut replies = vec![look; 6];
+    replies.push(Say("Done"));
+    let (provider, mut h) = harness(dir.path(), replies, AgentConfig::default());
+    h.run_prompt("go", Vec::new(), &EditBeforeSixth(file))
+        .unwrap();
+    assert!(provider.last_message(5).contains("not run"));
+    assert!(provider.last_message(6).contains("one two"));
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_python_written_by_a_shell_command_is_reported() {
+    if !python_available() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let replies = vec![shell("echo 'print(1))' > a.py"), Say("a"), Say("b")];
+    let (provider, mut h) = harness(dir.path(), replies, AgentConfig::default());
+    h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    let broken = provider.last_message(1);
+    assert!(
+        broken.contains("a.py (new)") && broken.contains("does not parse"),
+        "{broken}"
+    );
+}
+
+const FIRST_TOOLS: [&str; 8] = [
+    "bash",
+    "code_execute",
+    "edit_file",
+    "glob_files",
+    "grep_search",
+    "read_file",
+    "tool_search",
+    "write_file",
+];
+
+#[test]
+fn every_model_starts_with_the_same_few_tools() {
+    use kestrel::llm::ClientOptions;
+    let dir = TempDir::new().unwrap();
+    for spec in ["ollama/qwen3.5:9b", "nvidia/some-model"] {
+        let policy =
+            WorkspacePolicy::new(dir.path().into(), PermissionMode::WorkspaceWrite).unwrap();
+        let client = LlmClient::from_spec(spec, ClientOptions::default());
+        let mut h = AgentHarness::new(Arc::new(client), policy, AgentConfig::default());
+        assert_eq!(tool_names(&h), FIRST_TOOLS, "{spec}");
+        h.set_permission_mode(PermissionMode::ReadOnly);
+        assert_eq!(
+            tool_names(&h),
+            [
+                "code_execute",
+                "glob_files",
+                "grep_search",
+                "read_file",
+                "tool_search"
+            ]
+        );
+    }
+}
+
+#[test]
+fn other_tools_are_loaded_by_name_or_on_first_use() {
+    let dir = TempDir::new().unwrap();
+    let (provider, mut h) = harness(
+        dir.path(),
+        vec![
+            Call("tool_search", json!({ "query": "subagent, `task_start`" })),
+            Call("list_dir", json!({ "path": "." })),
+            Call("tool_search", json!({ "query": "zzzz" })),
+            Say("Done"),
+        ],
+        AgentConfig::default(),
+    );
+    h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    let system = all_text(&provider.requests.lock().unwrap()[0].0[0]);
+    assert!(system.contains("subagents_parallel") && system.contains("worktree_create"));
+    assert!(!system.contains("skill_"), "there are no skills here");
+    assert!(provider.last_message(1).contains("These tools are loaded"));
+    assert!(!provider.last_message(3).contains("These tools are loaded"));
+    let mut expected = FIRST_TOOLS.to_vec();
+    expected.extend(["subagent", "task_start", "list_dir"]);
+    expected.sort_unstable();
+    assert_eq!(tool_names(&h), expected);
+    // They stay loaded where they are allowed.
+    h.set_permission_mode(PermissionMode::ReadOnly);
+    let names = tool_names(&h);
+    assert!(names.contains(&"list_dir".into()) && !names.contains(&"task_start".into()));
+}
+
+#[test]
+fn skills_can_be_used_right_away() {
+    let dir = TempDir::new().unwrap();
+    let skill = dir.path().join(".claude/skills/release");
+    std::fs::create_dir_all(skill.join("scripts")).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: release\ndescription: How we release\nallowed-tools: [\"Bash(git tag:*)\", TodoWrite]\n---\nRun the script.\n",
+    )
+    .unwrap();
+    std::fs::write(skill.join("scripts/tag.sh"), "echo tagged\n").unwrap();
+    let (provider, mut h) = harness(
+        dir.path(),
+        vec![
+            Call("skill_load", json!({ "name": "release" })),
+            Call(
+                "skill_load",
+                json!({ "name": "release", "path": "scripts/tag.sh" }),
+            ),
+            Say("Done"),
+        ],
+        AgentConfig::default(),
+    );
+    h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    let first = provider.last_message(0);
+    assert!(first.contains("- release: How we release"), "{first}");
+    let loaded = provider.last_message(1);
+    for part in [
+        "Folder: ",
+        "scripts/tag.sh",
+        "Tools it uses: bash, task_plan",
+        "Read is read_file",
+        "Run the script.",
+    ] {
+        assert!(loaded.contains(part), "{part}: {loaded}");
+    }
+    assert!(provider.last_message(2).contains("echo tagged"));
+    let names = tool_names(&h);
+    assert!(names.contains(&"skill_load".into()) && names.contains(&"task_plan".into()));
+}
+
+#[test]
+fn failing_commands_in_a_row_get_a_hint() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let fail = |n: usize| Call("bash", json!({ "command": format!("exit {n}") }));
+    let (provider, mut h) = harness(
+        dir.path(),
+        vec![
+            fail(1),
+            fail(2),
+            Call("read_file", json!({ "path": "a.txt" })),
+            fail(3),
+            fail(4),
+            fail(5),
+            Say("Done"),
+        ],
+        AgentConfig::default(),
+    );
+    h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    let hinted: Vec<bool> = (1..provider.count())
+        .map(|i| provider.last_message(i).contains("in a row have failed"))
+        .collect();
+    assert_eq!(hinted, [false, false, false, false, false, true]);
+}
+
+#[test]
+fn an_edit_that_is_already_done_says_so() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "limit = 20\n").unwrap();
+    let edit = |new: &str| {
+        Call(
+            "edit_file",
+            json!({ "path": "a.txt", "old_string": "limit = 10", "new_string": new }),
+        )
+    };
+    let (provider, mut h) = harness(
+        dir.path(),
+        vec![edit("limit = 20"), edit("limit = 30"), Say("Done")],
+        AgentConfig::default(),
+    );
+    h.run_prompt("go", Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    assert!(provider.last_message(1).contains("already contains"));
+    assert!(!provider.last_message(2).contains("already contains"));
+}
+
+#[test]
+fn old_settings_for_the_execution_mode_still_load() {
+    let dir = TempDir::new().unwrap();
+    for mode in ["code", "classic", "hybrid"] {
+        let file = dir.path().join("kestrel.toml");
+        std::fs::write(
+            &file,
+            format!("default_execution_mode = \"{mode}\"\nmax_steps = 7\n"),
+        )
+        .unwrap();
+        let config = kestrel::config::HarnessConfig::load(Some(&file), dir.path()).unwrap();
+        assert_eq!(config.max_steps, 7);
+    }
+    use clap::Parser;
+    kestrel::cli::Cli::try_parse_from(["kestrel", "--execution-mode", "classic", "run", "hi"])
+        .unwrap();
 }

@@ -82,11 +82,12 @@ impl Tool for SkillLoadTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "skill_load".into(),
-            description: "Load the SKILL.md instructions and bundled resource list for a discovered skill by name (bounded to a model-safe chunk size; pass `offset` to paginate long skills).".into(),
+            description: "Load a skill: instructions for a kind of task, written by the user or their team. With `path`, read a file that comes with the skill.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Skill name (from <available_skills> or skill_list)" },
+                    "path": { "type": "string", "description": "A file of the skill to read instead, such as references/checklist.md" },
                     "offset": { "type": "integer", "description": "Optional character offset into the skill body (default: 0)" },
                     "max_chars": { "type": "integer", "description": "Maximum body characters to return (default: 16000, max: 24000)" }
                 },
@@ -108,37 +109,21 @@ impl Tool for SkillLoadTool {
         else {
             return ToolOutput::err("missing required argument: name");
         };
+        if args["path"].as_str().is_some_and(|p| !p.trim().is_empty()) {
+            return SkillReadResourceTool.execute(args, ctx);
+        }
         let Some(rec) = ctx.skills.get(name) else {
             return ToolOutput::err(format!(
-                "skill '{name}' not found (call `skill_list` to inspect available skills)"
+                "skill '{name}' not found (see <available_skills>, or search with `skill_list`)"
             ));
         };
-        let resources = ctx
-            .skills
-            .list_resources(&rec.meta.name)
-            .unwrap_or_default();
         let mut out = format!(
             "# Skill: {}\nSource: {}\nDescription: {}\n",
             truncate_chars(&rec.meta.name, 64),
             rec.source.label(),
             truncate_chars(&rec.meta.description, 240)
         );
-        if !rec.meta.allowed_tools.is_empty() {
-            let tools_preview = truncate_chars(&rec.meta.allowed_tools.join(", "), 512);
-            out.push_str(&format!("Recommended tools: {tools_preview}\n"));
-        }
-        if !resources.is_empty() {
-            let shown: Vec<&str> = resources.iter().take(32).map(String::as_str).collect();
-            let suffix = if resources.len() > shown.len() {
-                format!(" (+{} more)", resources.len() - shown.len())
-            } else {
-                String::new()
-            };
-            let res_preview = truncate_chars(&shown.join(", "), 1024);
-            out.push_str(&format!(
-                "Bundled resources (read via `skill_read_resource`): {res_preview}{suffix}\n"
-            ));
-        }
+        out.push_str(&ctx.skills.details(rec));
         out.push_str("\n---\n\n");
         let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let max_chars = args
@@ -204,7 +189,7 @@ impl Tool for SkillReadResourceTool {
         };
         match ctx.skills.read_resource(name, path) {
             Ok(content) => ToolOutput::ok(content),
-            Err(e) => ToolOutput::err(format!("skill_read_resource failed: {e}")),
+            Err(e) => ToolOutput::err(format!("reading a file of the skill failed: {e}")),
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::project_changes::{Change, ProjectState, ProjectWatch};
 use anyhow::{bail, Context, Result};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -33,6 +34,7 @@ pub struct CheckpointManager {
     /// Hash of each file as the model last read or wrote it, and when that was.
     seen: Mutex<HashMap<PathBuf, (u64, usize)>>,
     clock: AtomicUsize,
+    watch: ProjectWatch,
 }
 
 fn content_hash(bytes: &[u8]) -> u64 {
@@ -95,6 +97,24 @@ impl CheckpointManager {
 
     pub fn idle_write_count(&self) -> usize {
         self.idle_writes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn project_state(&self, root: &Path) -> Option<ProjectState> {
+        self.watch.look(root)
+    }
+
+    /// Notes what a command changed since `before` as edits, and lists it. `None` if the project
+    /// is too large to tell.
+    pub(crate) fn mark_changed_since(
+        &self,
+        before: &ProjectState,
+        root: &Path,
+    ) -> Option<Vec<(PathBuf, Change)>> {
+        let changes = self.project_state(root)?.changes_since(before);
+        for (path, _) in &changes {
+            self.mark_edited(path, None);
+        }
+        Some(changes)
     }
 
     /// Number of edits made in this session.

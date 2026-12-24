@@ -1,5 +1,4 @@
 use crate::agent::{AgentHarness, TerminalEventSink};
-use crate::codemode::ExecutionMode;
 use crate::config::{HarnessConfig, ModelProfile};
 use crate::llm::capabilities::{ModelSpec, ProviderKind, ToolCallMode};
 use crate::llm::{has_provider_credentials, is_key_missing, list_provider_models, ClientOptions};
@@ -16,10 +15,9 @@ pub fn run_repl(
     show_thinking: bool,
 ) -> Result<()> {
     println!(
-        "\x1b[1mkestrel\x1b[0m | model: \x1b[36m{}\x1b[0m | mode: \x1b[33m{}\x1b[0m | exec: \x1b[35m{}\x1b[0m | workspace: {}",
+        "\x1b[1mkestrel\x1b[0m | model: \x1b[36m{}\x1b[0m | mode: \x1b[33m{}\x1b[0m | workspace: {}",
         harness.client.spec.canonical_id(),
         harness.policy.mode.as_str(),
-        harness.config.execution_mode.as_str(),
         harness.policy.workspace_root.display()
     );
     println!("Type a coding prompt or `/help` for commands. `/quit` to exit.\n");
@@ -214,7 +212,6 @@ fn handle_slash_command(
                  /login [provider]     Save an API key\n\
                  /models               Show built-in supported model families\n\
                  /mode <mode>          Switch permission mode (read-only|workspace-write|interactive)\n\
-                 /exec-mode <mode>     Switch execution mode (code|classic)\n\
                  /tool-mode <mode>     Switch tool mode (auto|native|xml|none)\n\
                  /bench                Run speed & token-efficiency benchmark suite\n\
                  /plan                 Show current task plan\n\
@@ -402,13 +399,6 @@ fn handle_slash_command(
                 None => println!("Usage: /mode <read-only|workspace-write|interactive>"),
             }
         }
-        "/exec-mode" | "/codemode" => match ExecutionMode::parse(arg) {
-            Some(m) => {
-                harness.set_execution_mode(m);
-                println!("Execution mode set to {}", m.as_str());
-            }
-            None => println!("Usage: /exec-mode <code|classic>"),
-        },
         "/bench" => {
             let report = crate::bench::run_benchmark_suite(30, 350, 85);
             println!("{}", crate::bench::format_benchmark_report(&report));

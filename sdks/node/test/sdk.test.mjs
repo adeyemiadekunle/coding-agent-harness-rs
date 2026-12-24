@@ -45,7 +45,6 @@ test("Node/TS SDK end-to-end: stdio RPC, streaming, bidirectional JS tool callba
     model: "mock://echo",
     baseUrl: "http://127.0.0.1:19999/v1",
     mode: "workspace-write",
-    executionMode: "code",
     binaryPath: resolveKestrelBinary(),
     env: { KESTREL_TRUST_STORE: trustFile },
   });
@@ -54,7 +53,6 @@ test("Node/TS SDK end-to-end: stdio RPC, streaming, bidirectional JS tool callba
     // 1. Harness info & models
     const info = await client.info();
     assert.equal(info.model, "mock://echo");
-    assert.equal(info.execution_mode, "code");
     const models = await client.models.list("gemini");
     assert.ok(models.length > 0);
     const switched = await client.switchModel("mock://echo");

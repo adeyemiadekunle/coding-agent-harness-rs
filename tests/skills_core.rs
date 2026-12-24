@@ -1,6 +1,5 @@
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
 use kestrel::checkpoint::CheckpointManager;
-use kestrel::codemode::ExecutionMode;
 use kestrel::intel::lsp::LspManager;
 use kestrel::llm::transport::{HttpTransport, LlmError};
 use kestrel::llm::{ClientOptions, LlmClient};
@@ -56,7 +55,7 @@ impl HttpTransport for CapturingTransport {
 
 fn make_skill_ctx(ws: &TempDir, skills: Arc<SkillManager>) -> ToolContext {
     let policy = WorkspacePolicy::new(ws.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
-    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, true, false, Vec::new());
+    let (_, catalog) = ToolRegistry::with_catalog(true, false, Vec::new());
     ToolContext {
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),

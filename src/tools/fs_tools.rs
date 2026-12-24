@@ -170,7 +170,7 @@ impl Tool for WriteFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "write_file".into(),
-            description: "Create or overwrite a file in the workspace.".into(),
+            description: "Create a file, or replace all of its content. To change part of a file, use edit_file.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -247,7 +247,7 @@ impl Tool for EditFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "edit_file".into(),
-            description: "Perform an exact search-and-replace edit on an existing file. Fails if old_string is not found or matches multiple times unless replace_all is true.".into(),
+            description: "Replace exact text in an existing file. old_string must appear in it once, unless replace_all is true; include enough lines around the change to make it unique, without line numbers.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -305,7 +305,8 @@ impl Tool for EditFileTool {
         let count = original.matches(old_str).count();
         if count == 0 {
             let first_line = old_str.lines().next().unwrap_or("").trim();
-            let hints: Vec<String> = visible_text(&path, original)
+            let visible = visible_text(&path, original);
+            let hints: Vec<String> = visible
                 .lines()
                 .enumerate()
                 .filter(|(_, l)| !first_line.is_empty() && l.contains(first_line))
@@ -316,6 +317,11 @@ impl Tool for EditFileTool {
                 String::new()
             } else {
                 format!("\nNear matches for first line:\n{}", hints.join("\n"))
+            };
+            let hint_msg = if new_str.trim().len() >= 8 && visible.contains(new_str) {
+                "\nThe file already contains new_string, so this edit seems to be done.".into()
+            } else {
+                hint_msg
             };
             return ToolOutput::err(format!("old_string not found in {raw_path}.{hint_msg}"));
         }

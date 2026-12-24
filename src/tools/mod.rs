@@ -15,7 +15,7 @@ pub mod worktree_tools;
 use crate::checkpoint::CheckpointManager;
 use crate::codemode::tool::CodeExecuteTool;
 use crate::codemode::tool_search::{ToolCatalog, ToolSearchTool};
-use crate::codemode::ExecutionMode;
+use crate::codemode::CORE_TOOLS;
 use crate::intel::diagnostics::DiagnosticsTool;
 use crate::intel::lsp::{
     LspDefinitionTool, LspDiagnosticsTool, LspHoverTool, LspManager, LspReferencesTool,
@@ -125,127 +125,94 @@ impl ToolRegistry {
         reg
     }
 
-    /// Builds both the LLM-visible `ToolRegistry` and the full `ToolCatalog` for
-    /// `Code` or `Classic` execution mode.
-    pub fn for_mode(
-        exec_mode: ExecutionMode,
+    /// Builds the tools the model starts with, and the catalog of all tools.
+    pub fn with_catalog(
         read_only: bool,
         include_subagent: bool,
         extra_deferred_tools: Vec<Arc<dyn Tool>>,
     ) -> (Self, Arc<ToolCatalog>) {
-        Self::for_mode_filtered(
-            exec_mode,
-            read_only,
-            include_subagent,
-            extra_deferred_tools,
-            None,
-        )
+        Self::with_catalog_filtered(read_only, include_subagent, extra_deferred_tools, None)
     }
 
     /// Builds `ToolRegistry` and `ToolCatalog` with an optional dynamic `allowed_tools` allowlist
     /// (used by specialized dynamic subagents).
-    pub fn for_mode_filtered(
-        exec_mode: ExecutionMode,
+    pub fn with_catalog_filtered(
         read_only: bool,
         include_subagent: bool,
         extra_deferred_tools: Vec<Arc<dyn Tool>>,
         allowed_tools: Option<&[String]>,
     ) -> (Self, Arc<ToolCatalog>) {
-        let mut host_entries: Vec<(Arc<dyn Tool>, bool)> = vec![
-            (Arc::new(fs_tools::ReadFileTool), false),
-            (Arc::new(search_tools::ListDirTool), false),
-            (Arc::new(search_tools::GlobFilesTool), false),
-            (Arc::new(search_tools::GrepSearchTool), false),
-            (Arc::new(RepoMapTool), false),
-            (Arc::new(DiagnosticsTool), false),
-            (Arc::new(memory_tools::MemorySearchTool), false),
-            (Arc::new(skill_tools::SkillListTool), false),
-            (Arc::new(skill_tools::SkillLoadTool), false),
-            (Arc::new(skill_tools::SkillReadResourceTool), false),
-            (Arc::new(worktree_tools::WorktreeListTool), false),
-            (Arc::new(worktree_tools::WorktreeDiffTool), false),
-            (Arc::new(LspDefinitionTool), true),
-            (Arc::new(LspReferencesTool), true),
-            (Arc::new(LspHoverTool), true),
-            (Arc::new(LspSymbolsTool), true),
-            (Arc::new(LspDiagnosticsTool), true),
-            (Arc::new(task_tools::TaskListTool), true),
-            (Arc::new(task_tools::TaskStatusTool), true),
-            (Arc::new(task_tools::TaskOutputTool), true),
+        let mut tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(fs_tools::ReadFileTool),
+            Arc::new(search_tools::ListDirTool),
+            Arc::new(search_tools::GlobFilesTool),
+            Arc::new(search_tools::GrepSearchTool),
+            Arc::new(RepoMapTool),
+            Arc::new(DiagnosticsTool),
+            Arc::new(memory_tools::MemorySearchTool),
+            Arc::new(skill_tools::SkillListTool),
+            Arc::new(skill_tools::SkillLoadTool),
+            Arc::new(skill_tools::SkillReadResourceTool),
+            Arc::new(worktree_tools::WorktreeListTool),
+            Arc::new(worktree_tools::WorktreeDiffTool),
+            Arc::new(LspDefinitionTool),
+            Arc::new(LspReferencesTool),
+            Arc::new(LspHoverTool),
+            Arc::new(LspSymbolsTool),
+            Arc::new(LspDiagnosticsTool),
+            Arc::new(task_tools::TaskListTool),
+            Arc::new(task_tools::TaskStatusTool),
+            Arc::new(task_tools::TaskOutputTool),
         ];
         if !read_only {
-            host_entries.push((Arc::new(fs_tools::WriteFileTool), false));
-            host_entries.push((Arc::new(fs_tools::EditFileTool), false));
-            host_entries.push((Arc::new(fs_tools::ApplyPatchTool), false));
-            host_entries.push((Arc::new(bash_tool::BashTool), false));
-            host_entries.push((Arc::new(plan_tool::TaskPlanTool), false));
-            host_entries.push((Arc::new(memory_tools::MemorySaveTool), false));
-            host_entries.push((Arc::new(memory_tools::MemoryDeleteTool), false));
-            host_entries.push((Arc::new(worktree_tools::WorktreeCreateTool), false));
-            host_entries.push((Arc::new(worktree_tools::WorktreeMergeTool), false));
-            host_entries.push((Arc::new(worktree_tools::WorktreeRemoveTool), false));
-            host_entries.push((Arc::new(task_tools::TaskStartTool), true));
-            host_entries.push((Arc::new(task_tools::TaskStopTool), true));
+            tools.push(Arc::new(fs_tools::WriteFileTool));
+            tools.push(Arc::new(fs_tools::EditFileTool));
+            tools.push(Arc::new(fs_tools::ApplyPatchTool));
+            tools.push(Arc::new(bash_tool::BashTool));
+            tools.push(Arc::new(plan_tool::TaskPlanTool));
+            tools.push(Arc::new(memory_tools::MemorySaveTool));
+            tools.push(Arc::new(memory_tools::MemoryDeleteTool));
+            tools.push(Arc::new(worktree_tools::WorktreeCreateTool));
+            tools.push(Arc::new(worktree_tools::WorktreeMergeTool));
+            tools.push(Arc::new(worktree_tools::WorktreeRemoveTool));
+            tools.push(Arc::new(task_tools::TaskStartTool));
+            tools.push(Arc::new(task_tools::TaskStopTool));
             if include_subagent {
-                host_entries.push((Arc::new(subagent_tool::SubagentTool), false));
-                host_entries.push((Arc::new(subagent_tool::ParallelSubagentsTool), false));
+                tools.push(Arc::new(subagent_tool::SubagentTool));
+                tools.push(Arc::new(subagent_tool::ParallelSubagentsTool));
             }
         }
-        let extra_names: Vec<String> = extra_deferred_tools
-            .iter()
-            .map(|t| t.definition().name)
-            .collect();
         for extra in extra_deferred_tools {
-            if read_only && !extra.is_read_only() {
-                continue;
+            if !read_only || extra.is_read_only() {
+                tools.push(extra);
             }
-            host_entries.push((extra, true));
         }
 
         let allowed_tools = allowed_tools.filter(|allow| !allow.is_empty());
         if let Some(allow) = allowed_tools {
-            host_entries.retain(|(t, _)| {
+            tools.retain(|t| {
                 let name = t.definition().name;
                 allow.iter().any(|a| a.eq_ignore_ascii_case(&name))
             });
         }
 
-        let catalog = Arc::new(ToolCatalog::build(host_entries.clone()));
+        // A subagent's own list of tools is short, and what it was given to use.
+        let waits = |t: &Arc<dyn Tool>| {
+            allowed_tools.is_none() && !CORE_TOOLS.contains(&t.definition().name.as_str())
+        };
         let mut visible = Self::default();
-
-        match exec_mode {
-            ExecutionMode::Code => {
-                visible.register(Arc::new(ToolSearchTool));
-                visible.register(Arc::new(CodeExecuteTool));
-                for (tool, _) in &host_entries {
-                    if matches!(
-                        tool.definition().name.as_str(),
-                        "read_file" | "write_file" | "edit_file" | "bash"
-                    ) {
-                        visible.register(tool.clone());
-                    }
-                }
-            }
-            ExecutionMode::Classic => {
-                let mut hidden = false;
-                for (tool, defer) in host_entries {
-                    let name = tool.definition().name;
-                    let rare = (defer || name.starts_with("worktree_"))
-                        && !extra_names.contains(&name)
-                        && allowed_tools.is_none();
-                    if rare {
-                        hidden = true;
-                    } else {
-                        visible.register(tool);
-                    }
-                }
-                if hidden {
-                    visible.register(Arc::new(ToolSearchTool));
-                }
-            }
+        visible.register(Arc::new(CodeExecuteTool));
+        for tool in tools.iter().filter(|t| !waits(t)) {
+            visible.register(tool.clone());
         }
-
-        (visible, catalog)
+        if tools.iter().any(waits) {
+            visible.register(Arc::new(ToolSearchTool));
+        }
+        let entries = tools.into_iter().map(|t| {
+            let waits = waits(&t);
+            (t, waits)
+        });
+        (visible, Arc::new(ToolCatalog::build(entries.collect())))
     }
 
     pub fn register(&mut self, tool: Arc<dyn Tool>) {

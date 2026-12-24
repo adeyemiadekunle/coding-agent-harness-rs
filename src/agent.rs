@@ -1,6 +1,6 @@
 use crate::checkpoint::CheckpointManager;
+use crate::codemode::render_tool_guide;
 use crate::codemode::tool_search::ToolCatalog;
-use crate::codemode::{render_codemode_system_section, ExecutionMode};
 use crate::context::{
     build_system_prompt, compact_conversation, estimate_request_tokens, prune_old_tool_outputs,
     workspace_state,
@@ -14,6 +14,7 @@ use crate::llm::types::{
 use crate::llm::{effective_base_url, ClientOptions, LlmClient};
 use crate::memory::MemoryStore;
 use crate::policy::{PermissionMode, WorkspacePolicy};
+use crate::repeats::Repeats;
 use crate::router::{ModelRole, ModelRouter};
 use crate::session::{PlanStep, Session};
 use crate::tools::subagent_tool::{SubagentPreset, SubagentRunner, SubagentSpec};
@@ -513,7 +514,6 @@ pub struct AgentConfig {
     pub thinking_budget_tokens: Option<u32>,
     pub max_subagent_depth: usize,
     pub extra_instructions: Option<String>,
-    pub execution_mode: ExecutionMode,
     /// Context size at which to compact; see [`compaction_threshold`].
     pub compact_at_tokens: Option<usize>,
     /// Check that edited code compiles before finishing.
@@ -528,8 +528,6 @@ const MAX_CHECK_ROUNDS: usize = 3;
 const MAX_BROKEN_REPLIES: usize = 3;
 /// Steps left when the model is told to wrap up.
 const WRAP_UP_STEPS: usize = 5;
-/// Recent successful calls to look through for one that keeps giving the same result.
-const REPEAT_MEMORY: usize = 40;
 /// Recent failures to look through for a repeated call.
 const FAILURE_MEMORY: usize = 12;
 
@@ -542,23 +540,11 @@ impl Default for AgentConfig {
             thinking_budget_tokens: None,
             max_subagent_depth: 2,
             extra_instructions: None,
-            execution_mode: ExecutionMode::Code,
             compact_at_tokens: None,
             verify: true,
             verify_command: None,
         }
     }
-}
-
-/// Identifies a call and its result, leaving out how long a script took.
-fn call_hash(call: &ToolCall, output: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (&call.name, call.arguments.to_string()).hash(&mut hasher);
-    for line in output.lines().filter(|l| !l.starts_with("[codemode: ")) {
-        line.hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 fn is_context_overflow(err: &anyhow::Error) -> bool {
@@ -668,8 +654,7 @@ impl AgentHarness {
         ));
         let hooks = Arc::new(crate::hooks::HookRunner::default());
         let audit = Arc::new(crate::hooks::AuditLogger::new(&policy.canonical_root));
-        let (tools, catalog) = ToolRegistry::for_mode(
-            config.execution_mode,
+        let (tools, catalog) = ToolRegistry::with_catalog(
             policy.mode == PermissionMode::ReadOnly,
             config.max_subagent_depth > 0,
             Vec::new(),
@@ -761,28 +746,37 @@ impl AgentHarness {
 
     pub fn set_extra_deferred_tools(&mut self, extra: Vec<Arc<dyn Tool>>) {
         self.extra_deferred_tools = extra;
-        let (tools, catalog) = ToolRegistry::for_mode(
-            self.config.execution_mode,
+        self.rebuild_tools();
+    }
+
+    /// Offers the tools that the permission mode and depth allow. Those the model has loaded stay
+    /// loaded.
+    fn rebuild_tools(&mut self) {
+        let before = std::mem::take(&mut self.tools).definitions();
+        (self.tools, self.catalog) = ToolRegistry::with_catalog(
             self.policy.mode == PermissionMode::ReadOnly,
             self.depth < self.config.max_subagent_depth,
             self.extra_deferred_tools.clone(),
         );
-        self.tools = tools;
-        self.catalog = catalog;
-        if let Some(first) = self.session.messages.first_mut() {
-            if first.role == Role::System {
-                let mut sys = build_system_prompt(
-                    &self.policy.workspace_root,
-                    self.policy.mode,
-                    self.config.extra_instructions.as_deref(),
-                );
-                sys.push_str(&render_codemode_system_section(
-                    &self.catalog,
-                    self.config.execution_mode,
-                ));
-                *first = Message::system(sys);
-            }
+        for tool in before {
+            self.load_tool(&tool.name);
         }
+    }
+
+    fn load_tool(&mut self, name: &str) {
+        if let Some(tool) = self.catalog.get(name).cloned() {
+            self.tools.register(tool);
+        }
+    }
+
+    fn system_prompt(&self) -> String {
+        let mut prompt = build_system_prompt(
+            &self.policy.workspace_root,
+            self.policy.mode,
+            self.config.extra_instructions.as_deref(),
+        );
+        prompt.push_str(&render_tool_guide(&self.catalog));
+        prompt
     }
 
     /// Starts using a key saved for `provider` during the session, for every model of this session
@@ -833,40 +827,7 @@ impl AgentHarness {
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {
         self.policy.mode = mode;
-        let (tools, catalog) = ToolRegistry::for_mode(
-            self.config.execution_mode,
-            mode == PermissionMode::ReadOnly,
-            self.depth < self.config.max_subagent_depth,
-            self.extra_deferred_tools.clone(),
-        );
-        self.tools = tools;
-        self.catalog = catalog;
-    }
-
-    pub fn set_execution_mode(&mut self, exec_mode: ExecutionMode) {
-        self.config.execution_mode = exec_mode;
-        let (tools, catalog) = ToolRegistry::for_mode(
-            exec_mode,
-            self.policy.mode == PermissionMode::ReadOnly,
-            self.depth < self.config.max_subagent_depth,
-            self.extra_deferred_tools.clone(),
-        );
-        self.tools = tools;
-        self.catalog = catalog;
-        if let Some(first) = self.session.messages.first_mut() {
-            if first.role == Role::System {
-                let mut sys = build_system_prompt(
-                    &self.policy.workspace_root,
-                    self.policy.mode,
-                    self.config.extra_instructions.as_deref(),
-                );
-                sys.push_str(&render_codemode_system_section(
-                    &self.catalog,
-                    self.config.execution_mode,
-                ));
-                *first = Message::system(sys);
-            }
-        }
+        self.rebuild_tools();
     }
 
     pub fn run_prompt(
@@ -1031,15 +992,7 @@ impl AgentHarness {
         let user_prompt = prompt_with_hook_ctx.as_str();
         let _turn = crate::turn::join(Some(signal.clone()));
 
-        let mut sys = build_system_prompt(
-            &self.policy.workspace_root,
-            self.policy.mode,
-            self.config.extra_instructions.as_deref(),
-        );
-        sys.push_str(&render_codemode_system_section(
-            &self.catalog,
-            self.config.execution_mode,
-        ));
+        let sys = self.system_prompt();
         // Keep untrusted workspace/user skill metadata out of the trusted system prompt;
         // attach the sanitized `<available_skills>` index once per session on the user turn.
         let mut context_blocks = String::new();
@@ -1050,22 +1003,29 @@ impl AgentHarness {
         ) {
             context_blocks.push_str(&format!("\n{state}\n"));
         }
-        if !self.skill_index_sent {
+        // Not every subagent may use skills.
+        let may_load_skills = self.catalog.get("skill_load").is_some();
+        if may_load_skills && !self.skills.is_empty() {
+            self.load_tool("skill_load");
+        }
+        if may_load_skills && !self.skill_index_sent {
             if let Some(skill_index) = self.skills.render_prompt_index() {
                 context_blocks.push_str(&skill_index);
                 self.skill_index_sent = true;
             }
         }
-        let auto_skills =
-            self.skills
-                .select_auto_activated(user_prompt, &[], &self.activated_skills);
-        for sk in auto_skills {
+        let skills = self.skills.clone();
+        for sk in skills.select_auto_activated(user_prompt, &[], &self.activated_skills) {
             self.activated_skills
                 .insert(sk.meta.name.to_ascii_lowercase());
+            for tool in sk.tools() {
+                self.load_tool(tool);
+            }
             context_blocks.push_str(&format!(
-                "\n<auto_activated_skill name=\"{}\" source=\"{}\">\n{}\n</auto_activated_skill>\n",
+                "\n<auto_activated_skill name=\"{}\" source=\"{}\">\n{}{}\n</auto_activated_skill>\n",
                 sk.meta.name,
                 sk.source.label(),
+                skills.details(sk),
                 sk.body
             ));
         }
@@ -1142,8 +1102,8 @@ impl AgentHarness {
         let sink: &dyn EventSink = &RememberText(sink, unsaved_text);
 
         let mut failures: VecDeque<(usize, String)> = VecDeque::new();
-        // Calls that worked, with a hash of what they returned.
-        let mut done: VecDeque<(usize, u64)> = VecDeque::new();
+        let mut repeats = Repeats::default();
+        let mut failed_commands = 0usize;
         let mut check_rounds = 0usize;
         let mut broken_replies = 0usize;
         // The start of an answer that was cut off by the output limit.
@@ -1165,7 +1125,7 @@ impl AgentHarness {
             let messages_before = self.session.messages.len();
             self.maybe_compact_context(sink)?;
             if self.session.messages.len() < messages_before {
-                done.clear(); // The model no longer has those results.
+                repeats.clear(); // The model no longer has those results.
             }
 
             let mut req = CompletionRequest::new(
@@ -1300,7 +1260,8 @@ impl AgentHarness {
             }
 
             let edits_before = self.checkpoints.edit_count();
-            let mut outputs = self.execute_tool_calls(&tool_calls, sink);
+            let refused = self.pointless_calls(&tool_calls, &repeats);
+            let mut outputs = self.execute_tool_calls(&tool_calls, &refused, sink);
             if self.checkpoints.edit_count() != edits_before {
                 if let (Some(problems), Some(last)) = (self.syntax_errors(), outputs.last_mut()) {
                     last.content.push_str(&format!(
@@ -1313,8 +1274,16 @@ impl AgentHarness {
             self.session.total_cost_usd += cost;
             let mut extra_image_parts = Vec::new();
 
-            for (tc, mut out) in tool_calls.into_iter().zip(outputs) {
-                if out.is_error && !signal.is_stopped() {
+            for ((tc, mut out), refused) in tool_calls.into_iter().zip(outputs).zip(refused) {
+                let mut same_before = 0;
+                if !refused && !signal.is_stopped() {
+                    let read_only = self.find_tool(&tc.name).is_some_and(|t| t.is_read_only());
+                    let edits = self.checkpoints.edit_count();
+                    same_before = repeats.record(&tc, &out.content, edits, read_only, || {
+                        self.checkpoints.project_state(&self.policy.canonical_root)
+                    });
+                }
+                if out.is_error && !refused && !signal.is_stopped() {
                     // Trying again after an edit is progress, so only count failures since then.
                     let failure = (
                         self.checkpoints.edit_count(),
@@ -1332,27 +1301,44 @@ impl AgentHarness {
                     if failures.len() > FAILURE_MEMORY {
                         failures.pop_front();
                     }
-                } else if !out.is_error {
-                    let call = (self.checkpoints.edit_count(), call_hash(&tc, &out.content));
-                    let earlier = done.iter().filter(|d| **d == call).count();
-                    if earlier >= 2 {
-                        out.content.push_str(&format!(
-                            "\n[harness hint: this identical call has now given the same result {} \
-                             times and nothing has changed in between. Doing it again will not help: \
-                             use what you have, or do something different.]",
-                            earlier + 1
-                        ));
-                    }
-                    done.push_back(call);
-                    if done.len() > REPEAT_MEMORY {
-                        done.pop_front();
+                } else if same_before >= 2 {
+                    out.content.push_str(&format!(
+                        "\n[harness hint: this identical call has now given the same result {} \
+                         times and nothing has changed in between. Doing it again will not help: \
+                         use what you have, or do something different.]",
+                        same_before + 1
+                    ));
+                }
+                if !out.is_error {
+                    match tc.name.as_str() {
+                        "tool_search" if !out.content.starts_with("No tools matched") => {
+                            self.load_found_tools(&tc.arguments);
+                            out.content.push_str(
+                                "\n[These tools are loaded: call them directly or in scripts.]",
+                            );
+                        }
+                        "skill_load" => {
+                            let skills = self.skills.clone();
+                            let name = tc.arguments["name"].as_str().unwrap_or_default();
+                            for tool in skills.get(name).map(|s| s.tools()).unwrap_or_default() {
+                                self.load_tool(tool);
+                            }
+                        }
+                        // It worked without being loaded, and may well be used again.
+                        name => self.load_tool(name),
                     }
                 }
-                if tc.name == "tool_search"
-                    && self.config.execution_mode == ExecutionMode::Classic
-                    && !out.is_error
-                {
-                    self.load_found_tools(&tc.arguments);
+                if out.is_error && matches!(tc.name.as_str(), "bash" | "code_execute") {
+                    failed_commands += 1;
+                    if failed_commands.is_multiple_of(3) && !refused && !signal.is_stopped() {
+                        out.content.push_str(&format!(
+                            "\n[harness hint: {failed_commands} commands or scripts in a row have \
+                             failed. Do not send another version of the same thing. To change \
+                             files, call edit_file directly instead of writing a script for it.]"
+                        ));
+                    }
+                } else if !out.is_error {
+                    failed_commands = 0;
                 }
 
                 extra_image_parts.extend(out.extra_parts);
@@ -1402,6 +1388,26 @@ impl AgentHarness {
         Ok(final_text)
     }
 
+    /// Which calls to refuse, because they keep giving the same result and nothing has changed.
+    fn pointless_calls(&self, calls: &[ToolCall], repeats: &Repeats) -> Vec<bool> {
+        let edits = self.checkpoints.edit_count();
+        // A background task may be what the model is waiting for.
+        let mut may_change = self.tasks.running_count() > 0;
+        calls
+            .iter()
+            .map(|call| {
+                let refuse = !may_change
+                    && repeats.is_pointless(call, edits, || {
+                        self.checkpoints.project_state(&self.policy.canonical_root)
+                    });
+                // What runs before a call in the same reply can change its result.
+                may_change |=
+                    !refuse && !self.find_tool(&call.name).is_some_and(|t| t.is_read_only());
+                refuse
+            })
+            .collect()
+    }
+
     /// Syntax errors in edited files, from checks quick enough to run after every edit.
     fn syntax_errors(&self) -> Option<String> {
         if !self.config.verify || self.config.verify_command.is_some() || crate::turn::stopped() {
@@ -1418,7 +1424,7 @@ impl AgentHarness {
     /// Classic mode: tools the model found can be called directly from now on.
     fn load_found_tools(&mut self, args: &serde_json::Value) {
         let query = args["query"].as_str().unwrap_or_default();
-        let limit = args["limit"].as_u64().unwrap_or(8) as usize;
+        let limit = args["limit"].as_u64().unwrap_or(5) as usize;
         for hit in self.catalog.search(query, limit) {
             if let Some(tool) = self.catalog.get(&hit.name).cloned() {
                 self.tools.register(tool);
@@ -1790,7 +1796,7 @@ impl AgentHarness {
         known.or_else(|| self.tools.get(name))
     }
 
-    /// Runs a Code Mode script regardless of which tools the current execution mode exposes.
+    /// Runs a Code Mode script without a model.
     pub fn execute_code(&self, args: serde_json::Value) -> ToolOutput {
         // It can be stopped like a turn, but there is no model to steer.
         let run = self.control.run();
@@ -1807,7 +1813,12 @@ impl AgentHarness {
             .into_output_with_context()
     }
 
-    fn execute_tool_calls(&self, calls: &[ToolCall], sink: &dyn EventSink) -> Vec<ToolOutput> {
+    fn execute_tool_calls(
+        &self,
+        calls: &[ToolCall],
+        refused: &[bool],
+        sink: &dyn EventSink,
+    ) -> Vec<ToolOutput> {
         use std::sync::mpsc::{channel, Sender};
         type Reported = Option<(HarnessEvent, Sender<()>)>;
         /// Ends the thread below, even if a tool panics.
@@ -1836,7 +1847,21 @@ impl AgentHarness {
                     let _ = wait.recv();
                 }
             });
-            self.run_tool_calls(calls, sink, self.tool_context(Some(report)))
+            let ctx = self.tool_context(Some(report));
+            if !refused.contains(&true) {
+                return self.run_tool_calls(calls, sink, ctx);
+            }
+            let allowed = calls.iter().zip(refused).filter(|(_, refused)| !**refused);
+            let allowed: Vec<ToolCall> = allowed.map(|(call, _)| call.clone()).collect();
+            let mut ran = self.run_tool_calls(&allowed, sink, ctx).into_iter();
+            let outputs = calls.iter().zip(refused).map(|(call, refused)| {
+                if *refused {
+                    refuse_repeat(call, sink)
+                } else {
+                    ran.next().expect("one output per call")
+                }
+            });
+            outputs.collect()
         })
     }
 
@@ -1923,6 +1948,28 @@ impl AgentHarness {
         }
         outputs
     }
+}
+
+fn refuse_repeat(call: &ToolCall, sink: &dyn EventSink) -> ToolOutput {
+    let out = ToolOutput::err(
+        "[harness: not run. This identical call gave the same result every time and nothing has \
+         changed since, so it would give that result again. Go about it another way: read the file \
+         it is about, then change it with edit_file and the exact text, or move on to something \
+         else.]",
+    );
+    sink.on_event(&HarnessEvent::ToolCallRequested {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        arguments: call.arguments.clone(),
+    });
+    sink.on_event(&HarnessEvent::ToolCallCompleted {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        is_error: true,
+        preview: out.content.chars().take(180).collect(),
+        duration_ms: 0,
+    });
+    out
 }
 
 struct HarnessSubagentSpawner {
@@ -2129,8 +2176,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
         } else {
             Some(spec.allowed_tools.as_slice())
         };
-        let (t, c) = ToolRegistry::for_mode_filtered(
-            child.config.execution_mode,
+        let (t, c) = ToolRegistry::with_catalog_filtered(
             is_explore,
             next_depth < child.config.max_subagent_depth && !is_explore,
             self.extra_deferred_tools.clone(),

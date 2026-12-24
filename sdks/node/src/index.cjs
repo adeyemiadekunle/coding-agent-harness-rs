@@ -112,7 +112,6 @@ class KestrelClient {
     if (this.options.workspace) args.push("--workspace", String(this.options.workspace));
     if (this.options.model) args.push("--model", String(this.options.model));
     if (this.options.mode) args.push("--mode", String(this.options.mode));
-    if (this.options.executionMode) args.push("--execution-mode", String(this.options.executionMode));
     if (this.options.sandbox) args.push("--sandbox", String(this.options.sandbox));
     if (this.options.baseUrl) args.push("--base-url", String(this.options.baseUrl));
     if (this.options.configPath) args.push("--config", String(this.options.configPath));
@@ -376,10 +375,6 @@ class KestrelClient {
 
   async switchModel(model, opts = {}) {
     return this.rpc("session.switch_model", { model, queue: opts.queue ?? false });
-  }
-
-  async setExecutionMode(mode) {
-    return this.rpc("session.set_execution_mode", { mode });
   }
 
   async repoMap(opts = {}) {

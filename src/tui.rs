@@ -1,5 +1,4 @@
 use crate::agent::{AgentHarness, EventSink, HarnessEvent};
-use crate::codemode::ExecutionMode;
 use crate::config::{CatalogItem, HarnessConfig, ModelProfile};
 use crate::credentials::{account, clean_key};
 use crate::llm::capabilities::{ModelSpec, ProviderKind};
@@ -80,7 +79,6 @@ pub struct PaletteEntry {
 /// Pure, backend-agnostic TUI application state (renderable to `CrosstermBackend` or `TestBackend`).
 pub struct TuiApp {
     pub active_model: String,
-    pub execution_mode: ExecutionMode,
     pub permission_mode: PermissionMode,
     pub workspace_display: String,
     pub session_id: String,
@@ -253,7 +251,6 @@ impl TuiApp {
     ) -> Self {
         let mut app = Self {
             active_model: harness.client.spec.canonical_id(),
-            execution_mode: harness.config.execution_mode,
             permission_mode: harness.policy.mode,
             workspace_display: harness.policy.canonical_root.display().to_string(),
             session_id: harness.session.id.clone(),
@@ -274,7 +271,7 @@ impl TuiApp {
             total_cost_usd: harness.session.total_cost_usd,
             running_bg_tasks: harness.tasks.running_count(),
             status_message:
-                "Ready — F2/Ctrl+P: Models | F3/Ctrl+K: Skills & Commands | F4: Thinking | F5: Exec Mode | Ctrl+C: Quit"
+                "Ready — F2/Ctrl+P: Models | F3/Ctrl+K: Skills & Commands | F4: Thinking | Ctrl+C: Quit"
                     .into(),
             show_model_picker: false,
             model_filter: String::new(),
@@ -295,10 +292,9 @@ impl TuiApp {
             last_typed: None,
         };
         app.chat.push(ChatEntry::System(format!(
-            "Kestrel TUI — model={} mode={} exec={}. Type a prompt, /commands, or press F3 for Skills & Commands.",
+            "Kestrel TUI — model={} mode={}. Type a prompt, /commands, or press F3 for Skills & Commands.",
             app.active_model,
-            app.permission_mode.as_str(),
-            app.execution_mode.as_str()
+            app.permission_mode.as_str()
         )));
         app
     }
@@ -546,11 +542,6 @@ impl TuiApp {
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("  |  exec:"),
-            Span::styled(
-                self.execution_mode.as_str(),
-                Style::default().fg(Color::Green),
-            ),
             Span::raw("  |  perm:"),
             Span::styled(
                 self.permission_mode.as_str(),
@@ -721,7 +712,6 @@ impl TuiApp {
             )),
             Line::from("F2 / Ctrl+P : Model Picker"),
             Line::from("F3 / Ctrl+K : Skills & Commands"),
-            Line::from("F5          : Cycle Exec Mode"),
             Line::from("/models add : Register custom model"),
             Line::from("/undo /quit : Undo / Exit"),
         ];
@@ -935,13 +925,6 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
-}
-
-fn cycle_exec_mode(cur: ExecutionMode) -> ExecutionMode {
-    match cur {
-        ExecutionMode::Code => ExecutionMode::Classic,
-        ExecutionMode::Classic => ExecutionMode::Code,
-    }
 }
 
 /// Pasted text may contain newlines; the input bar has a single row.
@@ -1450,14 +1433,6 @@ fn handle_key(
                 app.show_command_palette = true;
             }
         }
-        KeyCode::F(5) => {
-            if let Some(h) = harness_slot.as_mut() {
-                let next = cycle_exec_mode(app.execution_mode);
-                h.set_execution_mode(next);
-                app.execution_mode = next;
-                app.status_message = format!("Execution mode set to {}", next.as_str());
-            }
-        }
         KeyCode::F(4) => {
             app.show_thinking = !app.show_thinking;
             app.status_message = format!(
@@ -1593,7 +1568,7 @@ fn handle_tui_slash(
         }
         "/help" => {
             app.chat.push(ChatEntry::System(
-                "Commands: /model <spec>, /models, /login [provider], /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /exec-mode <mode>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking), F5 (Exec Mode). While the model works: Enter (steer), Tab (queue), Esc (stop).".into(),
+                "Commands: /model <spec>, /models, /login [provider], /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /undo, /clear, /quit. Keys: F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking). While the model works: Enter (steer), Tab (queue), Esc (stop).".into(),
             ));
         }
         "/skills" => {
@@ -1737,17 +1712,6 @@ fn handle_tui_slash(
                 app.chat.push(ChatEntry::System(
                     "Usage: /mode <read-only|workspace-write|interactive>".into(),
                 ));
-            }
-        }
-        "/exec-mode" | "/codemode" => {
-            let em = ExecutionMode::parse(arg);
-            if let (Some(mode), Some(h)) = (em, harness_slot.as_mut()) {
-                h.set_execution_mode(mode);
-                app.execution_mode = mode;
-                app.status_message = format!("Execution mode: {}", mode.as_str());
-            } else {
-                app.chat
-                    .push(ChatEntry::System("Usage: /exec-mode <code|classic>".into()));
             }
         }
         "/undo" => {

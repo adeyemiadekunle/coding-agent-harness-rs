@@ -1,6 +1,5 @@
 use crate::agent::{AgentHarness, CollectingEventSink, EventSink, HarnessEvent};
 use crate::checkpoint::CheckpointManager;
-use crate::codemode::ExecutionMode;
 use crate::commands::CommandRegistry;
 use crate::intel::diagnostics::run_workspace_diagnostics;
 use crate::intel::repo_map::build_repo_map;
@@ -266,7 +265,6 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
 struct SharedRpcState {
     session_id: String,
     model: String,
-    execution_mode: String,
     permission_mode: String,
     workspace_root: PathBuf,
     canonical_root: PathBuf,
@@ -283,7 +281,6 @@ impl SharedRpcState {
         Self {
             session_id: harness.session.id.clone(),
             model: harness.client.spec.canonical_id(),
-            execution_mode: harness.config.execution_mode.as_str().to_string(),
             permission_mode: harness.policy.mode.as_str().to_string(),
             workspace_root: harness.policy.workspace_root.clone(),
             canonical_root: harness.policy.canonical_root.clone(),
@@ -374,7 +371,6 @@ fn dispatch_shared_rpc(
                 "version": env!("CARGO_PKG_VERSION"),
                 "session_id": state.session_id,
                 "model": state.model,
-                "execution_mode": state.execution_mode,
                 "permission_mode": state.permission_mode,
                 "workspace": state.workspace_root,
             }
@@ -718,10 +714,7 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
             if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
                 let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
                 let may_wait = params["queue"] == true
-                    && matches!(
-                        method,
-                        "session.prompt" | "session.switch_model" | "session.set_execution_mode"
-                    );
+                    && matches!(method, "session.prompt" | "session.switch_model");
                 if matches!(method, "session.stop" | "session.steer") {
                     let Some(req_id) = msg.get("id").cloned() else {
                         continue;
@@ -750,15 +743,13 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                                         method.as_str(),
                                         "session.prompt"
                                             | "session.switch_model"
-                                            | "session.set_execution_mode"
                                             | "session.undo"
                                             | "tools.register"
                                             | "codemode.exec"
                                     );
                                     let hint = match method.as_str() {
                                         "session.prompt"
-                                        | "session.switch_model"
-                                        | "session.set_execution_mode" => {
+                                        | "session.switch_model" => {
                                             " (pass \"queue\": true to run it afterwards)"
                                         }
                                         _ => "",
@@ -976,14 +967,9 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                         }),
                     }
                 }
+                // There are no execution modes any more. Older clients may still set one.
                 "session.set_execution_mode" => {
-                    let mode_str = params
-                        .get("mode")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("code");
-                    let em = ExecutionMode::parse(mode_str).unwrap_or_default();
-                    harness.set_execution_mode(em);
-                    json!({ "jsonrpc": "2.0", "id": req_id, "result": { "execution_mode": em.as_str() } })
+                    json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })
                 }
                 "session.undo" => match harness.checkpoints.undo_last_turn() {
                     Ok(files) => {
@@ -1033,7 +1019,6 @@ pub fn handle_jsonrpc_line(harness: &mut AgentHarness, line: &str) -> Option<Str
             "result": {
                 "session_id": harness.session.id,
                 "model": harness.client.spec.canonical_id(),
-                "execution_mode": harness.config.execution_mode.as_str(),
                 "permission_mode": harness.policy.mode.as_str(),
                 "workspace": harness.policy.workspace_root,
             }
@@ -1100,7 +1085,6 @@ pub fn handle_http_daemon_request(
             json!({
                 "status": "ok",
                 "model": harness.client.spec.canonical_id(),
-                "execution_mode": harness.config.execution_mode.as_str(),
                 "session_id": harness.session.id,
             })
             .to_string(),

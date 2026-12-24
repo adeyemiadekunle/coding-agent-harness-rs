@@ -18,6 +18,8 @@ pub mod paths;
 pub mod plugins;
 pub mod policy;
 pub mod process;
+mod project_changes;
+mod repeats;
 pub mod repl;
 pub mod router;
 pub mod sandbox;

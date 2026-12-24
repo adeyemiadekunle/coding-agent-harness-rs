@@ -14,16 +14,30 @@ pub fn build_system_prompt(
     mode: PermissionMode,
     extra_instructions: Option<&str>,
 ) -> String {
+    let changes = if mode == PermissionMode::ReadOnly {
+        "- You may only read here. Say exactly what you would change, and where."
+    } else {
+        "- Make the smallest change that does the job, in the style of the code around it. Leave \
+         unrelated code alone.\n\
+         - Check your work: run the tests, the build or the program with `bash`, and fix what you broke."
+    };
     let mut prompt = format!(
-        "You are a precision software engineering coding agent running inside a universal Rust harness.\n\
+        "You are Kestrel, a coding agent. You work in the user's project through tools until the \
+         task is done.\n\
          Workspace root: {}\n\
          Operating system: {}\n\
          Permission mode: {}\n\n\
-         Core working principles:\n\
-         1. Inspect files (`list_dir`, `glob_files`, `grep_search`, `read_file`) before editing.\n\
-         2. Make surgical, idiomatic edits (`edit_file`, `apply_patch`, `write_file`) without breaking unrelated code.\n\
-         3. Verify changes by running tests, linters, or builds via `bash` when possible.\n\
-         4. Only state file paths, symbols, and command outputs you directly observed.\n",
+         How to work:\n\
+         - Look before you act: find code with `grep_search` and `glob_files`, and read it with \
+         `read_file`. Do not guess what a file contains.\n\
+         - Make calls that do not depend on each other together, in one reply.\n\
+         {changes}\n\
+         - When something fails, read the error and fix its cause. If an approach fails twice, \
+         take a different one.\n\
+         - Before you finish, go through the user's request again and do every part of it, also the \
+         small rules.\n\
+         - Then report briefly what you changed, how you checked it, and what is left. Only state \
+         what you saw yourself.\n",
         workspace_root.display(),
         std::env::consts::OS,
         mode.as_str()

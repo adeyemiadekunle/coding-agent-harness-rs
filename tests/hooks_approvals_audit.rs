@@ -1,5 +1,4 @@
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
-use kestrel::codemode::ExecutionMode;
 use kestrel::config::HarnessConfig;
 use kestrel::hooks::{HookConfig, HookEvent};
 use kestrel::llm::transport::{HttpTransport, LlmError};
@@ -108,7 +107,6 @@ fn pre_tool_use_hook_blocks_exit_2_and_writes_audit_log() {
         policy,
         AgentConfig {
             stream: false,
-            execution_mode: ExecutionMode::Classic,
             ..Default::default()
         },
     );
@@ -163,7 +161,6 @@ fn pre_and_post_hooks_modify_args_and_inject_context() {
         policy,
         AgentConfig {
             stream: false,
-            execution_mode: ExecutionMode::Classic,
             ..Default::default()
         },
     );

@@ -3,7 +3,6 @@
 #![cfg(unix)]
 
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
-use kestrel::codemode::ExecutionMode;
 use kestrel::llm::{ClientOptions, LlmClient};
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
 use serde_json::{json, Value};
@@ -94,13 +93,10 @@ fn harness(dir: &TempDir, model: &Model, stream: bool) -> AgentHarness {
         stream,
         verify: false,
         max_retries: 3,
-        execution_mode: ExecutionMode::Classic,
         ..Default::default()
     };
     let client = Arc::new(LlmClient::from_spec("openai/test", options));
-    let mut h = AgentHarness::new(client, policy, config);
-    h.set_execution_mode(ExecutionMode::Classic);
-    h
+    AgentHarness::new(client, policy, config)
 }
 
 /// Without this, a failed check would wait for the turn forever.
@@ -227,9 +223,6 @@ fn a_stop_ends_commands_scripts_and_subagents() {
     for (tool, args) in cases {
         let (dir, model) = (TempDir::new().unwrap(), Model::start());
         let mut h = harness(&dir, &model, false);
-        if tool == "code_execute" {
-            h.set_execution_mode(ExecutionMode::Code);
-        }
         let (_, _, stopped) = turn(&mut h, |control| {
             model.call(tool, args);
             if tool == "subagent" {

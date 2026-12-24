@@ -3,7 +3,6 @@ use kestrel::checkpoint::CheckpointManager;
 use kestrel::codemode::tool::CodeExecuteTool;
 use kestrel::codemode::tool_search::ToolCatalog;
 use kestrel::codemode::vm::{CodeModeVm, VmLimits};
-use kestrel::codemode::ExecutionMode;
 use kestrel::llm::types::ToolDefinition;
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
 use kestrel::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
@@ -28,7 +27,7 @@ impl Tool for DummyTool {
 fn make_ctx(dir: &TempDir) -> ToolContext {
     let policy =
         WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
-    let (_, catalog) = ToolRegistry::for_mode(ExecutionMode::Code, false, false, Vec::new());
+    let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     ToolContext {
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),

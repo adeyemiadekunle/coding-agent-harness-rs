@@ -3,7 +3,6 @@
 
 use anyhow::Result;
 pub use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent};
-pub use kestrel::codemode::ExecutionMode;
 pub use kestrel::commands::{CommandRegistry, CommandSource, SlashCommand};
 pub use kestrel::config::{CatalogItem, HarnessConfig, ModelProfile};
 pub use kestrel::hooks::{AuditEntry, AuditLogger, HookConfig, HookEvent, HookRunner};
@@ -98,7 +97,6 @@ impl<F: Fn(&HarnessEvent) + Send + Sync> EventSink for CallbackSink<F> {
 pub struct TurnResult {
     pub reply: String,
     pub model: String,
-    pub execution_mode: ExecutionMode,
     pub turns_completed: usize,
     pub usage: TokenUsage,
     pub estimated_cost_usd: f64,
@@ -119,7 +117,6 @@ pub struct HeadlessHarnessBuilder {
     api_key: Option<String>,
     tool_mode: Option<ToolCallMode>,
     permission_mode: Option<PermissionMode>,
-    execution_mode: Option<ExecutionMode>,
     sandbox_mode: Option<SandboxMode>,
     max_steps: Option<usize>,
     compact_at_tokens: Option<usize>,
@@ -146,7 +143,6 @@ impl HeadlessHarnessBuilder {
             api_key: None,
             tool_mode: None,
             permission_mode: None,
-            execution_mode: None,
             sandbox_mode: None,
             max_steps: None,
             compact_at_tokens: None,
@@ -191,11 +187,6 @@ impl HeadlessHarnessBuilder {
 
     pub fn permission_mode(mut self, mode: PermissionMode) -> Self {
         self.permission_mode = Some(mode);
-        self
-    }
-
-    pub fn execution_mode(mut self, mode: ExecutionMode) -> Self {
-        self.execution_mode = Some(mode);
         self
     }
 
@@ -378,7 +369,6 @@ impl HeadlessHarnessBuilder {
             thinking_budget_tokens: self
                 .thinking_budget_tokens
                 .or(config.thinking_budget_tokens),
-            execution_mode: self.execution_mode.unwrap_or(config.default_execution_mode),
             ..Default::default()
         };
 
@@ -450,10 +440,6 @@ impl HeadlessHarness {
             self.config
                 .resolve_model_and_options(spec_or_alias, None, None, None);
         self.inner.switch_model(&resolved, opts)
-    }
-
-    pub fn set_execution_mode(&mut self, mode: ExecutionMode) {
-        self.inner.set_execution_mode(mode);
     }
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {
@@ -554,7 +540,6 @@ impl HeadlessHarness {
         Ok(TurnResult {
             reply,
             model: self.inner.client.spec.canonical_id(),
-            execution_mode: self.inner.config.execution_mode,
             turns_completed: self.inner.session.turns_completed,
             usage,
             estimated_cost_usd: cost,
@@ -574,7 +559,6 @@ impl HeadlessHarness {
         Ok(TurnResult {
             reply,
             model: self.inner.client.spec.canonical_id(),
-            execution_mode: self.inner.config.execution_mode,
             turns_completed: self.inner.session.turns_completed,
             usage,
             estimated_cost_usd: cost,
@@ -650,7 +634,6 @@ mod tests {
 
         let mut sdk = HeadlessHarness::builder(tmp.path())
             .model("mock://echo")
-            .execution_mode(ExecutionMode::Code)
             .permission_mode(PermissionMode::WorkspaceWrite)
             .register_fn_tool(
                 "company_ticket_lookup",
@@ -700,7 +683,6 @@ return { ticket: ticket.content, hasText: file.includes("rust sdk ready") };
         let tmp = TempDir::new().unwrap();
         let sdk = HeadlessHarness::builder(tmp.path())
             .model("mock://echo")
-            .execution_mode(ExecutionMode::Code)
             .permission_mode(PermissionMode::WorkspaceWrite)
             .sandbox_mode(SandboxMode::EnvScrub)
             .add_declarative_tool(CustomToolConfig {
@@ -793,7 +775,6 @@ return { mem, custom };
 
         let client = KestrelClient::builder(ws.path())
             .model("mock://echo")
-            .execution_mode(ExecutionMode::Code)
             .permission_mode(PermissionMode::ReadOnly)
             .skill_dir(extra_skills.path())
             .plugin_dir(extra_plugins.path())

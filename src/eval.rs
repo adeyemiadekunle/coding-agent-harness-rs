@@ -1,6 +1,5 @@
 use crate::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
 use crate::bench::current_peak_rss_mb;
-use crate::codemode::ExecutionMode;
 use crate::config::HarnessConfig;
 use crate::context::estimate_messages_tokens;
 use crate::llm::types::Role;
@@ -56,7 +55,6 @@ pub struct EvalTaskOutcome {
 #[derive(Debug, Clone, Serialize)]
 pub struct EvalRunRow {
     pub model: String,
-    pub mode: String,
     pub tasks_passed: usize,
     pub tasks_total: usize,
     pub pass_rate_pct: f64,
@@ -484,16 +482,14 @@ fn init_eval_git_repo(dir: &Path) {
 
 pub fn run_eval_suite(
     models: &[String],
-    modes: &[ExecutionMode],
     tasks: &[EvalTask],
     config: &HarnessConfig,
 ) -> EvalSuiteReport {
-    run_eval_suite_k(models, modes, tasks, config, 1)
+    run_eval_suite_k(models, tasks, config, 1)
 }
 
 pub fn run_eval_suite_k(
     models: &[String],
-    modes: &[ExecutionMode],
     tasks: &[EvalTask],
     config: &HarnessConfig,
     attempts_k: usize,
@@ -505,210 +501,203 @@ pub fn run_eval_suite_k(
     let mut rows = Vec::new();
 
     for model_req in models {
-        for &exec_mode in modes {
-            let mut passed = 0usize;
-            let mut total_wall_ms = 0.0f64;
-            let mut total_in = 0u64;
-            let mut total_out = 0u64;
-            let mut total_cost = 0.0f64;
-            let mut ttfts = Vec::new();
-            let mut outcomes = Vec::with_capacity(tasks.len());
+        let mut passed = 0usize;
+        let mut total_wall_ms = 0.0f64;
+        let mut total_in = 0u64;
+        let mut total_out = 0u64;
+        let mut total_cost = 0.0f64;
+        let mut ttfts = Vec::new();
+        let mut outcomes = Vec::with_capacity(tasks.len());
 
-            for task in &tasks {
-                let mut task_passed = false;
-                let mut attempts_used = 0usize;
-                let mut task_wall_ms = 0.0f64;
-                let mut task_steps = 0usize;
-                let mut task_in_total = 0u64;
-                let mut task_out_total = 0u64;
-                let mut task_cost_total = 0.0f64;
-                let mut checks_failed = 0usize;
-                let mut error = None;
+        for task in &tasks {
+            let mut task_passed = false;
+            let mut attempts_used = 0usize;
+            let mut task_wall_ms = 0.0f64;
+            let mut task_steps = 0usize;
+            let mut task_in_total = 0u64;
+            let mut task_out_total = 0u64;
+            let mut task_cost_total = 0.0f64;
+            let mut checks_failed = 0usize;
+            let mut error = None;
 
-                for attempt in 1..=attempts_k {
-                    attempts_used = attempt;
-                    let dir = std::env::temp_dir().join(format!(
-                        "harness-eval-{}-{}-{}-a{}",
-                        std::process::id(),
-                        task.id,
-                        exec_mode.as_str(),
-                        attempt
-                    ));
-                    let _ = std::fs::remove_dir_all(&dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    for (rel, content) in &task.files {
-                        let full = dir.join(rel);
-                        if let Some(parent) = full.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(&full, content);
+            for attempt in 1..=attempts_k {
+                attempts_used = attempt;
+                let dir = std::env::temp_dir().join(format!(
+                    "harness-eval-{}-{}-a{}",
+                    std::process::id(),
+                    task.id,
+                    attempt
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::create_dir_all(&dir);
+                for (rel, content) in &task.files {
+                    let full = dir.join(rel);
+                    if let Some(parent) = full.parent() {
+                        let _ = std::fs::create_dir_all(parent);
                     }
-                    if task.init_git {
-                        init_eval_git_repo(&dir);
-                    }
-
-                    let (resolved_spec, client_opts) =
-                        config.resolve_model_and_options(model_req, None, None, None);
-                    let client = Arc::new(LlmClient::from_spec(&resolved_spec, client_opts));
-                    let Ok(policy) =
-                        WorkspacePolicy::new(dir.clone(), PermissionMode::WorkspaceWrite)
-                    else {
-                        continue;
-                    };
-                    let cfg = AgentConfig {
-                        stream: false,
-                        execution_mode: exec_mode,
-                        max_steps: config.max_steps,
-                        verify: config.verify,
-                        verify_command: config.verify_command.clone(),
-                        ..Default::default()
-                    };
-                    let mut harness = AgentHarness::new(client.clone(), policy.clone(), cfg);
-                    let sink = CollectingEventSink::default();
-
-                    let t0 = Instant::now();
-                    let run = harness.run_prompt(&task.prompt, Vec::new(), &sink);
-                    let run_ok = run.is_ok();
-                    error = run.err().map(|e| format!("{e:#}"));
-                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    task_wall_ms += elapsed_ms;
-
-                    // Measure effective input tokens if mock didn't populate usage.
-                    let mut task_in = harness.session.total_usage.input_tokens;
-                    if task_in == 0 {
-                        let schema_tok = crate::bench::estimate_tools_schema_tokens(
-                            &harness.tools.definitions(),
-                        );
-                        let mut est = 0usize;
-                        for idx in 0..harness.session.messages.len() {
-                            if harness.session.messages[idx].role == Role::Assistant {
-                                est += estimate_messages_tokens(&harness.session.messages[..idx])
-                                    + schema_tok;
-                            }
-                        }
-                        task_in = est as u64;
-                    }
-                    let mut task_out = harness.session.total_usage.output_tokens;
-                    if task_out == 0 {
-                        task_out = 60;
-                    }
-                    task_in_total += task_in;
-                    task_out_total += task_out;
-
-                    let mut usage_for_cost = harness.session.total_usage;
-                    usage_for_cost.input_tokens = task_in;
-                    usage_for_cost.output_tokens = task_out;
-                    let attempt_cost = client.estimate_cost_usd(&usage_for_cost);
-                    task_cost_total += attempt_cost;
-
-                    let step_count = sink
-                        .events
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|e| matches!(e, HarnessEvent::StepStarted { .. }))
-                        .count()
-                        .max(1);
-                    task_steps += step_count;
-                    checks_failed += sink
-                        .events
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|e| matches!(e, HarnessEvent::EditsChecked { passed: false, .. }))
-                        .count();
-                    ttfts.push(elapsed_ms / step_count as f64);
-
-                    // Apply hidden post-run grading files ONLY AFTER the agent finishes!
-                    for (rel, content) in &task.hidden_files {
-                        let full = dir.join(rel);
-                        if let Some(parent) = full.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(&full, content);
-                    }
-
-                    let verify_cmd = task
-                        .hidden_verify_cmd
-                        .as_deref()
-                        .unwrap_or(&task.verify_cmd);
-                    let verify_ok = if run_ok {
-                        build_sandboxed_command(
-                            verify_cmd,
-                            &dir,
-                            &dir,
-                            policy.sandbox_mode,
-                            &policy.sandbox_passthrough_env,
-                        )
-                        .and_then(|c| {
-                            let limit = Duration::from_secs(300);
-                            Ok(crate::process::run_captured(c, None, limit)?.success())
-                        })
-                        .unwrap_or(false)
-                    } else {
-                        false
-                    };
-
-                    let _ = std::fs::remove_dir_all(&dir);
-                    if verify_ok {
-                        task_passed = true;
-                        break;
-                    }
+                    let _ = std::fs::write(&full, content);
+                }
+                if task.init_git {
+                    init_eval_git_repo(&dir);
                 }
 
-                if task_passed {
-                    passed += 1;
-                }
-                total_wall_ms += task_wall_ms;
-                total_in += task_in_total;
-                total_out += task_out_total;
-                total_cost += task_cost_total;
+                let (resolved_spec, client_opts) =
+                    config.resolve_model_and_options(model_req, None, None, None);
+                let client = Arc::new(LlmClient::from_spec(&resolved_spec, client_opts));
+                let Ok(policy) = WorkspacePolicy::new(dir.clone(), PermissionMode::WorkspaceWrite)
+                else {
+                    continue;
+                };
+                let cfg = AgentConfig {
+                    stream: false,
+                    max_steps: config.max_steps,
+                    verify: config.verify,
+                    verify_command: config.verify_command.clone(),
+                    ..Default::default()
+                };
+                let mut harness = AgentHarness::new(client.clone(), policy.clone(), cfg);
+                let sink = CollectingEventSink::default();
 
-                outcomes.push(EvalTaskOutcome {
-                    id: task.id.clone(),
-                    passed: task_passed,
-                    attempts_used,
-                    wall_ms: task_wall_ms,
-                    steps: task_steps,
-                    input_tokens: task_in_total,
-                    output_tokens: task_out_total,
-                    est_cost_usd: task_cost_total,
-                    checks_failed,
-                    error,
-                });
+                let t0 = Instant::now();
+                let run = harness.run_prompt(&task.prompt, Vec::new(), &sink);
+                let run_ok = run.is_ok();
+                error = run.err().map(|e| format!("{e:#}"));
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                task_wall_ms += elapsed_ms;
+
+                // Measure effective input tokens if mock didn't populate usage.
+                let mut task_in = harness.session.total_usage.input_tokens;
+                if task_in == 0 {
+                    let schema_tok =
+                        crate::bench::estimate_tools_schema_tokens(&harness.tools.definitions());
+                    let mut est = 0usize;
+                    for idx in 0..harness.session.messages.len() {
+                        if harness.session.messages[idx].role == Role::Assistant {
+                            est += estimate_messages_tokens(&harness.session.messages[..idx])
+                                + schema_tok;
+                        }
+                    }
+                    task_in = est as u64;
+                }
+                let mut task_out = harness.session.total_usage.output_tokens;
+                if task_out == 0 {
+                    task_out = 60;
+                }
+                task_in_total += task_in;
+                task_out_total += task_out;
+
+                let mut usage_for_cost = harness.session.total_usage;
+                usage_for_cost.input_tokens = task_in;
+                usage_for_cost.output_tokens = task_out;
+                let attempt_cost = client.estimate_cost_usd(&usage_for_cost);
+                task_cost_total += attempt_cost;
+
+                let step_count = sink
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| matches!(e, HarnessEvent::StepStarted { .. }))
+                    .count()
+                    .max(1);
+                task_steps += step_count;
+                checks_failed += sink
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| matches!(e, HarnessEvent::EditsChecked { passed: false, .. }))
+                    .count();
+                ttfts.push(elapsed_ms / step_count as f64);
+
+                // Apply hidden post-run grading files ONLY AFTER the agent finishes!
+                for (rel, content) in &task.hidden_files {
+                    let full = dir.join(rel);
+                    if let Some(parent) = full.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&full, content);
+                }
+
+                let verify_cmd = task
+                    .hidden_verify_cmd
+                    .as_deref()
+                    .unwrap_or(&task.verify_cmd);
+                let verify_ok = if run_ok {
+                    build_sandboxed_command(
+                        verify_cmd,
+                        &dir,
+                        &dir,
+                        policy.sandbox_mode,
+                        &policy.sandbox_passthrough_env,
+                    )
+                    .and_then(|c| {
+                        let limit = Duration::from_secs(300);
+                        Ok(crate::process::run_captured(c, None, limit)?.success())
+                    })
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+
+                let _ = std::fs::remove_dir_all(&dir);
+                if verify_ok {
+                    task_passed = true;
+                    break;
+                }
             }
 
-            let tasks_total = tasks.len().max(1);
-            let avg_ttft_ms = if ttfts.is_empty() {
-                0.0
-            } else {
-                ttfts.iter().sum::<f64>() / ttfts.len() as f64
-            };
-            let tokens_per_sec = if total_wall_ms > 0.0 {
-                (total_out as f64) / (total_wall_ms / 1000.0)
-            } else {
-                0.0
-            };
+            if task_passed {
+                passed += 1;
+            }
+            total_wall_ms += task_wall_ms;
+            total_in += task_in_total;
+            total_out += task_out_total;
+            total_cost += task_cost_total;
 
-            rows.push(EvalRunRow {
-                model: model_req.clone(),
-                mode: exec_mode.as_str().to_string(),
-                tasks_passed: passed,
-                tasks_total,
-                pass_rate_pct: (passed as f64 / tasks_total as f64) * 100.0,
-                attempts_k,
-                avg_ttft_ms,
-                total_wall_ms,
-                tokens_per_sec,
-                input_tokens: total_in,
-                output_tokens: total_out,
-                est_cost_usd: total_cost,
-                peak_rss_mb: current_peak_rss_mb(),
-                steps: outcomes.iter().map(|o| o.steps).sum(),
-                task_outcomes: outcomes,
-                skipped: skipped.clone(),
+            outcomes.push(EvalTaskOutcome {
+                id: task.id.clone(),
+                passed: task_passed,
+                attempts_used,
+                wall_ms: task_wall_ms,
+                steps: task_steps,
+                input_tokens: task_in_total,
+                output_tokens: task_out_total,
+                est_cost_usd: task_cost_total,
+                checks_failed,
+                error,
             });
         }
+
+        let tasks_total = tasks.len().max(1);
+        let avg_ttft_ms = if ttfts.is_empty() {
+            0.0
+        } else {
+            ttfts.iter().sum::<f64>() / ttfts.len() as f64
+        };
+        let tokens_per_sec = if total_wall_ms > 0.0 {
+            (total_out as f64) / (total_wall_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        rows.push(EvalRunRow {
+            model: model_req.clone(),
+            tasks_passed: passed,
+            tasks_total,
+            pass_rate_pct: (passed as f64 / tasks_total as f64) * 100.0,
+            attempts_k,
+            avg_ttft_ms,
+            total_wall_ms,
+            tokens_per_sec,
+            input_tokens: total_in,
+            output_tokens: total_out,
+            est_cost_usd: total_cost,
+            peak_rss_mb: current_peak_rss_mb(),
+            steps: outcomes.iter().map(|o| o.steps).sum(),
+            task_outcomes: outcomes,
+            skipped: skipped.clone(),
+        });
     }
 
     EvalSuiteReport { rows }
@@ -716,16 +705,15 @@ pub fn run_eval_suite_k(
 
 pub fn format_eval_report(report: &EvalSuiteReport) -> String {
     let mut out = String::from("Multi-Model Executable Coding Eval Leaderboard\n");
-    out.push_str(&format!("{}\n", "=".repeat(119)));
+    out.push_str(&format!("{}\n", "=".repeat(110)));
     let k_label = report
         .rows
         .first()
         .map(|r| format!("PASS@{}", r.attempts_k))
         .unwrap_or_else(|| "PASS@1".into());
     out.push_str(&format!(
-        "{:<22} {:<8} {:>7} {:>8} {:>9} {:>9} {:>10} {:>8} {:>9} {:>6} {:>8}\n",
+        "{:<22} {:>7} {:>8} {:>9} {:>9} {:>10} {:>8} {:>9} {:>6} {:>8}\n",
         "MODEL",
-        "MODE",
         k_label,
         "RATE%",
         "WALL_MS",
@@ -736,12 +724,11 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
         "STEPS",
         "RSS_MB"
     ));
-    out.push_str(&format!("{}\n", "-".repeat(119)));
+    out.push_str(&format!("{}\n", "-".repeat(110)));
     for r in &report.rows {
         out.push_str(&format!(
-            "{:<22} {:<8} {:>4}/{:<2} {:>7.1}% {:>9.1} {:>9.1} {:>10} {:>8} {:>9.4} {:>6} {:>8.2}\n",
+            "{:<22} {:>4}/{:<2} {:>7.1}% {:>9.1} {:>9.1} {:>10} {:>8} {:>9.4} {:>6} {:>8.2}\n",
             r.model,
-            r.mode,
             r.tasks_passed,
             r.tasks_total,
             r.pass_rate_pct,
@@ -773,13 +760,12 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
 /// Renders the eval leaderboard + per-task breakdown as GitHub-Flavored Markdown (`--report-md`).
 pub fn format_eval_markdown(report: &EvalSuiteReport) -> String {
     let mut out = String::from("# Coding Agent Harness Eval Leaderboard\n\n");
-    out.push_str("| Model | Mode | Pass | Rate | Wall (ms) | Avg TTFT (ms) | Input Tok | Output Tok | Est. Cost (USD) | Peak RSS (MiB) |\n");
-    out.push_str("| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    out.push_str("| Model | Pass | Rate | Wall (ms) | Avg TTFT (ms) | Input Tok | Output Tok | Est. Cost (USD) | Peak RSS (MiB) |\n");
+    out.push_str("| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for r in &report.rows {
         out.push_str(&format!(
-            "| `{}` | `{}` | {}/{} (k={}) | {:.1}% | {:.1} | {:.1} | {} | {} | ${:.4} | {:.2} |\n",
+            "| `{}` | {}/{} (k={}) | {:.1}% | {:.1} | {:.1} | {} | {} | ${:.4} | {:.2} |\n",
             r.model,
-            r.mode,
             r.tasks_passed,
             r.tasks_total,
             r.attempts_k,
@@ -794,7 +780,7 @@ pub fn format_eval_markdown(report: &EvalSuiteReport) -> String {
     }
     out.push_str("\n## Per-Task Outcomes\n\n");
     for r in &report.rows {
-        out.push_str(&format!("### `{}` (`{}`)\n\n", r.model, r.mode));
+        out.push_str(&format!("### `{}`\n\n", r.model));
         out.push_str("| Task | Status | Attempts | Steps | Wall (ms) | Input Tok | Output Tok | Cost (USD) |\n");
         out.push_str("| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
         for id in &r.skipped {
@@ -822,13 +808,12 @@ pub fn format_eval_markdown(report: &EvalSuiteReport) -> String {
 pub fn assert_eval_passed(report: &EvalSuiteReport) -> Result<()> {
     for r in &report.rows {
         if r.task_outcomes.is_empty() {
-            bail!("eval ran no tasks for {} ({})", r.model, r.mode);
+            bail!("eval ran no tasks for {}", r.model);
         }
         if r.tasks_passed < r.tasks_total {
             bail!(
-                "eval failed for {} ({}): {}/{} passed",
+                "eval failed for {}: {}/{} passed",
                 r.model,
-                r.mode,
                 r.tasks_passed,
                 r.tasks_total
             );

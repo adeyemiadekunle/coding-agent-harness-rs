@@ -48,6 +48,7 @@ impl LlmError {
             "xml syntax error",
             "error parsing tool call",
             "tool call parsing failed",
+            "invalid arguments in call to tool", // Ollama
             "failed to call a function",
             "tool_use_failed",
         ]

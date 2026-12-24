@@ -1,5 +1,4 @@
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink};
-use kestrel::codemode::ExecutionMode;
 use kestrel::context::compact_conversation;
 use kestrel::llm::capabilities::{ModelCapabilities, ModelSpec};
 use kestrel::llm::providers::subproc::ScriptedProvider;
@@ -128,7 +127,6 @@ fn end_to_end_coding_agent_tools_undo_and_security() {
     let policy = WorkspacePolicy::new(root.to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let cfg = AgentConfig {
         stream: false,
-        execution_mode: ExecutionMode::Classic,
         ..Default::default()
     };
     let mut harness = AgentHarness::new(client, policy, cfg);

@@ -11,11 +11,11 @@ impl Tool for CodeExecuteTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "code_execute".into(),
-            description: "Execute a programmatic JS/TS-subset script in a sandboxed VM with access to `tools.<name>(args)`, `parallel([...])`, `search_tools(q)`, loops, and filtering. Only `return` and `console.log` enter context.".into(),
+            description: "Run a short JavaScript script that calls tools as `tools.<name>(args)`, several at once with `parallel([...])`. Use it to call a tool for many items or to filter large results: only what it returns or logs reaches you. To change code, use edit_file.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "code": { "type": "string", "description": "Programmatic script to execute" },
+                    "code": { "type": "string", "description": "JavaScript to run" },
                     "atomic": { "type": "boolean", "description": "Roll back all file writes if the script fails (default true)" },
                     "dry_run": { "type": "boolean", "description": "Preview diffs and automatically roll back all file writes (default false)" }
                 },
@@ -126,8 +126,8 @@ impl Tool for CodeExecuteTool {
                     "\nCheck the quotes and backslashes in it. To write a long file, call the \
                      write_file tool directly instead of putting the file into a script."
                 } else if looks_like_python(code) {
-                    "\nThis looks like Python, but scripts are JavaScript. To run Python, use \
-                     tools.bash({command: \"python3 ...\"})."
+                    "\nThis looks like Python, but scripts are JavaScript. To change files, call \
+                     edit_file directly. To run Python, use the bash tool."
                 } else {
                     ""
                 };

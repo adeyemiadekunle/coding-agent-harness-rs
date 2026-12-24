@@ -44,13 +44,11 @@ class TestPythonKestrelSdk(unittest.TestCase):
                 workspace=str(ws),
                 model="mock://echo",
                 mode="workspace-write",
-                execution_mode="code",
                 binary_path=resolve_kestrel_binary(),
                 env={"KESTREL_TRUST_STORE": str(trust_file)},
             ) as client:
                 info = client.info()
                 self.assertEqual(info["model"], "mock://echo")
-                self.assertEqual(info["execution_mode"], "code")
                 self.assertTrue(len(client.models.list("gemini")) > 0)
 
                 # Register bidirectional Python host tool via @client.tool decorator

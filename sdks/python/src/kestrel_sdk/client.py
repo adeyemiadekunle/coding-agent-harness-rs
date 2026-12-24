@@ -192,7 +192,6 @@ class KestrelClient:
         *,
         model: Optional[str] = None,
         mode: Optional[str] = None,
-        execution_mode: Optional[str] = None,
         sandbox: Optional[str] = None,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
@@ -206,7 +205,6 @@ class KestrelClient:
         self._workspace = workspace
         self._model = model
         self._mode = mode
-        self._execution_mode = execution_mode
         self._sandbox = sandbox
         self._base_url = base_url
         self._api_key = api_key
@@ -249,8 +247,6 @@ class KestrelClient:
             args.extend(["--model", str(self._model)])
         if self._mode:
             args.extend(["--mode", str(self._mode)])
-        if self._execution_mode:
-            args.extend(["--execution-mode", str(self._execution_mode)])
         if self._sandbox:
             args.extend(["--sandbox", str(self._sandbox)])
         if self._base_url:
@@ -595,9 +591,6 @@ class KestrelClient:
             {"model": model, "queue": queue},
             timeout=None if queue else _DEFAULT_TIMEOUT,
         )
-
-    def set_execution_mode(self, mode: str) -> Dict[str, Any]:
-        return self.rpc("session.set_execution_mode", {"mode": mode})
 
     def repo_map(
         self, *, query: Optional[str] = None, max_tokens: int = 1024

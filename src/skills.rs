@@ -63,6 +63,35 @@ pub struct SkillRecord {
     pub source: SkillSource,
 }
 
+impl SkillRecord {
+    /// The tools the skill asks for, by the names they have here.
+    pub fn tools(&self) -> Vec<&str> {
+        let mut tools: Vec<&str> = Vec::new();
+        for name in &self.meta.allowed_tools {
+            // Claude Code can limit a tool to some commands: `Bash(git diff:*)`.
+            let name = name.split('(').next().unwrap_or_default().trim();
+            let name = match name {
+                "Read" => "read_file",
+                "Write" => "write_file",
+                "Edit" | "MultiEdit" => "edit_file",
+                "Bash" => "bash",
+                "Glob" => "glob_files",
+                "Grep" => "grep_search",
+                "LS" => "list_dir",
+                "Task" | "Agent" => "subagent",
+                "TodoWrite" => "task_plan",
+                "WebFetch" => "web_fetch",
+                "WebSearch" => "web_search",
+                other => other,
+            };
+            if !name.is_empty() && !tools.contains(&name) {
+                tools.push(name);
+            }
+        }
+        tools
+    }
+}
+
 /// Multi-root `SKILL.md` discovery manager with progressive-disclosure rendering
 /// and symlink-confined bundled resource reading.
 #[derive(Debug, Clone, Default)]
@@ -307,6 +336,37 @@ impl SkillManager {
             }
         }
         selected
+    }
+
+    /// What the model needs besides the instructions of a skill: where it is, the files that come
+    /// with it, and what its tools are called here.
+    pub fn details(&self, skill: &SkillRecord) -> String {
+        const SHOWN: usize = 32;
+        let files = self.list_resources(&skill.meta.name).unwrap_or_default();
+        let mut out = String::new();
+        if !files.is_empty() {
+            let more = files.len().saturating_sub(SHOWN);
+            let mut list = files[..files.len().min(SHOWN)].join(", ");
+            if more > 0 {
+                list.push_str(&format!(" (+{more} more)"));
+            }
+            out.push_str(&format!(
+                "Folder: {}\nFiles in it (read them with `skill_load({{ name, path }})`): {list}\n",
+                skill.root_dir.display()
+            ));
+        }
+        let tools = skill.tools();
+        if !tools.is_empty() {
+            out.push_str(&format!("Tools it uses: {}\n", tools.join(", ")));
+        }
+        if skill.source.is_read_only_compat() {
+            out.push_str(
+                "It may name tools of another agent: Read is read_file, Write is write_file, Edit \
+                 is edit_file, Glob is glob_files, Grep is grep_search, Bash is bash and Task or \
+                 Agent is subagent.\n",
+            );
+        }
+        out
     }
 
     /// Lists bundled resource files (excluding `SKILL.md`) confined inside the skill's root dir.

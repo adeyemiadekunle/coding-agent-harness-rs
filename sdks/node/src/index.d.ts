@@ -1,4 +1,3 @@
-export type ExecutionMode = "code" | "classic";
 export type PermissionMode = "read-only" | "workspace-write" | "interactive";
 export type SandboxMode = "auto" | "env-only" | "os-strict" | "none";
 
@@ -6,7 +5,6 @@ export interface KestrelConnectOptions {
   workspace?: string;
   model?: string;
   mode?: PermissionMode;
-  executionMode?: ExecutionMode;
   sandbox?: SandboxMode;
   baseUrl?: string;
   apiKey?: string;
@@ -19,7 +17,6 @@ export interface HarnessInfo {
   version: string;
   session_id: string;
   model: string;
-  execution_mode: ExecutionMode;
   permission_mode: PermissionMode;
   workspace: string;
 }
@@ -191,7 +188,6 @@ export class KestrelClient {
   ): Promise<{ registered: string; read_only: boolean }>;
   /** With `queue`, waits for the running turn to end instead of failing. */
   switchModel(model: string, opts?: { queue?: boolean }): Promise<{ model: string; context_window: number }>;
-  setExecutionMode(mode: ExecutionMode): Promise<{ execution_mode: ExecutionMode }>;
   repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;
   diagnostics(command?: string): Promise<Record<string, unknown>>;
   undo(): Promise<string[]>;

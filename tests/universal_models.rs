@@ -1,5 +1,4 @@
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
-use kestrel::codemode::ExecutionMode;
 use kestrel::llm::transport::{classify_http_error, HttpTransport, LlmError};
 use kestrel::llm::types::{
     CompletionRequest, ContentPart, Message, Role, StopReason, ToolDefinition,
@@ -525,7 +524,6 @@ fn auto_mode_fallback_on_http_400_unsupported_tools() {
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let cfg = AgentConfig {
         stream: false,
-        execution_mode: ExecutionMode::Classic,
         ..Default::default()
     };
     let mut harness = AgentHarness::new(client, policy, cfg);
@@ -645,7 +643,6 @@ fn non_tool_model_executes_codemode_xml_fence() {
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let cfg = AgentConfig {
         stream: false,
-        execution_mode: ExecutionMode::Code,
         ..Default::default()
     };
     let mut harness = AgentHarness::new(client, policy, cfg);
@@ -768,7 +765,6 @@ fn hot_swap_models_mid_session() {
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let cfg = AgentConfig {
         stream: false,
-        execution_mode: ExecutionMode::Classic,
         ..Default::default()
     };
     let mut harness = AgentHarness::new(client, policy, cfg);
