@@ -173,7 +173,7 @@ impl Tool for SubagentTool {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "Clear task description for the child agent" },
-                    "preset": { "type": "string", "description": "Optional named [[subagents]] preset from harness.toml" },
+                    "preset": { "type": "string", "description": "Optional named [[subagents]] preset from kestrel.toml" },
                     "role": { "type": "string", "description": "Dynamic job role for the child agent (e.g. 'Security Auditor', 'Rust Test Writer')" },
                     "system_prompt": { "type": "string", "description": "Optional custom instructions injected into the child agent's system prompt" },
                     "mode": { "type": "string", "enum": ["explore", "worker"], "description": "Child permission scope (default 'explore')" },

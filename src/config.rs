@@ -139,6 +139,9 @@ pub struct HarnessConfig {
     /// Workspace-supplied settings that were skipped because the workspace is not trusted.
     #[serde(skip)]
     pub ignored_workspace_settings: Vec<String>,
+    /// Settings that Kestrel does not know, with their file. Most are typing mistakes.
+    #[serde(skip)]
+    pub unknown_settings: Vec<String>,
     #[serde(skip)]
     pub main_connection: MainConnection,
 }
@@ -188,6 +191,7 @@ impl Default for HarnessConfig {
             plugin_catalogs: Vec::new(),
             profiles: BTreeMap::new(),
             ignored_workspace_settings: Vec::new(),
+            unknown_settings: Vec::new(),
             main_connection: MainConnection::default(),
         }
     }
@@ -226,6 +230,33 @@ struct PartialHarnessConfig {
     plugin_catalogs: Vec<String>,
     #[serde(default)]
     profiles: BTreeMap<String, ModelProfile>,
+}
+
+/// What an unknown setting was probably meant to be.
+fn hint_for(key: &str) -> String {
+    let names = |example: serde_json::Result<serde_json::Value>| -> Vec<String> {
+        let example = example.unwrap_or_default();
+        let names = example.as_object().map(|o| o.keys().cloned().collect());
+        names.unwrap_or_default()
+    };
+    let top = names(serde_json::to_value(HarnessConfig::default()));
+    let (section, name) = key.rsplit_once('.').unwrap_or(("", key));
+    if !section.is_empty() && top.iter().any(|known| known == name) {
+        return format!(" (`{name}` has to be above the first [section] of the file)");
+    }
+    let known = match section.split('.').next() {
+        Some("") => top,
+        Some("router") => names(serde_json::to_value(RouterConfig::default())),
+        Some("profiles") => names(serde_json::to_value(ModelProfile::default())),
+        _ => Vec::new(),
+    };
+    known
+        .iter()
+        .map(|known| (strsim::damerau_levenshtein(known, name), known))
+        .min()
+        .filter(|(distance, known)| *distance <= 1 + known.len() / 5)
+        .map(|(_, known)| format!(" (did you mean `{known}`?)"))
+        .unwrap_or_default()
 }
 
 /// Whether a non-credential `.env` key is one Kestrel itself would act on.
@@ -448,7 +479,7 @@ impl HarnessConfig {
         for name in ["harness.toml", "kestrel.toml"] {
             let path = workspace_root.join(name);
             if path.is_file() {
-                let mut parsed = Self::parse_file(&path)?;
+                let mut parsed = cfg.parse_file(&path)?;
                 if !trusted {
                     let ignored = parsed.strip_untrusted(&cfg);
                     cfg.ignored_workspace_settings.extend(ignored);
@@ -470,14 +501,28 @@ impl HarnessConfig {
         Ok(cfg)
     }
 
-    fn parse_file(path: &Path) -> Result<PartialHarnessConfig> {
+    fn parse_file(&mut self, path: &Path) -> Result<PartialHarnessConfig> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed reading config file {}", path.display()))?;
-        toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))
+        let mut unknown = Vec::new();
+        let parsed = toml::Deserializer::parse(&raw)
+            .and_then(|de| serde_ignored::deserialize(de, |key| unknown.push(key.to_string())))
+            .with_context(|| format!("invalid TOML in {}", path.display()))?;
+        for key in unknown {
+            // On one line, so that it cannot pass for a message of its own.
+            let key = crate::policy::visible(&key)
+                .replace('\n', "\\n")
+                .replace('\t', "\\t");
+            let hint = hint_for(&key);
+            self.unknown_settings
+                .push(format!("{}: {key}{hint}", path.display()));
+        }
+        Ok(parsed)
     }
 
     fn merge_file(&mut self, path: &Path) -> Result<()> {
-        self.merge(Self::parse_file(path)?);
+        let parsed = self.parse_file(path)?;
+        self.merge(parsed);
         Ok(())
     }
 

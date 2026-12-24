@@ -107,6 +107,15 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub resume: Option<String>,
 
+    /// Go on with the last session in this project
+    #[arg(
+        short = 'c',
+        long = "continue",
+        global = true,
+        conflicts_with = "resume"
+    )]
+    pub continue_last: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }

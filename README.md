@@ -57,7 +57,7 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `/review`, `/fix`, `/test`, `/refactor` | Common tasks |
 | `/help` | Everything else |
 
-`kestrel repl` is a plain, line-by-line version. `kestrel sessions` lists earlier conversations, and `kestrel --resume <id>` continues one.
+`kestrel repl` is a plain, line-by-line version. `kestrel --continue` goes on with your last conversation in the project. `kestrel sessions` lists earlier ones, and `kestrel --resume <id>` continues one of them.
 
 ## Choose a model
 

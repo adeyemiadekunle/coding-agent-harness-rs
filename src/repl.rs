@@ -3,7 +3,7 @@ use crate::config::{HarnessConfig, ModelProfile};
 use crate::llm::capabilities::{ModelSpec, ProviderKind, ToolCallMode};
 use crate::llm::{has_provider_credentials, is_key_missing, list_provider_models, ClientOptions};
 use crate::policy::PermissionMode;
-use crate::session::Session;
+use crate::session::{Said, Session};
 use crate::turn::TurnControl;
 use anyhow::Result;
 use std::collections::VecDeque;
@@ -21,6 +21,7 @@ pub fn run_repl(
         harness.policy.workspace_root.display()
     );
     println!("Type a coding prompt or `/help` for commands. `/quit` to exit.\n");
+    show_last(&harness.session);
 
     let sink = TerminalEventSink::new(show_thinking).while_typing();
     // Lines typed during a turn that run after it.
@@ -52,6 +53,24 @@ pub fn run_repl(
     }
 
     Ok(())
+}
+
+/// Reminds the user of where a session that goes on was.
+fn show_last(session: &Session) {
+    let earlier = session.transcript();
+    let is_user = |said: &Said| matches!(said, Said::User(_));
+    let Some(from) = earlier.iter().rposition(is_user) else {
+        return;
+    };
+    let count = earlier.iter().filter(|said| is_user(said)).count();
+    println!("This session goes on, after {count} message(s) from you. The last one:\n");
+    for said in &earlier[from..] {
+        match said {
+            Said::User(text) => println!("\x1b[1;34m>\x1b[0m {text}\n"),
+            Said::Assistant(text) => println!("{text}\n"),
+            Said::Summarized => {}
+        }
+    }
 }
 
 /// Runs a command or prompt. Returns whether to go on.
@@ -97,6 +116,10 @@ fn run_turn(
     });
     if let Err(e) = &result {
         eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
+    }
+    // So that `--continue` finds it.
+    if let Err(e) = harness.session.save() {
+        eprintln!("\x1b[33m[warning]\x1b[0m this session could not be saved: {e:#}");
     }
     let mut unsent = control.take_unsent();
     if harness.was_stopped || result.is_err() {
@@ -525,8 +548,8 @@ fn handle_slash_command(
             }
         }
         "/clear" => {
-            harness.session.messages.clear();
-            println!("Cleared conversation history.");
+            harness.clear_conversation()?;
+            println!("Cleared. This is a new session; `kestrel sessions` lists the earlier one.");
         }
         other => {
             if let Some((resolved, expanded, images)) =
@@ -537,6 +560,7 @@ fn handle_slash_command(
                 )?
             {
                 println!("\x1b[36m[/{resolved}]\x1b[0m expanding command/skill...");
+                harness.session.remember_command(input, &expanded);
                 return Ok(SlashOutcome::RunPrompt(expanded, images));
             }
             println!(

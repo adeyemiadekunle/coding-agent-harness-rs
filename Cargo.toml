@@ -38,7 +38,9 @@ kestrel-core = { package = "kestrel-code-core", version = "0.9.1", path = "crate
 ratatui = "0.29"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
+serde_ignored = "0.1"
 serde_json = "1"
+strsim = "0.11"
 thiserror = "2"
 toml = "1"
 toml_edit = { version = "0.25", features = ["serde"] }

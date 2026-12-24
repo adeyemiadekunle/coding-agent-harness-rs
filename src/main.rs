@@ -38,6 +38,9 @@ fn main() -> Result<()> {
         return cmd_trust(&workspace, *revoke, *list);
     }
     let mut config = HarnessConfig::load(cli.config.as_deref(), &workspace)?;
+    for problem in &config.unknown_settings {
+        eprintln!("warning: unknown setting in {problem}");
+    }
     if !config.ignored_workspace_settings.is_empty() {
         eprintln!(
             "warning: ignored {} setting(s) from this workspace's config because it is not trusted.\n         Review them with `kestrel trust --list`, then enable with `kestrel trust`.",
@@ -388,8 +391,15 @@ fn main() -> Result<()> {
     if !extra_tools.is_empty() {
         harness.set_extra_deferred_tools(extra_tools);
     }
-    if let Some(session_id) = &cli.resume {
-        let loaded = Session::load(&workspace, session_id)?;
+    let earlier = match &cli.resume {
+        Some(id) => Some(Session::load(&workspace, id)?),
+        None if cli.continue_last => Some(
+            Session::latest(&workspace)?
+                .context("there is no earlier session in this project to continue")?,
+        ),
+        None => None,
+    };
+    if let Some(loaded) = earlier {
         *harness.plan.lock().unwrap() = loaded.plan.clone();
         *harness.vm_state.lock().unwrap() = loaded.vm_state.clone();
         harness.session = loaded;
@@ -817,7 +827,7 @@ fn sanitize_terminal_multiline(raw: &str) -> String {
 }
 
 fn cmd_demo() -> Result<()> {
-    let temp_dir = std::env::temp_dir().join(format!("harness-demo-{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("kestrel-demo-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(temp_dir.join("src"))?;
 
@@ -939,7 +949,7 @@ fn print_memory_entries(entries: &[kestrel::memory::MemoryEntry], store: &Memory
         println!("Global store:    {}", gp.display());
     }
     if entries.is_empty() {
-        println!("\nNo durable memories stored yet. Use `harness memory save \"...\"` or let the agent call `memory_save`.");
+        println!("\nNo durable memories stored yet. Use `kestrel memory save \"...\"` or let the agent call `memory_save`.");
         return;
     }
     println!(
@@ -1063,7 +1073,7 @@ fn cmd_worktree(action: Option<&WorktreeAction>, workspace: &Path) -> Result<()>
             let list = WorktreeManager::list(workspace)?;
             if list.is_empty() {
                 println!(
-                    "No active harness worktrees in {}",
+                    "No active worktrees in {}",
                     WorktreeManager::worktrees_dir(workspace).display()
                 );
             } else {
@@ -1096,7 +1106,7 @@ fn cmd_worktree(action: Option<&WorktreeAction>, workspace: &Path) -> Result<()>
         }
         Some(WorktreeAction::Remove { id, no_force }) => {
             WorktreeManager::remove(workspace, id, !*no_force)?;
-            println!("Removed harness worktree `{id}`.");
+            println!("Removed worktree `{id}`.");
         }
     }
     Ok(())
