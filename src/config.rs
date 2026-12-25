@@ -38,6 +38,7 @@ pub struct ModelProfile {
     pub supports_vision: Option<bool>,
     pub supports_temperature: Option<bool>,
     pub input_cost_per_m: Option<f64>,
+    pub cached_input_cost_per_m: Option<f64>,
     pub output_cost_per_m: Option<f64>,
     pub notes: Option<String>,
     #[serde(default)]
@@ -98,6 +99,16 @@ pub struct HarnessConfig {
     pub sandbox_mode: SandboxMode,
     #[serde(default)]
     pub sandbox_passthrough_env: Vec<String>,
+    /// Folders outside of the project that commands may write to, such as `~/.gradle`.
+    #[serde(default)]
+    pub sandbox_writable: Vec<String>,
+    /// Folders with keys that commands may read, such as `~/.ssh`.
+    #[serde(default)]
+    pub sandbox_readable: Vec<String>,
+    /// Lets commands use the network addresses of this computer itself without asking, as for tests
+    /// that start a server.
+    #[serde(default)]
+    pub sandbox_localhost: bool,
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
     /// Context size at which to compact the conversation. Defaults to 200,000 tokens, or four
@@ -123,12 +134,16 @@ pub struct HarnessConfig {
     pub stream: bool,
     #[serde(default)]
     pub thinking_budget_tokens: Option<u32>,
+    /// Keeps the conversation in Claude's cache for an hour instead of 5 minutes, which costs more.
+    #[serde(default)]
+    pub long_cache: bool,
     #[serde(default)]
     pub router: RouterConfig,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
     #[serde(default)]
     pub custom_tools: Vec<CustomToolConfig>,
+    #[serde(default)]
     pub command_rules: Vec<CommandRule>,
     #[serde(default)]
     pub subagents: Vec<SubagentPreset>,
@@ -177,6 +192,9 @@ impl Default for HarnessConfig {
             default_mode: PermissionMode::WorkspaceWrite,
             sandbox_mode: SandboxMode::Auto,
             sandbox_passthrough_env: Vec::new(),
+            sandbox_writable: Vec::new(),
+            sandbox_readable: Vec::new(),
+            sandbox_localhost: false,
             max_steps: default_max_steps(),
             verify: true,
             verify_command: None,
@@ -186,6 +204,7 @@ impl Default for HarnessConfig {
             compact_at_tokens: None,
             stream: default_stream(),
             thinking_budget_tokens: None,
+            long_cache: false,
             router: RouterConfig::default(),
             mcp_servers: Vec::new(),
             custom_tools: Vec::new(),
@@ -209,6 +228,11 @@ struct PartialHarnessConfig {
     sandbox_mode: Option<SandboxMode>,
     #[serde(default)]
     sandbox_passthrough_env: Vec<String>,
+    #[serde(default)]
+    sandbox_writable: Vec<String>,
+    #[serde(default)]
+    sandbox_readable: Vec<String>,
+    sandbox_localhost: Option<bool>,
     max_steps: Option<usize>,
     compact_at_tokens: Option<usize>,
     verify: Option<bool>,
@@ -219,6 +243,7 @@ struct PartialHarnessConfig {
     web: Option<bool>,
     stream: Option<bool>,
     thinking_budget_tokens: Option<u32>,
+    long_cache: Option<bool>,
     #[serde(default)]
     router: RouterConfig,
     #[serde(default)]
@@ -293,14 +318,6 @@ fn runs_local_command(spec: &str) -> bool {
     ModelSpec::parse(spec).provider == ProviderKind::Command
 }
 
-fn permission_rank(mode: PermissionMode) -> u8 {
-    match mode {
-        PermissionMode::ReadOnly => 0,
-        PermissionMode::Interactive => 1,
-        PermissionMode::WorkspaceWrite => 2,
-    }
-}
-
 fn sandbox_strength(mode: SandboxMode) -> u8 {
     match mode {
         SandboxMode::None => 0,
@@ -323,13 +340,43 @@ impl PartialHarnessConfig {
             runs_local_command(spec) || keys.any(|var| borrowed.iter().any(|b| b == var))
         };
         let mut ignored = Vec::new();
+        // A new setting does not compile until someone decides here whether a project may choose it.
+        let Self {
+            default_model: _,
+            default_mode: _,
+            sandbox_mode: _,
+            sandbox_passthrough_env: _,
+            sandbox_writable: _,
+            sandbox_readable: _,
+            sandbox_localhost: _,
+            verify_command: _,
+            web: _,
+            router: _,
+            mcp_servers: _,
+            custom_tools: _,
+            subagents: _,
+            command_rules: _,
+            lsp_servers: _,
+            hooks: _,
+            plugin_catalogs: _,
+            profiles: _,
+            // These are harmless. They change how much is done or spent, not what is allowed.
+            max_steps: _,
+            compact_at_tokens: _,
+            verify: _,
+            builtin_skills: _,
+            disabled_skills: _,
+            stream: _,
+            thinking_budget_tokens: _,
+            long_cache: _,
+        } = &*self;
 
         if let Some(m) = self.default_model.take_if(|m| is_refused(m)) {
             ignored.push(format!("default_model = {m}"));
         }
         if let Some(m) = self
             .default_mode
-            .take_if(|m| permission_rank(*m) > permission_rank(current.default_mode))
+            .take_if(|m| current.default_mode.is_stricter_than(*m))
         {
             ignored.push(format!("default_mode = {}", m.as_str()));
         }
@@ -347,6 +394,21 @@ impl PartialHarnessConfig {
         }
         for var in std::mem::take(&mut self.sandbox_passthrough_env) {
             ignored.push(format!("sandbox_passthrough_env: {var}"));
+        }
+        for (label, folders) in [
+            ("sandbox_writable", &mut self.sandbox_writable),
+            ("sandbox_readable", &mut self.sandbox_readable),
+            ("plugin_catalogs", &mut self.plugin_catalogs),
+        ] {
+            let folders = std::mem::take(folders).into_iter();
+            ignored.extend(folders.map(|folder| format!("{label}: {folder}")));
+        }
+        let localhost = &mut self.sandbox_localhost;
+        if localhost
+            .take_if(|on| *on && !current.sandbox_localhost)
+            .is_some()
+        {
+            ignored.push("sandbox_localhost = true".into());
         }
         for (label, slot) in [
             ("router.planner_model", &mut self.router.planner_model),
@@ -591,6 +653,9 @@ impl HarnessConfig {
         if let Some(web) = parsed.web {
             self.web = web;
         }
+        if let Some(long_cache) = parsed.long_cache {
+            self.long_cache = long_cache;
+        }
         if let Some(st) = parsed.stream {
             self.stream = st;
         }
@@ -602,6 +667,11 @@ impl HarnessConfig {
         }
         if !parsed.sandbox_passthrough_env.is_empty() {
             self.sandbox_passthrough_env = parsed.sandbox_passthrough_env;
+        }
+        self.sandbox_writable.extend(parsed.sandbox_writable);
+        self.sandbox_readable.extend(parsed.sandbox_readable);
+        if let Some(localhost) = parsed.sandbox_localhost {
+            self.sandbox_localhost = localhost;
         }
         if parsed.router.planner_model.is_some() {
             self.router.planner_model = parsed.router.planner_model;
@@ -668,6 +738,17 @@ impl HarnessConfig {
     /// Removes a declarative tool by name from `[[custom_tools]]`.
     pub fn remove_custom_tool(path: &Path, name: &str) -> Result<bool> {
         remove_from_list(path, "custom_tools", |old| text(old, "name") == Some(name))
+    }
+
+    /// Saves an MCP server in `[[mcp_servers]]`, in place of one with the same name.
+    pub fn add_mcp_server(path: &Path, server: &McpServerConfig) -> Result<()> {
+        put_in_list(path, "mcp_servers", server, |old| {
+            text(old, "name") == Some(&server.name)
+        })
+    }
+
+    pub fn remove_mcp_server(path: &Path, name: &str) -> Result<bool> {
+        remove_from_list(path, "mcp_servers", |old| text(old, "name") == Some(name))
     }
 
     /// Saves a rule for a command. It replaces the one for the same command in the same place.
@@ -827,6 +908,46 @@ impl HarnessConfig {
     }
 
     /// Resolves either a `[profiles.<name>]` entry or a direct `provider/model` spec.
+    /// Fails for a name that no provider is known for. Without this it would go to a server on this
+    /// computer, which is what `compatible/<model>` is for.
+    pub fn check_model(&self, requested: &str) -> Result<()> {
+        let requested = requested.trim();
+        let is_known = self.profiles.contains_key(requested)
+            || ModelSpec::parse(requested).provider != ProviderKind::OpenAiCompatible
+            || requested
+                .split_once('/')
+                .is_some_and(|(prefix, _)| ProviderKind::from_prefix(prefix).is_some());
+        if is_known {
+            return Ok(());
+        }
+        let wanted = requested.to_ascii_lowercase();
+        let models = self.all_models();
+        let names = models.iter().filter_map(|model| {
+            let name = model.alias.clone().unwrap_or_else(|| model.spec.clone());
+            let lower = name.to_ascii_lowercase();
+            let short = lower.rsplit('/').next().unwrap_or(&lower);
+            let distance = strsim::damerau_levenshtein(&lower, &wanted)
+                .min(strsim::damerau_levenshtein(short, &wanted));
+            match lower.contains(&wanted) {
+                true => Some((0, name)),
+                false => (distance <= 1 + wanted.len() / 4).then_some((distance, name)),
+            }
+        });
+        let mut names: Vec<(usize, String)> = names.collect();
+        names.sort_by_key(|(distance, _)| *distance);
+        names.dedup();
+        let names: Vec<String> = names.into_iter().take(3).map(|(_, name)| name).collect();
+        let hint = match names.is_empty() {
+            true => String::new(),
+            false => format!(" Did you mean {}?", names.join(" or ")),
+        };
+        anyhow::bail!(
+            "there is no model called `{}`.{hint} Write <provider>/<model>; `kestrel models` lists them, and \
+             `compatible/<model>` is for a server of your own.",
+            crate::policy::visible(requested)
+        )
+    }
+
     pub fn resolve_model_and_options(
         &self,
         requested: &str,
@@ -876,7 +997,9 @@ impl HarnessConfig {
                 supports_vision: prof.supports_vision,
                 supports_temperature: prof.supports_temperature,
                 input_cost_per_m: prof.input_cost_per_m,
+                cached_input_cost_per_m: prof.cached_input_cost_per_m,
                 output_cost_per_m: prof.output_cost_per_m,
+                long_cache: self.long_cache,
                 extra_headers: prof.extra_headers.clone(),
                 transport: None,
             };
@@ -889,6 +1012,7 @@ impl HarnessConfig {
                 base_url: cli_base_url,
                 api_key: cli_api_key,
                 tool_mode_override: cli_tool_mode,
+                long_cache: self.long_cache,
                 ..Default::default()
             },
         )

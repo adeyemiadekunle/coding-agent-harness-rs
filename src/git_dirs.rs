@@ -78,7 +78,7 @@ fn data_of(top: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// The folder in or above `root` that is the work folder of its repository.
-fn top_of(root: &Path) -> Option<&Path> {
+pub(crate) fn top_of(root: &Path) -> Option<&Path> {
     root.ancestors().find(|dir| {
         let git = dir.join(".git");
         is_real_file(&git) || is_real_dir(&git) && (*dir == root || git.join("HEAD").is_file())

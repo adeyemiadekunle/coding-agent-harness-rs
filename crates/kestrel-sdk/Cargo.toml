@@ -2,6 +2,7 @@
 name = "kestrel-sdk"
 version = "0.9.2"
 edition = "2021"
+rust-version = "1.91"
 license = "MIT"
 repository = "https://github.com/adeyemiadekunle/kestrel"
 description = "Headless Rust SDK for embedding Kestrel into services, CI pipelines, and custom developer tools"

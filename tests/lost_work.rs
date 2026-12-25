@@ -235,9 +235,9 @@ fn keys_saved_at_the_same_time_are_all_kept() {
 
 // ---- Undo ----
 
-#[cfg(unix)]
 #[test]
 fn undo_takes_back_what_commands_changed() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new().unwrap();
     let file = |name: &str| dir.path().join(name);
@@ -245,6 +245,7 @@ fn undo_takes_back_what_commands_changed() {
     for name in ["a.txt", "b.txt", "run.sh"] {
         std::fs::write(file(name), "one\n").unwrap();
     }
+    #[cfg(unix)]
     std::fs::set_permissions(file("run.sh"), PermissionsExt::from_mode(0o755)).unwrap();
     let h = idle(dir.path());
     h.checkpoints.begin_turn();
@@ -264,11 +265,11 @@ fn undo_takes_back_what_commands_changed() {
     assert_eq!(h.checkpoints.undo_last_turn().unwrap().len(), 3);
     assert_eq!(read("b.txt").unwrap(), "one\n");
     assert_eq!(read("run.sh").unwrap(), "one\n");
-    let mode = std::fs::metadata(file("run.sh"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o755);
+    #[cfg(unix)]
+    {
+        let metadata = std::fs::metadata(file("run.sh")).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o755);
+    }
     assert_eq!(read("d/c.txt"), None);
     // The turn before it is not touched until the user asks for that too.
     assert_eq!(read("a.txt").unwrap(), "good work\n");

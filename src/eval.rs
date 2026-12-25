@@ -658,7 +658,11 @@ pub fn run_eval_suite_with(
                 let mut usage_for_cost = harness.session.total_usage;
                 usage_for_cost.input_tokens = task_in;
                 usage_for_cost.output_tokens = task_out;
-                let attempt_cost = client.estimate_cost_usd(&usage_for_cost);
+                // The session adds up its requests, some of which may have had another price.
+                let attempt_cost = match harness.session.total_cost_usd {
+                    cost if cost > 0.0 => cost,
+                    _ => client.estimate_cost_usd(&usage_for_cost),
+                };
                 task_cost_total += attempt_cost;
 
                 let step_count = sink

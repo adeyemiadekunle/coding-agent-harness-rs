@@ -22,7 +22,11 @@ cargo install kestrel-code --locked
 
 ### macOS or Windows warns about the program
 
-The program is not signed with an Apple or Microsoft certificate, so a copy that you downloaded with a browser can cause a warning. Homebrew, the install script and `cargo install` avoid it on macOS. To check a download yourself, compare it with `SHA256SUMS.txt` on the [release page](https://github.com/adeyemiadekunle/kestrel/releases/latest).
+The program is not signed with an Apple or Microsoft certificate, so a copy that you downloaded with a browser can cause a warning. Homebrew, the install script and `cargo install` avoid it on macOS. To check a download yourself, compare it with `SHA256SUMS.txt` on the [release page](https://github.com/adeyemiadekunle/kestrel/releases/latest). From version 0.10.0 on, GitHub's own program also shows that a download was built from this repository:
+
+```bash
+gh attestation verify <file> --repo adeyemiadekunle/kestrel
+```
 
 ### "no API key for …"
 
@@ -41,6 +45,14 @@ Press `Esc` to stop, then `F2` to choose another model. Free and very new models
 ### Settings in the project's `kestrel.toml` do nothing
 
 Settings that can start programs, change where requests go or loosen permissions stay off until you have read the file and run `kestrel trust` in that project. You need to do this again when they change.
+
+### A command cannot find a key, or write to a folder
+
+The sandbox hides folders with keys, such as `~/.ssh`, and lets commands write only to the project and temporary folders. `sandbox_readable` and `sandbox_writable` in your own settings [allow more](#what-kestrel-may-do).
+
+### "This session is open in another Kestrel"
+
+So that neither overwrites the other, this one goes on with a copy of the session.
 
 ### It changed something it should not have
 

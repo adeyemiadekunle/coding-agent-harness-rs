@@ -139,6 +139,9 @@ pub(crate) fn work(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<O
             also_writable: repository_dirs(&dir),
             protect_git: false,
             network: false,
+            localhost: false,
+            // Git itself may need a key, as to sign a commit.
+            private: Default::default(),
         };
         let mut cmd = sandbox::confined("git", &all, &dir, &access)?;
         cmd.current_dir(&dir);

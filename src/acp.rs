@@ -288,6 +288,12 @@ impl Server {
         let (mut harness, config) =
             (self.open)(&cwd, servers, approval).map_err(|e| (INTERNAL, format!("{e:#}")))?;
         if let Some(earlier) = earlier {
+            let stricter = earlier
+                .mode
+                .filter(|mode| mode.is_stricter_than(harness.policy.mode));
+            if let Some(mode) = stricter {
+                harness.set_permission_mode(mode);
+            }
             harness.resume(earlier);
         }
         harness.control.set_project(view.root.clone());
@@ -419,6 +425,9 @@ impl Server {
             }
             "model" => {
                 let config = &session.config;
+                config
+                    .check_model(value)
+                    .map_err(|e| (INVALID_PARAMS, e.to_string()))?;
                 let (spec, options) = config.resolve_model_and_options(value, None, None, None);
                 harness
                     .switch_model(&spec, options)
@@ -479,7 +488,7 @@ impl Server {
                 let _turn = crate::turn::join(Some(turn.signal.clone()));
                 harness.was_stopped = false;
                 let said = match command {
-                    "/undo" => harness.checkpoints.undo().map(|undone| {
+                    "/undo" => harness.undo().map(|undone| {
                         let note = undone.note().map(|note| format!(" {note}"));
                         match undone.restored.len() {
                             0 => "Nothing to undo.".to_string(),
@@ -489,7 +498,7 @@ impl Server {
                             ),
                         }
                     }),
-                    "/redo" => harness.checkpoints.redo().map(|files| match files.len() {
+                    "/redo" => harness.redo().map(|files| match files.len() {
                         0 => "Nothing to redo.".to_string(),
                         n => format!("Brought back the changes to {n} file(s)."),
                     }),
@@ -517,7 +526,7 @@ impl Server {
         if !own && !view.state.lock().unwrap().text {
             self.wire.say(&id, "agent_message_chunk", &answer);
         }
-        let reason = match answer.contains("[Stopped at the limit of ") {
+        let reason = match harness.outcome == crate::agent::TurnOutcome::StepLimit {
             true => "max_turn_requests",
             false => "end_turn",
         };

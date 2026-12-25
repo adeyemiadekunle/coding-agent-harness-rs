@@ -321,6 +321,10 @@ impl HeadlessHarnessBuilder {
             &self.workspace,
             &workspace_trust,
         )?;
+        // Keys are looked up below, and another thread may build an agent for another project.
+        let _project = kestrel::turn::join(Some(kestrel::turn::StopSignal::for_project(Some(
+            &self.workspace,
+        ))));
         let trust_store = TrustedPluginsStore::new(
             self.trust_store_path
                 .unwrap_or_else(TrustedPluginsStore::default_path),
@@ -470,9 +474,13 @@ impl HeadlessHarness {
 
     pub fn add_custom_model(&mut self, alias: impl Into<String>, profile: ModelProfile) {
         self.config.profiles.insert(alias.into(), profile);
+        self.inner.set_profiles(&self.config);
     }
 
     pub fn switch_model(&mut self, spec_or_alias: &str) -> Result<ModelCapabilities> {
+        let root = &self.inner.policy.canonical_root;
+        let _project =
+            kestrel::turn::join(Some(kestrel::turn::StopSignal::for_project(Some(root))));
         let (resolved, opts) =
             self.config
                 .resolve_model_and_options(spec_or_alias, None, None, None);
@@ -615,13 +623,13 @@ impl HeadlessHarness {
     }
 
     /// Reverts the last turn's file edits.
-    pub fn undo(&self) -> Result<Vec<PathBuf>> {
-        self.inner.checkpoints.undo_last_turn()
+    pub fn undo(&mut self) -> Result<Vec<PathBuf>> {
+        Ok(self.inner.undo()?.restored)
     }
 
     /// Does again what [`Self::undo`] took back last, and returns the files.
-    pub fn redo(&self) -> Result<Vec<PathBuf>> {
-        self.inner.checkpoints.redo()
+    pub fn redo(&mut self) -> Result<Vec<PathBuf>> {
+        self.inner.redo()
     }
 
     /// Dispatches a single JSON-RPC 2.0 control plane request line.

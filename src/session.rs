@@ -1,4 +1,5 @@
 use crate::llm::types::{ContentPart, Message, Role, TokenUsage};
+use crate::policy::PermissionMode;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -109,6 +110,9 @@ pub struct Session {
     /// The commands the user typed, such as `/review`, by a hash of the prompt each became.
     #[serde(default)]
     pub commands: BTreeMap<String, String>,
+    /// What the agent may do without asking, as it was when the session was saved last.
+    #[serde(default)]
+    pub mode: Option<PermissionMode>,
 }
 
 fn hash_of(prompt: &str) -> String {
@@ -221,21 +225,25 @@ impl Session {
     /// The session of this project that was used last. It is empty if the user cleared the
     /// conversation and left.
     pub fn latest(workspace_root: &Path) -> Result<Option<Self>> {
-        let mut files = Vec::new();
-        for (id, _, _) in Self::list(workspace_root)? {
+        let sessions = Self::by_time(workspace_root)?;
+        let mut sessions = sessions
+            .iter()
+            .filter_map(|(_, id)| Self::load(workspace_root, id).ok());
+        Ok(sessions.find(|s| s.has_messages() || s.after_clear))
+    }
+
+    /// The files of the sessions, the last used first, without reading them.
+    fn by_time(workspace_root: &Path) -> Result<Vec<(SystemTime, String)>> {
+        let mut found = Vec::new();
+        for id in Self::ids(workspace_root)? {
             let time =
                 Self::path_of(workspace_root, &id).and_then(|p| Ok(p.metadata()?.modified()?));
             // One that cannot be read now is not worth an error.
-            files.extend(time.ok().map(|time| (time, id)));
+            found.extend(time.ok().map(|time| (time, id)));
         }
-        files.sort();
-        let sessions = files
-            .iter()
-            .rev()
-            .map(|(_, id)| Self::load(workspace_root, id));
-        Ok(sessions
-            .flatten()
-            .find(|s| s.has_messages() || s.after_clear))
+        found.sort();
+        found.reverse();
+        Ok(found)
     }
 
     pub fn new(model_spec: impl Into<String>, workspace_root: PathBuf) -> Self {
@@ -262,6 +270,7 @@ impl Session {
             vm_state: BTreeMap::new(),
             after_clear: false,
             commands: BTreeMap::new(),
+            mode: None,
         }
     }
 
@@ -279,21 +288,20 @@ impl Session {
     /// The sessions of this project in which something was said, the last used first.
     pub fn overview(workspace_root: &Path) -> Result<Vec<SessionInfo>> {
         let mut found = Vec::new();
-        for (id, model, turns) in Self::list(workspace_root)? {
-            let time =
-                Self::path_of(workspace_root, &id).and_then(|p| Ok(p.metadata()?.modified()?));
-            let title = Self::load(workspace_root, &id).ok().and_then(|s| s.title());
-            if let (Ok(modified), Some(title)) = (time, title) {
+        for (modified, id) in Self::by_time(workspace_root)? {
+            let Ok(session) = Self::load(workspace_root, &id) else {
+                continue;
+            };
+            if let Some(title) = session.title() {
                 found.push(SessionInfo {
                     id,
                     title,
-                    model,
-                    turns,
+                    model: session.model_spec,
+                    turns: session.turns_completed,
                     modified,
                 });
             }
         }
-        found.sort_by(|a, b| (b.modified, &b.id).cmp(&(a.modified, &a.id)));
         Ok(found)
     }
 
@@ -322,8 +330,12 @@ impl Session {
             crate::policy::inside(&self.workspace_root, &dir)
                 .with_context(|| format!("{} is a link out of the project", dir.display()))?;
         }
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("failed creating sessions dir {}", dir.display()))?;
+        let made = match self.workspace_root.is_dir() {
+            // Git ignores this one, so that `git add` does not take in whole conversations.
+            true => crate::own_files::dir(&self.workspace_root, "sessions").map(|_| ()),
+            false => std::fs::create_dir_all(&dir),
+        };
+        made.with_context(|| format!("failed creating sessions dir {}", dir.display()))?;
         let path = dir.join(format!("{}.json", self.id));
         let data = serde_json::to_string_pretty(self)?;
         write_atomically(&path, &data)
@@ -369,34 +381,81 @@ impl Session {
         Ok(session)
     }
 
-    pub fn list(workspace_root: &Path) -> Result<Vec<(String, String, usize)>> {
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
-        for dir in [
-            workspace_root.join(".kestrel").join("sessions"),
-            workspace_root.join(".harness").join("sessions"),
-        ] {
+    fn ids(workspace_root: &Path) -> Result<std::collections::BTreeSet<String>> {
+        let mut ids = std::collections::BTreeSet::new();
+        for dir in [".kestrel", ".harness"] {
+            let dir = workspace_root.join(dir).join("sessions");
             if !dir.exists() {
                 continue;
             }
             for entry in std::fs::read_dir(&dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                    let Some(id) = path.file_stem().and_then(|id| id.to_str()) else {
-                        continue;
-                    };
-                    if let Ok(raw) = std::fs::read_to_string(&path) {
-                        if let Ok(sess) = serde_json::from_str::<Session>(&raw) {
-                            if seen.insert(id.to_string()) {
-                                out.push((id.to_string(), sess.model_spec, sess.turns_completed));
-                            }
-                        }
-                    }
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    let id = path.file_stem().and_then(|id| id.to_str());
+                    ids.extend(id.map(str::to_string));
                 }
             }
         }
-        out.sort_by(|a, b| b.0.cmp(&a.0));
-        Ok(out)
+        Ok(ids)
+    }
+
+    /// The ID, model and number of turns of each session, the newest first.
+    pub fn list(workspace_root: &Path) -> Result<Vec<(String, String, usize)>> {
+        let ids = Self::ids(workspace_root)?;
+        let sessions = ids
+            .iter()
+            .rev()
+            .filter_map(|id| Self::load(workspace_root, id).ok());
+        Ok(sessions
+            .map(|s| (s.id, s.model_spec, s.turns_completed))
+            .collect())
+    }
+}
+
+/// Shows other Kestrels that a session is open here, for as long as it lives.
+#[derive(Debug)]
+pub(crate) struct OpenSession {
+    pub id: String,
+    lock: Option<(PathBuf, std::fs::File)>,
+}
+
+impl OpenSession {
+    /// `None` if another program has it open. Two that save the same one would lose the turns of
+    /// each other.
+    pub fn claim(workspace_root: &Path, id: &str) -> Option<std::sync::Arc<Self>> {
+        type Known = BTreeMap<(PathBuf, String), std::sync::Weak<OpenSession>>;
+        static OPEN: std::sync::Mutex<Known> = std::sync::Mutex::new(BTreeMap::new());
+        let mut open = OPEN.lock().unwrap();
+        let key = (workspace_root.to_path_buf(), id.to_string());
+        if let Some(known) = open.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Some(known);
+        }
+        let lock = Session::check_id(id)
+            .ok()
+            .and_then(|()| crate::own_files::dir(workspace_root, "open").ok())
+            .and_then(|dir| {
+                let path = dir.join(format!("{id}.lock"));
+                let mut options = std::fs::OpenOptions::new();
+                let file = options.create(true).truncate(false).write(true).open(&path);
+                Some((path, file.ok()?))
+            });
+        if let Some((_, file)) = &lock {
+            if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+                return None;
+            }
+        }
+        let id = id.to_string();
+        let claim = std::sync::Arc::new(Self { id, lock });
+        open.retain(|_, known| known.strong_count() > 0);
+        open.insert(key, std::sync::Arc::downgrade(&claim));
+        Some(claim)
+    }
+}
+
+impl Drop for OpenSession {
+    fn drop(&mut self) {
+        if let Some((path, _)) = &self.lock {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

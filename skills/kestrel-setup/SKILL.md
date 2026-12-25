@@ -11,17 +11,21 @@ tags: [kestrel, config, mcp, plugin, tools, hooks]
 
 **Models:** `kestrel models` lists them. Set `default_model = "provider/model"`.
 
-**An MCP server** gives tools, and skills if it has them:
+**An MCP server** gives tools, and skills if it has them. `kestrel mcp add docs -- npx -y some-mcp-server` or `kestrel mcp add docs --url https://example.com/mcp` adds one for all projects and tries it, `--local` for this project, and `kestrel mcp remove docs` removes it. In the file:
 
 ```toml
 [[mcp_servers]]
 name = "docs"
 command = "npx"
 args = ["-y", "some-mcp-server"]
+# env = { LOG_LEVEL = "info" }           # more variables for the command
 # or, for a server on the web: url = "https://example.com/mcp"
+# headers = { X-Key = "${DOCS_KEY}" }    # with the value of a variable
 ```
 
 If a server on the web needs a sign-in, the user runs `kestrel mcp login docs` in their own terminal. It opens the browser if the server has OAuth, and asks for a key otherwise, or with `--token`. For a key in a variable, set `api_key_env = "DOCS_TOKEN"`. `kestrel mcp list` shows whether each server works.
+
+A server on this computer does not see the user's variables that look like keys, unless `sandbox_passthrough_env = ["DOCS_KEY"]` names them. `timeout_secs = 120` limits how long its tools may take.
 
 If one slow call to a server on this computer makes the others wait, `copies = 4` lets it run up to four times. Do not set it for a server that remembers something between calls, such as an open browser.
 
@@ -51,5 +55,9 @@ event = "PostToolUse"
 matcher = "edit_file"
 command = "./scripts/format.sh"
 ```
+
+Add `required = true` to a hook that guards something, so that nothing goes through if the hook itself fails.
+
+**The sandbox** keeps commands in the project. `sandbox_writable = ["~/.gradle"]` lets them write to another folder, `sandbox_readable = ["~/.ssh"]` lets them read a folder with keys, and `sandbox_localhost = true` lets tests start a server on macOS. These loosen a protection, so set them only if the user agrees.
 
 Starting a new server, plugin or hook runs somebody's program. Tell the user what it will run, and let them decide.

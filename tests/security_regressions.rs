@@ -259,16 +259,17 @@ fn hooks_and_audit_cover_tools_called_inside_code_mode() {
     let mut h = harness_with(ws.path(), PermissionMode::WorkspaceWrite);
     h.set_hooks(vec![
         HookConfig {
-            event: HookEvent::PreToolUse,
             matcher: Some("write_file".into()),
-            command: "echo no-writes >&2; exit 2".into(),
             timeout_secs: Some(5),
+            ..HookConfig::new(HookEvent::PreToolUse, "echo no-writes >&2; exit 2")
         },
         HookConfig {
-            event: HookEvent::PostToolUse,
             matcher: Some("read_file".into()),
-            command: r#"printf '{"additionalContext":"ctx-from-hook"}'"#.into(),
             timeout_secs: Some(5),
+            ..HookConfig::new(
+                HookEvent::PostToolUse,
+                r#"printf '{"additionalContext":"ctx-from-hook"}'"#,
+            )
         },
     ]);
     let out = h.execute_code(json!({ "code": r#"
@@ -298,6 +299,19 @@ fn bash_timeout_is_enforced_for_child_processes() {
     );
     assert!(out.is_error && out.content.contains("timed out after 1s"));
     assert!(start.elapsed() < Duration::from_secs(8));
+}
+
+/// On Windows, ending the shell alone would leave the programs that it started.
+#[test]
+fn a_command_that_takes_too_long_ends_with_all_it_started() {
+    let ws = TempDir::new().unwrap();
+    let h = harness_with(ws.path(), PermissionMode::WorkspaceWrite);
+    let command = "echo > started; sh -c 'sleep 5; echo > late'; true";
+    let out = h.execute_tool("bash", json!({ "command": command, "timeout_secs": 2 }));
+    assert!(out.is_error, "{}", out.content);
+    assert!(ws.path().join("started").exists());
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(!ws.path().join("late").exists());
 }
 
 #[test]

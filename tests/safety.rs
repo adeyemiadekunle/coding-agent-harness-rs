@@ -210,7 +210,11 @@ fn links_do_not_lead_out_of_the_project() {
     let log = kestrel::hooks::AuditLogger::new(ws.path());
     log.log("s", "tool_call", None, None, true, false, None, None);
     assert_eq!(std::fs::read_to_string(&shell_file).unwrap(), "");
-    assert_eq!(kestrel::context::skipped_instructions(&root), ["CLAUDE.md"]);
+    let notes = kestrel::context::instruction_notes(&root);
+    assert!(
+        notes.len() == 1 && notes[0].starts_with("CLAUDE.md is not used"),
+        "{notes:?}"
+    );
 
     // Nor the file that keeps two writers of the memory apart, which is emptied when used.
     std::fs::write(&shell_file, "mine").unwrap();

@@ -95,7 +95,7 @@ impl CommandRule {
         self.covers(command)
             || command
                 .split(separators)
-                .any(|part| self.covers(without_prefixes(part)))
+                .any(|part| forms_of(part).iter().any(|form| self.covers(form)))
     }
 }
 
@@ -103,20 +103,64 @@ fn one_spaced(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Leaves out what can stand before the actual command.
-fn without_prefixes(part: &str) -> &str {
-    let mut rest = part.trim();
-    while let Some((word, more)) = rest.split_once(char::is_whitespace) {
-        let starts_another = ["sudo", "env", "command", "exec", "nohup", "time"].contains(&word);
-        let sets_variable = word
-            .split_once('=')
-            .is_some_and(|(name, _)| !name.is_empty() && !name.starts_with('-'));
-        if !starts_another && !sets_variable {
-            break;
+/// Programs that start the program named after them.
+const STARTERS: &[&str] = &[
+    "sudo",
+    "doas",
+    "env",
+    "command",
+    "exec",
+    "nohup",
+    "time",
+    "timeout",
+    "nice",
+    "ionice",
+    "stdbuf",
+    "xargs",
+    "setsid",
+    "caffeinate",
+];
+
+/// The ways to write a command that mean the same to a rule: without what can stand before the
+/// program, without the folder it is in, and without options before what it should do. So
+/// `sudo /usr/bin/git -C lib push` is also `git push`.
+fn forms_of(part: &str) -> Vec<String> {
+    fn add(words: &[&str], forms: &mut Vec<String>, depth: usize) {
+        let sets_variable = |word: &str| {
+            word.split_once('=')
+                .is_some_and(|(name, _)| !name.is_empty() && !name.starts_with('-'))
+        };
+        let skipped = words.iter().take_while(|word| sets_variable(word)).count();
+        let Some((program, rest)) = words[skipped..].split_first() else {
+            return;
+        };
+        let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let program = program.strip_suffix(".exe").unwrap_or(program);
+        // An option may or may not have a value of its own, so both are tried.
+        let after_options = (0..rest.len().min(16)).take_while(|n| {
+            let is_option = |at: usize| rest[at].starts_with('-');
+            n.checked_sub(1).is_none_or(|last| {
+                is_option(last)
+                    || last.checked_sub(1).is_some_and(is_option)
+                    || STARTERS.contains(&program)
+                        && (rest[last].starts_with(|c: char| c.is_ascii_digit())
+                            || sets_variable(rest[last]))
+            })
+        });
+        for n in after_options {
+            if STARTERS.contains(&program) && depth < 4 {
+                add(&rest[n..], forms, depth + 1);
+            }
+            forms.push(format!("{program} {}", rest[n..].join(" ")));
         }
-        rest = more.trim_start();
+        if rest.is_empty() {
+            forms.push(program.into());
+        }
     }
-    rest
+    let words: Vec<&str> = part.split_whitespace().collect();
+    let mut forms = Vec::new();
+    add(&words, &mut forms, 0);
+    forms
 }
 
 /// What the rules say about a command. Restrictions come before permissions.
@@ -149,6 +193,36 @@ mod tests {
             project: None,
             exact: false,
         }
+    }
+
+    #[test]
+    fn restrictions_know_other_ways_to_write_a_command() {
+        let push = rule("git push *", RuleAction::Deny, false);
+        for command in [
+            "git push",
+            "git -C sub push origin",
+            "git --no-pager -c a=b push",
+            "/usr/bin/git push",
+            "timeout 60 git push",
+            "timeout -k 5 60s /usr/bin/git -C x push",
+            "sudo -u me env -i A=b git push",
+            "true && nice -n 5 git push -f",
+            "sh -c 'git push'",
+        ] {
+            assert!(push.restricts(command), "{command}");
+        }
+        for command in [
+            "git status",
+            "git log push",
+            "echo push",
+            "timeout 60 git pull",
+        ] {
+            assert!(!push.restricts(command), "{command}");
+        }
+        let destroy = rule("terraform destroy *", RuleAction::Deny, false);
+        assert!(destroy.restricts("terraform -chdir=prod destroy -auto-approve"));
+        let remove = rule("rm -rf *", RuleAction::Deny, false);
+        assert!(remove.restricts("find . | xargs rm -rf") && !remove.restricts("rm a"));
     }
 
     #[test]

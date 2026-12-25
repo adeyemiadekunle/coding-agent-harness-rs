@@ -23,6 +23,20 @@
 //! # assert!(server.url.is_none());
 //! ```
 
+/// Like `println!` and the others, for text with colors.
+macro_rules! say_out {
+    ($($text:tt)*) => { println!("{}", crate::status::styled(format!($($text)*), true)) };
+}
+macro_rules! write_out {
+    ($($text:tt)*) => { print!("{}", crate::status::styled(format!($($text)*), true)) };
+}
+macro_rules! say_err {
+    ($($text:tt)*) => { eprintln!("{}", crate::status::styled(format!($($text)*), false)) };
+}
+macro_rules! write_err {
+    ($($text:tt)*) => { eprint!("{}", crate::status::styled(format!($($text)*), false)) };
+}
+
 #[doc(hidden)]
 pub mod acp;
 pub mod agent;
@@ -85,6 +99,7 @@ pub mod turn;
 #[doc(hidden)]
 pub mod verify;
 pub mod worktree;
+mod writes;
 
 /// Idiomatic Kestrel alias for [`agent::AgentHarness`].
 pub type KestrelAgent = agent::AgentHarness;

@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 fn main() -> Result<()> {
     kestrel::process::hide_secret_environment();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     kestrel::process::install_signal_forwarding();
 
     let workspace = match &cli.workspace {
@@ -71,6 +71,9 @@ fn main() -> Result<()> {
             if let Some(act) = action {
                 cmd_models_action(act, &workspace)?;
             } else {
+                if let Some(spec) = spec {
+                    config.check_model(spec)?;
+                }
                 let main = cli.model.as_ref().unwrap_or(&config.default_model).clone();
                 config.resolve_main_model(&main, None, None, None);
                 cmd_models(
@@ -106,6 +109,54 @@ fn main() -> Result<()> {
                 McpAction::List => {
                     for line in kestrel::mcp::keys::list(&config) {
                         println!("{}", sanitize_terminal_inline(&line));
+                    }
+                    Ok(())
+                }
+                McpAction::Add {
+                    name,
+                    url,
+                    api_key_env,
+                    env,
+                    local,
+                    command,
+                } => {
+                    let mut env_map = std::collections::BTreeMap::new();
+                    for pair in env {
+                        let (name, value) =
+                            pair.split_once('=').context("--env takes NAME=VALUE")?;
+                        env_map.insert(name.to_string(), value.to_string());
+                    }
+                    let server = McpServerConfig {
+                        name: name.clone(),
+                        command: command.first().cloned(),
+                        args: command.iter().skip(1).cloned().collect(),
+                        env: env_map,
+                        url: url.clone(),
+                        api_key_env: api_key_env.clone(),
+                        ..Default::default()
+                    };
+                    let path = HarnessConfig::default_user_config_path(&workspace, *local);
+                    preserving_trust(&workspace, || HarnessConfig::add_mcp_server(&path, &server))?;
+                    println!("Added the MCP server `{name}` to {}.", path.display());
+                    for line in kestrel::mcp::keys::try_out(&config, server) {
+                        println!("{}", sanitize_terminal_inline(&line));
+                    }
+                    Ok(())
+                }
+                McpAction::Remove { name, local } => {
+                    let paths = HarnessConfig::user_config_removal_paths(&workspace, *local);
+                    let mut found = false;
+                    for path in &paths {
+                        let remove = || HarnessConfig::remove_mcp_server(path, name);
+                        if preserving_trust(&workspace, remove)? {
+                            println!("Removed the MCP server `{name}` from {}.", path.display());
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        let places = paths.iter().map(|p| p.display().to_string());
+                        let places = places.collect::<Vec<_>>().join(" or ");
+                        anyhow::bail!("there is no MCP server `{name}` in {places}");
                     }
                     Ok(())
                 }
@@ -168,7 +219,7 @@ fn main() -> Result<()> {
             } else {
                 script.clone()
             };
-            let mode = cli.mode.unwrap_or(PermissionMode::WorkspaceWrite);
+            let mode = cli.mode.unwrap_or(config.default_mode);
             let mut policy = WorkspacePolicy::new(workspace.clone(), mode)?;
             policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
             policy.use_config(&config);
@@ -316,10 +367,10 @@ fn main() -> Result<()> {
         .as_ref()
         .filter(|_| cli.model.is_none() && cli.base_url.is_none())
         .and_then(|s| config.model_of_session(&s.model_spec));
-    if let Some(model) = &of_session {
+    let reused = of_session.as_ref().map(|model| {
         let model = sanitize_terminal_inline(model);
-        eprintln!("Using {model}, as before in this session. Choose another one with --model.");
-    }
+        format!("Using {model}, as before in this session. Choose another one with --model.")
+    });
     let mut requested_model = cli
         .model
         .clone()
@@ -340,6 +391,9 @@ fn main() -> Result<()> {
             requested_model = "mock://demo".into();
         }
     }
+    if cli.base_url.is_none() {
+        config.check_model(&requested_model)?;
+    }
     let (resolved_spec, client_opts) = config.resolve_main_model(
         &requested_model,
         cli.base_url.clone(),
@@ -351,6 +405,13 @@ fn main() -> Result<()> {
         kestrel::auth::prompt_for_key(provider, client_opts.base_url.as_deref())?;
     }
 
+    let earlier_mode = earlier.as_ref().and_then(|s| s.mode);
+    let stricter = earlier_mode.filter(|mode| mode.is_stricter_than(config.default_mode));
+    let mode_note = stricter.filter(|_| cli.mode.is_none()).map(|mode| {
+        cli.mode = Some(mode);
+        let mode = mode.as_str();
+        format!("Using {mode} mode, as before in this session. Choose another one with --mode.")
+    });
     let mode = cli.mode.unwrap_or(config.default_mode);
     let watched = std::io::stderr().is_terminal() && mode == PermissionMode::WorkspaceWrite;
     let sandbox = cli.sandbox.unwrap_or(config.sandbox_mode);
@@ -369,10 +430,16 @@ fn main() -> Result<()> {
     }
     let client = LlmClient::from_spec(&resolved_spec, client_opts);
     let mut harness = build_harness(&cli, &config, client, &workspace, approval)?;
+    harness
+        .notes
+        .splice(0..0, reused.into_iter().chain(mode_note));
     // A server leaves its sessions to the program that uses it.
     harness.save_each_step = !matches!(cli.command, Some(Commands::Serve { .. }));
     if let Some(loaded) = earlier {
         harness.resume(loaded);
+    }
+    for note in &harness.notes {
+        eprintln!("note: {note}");
     }
 
     match cli.command {
@@ -394,13 +461,22 @@ fn main() -> Result<()> {
             if let Err(e) = &saved {
                 eprintln!("warning: this session could not be saved: {e:#}");
             }
-            if result.is_err() && saved.is_ok() {
-                eprintln!(
-                    "The conversation so far is saved. To go on: kestrel --resume {} run \"continue\"",
-                    harness.session.id
-                );
+            if let Err(e) = result {
+                eprintln!("Error: {}", sanitize_terminal_multiline(&format!("{e:#}")));
+                if saved.is_ok() && harness.session.has_messages() {
+                    eprintln!(
+                        "\nThe conversation so far is saved. To go on: kestrel --resume {} run \"continue\"",
+                        harness.session.id
+                    );
+                }
+                drop(harness);
+                std::process::exit(1);
             }
-            result?;
+            if harness.outcome == kestrel::agent::TurnOutcome::StepLimit {
+                // So that a script can tell this from work that is done.
+                drop(harness);
+                std::process::exit(3);
+            }
         }
         Some(Commands::Serve {
             stdio: _,
@@ -715,6 +791,15 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
     println!(
         "Sandbox:       {}",
         kestrel::sandbox::describe(config.sandbox_mode)
+    );
+    let curl = std::process::Command::new("curl").arg("--version").output();
+    let has_curl = curl.is_ok_and(|run| run.status.success());
+    println!(
+        "curl:          {}",
+        match has_curl {
+            true => "found",
+            false => "not found. Install it, as Kestrel reaches all providers over https with it",
+        }
     );
     println!("\nConfig Search Paths:");
     for p in HarnessConfig::config_search_paths(workspace) {
@@ -1057,7 +1142,7 @@ fn cmd_tools(action: Option<&ToolAction>, workspace: &Path, config: &HarnessConf
             let target = HarnessConfig::default_user_config_path(workspace, *local);
             preserving_trust(workspace, || HarnessConfig::add_custom_tool(&target, cfg))?;
             println!("Registered custom tool `{name}` in {}", target.display());
-            println!("It is now automatically merged into the built-in ToolCatalog for Code Mode, Classic Mode, TUI, and SDK.");
+            println!("The model finds it with `tool_search`, and can call it from scripts too.");
         }
         Some(ToolAction::Remove { name, local }) => {
             let paths = HarnessConfig::user_config_removal_paths(workspace, *local);
@@ -1574,9 +1659,6 @@ fn build_harness(
     if let Some(approval) = approval {
         policy.approval = approval;
     }
-    for name in kestrel::context::skipped_instructions(workspace) {
-        eprintln!("note: {name} is not used: it is a link to a file outside of this project");
-    }
 
     let agent_cfg = AgentConfig {
         max_steps: cli.max_steps.unwrap_or(config.max_steps),
@@ -1595,9 +1677,10 @@ fn build_harness(
     }
     let mut extra_tools = config.build_custom_tools();
     let mcp = config.connect_mcp();
-    for problem in &mcp.problems {
-        eprintln!("note: {}", sanitize_terminal_inline(problem));
-    }
+    harness.notes = kestrel::context::instruction_notes(workspace);
+    let problems = mcp.problems.iter();
+    let problems = problems.map(|problem| sanitize_terminal_inline(problem));
+    harness.notes.extend(problems);
     harness.add_mcp_skills(mcp.skills);
     harness.add_mcp_prompts(mcp.prompts);
     extra_tools.extend(mcp.tools);
@@ -1635,5 +1718,8 @@ fn open_for_editor(
     let client = LlmClient::from_spec(&spec, options);
     let mut harness = build_harness(cli, &config, client, workspace, Some(approval))?;
     harness.save_each_step = true;
+    for note in &harness.notes {
+        eprintln!("note: {note}");
+    }
     Ok((harness, config))
 }

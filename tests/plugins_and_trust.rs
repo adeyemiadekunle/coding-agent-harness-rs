@@ -1,3 +1,4 @@
+use kestrel::commands::CommandRegistry;
 use kestrel::config::HarnessConfig;
 use kestrel::paths::PathExt;
 use kestrel::plugins::{
@@ -420,16 +421,18 @@ read_only = true
     );
 
     // Enabled plugin command resolves by both namespaced and short slash names.
-    let (cname, expanded) = mgr
-        .expand_plugin_command("/bundle-plug:scan src/plugins.rs")
+    let commands = CommandRegistry::discover(ws.path(), &mgr.enabled_command_dirs());
+    let skills = SkillManager::default();
+    let (cname, expanded) = commands
+        .expand_slash_input("/bundle-plug:scan src/plugins.rs", &skills)
         .expect("namespaced command should resolve");
     assert_eq!(cname, "bundle-plug:scan");
     assert!(expanded.contains("Audit target: src/plugins.rs"));
 
-    let (short_name, short_expanded) = mgr
-        .expand_plugin_command("/scan Cargo.toml")
+    let (short_name, short_expanded) = commands
+        .expand_slash_input("/scan Cargo.toml", &skills)
         .expect("short plugin command should resolve");
-    assert_eq!(short_name, "bundle-plug:scan");
+    assert_eq!(short_name, "scan");
     assert!(short_expanded.contains("Audit target: Cargo.toml"));
 }
 

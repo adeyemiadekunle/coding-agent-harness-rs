@@ -18,13 +18,13 @@ pub enum LlmError {
     #[error("model or provider does not support native tools: {0}")]
     UnsupportedTools(String),
 
-    #[error("rate limited: {message}")]
+    #[error("rate limited: {}", readable(message))]
     RateLimited {
         message: String,
         retry_after_ms: Option<u64>,
     },
 
-    #[error("HTTP {status}: {body}")]
+    #[error("HTTP {status}: {}", readable(body))]
     HttpStatus { status: u16, body: String },
 
     #[error("transport error: {0}")]
@@ -35,9 +35,69 @@ pub enum LlmError {
 
     #[error("{0}")]
     NoModel(String),
+
+    /// Something is missing on this computer.
+    #[error("{0}")]
+    Setup(String),
+}
+
+/// The message in the JSON of a provider, or the start of the text if there is none.
+fn readable(body: &str) -> String {
+    // A note about fallback models may follow the JSON.
+    let mut values = serde_json::Deserializer::from_str(body).into_iter::<serde_json::Value>();
+    let parsed = values.next().and_then(Result::ok);
+    let rest = body.get(values.byte_offset()..).unwrap_or_default();
+    let message = parsed.and_then(|v| {
+        let v = v.get(0).unwrap_or(&v);
+        let error = v.get("error").unwrap_or(v);
+        let message = error.get("message").or(v.get("message")).unwrap_or(error);
+        Some(format!("{}{rest}", message.as_str()?))
+    });
+    let text = message.unwrap_or_else(|| body.to_string());
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(1000)
+        .collect();
+    if text.trim().is_empty() {
+        "no reason given".into()
+    } else {
+        text
+    }
 }
 
 impl LlmError {
+    fn mentions(&self, words: &[&str]) -> bool {
+        let (Self::HttpStatus { body, .. } | Self::RateLimited { message: body, .. }) = self else {
+            return false;
+        };
+        let body = body.to_ascii_lowercase();
+        words.iter().any(|word| body.contains(word))
+    }
+
+    /// True when the provider did not accept the API key.
+    pub fn is_key_refused(&self) -> bool {
+        let is_refused = matches!(self, Self::HttpStatus { status: 401, .. });
+        is_refused || self.mentions(&["api key not valid", "invalid api key", "invalid x-api-key"])
+    }
+
+    /// True when the user's account has nothing left to pay with.
+    pub fn is_out_of_credit(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 402, .. })
+            || self.mentions(&[
+                "insufficient_quota",
+                "credit balance",
+                "insufficient balance",
+            ])
+    }
+
+    /// True when the provider has no model with this name.
+    pub fn is_unknown_model(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 404, .. })
+            || matches!(self, Self::HttpStatus { status: 400, .. })
+                && self.mentions(&["model_not_found", "not a valid model", "model not exist"])
+    }
+
     /// True when the provider could not read a tool call that the model wrote. The request itself was
     /// fine, so another attempt can work.
     pub fn is_unreadable_tool_call(&self) -> bool {
@@ -780,6 +840,8 @@ fn send_https_curl_inner(
     let mut curl = Command::new("curl")
         .args([
             "--silent",
+            // Brackets in an address are a part of it.
+            "--globoff",
             "--show-error",
             "--no-buffer",
             "--include",
@@ -793,7 +855,16 @@ fn send_https_curl_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| LlmError::Transport(format!("failed spawning curl for HTTPS: {e}")))?;
+        .map_err(|e| {
+            match e.kind() {
+            // Trying again would not help.
+            std::io::ErrorKind::NotFound => LlmError::Setup(
+                "Kestrel needs the program `curl` for https addresses, and it is not installed here"
+                    .into(),
+            ),
+            _ => LlmError::Transport(format!("failed spawning curl for HTTPS: {e}")),
+        }
+        })?;
     let (stdin, stdout, stderr) = (curl.stdin.take(), curl.stdout.take(), curl.stderr.take());
     let child = ChildGuard(Arc::new(Mutex::new(curl)));
     let running = child.0.clone();

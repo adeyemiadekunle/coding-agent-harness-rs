@@ -13,11 +13,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If the output of a command or of your own tool is too long to show, the model gets the place of a file with all of it, so it can search there instead of running the command again. Kestrel keeps the last 50 in `.kestrel/output/`, without the API keys it knows.
 - `copies = 4` lets an MCP server on your computer that can only do one thing at a time run up to four times, so that one slow call no longer holds up the others. It is off by default, as each copy has a memory of its own.
 - `/models remove <alias>` works in the terminal app too.
+- `kestrel mcp add` and `kestrel mcp remove` change your MCP servers, and `add` tries the new one. A problem with a server shows in the terminal app too.
+- `/plan`, `/diff`, `/tokens` and `/mode` work while Kestrel does. `/tasks` lists what runs in the background, and `/tasks stop <number>` ends it.
+- The model can wait for a background task to end, and is told when one has.
+- `kestrel run` ends with code 3 if the steps ran out. The event `turn_finished` says how the turn ended (`outcome`), what it cost and its session, and the new event `notice` has things you should know.
+- New settings for the sandbox: `sandbox_writable` and `sandbox_readable` for folders, and `sandbox_localhost` for tests that start a server on macOS. Only your own settings, or a project that you trust, can have them.
+- `long_cache = true` keeps the conversation in Claude's cache for an hour, for work with long pauses.
+- `required = true` for a hook: if the hook itself fails, the call does not go through.
+- `timeout_secs` for MCP servers, and `cached_input_cost_per_m` for models of your own.
+- A page with [all methods, events and addresses](https://adeyemiadekunle.github.io/kestrel/api/) of `kestrel serve`, for programs in any language.
+- `redo()` in the Node.js SDK.
+- `NO_COLOR` turns colors off.
+- GitHub can confirm that a downloaded program was built from this repository: `gh attestation verify <file> --repo adeyemiadekunle/kestrel`.
 - For Rust programs: `ToolContext::new`, `HookConfig::new` and `CompletionResponse::new`, and a `Default` for `ToolDefinition`, `ToolOutput`, `ToolCall`, `ToolResultData`, `LspServerConfig` and `PlanStep`.
 - For Rust programs: a `Default` for `McpPromptSpec`, `McpPromptArg`, `OAuthTokenBundle`, `VmToolOutput` and `VmToolSearchHit`, and `ApprovalRequest::new`, `WebFetchTool::new` and `WebSearchTool::new`.
 - `handle_jsonrpc_line` of the Rust SDK answers the same requests as `kestrel serve`, except `tools.register`, `session.stop` and `session.steer`. It knew only four of them, and did not expand `/commands`.
 
 ### Changed
+- **Instructions for the model count from the whole repository**: if you start in a subfolder, `AGENTS.md` and the like in the folders above are read too. Up to 32,000 bytes are used, not 8,000, and Kestrel tells you if there is more. The same text in two files is sent once.
+- **Commands in the sandbox cannot read your keys** in `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube` and `~/.gnupg`. Programs that need them, such as `git push`, still can once you allow the network. To sign commits with an SSH key, set `sandbox_readable = ["~/.ssh"]`.
+- `a` allows something for this session everywhere, and `s` saves a rule. In `kestrel repl` and `kestrel run`, `a` used to save one.
+- Subagents that change files get as many steps as you allow for a turn, not 12. If one runs out of steps, its unfinished work is not merged.
+- A session that goes on keeps its mode if that is the stricter one, and one that is open in another Kestrel goes on as a copy, so that neither overwrites the other.
+- Git ignores the conversations and logs in `.kestrel/`, without a change to your `.gitignore`.
+- After a short rate limit, Kestrel waits and stays with its model, instead of sending the whole conversation to the fallback model.
+- The terminal app uses the text color of your terminal, so it can be read on a light one. A narrow window shows the conversation in its whole width.
+- `kestrel exec-code` follows `default_mode`.
+- A model or provider that does not exist is refused, with a suggestion. It used to be looked for on your own computer.
+- For Rust programs: Kestrel needs Rust 1.91 or newer, and says so.
+- For Rust programs: `HarnessConfig`, `McpServerConfig`, `HookConfig`, `ModelProfile` and `TurnFinished` have new fields. `PluginManager::expand_plugin_command` is gone; use `CommandRegistry`.
 - **For Rust programs, new versions will break less.** Most enums, and the types that Kestrel hands to you, can now get new variants and fields without breaking your program. For that, a `match` on such an enum now needs a `_ =>` arm, a pattern for a `HarnessEvent` or a result type needs `..`, and you can no longer build result types yourself. End types that you fill in with `..Default::default()`.
 - For Rust programs: the modules of `kestrel-code` that only serve the program are no longer in its documentation, and can change at any time.
 - For Rust programs: `McpServerConfig` has a new field, `copies`.
@@ -28,6 +52,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/skills`, `/plugins`, `/undo`, `/save` and `/sessions` say the same in the terminal app and in `kestrel repl`.
 
 ### Fixed
+- **Costs of OpenAI, Gemini and DeepSeek models are right.** The cheaper price of cached text was not known, so they were shown several times too high. Summaries count now too.
+- **The answers of a provider's errors are readable**, and say what to do: a wrong key, no credit left, or a model that does not exist. They were shown as raw JSON.
+- A file is replaced in one step, so that a full disk or a crash cannot leave it half written. `apply_patch` keeps the line endings of each line.
+- With OpenAI models, the model keeps its reasoning between tool calls.
+- After `/clear` and `/resume`, the model knows its skills again. After `/undo`, it knows what was taken back.
+- Going on with a session on a model of another provider works. Some refused the reasoning of the first one.
+- A model that you add during a session also works for subagents.
+- MCP servers: a web server that ended its session is asked for a new one, slow tools are not cut off after 60 seconds, and a line that is not JSON no longer ends a local server.
+- `kestrel serve` answers a line that is not JSON with an error. It used to end.
+- A hook that fails is reported. It used to be skipped without a word.
+- `kestrel rules` recognizes more ways to write the same command.
+- More variables that hold keys and passwords are hidden from commands.
+- `kestrel doctor` says if `curl` is missing.
+- In a program with several agents of the Rust SDK, each one uses the keys of its own project.
+- The search for tools finds words in all scripts, such as Cyrillic and Japanese. In the browser package, it also finds tools by name.
+- The types of the Node.js SDK match what Kestrel sends.
 - **`/undo` no longer loses what you wrote while a command ran.** Kestrel cannot tell your changes from those of the command, so it undid both without a word. Now it names these files, keeps a copy of each in `.kestrel/undone/`, and `/redo` brings them back. The same goes for scripts that are rolled back.
 - **The model can commit when you start Kestrel in a subfolder of a repository, in a linked worktree or in a submodule.** The sandbox did not let commands write to the repository there. They still cannot change its settings and hooks, nor files outside of the folder you started in.
 - The sandbox also protects the Git settings and hooks of submodules, other worktrees, and repositories inside of your project. Until now it only did so for the project's own.

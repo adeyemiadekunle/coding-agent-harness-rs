@@ -1,4 +1,6 @@
+#[doc(hidden)]
 pub mod keys;
+#[doc(hidden)]
 pub mod oauth;
 mod skills;
 mod stdio;
@@ -24,6 +26,8 @@ const STATELESS_VERSION: &str = "2026-07-28";
 const SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
 
 const MAX_MCP_TEXT_BYTES: usize = 256 * 1024;
+/// How long a server on the web may say nothing while it works on a tool call.
+const WEB_SILENCE_LIMIT: Duration = Duration::from_secs(600);
 const MAX_MCP_IMAGES_PER_RESULT: usize = 4;
 const MAX_MCP_PAGES: usize = 10;
 const MAX_MCP_LIST_ITEMS: usize = 500;
@@ -156,6 +160,10 @@ pub struct McpServerConfig {
     /// server that remembers something between calls, such as an open browser.
     #[serde(default)]
     pub copies: Option<usize>,
+    /// How long a tool may take, in seconds. Without it, a tool on this computer has no limit, and
+    /// one on the web may be silent for 10 minutes.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 struct OAuthRuntime {
@@ -195,6 +203,8 @@ pub struct McpClient {
     skills: AtomicBool,
     resources: AtomicBool,
     prompts: AtomicBool,
+    /// How long a tool may take.
+    call_limit: std::sync::OnceLock<Duration>,
 }
 
 impl McpClient {
@@ -219,6 +229,7 @@ impl McpClient {
             skills: Default::default(),
             resources: Default::default(),
             prompts: Default::default(),
+            call_limit: Default::default(),
         });
         client.start(Some(&first))?;
         // An older server may leave the question about its extensions open.
@@ -255,6 +266,7 @@ impl McpClient {
             skills: Default::default(),
             resources: Default::default(),
             prompts: Default::default(),
+            call_limit: Default::default(),
         });
         client.start(None)?;
         Ok(client)
@@ -290,6 +302,7 @@ impl McpClient {
             skills: Default::default(),
             resources: Default::default(),
             prompts: Default::default(),
+            call_limit: Default::default(),
         });
         client.start(None)?;
         Ok(client)
@@ -381,6 +394,10 @@ impl McpClient {
         }
     }
 
+    pub(crate) fn limit_calls(&self, limit: Duration) {
+        let _ = self.call_limit.set(limit);
+    }
+
     fn has_skills(&self) -> bool {
         self.skills.load(Ordering::Relaxed)
     }
@@ -433,6 +450,7 @@ impl McpClient {
         };
 
         let mut retried_refresh = false;
+        let mut has_new_session = false;
         let response = loop {
             let session_id = session.lock().unwrap().clone();
             let mut headers = vec![
@@ -480,6 +498,27 @@ impl McpClient {
                         }
                     }
                 }
+            }
+
+            // The server has ended the session, for example because it was started again. It has not
+            // looked at the request, so that can be sent once more.
+            let is_first = matches!(method_hdr, "initialize" | "notifications/initialized");
+            if resp.status == 404 && session_id.is_some() && !has_new_session && !is_first {
+                has_new_session = true;
+                // Unless another request has just started a new one.
+                let is_same = {
+                    let mut session = session.lock().unwrap();
+                    let is_same = *session == session_id;
+                    if is_same {
+                        *session = None;
+                    }
+                    is_same
+                };
+                if is_same {
+                    self.shake_hands(None)
+                        .context("the MCP server ended the session, and starts no new one")?;
+                }
+                continue;
             }
 
             if matches!(resp.status, 401 | 403) {
@@ -565,10 +604,22 @@ impl McpClient {
         let resp: Value = match on {
             Some(session) => session
                 .ask(id, &req, limit)?
-                .with_context(|| format!("no answer to '{method}' from '{}'", self.server_name))?,
+                .with_context(|| {
+                    let secs = limit.map_or(0, |limit| limit.as_secs());
+                    format!(
+                        "no answer to '{method}' from '{}' within {secs} seconds. It may still be working on it",
+                        self.server_name
+                    )
+                })?,
             None => {
-                let secs = limit.map_or(60, |limit| limit.as_secs());
-                let response = self.post(&req, secs)?;
+                let secs = limit.unwrap_or(WEB_SILENCE_LIMIT).as_secs();
+                let started = Instant::now();
+                let response = self.post(&req, secs).map_err(|e| {
+                    if started.elapsed().as_secs() + 1 < secs {
+                        return e;
+                    }
+                    e.context("no answer in time. The server may still be working on it")
+                })?;
                 read_http_answer(&response.body, id).with_context(|| {
                     format!("the MCP server answered with HTTP {}", response.status)
                 })?
@@ -582,7 +633,7 @@ impl McpClient {
     }
 
     fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
-        self.rpc(method, params, None)
+        self.rpc(method, params, self.call_limit.get().copied())
     }
 
     pub fn list_tools(&self) -> Result<Vec<ToolDefinition>> {
@@ -1020,7 +1071,9 @@ impl Tool for McpBridgedTool {
                 "[the user stopped the turn; the MCP server may still be working on this call]",
             ),
             Some(Ok(out)) => out,
-            Some(Err(e)) => ToolOutput::err(format!("MCP tool '{}' failed: {e}", self.remote_name)),
+            Some(Err(e)) => {
+                ToolOutput::err(format!("MCP tool '{}' failed: {e:#}", self.remote_name))
+            }
         }
     }
 }
@@ -1040,38 +1093,68 @@ pub fn write_jsonrpc_message<W: Write>(
     Ok(())
 }
 
+/// A message that is not JSON. The stream goes on after it.
+#[derive(Debug, thiserror::Error)]
+#[error("this is not valid JSON: {0}")]
+pub(crate) struct NotJson(pub String);
+
 /// Reads either a newline-delimited JSON-RPC frame or an LSP/MCP `Content-Length:` frame.
 pub fn read_jsonrpc_message<R: BufRead>(r: &mut R) -> Result<(Value, bool)> {
+    let parse = |text: &[u8]| {
+        serde_json::from_slice(text).map_err(|_| {
+            let text = String::from_utf8_lossy(text);
+            NotJson(text.trim().chars().take(200).collect())
+        })
+    };
     loop {
-        let mut line = String::new();
-        let n = r.read_line(&mut line)?;
-        if n == 0 {
+        let mut line = Vec::new();
+        if r.read_until(b'\n', &mut line)? == 0 {
             bail!("EOF on JSON-RPC stream");
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(len_str) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
-            let content_len: usize = len_str.trim().parse().context("invalid Content-Length")?;
+        let length = trimmed
+            .strip_prefix(b"Content-Length:")
+            .or_else(|| trimmed.strip_prefix(b"content-length:"));
+        if let Some(length) = length {
+            let length: usize = std::str::from_utf8(length)
+                .ok()
+                .and_then(|length| length.trim().parse().ok())
+                .context("invalid Content-Length")?;
             loop {
-                let mut hdr = String::new();
-                let hn = r.read_line(&mut hdr)?;
-                if hn == 0 || hdr == "\r\n" || hdr == "\n" {
+                let mut header = Vec::new();
+                if r.read_until(b'\n', &mut header)? == 0 || header.trim_ascii().is_empty() {
                     break;
                 }
             }
-            let mut buf = vec![0u8; content_len];
-            r.read_exact(&mut buf)?;
-            let v: Value = serde_json::from_slice(&buf)?;
-            return Ok((v, true));
+            let mut body = vec![0u8; length];
+            r.read_exact(&mut body)?;
+            return Ok((parse(&body)?, true));
         }
-
-        let v: Value = serde_json::from_str(trimmed)
-            .with_context(|| format!("invalid JSON-RPC line: {trimmed}"))?;
-        return Ok((v, false));
+        return Ok((parse(trimmed)?, false));
     }
+}
+
+/// Writes messages on a thread of its own, because a program that does not read its input would
+/// otherwise hold up whoever writes to it. `failed` is called once the program takes no more.
+pub(crate) fn write_in_background(
+    mut stdin: std::process::ChildStdin,
+    failed: impl FnOnce() + Send + 'static,
+) -> std::sync::mpsc::Sender<Vec<u8>> {
+    let (sender, messages) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for message in messages {
+            if stdin
+                .write_all(&message)
+                .and_then(|()| stdin.flush())
+                .is_err()
+            {
+                failed();
+                break;
+            }
+        }
+    });
+    sender
 }

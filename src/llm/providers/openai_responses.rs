@@ -68,23 +68,30 @@ impl OpenAiResponsesProvider {
                     }));
                 }
                 Role::Assistant => {
-                    let text = msg.text_content();
-                    if !text.is_empty() {
-                        input_items.push(json!({
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": text}],
-                        }));
-                    }
-                    for tc in msg.tool_calls() {
-                        let args_str =
-                            serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
-                        input_items.push(json!({
-                            "type": "function_call",
-                            "call_id": tc.id,
-                            "name": tc.name,
-                            "arguments": args_str,
-                        }));
+                    for part in &msg.parts {
+                        match part {
+                            ContentPart::Text { text } if !text.is_empty() => {
+                                input_items.push(json!({
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [{"type": "output_text", "text": text}],
+                                }));
+                            }
+                            ContentPart::Thinking {
+                                signature: Some(kept),
+                                ..
+                            } => input_items.extend(kept_reasoning(kept, &req.model)),
+                            ContentPart::ToolCall(tc) => {
+                                let arguments = serde_json::to_string(&tc.arguments);
+                                input_items.push(json!({
+                                    "type": "function_call",
+                                    "call_id": tc.id,
+                                    "name": tc.name,
+                                    "arguments": arguments.unwrap_or_else(|_| "{}".into()),
+                                }));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Role::Tool => {
@@ -110,6 +117,8 @@ impl OpenAiResponsesProvider {
                 "prompt_cache_key".into(),
                 json!(super::openai::cache_key(req)),
             );
+            // The reply then holds the model's reasoning, encrypted, for us to send back.
+            body.insert("store".into(), json!(false));
         }
 
         if let Some(sys) = &prep.system_prompt {
@@ -175,18 +184,15 @@ impl OpenAiResponsesProvider {
             for item in outputs {
                 match item.get("type").and_then(|t| t.as_str()) {
                     Some("reasoning") => {
-                        if let Some(summary) = item.get("summary").and_then(|s| s.as_array()) {
-                            let text = summary
-                                .iter()
-                                .filter_map(|s| s.get("text").and_then(|t| t.as_str()))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            if !text.is_empty() {
-                                parts.push(ContentPart::Thinking {
-                                    text,
-                                    signature: None,
-                                });
-                            }
+                        let summary = item.get("summary").and_then(|s| s.as_array());
+                        let texts = summary.into_iter().flatten();
+                        let texts: Vec<&str> = texts.filter_map(|s| s["text"].as_str()).collect();
+                        let text = texts.join("\n");
+                        let is_whole = item["encrypted_content"].is_string();
+                        let signature = is_whole
+                            .then(|| json!({ "model": model, "reasoning": item }).to_string());
+                        if !text.is_empty() || signature.is_some() {
+                            parts.push(ContentPart::Thinking { text, signature });
                         }
                     }
                     Some("message") => {
@@ -261,12 +267,23 @@ impl OpenAiResponsesProvider {
     }
 }
 
+/// The reasoning item in the signature of a thinking part, for the model that wrote it.
+fn kept_reasoning(signature: &str, model: &str) -> Option<Value> {
+    let mut kept: Value = serde_json::from_str(signature).ok()?;
+    (kept["model"] == model && kept["reasoning"]["type"] == "reasoning")
+        .then(|| kept["reasoning"].take())
+}
+
 fn parse_responses_usage(u_opt: Option<&Value>) -> TokenUsage {
     let Some(u) = u_opt else {
         return TokenUsage::default();
     };
     TokenUsage {
-        cache_write_tokens: 0,
+        cache_write_tokens: u
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cache_write_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
         input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
         output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
         reasoning_tokens: u

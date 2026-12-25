@@ -255,12 +255,7 @@ impl Tool for WriteFileTool {
         if let Err(e) = ctx.checkpoints.record_before_write(&path) {
             return ToolOutput::err(e.to_string());
         }
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                return ToolOutput::err(format!("failed creating parent dirs: {e}"));
-            }
-        }
-        if let Err(e) = std::fs::write(&path, content.as_bytes()) {
+        if let Err(e) = crate::writes::write_checked(&path, content.as_bytes()) {
             return ToolOutput::err(format!("failed writing {}: {e}", path.display()));
         }
         ctx.checkpoints.mark_edited(&path, Some(content.as_bytes()));
@@ -394,7 +389,7 @@ impl Tool for EditFileTool {
             return ToolOutput::err(e.to_string());
         }
 
-        if let Err(e) = std::fs::write(&path, updated.as_bytes()) {
+        if let Err(e) = crate::writes::write_checked(&path, updated.as_bytes()) {
             return ToolOutput::err(format!("failed writing {}: {e}", path.display()));
         }
         ctx.checkpoints

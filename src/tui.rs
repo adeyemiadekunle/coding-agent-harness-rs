@@ -6,6 +6,7 @@ use crate::llm::types::ContentPart;
 use crate::llm::{check_api_key, effective_base_url, is_key_missing, KeyCheck, LlmClient};
 use crate::policy::{ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode};
 use crate::session::{Said, Session};
+use crate::session_commands::Watch;
 use crate::status::{self, Activity};
 use crate::turn::TurnControl;
 use anyhow::Result;
@@ -183,7 +184,7 @@ impl ChatEntry {
         let style = Style::default();
         let (mark, style) = match self {
             Self::User(_) => ("you> ", style.fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Self::Assistant(_) => ("", style.fg(Color::White)),
+            Self::Assistant(_) => ("", style),
             Self::Thinking(_) if !shown.thinking => return Vec::new(),
             Self::Thinking(text) => return thinking_lines(text, true),
             Self::System(_) => ("[sys] ", style.fg(Color::Yellow)),
@@ -226,7 +227,22 @@ pub struct ToolLogEntry {
 
 enum WorkerMsg {
     Event(HarnessEvent),
-    Finished(Box<AgentHarness>, Result<String, String>),
+    Finished(Box<AgentHarness>, Result<String, TurnError>),
+}
+
+struct TurnError {
+    text: String,
+    is_key_refused: bool,
+}
+
+impl From<anyhow::Error> for TurnError {
+    fn from(err: anyhow::Error) -> Self {
+        let cause = err.downcast_ref::<crate::llm::transport::LlmError>();
+        Self {
+            text: format!("{err:#}"),
+            is_key_refused: cause.is_some_and(|cause| cause.is_key_refused()),
+        }
+    }
 }
 
 struct ChannelEventSink(Sender<WorkerMsg>);
@@ -274,6 +290,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Show the tokens used, and the size of the context",
     ),
     ("/plan", "Show the plan of the agent"),
+    (
+        "/tasks",
+        "List background tasks; /tasks stop <number> ends one",
+    ),
     ("/sessions", "List the earlier sessions of this project"),
     ("/resume", "Go on with an earlier session: /resume <number>"),
     ("/clear", "Start a new conversation"),
@@ -362,7 +382,10 @@ pub struct TuiApp {
     pub scroll_from_bottom: u16,
     pub total_in_tokens: u64,
     pub total_out_tokens: u64,
+    total_cached_tokens: u64,
     pub total_cost_usd: f64,
+    no_color: bool,
+    watch: Watch,
     pub running_bg_tasks: usize,
     pub status_message: String,
     /// What the agent does, and since when.
@@ -414,6 +437,21 @@ pub struct TuiApp {
 }
 
 impl TuiApp {
+    /// Brings the number of background tasks up to date, as they end by themselves.
+    fn poll_tasks(&mut self) -> bool {
+        let running = self.watch.tasks.running_count();
+        if self.busy {
+            let usage = self.watch.usage();
+            if usage.window > 0 {
+                self.total_in_tokens = usage.tokens.input_tokens;
+                self.total_out_tokens = usage.tokens.output_tokens;
+                self.total_cached_tokens = usage.tokens.cached_tokens;
+                self.total_cost_usd = usage.cost_usd;
+            }
+        }
+        std::mem::replace(&mut self.running_bg_tasks, running) != running
+    }
+
     fn accepts_text(&self) -> bool {
         self.pending_approval.is_none()
             && !self.show_model_picker
@@ -806,12 +844,14 @@ impl TuiApp {
             scroll_from_bottom: 0,
             total_in_tokens: harness.session.total_usage.input_tokens,
             total_out_tokens: harness.session.total_usage.output_tokens,
+            total_cached_tokens: harness.session.total_usage.cached_tokens,
             total_cost_usd: harness.session.total_cost_usd,
+            no_color: crate::status::no_color(),
+            watch: Watch::new(harness),
             running_bg_tasks: harness.tasks.running_count(),
             activity: None,
-            status_message:
-                "Ready — F2/Ctrl+P: Models | F3/Ctrl+K: Skills & Commands | F4: Thinking | Ctrl+C twice: Quit"
-                    .into(),
+            status_message: "Ready — F2: Models | F3: Commands | Ctrl+C twice: Quit | F4: Thinking"
+                .into(),
             show_model_picker: false,
             model_filter: String::new(),
             model_picker_idx: 0,
@@ -855,6 +895,9 @@ impl TuiApp {
             app.chat.push(ChatEntry::System(note.into()));
         }
         // What was printed before is out of sight now.
+        for note in &harness.notes {
+            app.chat.push(ChatEntry::System(note.clone()));
+        }
         for problem in &config.unknown_settings {
             let note = format!("Unknown setting in {problem}");
             app.chat.push(ChatEntry::System(note));
@@ -1084,6 +1127,10 @@ impl TuiApp {
                     });
                 }
             }
+            HarnessEvent::Notice { text } => {
+                self.finish_streaming();
+                self.chat.push(ChatEntry::System(format!("Note: {text}")));
+            }
             HarnessEvent::FallbackActivated { reason } => {
                 self.chat.push(ChatEntry::System(format!(
                     "Tool fallback activated: {reason}"
@@ -1128,7 +1175,7 @@ impl TuiApp {
                 self.finish_streaming();
                 self.chat.push(ChatEntry::System("Stopped.".into()));
             }
-            HarnessEvent::TurnFinished { steps, usage } => {
+            HarnessEvent::TurnFinished { steps, usage, .. } => {
                 self.activity = None;
                 self.finish_streaming();
                 // The usage is that of the whole session.
@@ -1259,6 +1306,20 @@ impl TuiApp {
     }
 
     pub fn render(&self, f: &mut Frame) {
+        self.render_colored(f);
+        if self.no_color {
+            for cell in &mut f.buffer_mut().content {
+                // What stood out by its background still has to.
+                if cell.bg != Color::Reset {
+                    cell.modifier.insert(Modifier::REVERSED);
+                }
+                (cell.fg, cell.bg) = (Color::Reset, Color::Reset);
+            }
+        }
+    }
+
+    fn render_colored(&self, f: &mut Frame) {
+        let is_narrow = f.area().width < 100;
         // Two columns for the frame, two for the mark at the start.
         let input_w = f.area().width.saturating_sub(4) as usize;
         let (input_rows, (cursor_row, cursor_col)) = input_rows(&self.input, self.cursor, input_w);
@@ -1279,9 +1340,29 @@ impl TuiApp {
         } else {
             " [IDLE]".to_string()
         };
+        let cached = match self.total_in_tokens {
+            0 => 0,
+            all => 100 * self.total_cached_tokens / all,
+        };
+        let used = if is_narrow {
+            format!("  |  ${:.4}", self.total_cost_usd)
+        } else {
+            let cached = match cached {
+                0 => String::new(),
+                share => format!(", {share}% cached"),
+            };
+            format!(
+                "  |  tok:{}in/{}out (${:.4}{cached})",
+                self.total_in_tokens, self.total_out_tokens, self.total_cost_usd
+            )
+        };
         let header_line = Line::from(vec![
             Span::styled(
-                " KESTREL TUI ",
+                if is_narrow {
+                    " KESTREL "
+                } else {
+                    " KESTREL TUI "
+                },
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)
@@ -1299,10 +1380,7 @@ impl TuiApp {
                 self.permission_mode.as_str(),
                 Style::default().fg(Color::Magenta),
             ),
-            Span::raw(format!(
-                "  |  tok:{}in/{}out (${:.4})",
-                self.total_in_tokens, self.total_out_tokens, self.total_cost_usd
-            )),
+            Span::raw(used),
             if self.running_bg_tasks > 0 {
                 Span::styled(
                     format!("  |  bg:{}", self.running_bg_tasks),
@@ -1325,7 +1403,11 @@ impl TuiApp {
         // 2. Main split: Chat (68%) | Right sidebar (32%)
         let main_cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+            .constraints(match is_narrow {
+                // The conversation shows the commands too, so nothing is lost without the sidebar.
+                true => [Constraint::Percentage(100), Constraint::Percentage(0)],
+                false => [Constraint::Percentage(68), Constraint::Percentage(32)],
+            })
             .split(chunks[1]);
 
         let visible_h = main_cols[0].height.saturating_sub(2) as usize;
@@ -1398,10 +1480,11 @@ impl TuiApp {
                 .borders(Borders::ALL)
                 .title(" Code Mode & Tools "),
         );
-        f.render_widget(tools_widget, right_rows[0]);
+        if !is_narrow {
+            f.render_widget(tools_widget, right_rows[0]);
+        }
 
         let info_lines = vec![
-            Line::from(format!("Workspace: {}", self.workspace_display)),
             Line::from(format!(
                 "Thinking:  {} (F4)",
                 if self.show_thinking {
@@ -1415,11 +1498,14 @@ impl TuiApp {
             Line::from("Ctrl+O : Commands in full"),
             Line::from("Ctrl+V / /image : Attach an image"),
             Line::from("/undo /quit : Undo / Exit"),
+            Line::from(format!("Workspace: {}", self.workspace_display)),
         ];
         let info_widget = Paragraph::new(info_lines)
             .wrap(Wrap { trim: false })
             .block(Block::default().borders(Borders::ALL).title(" Controls "));
-        f.render_widget(info_widget, right_rows[1]);
+        if !is_narrow {
+            f.render_widget(info_widget, right_rows[1]);
+        }
 
         // 3. Bottom input bar
         let input_title = match self.activity.as_ref().filter(|_| self.busy) {
@@ -1489,7 +1575,7 @@ impl TuiApp {
                             .bg(Color::Cyan)
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(Color::White)
+                        Style::default()
                     };
                     ListItem::new(Line::from(Span::styled(
                         format!("{prefix}{:<44} {:<16} {}", label, item.family, item.notes),
@@ -1552,7 +1638,7 @@ impl TuiApp {
                             .bg(Color::Magenta)
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(Color::White)
+                        Style::default()
                     };
                     let row = format!(
                         "{:<22} [{:<5} | {:<18}] {}",
@@ -1611,7 +1697,7 @@ impl TuiApp {
             f.render_widget(Clear, area);
             let mut lines: Vec<Line> = text[from..from + rows]
                 .iter()
-                .map(|line| Line::styled(line.clone(), Style::default().fg(Color::White)))
+                .map(|line| Line::raw(line.clone()))
                 .collect();
             lines.push(if last > 0 {
                 Line::styled(
@@ -1730,7 +1816,7 @@ fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     if width == 0 || line.width() <= width || line.spans.len() != 1 {
         return vec![line];
     }
-    let style = line.spans[0].style;
+    let style = line.style.patch(line.spans[0].style);
     let text = line.spans[0].content.to_string();
     let mut rows = Vec::new();
     let mut start = 0;
@@ -1821,8 +1907,10 @@ fn run_tui_loop(
         // Poll pending interactive approval requests from the worker thread without blocking.
         if app.pending_approval.is_none() {
             if let Ok(req) = approval_rx.try_recv() {
-                app.status_message =
-                    "Approval required — press [y] allow, [a] always, [n] deny".into();
+                let save = if req.can_be_saved() { " [s] save," } else { "" };
+                app.status_message = format!(
+                    "Approval required — press [y] allow, [a] this session,{save} [n] deny"
+                );
                 app.pending_approval = Some(req);
                 app.approval_scroll.set(0);
                 app.ring = true;
@@ -1844,7 +1932,7 @@ fn run_tui_loop(
                 }
             }
         }
-        if let Some((h, res)) = finished {
+        if let Some((mut h, res)) = finished {
             app.busy = false;
             app.stopping = false;
             // The user may be doing something else by now.
@@ -1857,6 +1945,7 @@ fn run_tui_loop(
             app.active_model = h.client.spec.canonical_id();
             app.total_in_tokens = h.session.total_usage.input_tokens;
             app.total_out_tokens = h.session.total_usage.output_tokens;
+            app.total_cached_tokens = h.session.total_usage.cached_tokens;
             app.total_cost_usd = h.session.total_cost_usd;
             app.running_bg_tasks = h.tasks.running_count();
             match res {
@@ -1866,14 +1955,25 @@ fn run_tui_loop(
                 Err(err) => {
                     app.streaming_text.clear();
                     app.streaming_thinking.clear();
-                    app.chat.push(ChatEntry::Error(err));
+                    app.chat.push(ChatEntry::Error(err.text));
                     app.status_message = "Turn failed — see conversation pane".into();
-                    offer_key_prompt(&mut app, &h.client);
+                    let opts = h.client.options();
+                    // One that was given for this model comes before any that is saved.
+                    if err.is_key_refused && opts.api_key.is_none() {
+                        app.open_key_prompt(h.client.spec.provider, opts.base_url.as_deref());
+                    } else {
+                        offer_key_prompt(&mut app, &h.client);
+                    }
                 }
             }
             if let Err(e) = h.session.save() {
                 app.status_message = format!("This session could not be saved: {e:#}");
             }
+            if let Some(mode) = h.control.take_mode() {
+                h.set_permission_mode(mode);
+            }
+            app.permission_mode = h.policy.mode;
+            app.watch = Watch::new(&h);
             harness_slot = Some(*h);
             worker_rx = None;
             if let Some(model) = app.next_model.take() {
@@ -1895,7 +1995,7 @@ fn run_tui_loop(
             .as_ref()
             .is_some_and(|p| p.checking.is_some());
         poll_key_check(&mut app, &mut harness_slot);
-        changed |= is_checking || app.poll_files();
+        changed |= is_checking || app.poll_files() || app.poll_tasks();
         // A running turn shows how long it takes. Otherwise the screen stays as it is.
         if changed || app.busy && drawn.elapsed() > Duration::from_millis(200) {
             if app.busy {
@@ -2365,6 +2465,13 @@ fn handle_key(
                 "/model" | "/help" | "/image" => {
                     handle_tui_slash(app, &line, harness_slot, config);
                 }
+                command @ ("/plan" | "/diff" | "/tokens" | "/tasks" | "/mode") => {
+                    let arg = line[command.len()..].trim();
+                    app.chat.push(match app.watch.run(command, arg) {
+                        Some(Err(e)) => ChatEntry::Error(format!("{e:#}")),
+                        said => ChatEntry::System(said.and_then(Result::ok).unwrap_or_default()),
+                    });
+                }
                 command if command.starts_with('/') => app.queue(line),
                 // The running turn only takes text.
                 _ if !app.images_in(&line).is_empty() => app.queue(line),
@@ -2416,9 +2523,9 @@ fn submit(
                 } else {
                     h.run_prompt(&line, images, &sink)
                 };
-                result.map_err(|e| format!("{e:#}"))
+                result.map_err(TurnError::from)
             }))
-            .unwrap_or_else(|_| Err("internal error: the agent crashed".into()));
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error: the agent crashed").into()));
             let _ = tx.send(WorkerMsg::Finished(Box::new(h), res));
         });
     }
@@ -2559,6 +2666,10 @@ fn handle_tui_slash(
                 app.show_model_picker = true;
             } else {
                 let (model, keep) = crate::repl::keeps_model(arg);
+                if let Err(e) = config.check_model(model) {
+                    app.chat.push(ChatEntry::Error(e.to_string()));
+                    return false;
+                }
                 switch_model(app, model, harness_slot, config);
                 if let Some(h) = harness_slot.as_ref().filter(|_| keep) {
                     app.chat
@@ -2639,6 +2750,9 @@ mod tests {
                 cache_write_tokens: 0,
                 cost_usd: None,
             },
+            cost_usd: 0.0,
+            outcome: Default::default(),
+            session_id: "s".into(),
         });
 
         let backend = TestBackend::new(120, 32);
@@ -3055,5 +3169,97 @@ mod tests {
         assert_eq!((app.session_id.as_str(), app.history.len()), ("earlier", 1));
         handle_tui_slash(&mut app, "/resume 7", &mut slot, &mut config);
         assert!(screen(&app).contains("[err] there is no session"));
+    }
+
+    fn small_app(dir: &TempDir) -> (TuiApp, AgentHarness) {
+        let client = LlmClient::from_spec("mock://echo", ClientOptions::default());
+        let root = dir.path().to_path_buf();
+        let policy = WorkspacePolicy::new(root, PermissionMode::WorkspaceWrite).unwrap();
+        let harness = AgentHarness::new(Arc::new(client), policy, AgentConfig::default());
+        let app = TuiApp::from_harness(&harness, &HarnessConfig::default(), false);
+        (app, harness)
+    }
+
+    fn drawn(app: &TuiApp, width: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn colors_suit_any_terminal() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _harness) = small_app(&dir);
+        app.no_color = false;
+        app.chat = vec![
+            ChatEntry::Assistant("short".into()),
+            ChatEntry::Error("wrong ".repeat(60)),
+        ];
+        let colors = |app: &TuiApp, text: &str| {
+            let buffer = drawn(app, 120);
+            let rows = buffer.content.chunks(120);
+            let mut found = Vec::new();
+            for row in rows {
+                let line: String = row.iter().map(|cell| cell.symbol()).collect();
+                if let Some(at) = line.find(text) {
+                    let at = line[..at].chars().count();
+                    found.push(row[at].fg);
+                }
+            }
+            found
+        };
+        assert_eq!(colors(&app, "short"), [Color::Reset]);
+        let wrapped = colors(&app, "wrong");
+        assert!(wrapped.len() > 2 && wrapped.iter().all(|c| *c == Color::Red));
+        app.no_color = true;
+        let plain = drawn(&app, 120);
+        assert!(plain
+            .content
+            .iter()
+            .all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
+    }
+
+    #[test]
+    fn a_narrow_terminal_shows_only_the_conversation() {
+        let dir = TempDir::new().unwrap();
+        let (app, _harness) = small_app(&dir);
+        let text = |width| {
+            let cells = drawn(&app, width).content;
+            cells.iter().map(|cell| cell.symbol()).collect::<String>()
+        };
+        assert!(text(120).contains("Controls"));
+        let narrow = text(80);
+        assert!(!narrow.contains("Controls") && !narrow.contains("Code Mode & Tools"));
+        assert!(narrow.contains("twice: Quit") && narrow.contains("workspace-write"));
+    }
+
+    #[test]
+    fn a_running_turn_can_be_looked_at() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, harness) = small_app(&dir);
+        harness.plan.lock().unwrap().push(crate::session::PlanStep {
+            title: "Write the parser".into(),
+            status: "in_progress".into(),
+        });
+        harness.note_usage();
+        app.busy = true;
+        let mut config = HarnessConfig::default();
+        for (line, answer) in [
+            ("/plan", "Write the parser"),
+            ("/diff", "changed no files"),
+            ("/tokens", "Session usage"),
+            ("/tasks", "no background tasks"),
+            ("/mode interactive", "from the next step on"),
+        ] {
+            app.insert_text(line);
+            press(&mut app, &mut config, &[KeyCode::Enter]);
+            let said = app.chat.last().unwrap().text().to_string();
+            assert!(said.contains(answer), "{line}: {said}");
+        }
+        assert!(app.queued.is_empty());
+        assert_eq!(
+            harness.control.take_mode(),
+            Some(PermissionMode::Interactive)
+        );
     }
 }

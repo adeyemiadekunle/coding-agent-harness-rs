@@ -27,6 +27,8 @@ brew install adeyemiadekunle/kestrel/kestrel
 cargo install kestrel-code --locked
 ```
 
+Kestrel uses `curl` to reach the models. macOS and Windows have it, and so do most Linux systems.
+
 ## Start
 
 Go to your project and run:
@@ -43,7 +45,7 @@ kestrel run "Fix the failing tests"
 
 It also reads what you pipe in: `cargo test 2>&1 | kestrel run "Explain these errors"`. Without a key, choose Ollama on the first start to use a model on your own computer.
 
-Add `--json-events` for output that other programs can read, or `--image shot.png` to attach a picture.
+Add `--json-events` for output that other programs can read, or `--image shot.png` to attach a picture. In a script, code 0 means that the task is done, 3 that it ran out of steps (`--max-steps`), and 1 that it failed.
 
 ### Keys and commands
 
@@ -63,10 +65,14 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `/sessions`, `/resume <number>` | List earlier sessions, and go on with one |
 | `/model <model> --default` | Change the model, and keep it for the next start |
 | `/mode <mode>` | Change what Kestrel may do |
+| `/plan`, `/diff`, `/tokens` | Show the plan, the changes, or the use of tokens, also while it works |
+| `/tasks`, `/tasks stop <number>` | List what runs in the background, such as a server, and stop it |
 | `/review`, `/fix`, `/test`, `/refactor` | Common tasks |
 | `/help` | Everything else |
 
-`kestrel repl` is a plain, line-by-line version. `kestrel --continue` goes on with your last conversation in the project. `kestrel sessions` lists earlier ones, and `kestrel --resume <number>` continues one of them.
+When Kestrel asks for approval, `y` allows it once, `a` for this session, `s` saves a rule for this command, and `n` refuses.
+
+`kestrel repl` is a plain, line-by-line version, which also suits screen readers. Set `NO_COLOR=1` for text without colors. `kestrel --continue` goes on with your last conversation in the project. `kestrel sessions` lists earlier ones, and `kestrel --resume <number>` continues one of them.
 
 ### In your editor
 
@@ -140,7 +146,7 @@ Keys are saved in the macOS Keychain, Windows Credential Manager or Linux Secret
 | `workspace-write` | Changes files in the project and runs commands, without asking (default). Asks before a command uses the network |
 | `interactive` | Asks before each change and command |
 
-On macOS, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network unless you allow it. If you start Kestrel in a subfolder or a linked worktree of a Git repository, they can also commit to it, but not change its settings and hooks. They can still read most of your files. Windows has no sandbox yet, so consider `interactive` there. `kestrel doctor` shows whether yours works. Kestrel's API keys are kept from commands on every system. Every tool call is logged in `.kestrel/audit.jsonl`.
+On macOS, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network unless you allow it. If you start Kestrel in a subfolder or a linked worktree of a Git repository, they can also commit to it, but not change its settings and hooks. They can read most of your files, but not the keys in `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube` and `~/.gnupg`, except for programs such as `git` and `aws` that you allow to use the network. Windows has no sandbox yet, so consider `interactive` there. `kestrel doctor` shows whether yours works. Kestrel's API keys are kept from commands on every system. Every tool call is logged in `.kestrel/audit.jsonl`.
 
 When a command needs the network, such as `npm install`, Kestrel asks you. Without anyone to ask, as with `kestrel run` in a script, it is refused. You can decide in advance about individual commands:
 
@@ -151,6 +157,10 @@ kestrel rules add "terraform destroy *" --deny
 kestrel rules                                 # list them
 kestrel rules remove "npm install *"
 ```
+
+Rules catch accidents. They cannot stop a command that is written in another way on purpose, so use `read-only` or `interactive` where that matters.
+
+If a command needs more, name it in your own settings: `sandbox_writable = ["~/.gradle"]` for a folder outside of the project, `sandbox_readable = ["~/.ssh"]` to sign commits with an SSH key, and `sandbox_localhost = true` for tests that start a server on macOS.
 
 A command with network access can also save packages in the cache of the package manager, where other projects use them. It can send away what it can read, and reach other programs on your computer, so allow only those you know.
 
@@ -165,10 +175,12 @@ default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "interactive"
 max_steps = 50                    # for one turn
 verify_command = "npm test"       # check edits with this, instead of only compiling them
-web = true                        # let the model read web pages (off by default)
+web = true                        # let the model read web pages, without asking (off by default)
 ```
 
-Put instructions for the model, such as the rules of your project, in `AGENTS.md`, `CLAUDE.md` or `KESTREL.md`.
+With `web = true`, the model chooses which addresses to open, and an address can carry text from your project.
+
+Put instructions for the model, such as the rules of your project, in `AGENTS.md`, `CLAUDE.md` or `KESTREL.md`. If you start in a subfolder of a repository, those of the folders above count too. Kestrel reads up to 32,000 bytes of them, and says so if there is more.
 
 ## Add skills and tools
 
@@ -188,20 +200,15 @@ kestrel tools add deploy_preview --local \
   --command "./scripts/deploy.sh {{branch}}"
 ```
 
-**MCP servers** bring tools and skills of other services. Add them to `kestrel.toml`:
+**MCP servers** bring tools and skills of other services:
 
-```toml
-[[mcp_servers]]
-name = "filesystem"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
-
-[[mcp_servers]]
-name = "github"
-url = "https://api.githubcopilot.com/mcp/"
+```bash
+kestrel mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+kestrel mcp add github --url https://api.githubcopilot.com/mcp/
+kestrel mcp remove files
 ```
 
-In a project's own `kestrel.toml`, they stay off until you run `kestrel trust` there. `kestrel mcp login github` signs in to a server in your browser, or asks for a key if the server takes one. `kestrel mcp list` shows whether each server works. Kestrel can also read a server's resources, and its prompts are commands: `/mcp:<server>:<prompt>`. Signing in with a browser, resources and prompts need version 0.9.1 or newer. [More about MCP](https://adeyemiadekunle.github.io/kestrel/mcp/)
+This writes them to your settings for all projects, or with `--local` to the project's. In a project's own `kestrel.toml`, they stay off until you run `kestrel trust` there. `kestrel mcp login github` signs in to a server in your browser, or asks for a key if the server takes one. `kestrel mcp list` shows whether each server works. Kestrel can also read a server's resources, and its prompts are commands: `/mcp:<server>:<prompt>`. Signing in with a browser, resources and prompts need version 0.9.1 or newer. [More about MCP](https://adeyemiadekunle.github.io/kestrel/mcp/)
 
 **Plugins** bundle skills, commands, tools, hooks and MCP servers. Install one from a folder or a Git address with `kestrel plugin install <source>`, and allow it to run programs with `kestrel plugin trust <name>`.
 
@@ -224,7 +231,7 @@ with KestrelClient(workspace=".", model="gemini/gemini-4-neon") as client:
         print(event)
 ```
 
-The Node.js and Python packages need the `kestrel` program. Other programs can connect to `kestrel serve`, with `--mcp`, `--stdio` (JSON-RPC) or `--http 127.0.0.1:7788`. Over HTTP, every request needs the token that Kestrel prints when it starts, or that you set in `KESTREL_HTTP_TOKEN`.
+The Node.js and Python packages need the `kestrel` program. Other programs can connect to `kestrel serve`, with `--mcp`, `--stdio` (JSON-RPC) or `--http 127.0.0.1:7788`. [All methods, events and addresses](https://adeyemiadekunle.github.io/kestrel/api/)
 
 ## More
 

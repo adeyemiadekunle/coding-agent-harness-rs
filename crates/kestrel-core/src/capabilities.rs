@@ -804,55 +804,101 @@ fn claude_rates(model: &str, prompt_tokens: u64) -> (f64, f64, f64) {
     }
 }
 
-/// Estimates USD cost from `ModelSpec` and `TokenUsage` using published list rates
-/// ($ per 1M input / output tokens). Returns `0.0` for local/offline models.
-/// Cache reads are discounted for Claude; for other providers they are counted at the full input
-/// rate, so the estimate is an upper bound. A cost that the provider reported is returned as is.
-pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
-    if let Some(cost) = usage.cost_usd {
-        return cost;
-    }
+/// What a million tokens cost, in dollars.
+struct Rates {
+    input: f64,
+    output: f64,
+    /// What input from the cache costs, relative to other input.
+    cache_read: f64,
+    /// What it costs to put input into the cache, on top of the input itself.
+    cache_write: f64,
+}
+
+/// List prices. Where a provider's cache price is not known, such input counts in full, so that
+/// the result is not too low.
+fn rates(spec: &ModelSpec, prompt_tokens: u64) -> Rates {
     let m = spec.model.to_ascii_lowercase();
-    let (in_per_m, out_per_m) = match spec.provider {
-        ProviderKind::Ollama | ProviderKind::Command | ProviderKind::Mock => (0.0, 0.0),
-        ProviderKind::Anthropic => {
-            let (input, output, cache_mult) = claude_rates(&m, usage.input_tokens);
-            let cached = usage.cached_tokens.min(usage.input_tokens);
-            // Writing to the cache costs a quarter more than plain input.
-            let billed_input = (usage.input_tokens - cached) as f64
-                + cached as f64 * cache_mult
-                + usage.cache_write_tokens as f64 * 0.25;
-            return (billed_input * input + usage.output_tokens as f64 * output) / 1_000_000.0;
-        }
-        // Providers' own price pages, checked 2026-12-23. The last rate of each is for the models
-        // not named, and only a rough guide for older ones.
+    // Providers' own price pages, checked 2026-12-25. The last rate of each is for the models not
+    // named, and only a rough guide for older ones.
+    let (input, output, cache_read) = match spec.provider {
+        ProviderKind::Ollama | ProviderKind::Command | ProviderKind::Mock => (0.0, 0.0, 1.0),
+        ProviderKind::Anthropic => claude_rates(&m, prompt_tokens),
         ProviderKind::Gemini => match m.as_str() {
-            _ if m.contains("lite") => (0.30, 2.50),
-            _ if m.contains("carbon") || m.contains("argon") => (4.0, 20.0),
-            _ if m.contains("neon") => (3.0, 15.0),
-            _ => (1.50, 7.50),
+            _ if m.contains("lite") => (0.30, 2.50, 0.1),
+            _ if m.contains("carbon") || m.contains("argon") => (4.0, 20.0, 0.05),
+            _ if m.contains("neon") => (3.0, 15.0, 0.05),
+            _ if m.contains("gemini-3") => (1.50, 7.50, 0.1),
+            _ => (1.50, 7.50, 0.05),
         },
         // Peak rates; off-peak costs half.
-        ProviderKind::DeepSeek if m.contains("pro") => (1.32, 3.96),
-        ProviderKind::DeepSeek => (0.30, 1.20),
-        ProviderKind::OpenAi | ProviderKind::OpenAiResponses => match m.as_str() {
-            _ if m.contains("astra") && usage.input_tokens > 272_000 => (16.0, 60.0),
-            _ if m.contains("astra") => (8.0, 40.0),
-            _ if m.contains("terra") => (1.0, 5.0),
-            _ if m.contains("luna") => (0.10, 0.50),
-            _ if m.contains("mini") => (0.75, 4.50),
-            _ => (2.0, 10.0),
-        },
-        ProviderKind::Xai if usage.input_tokens >= 200_000 => (4.0, 12.0),
-        ProviderKind::Xai => (2.0, 6.0),
-        ProviderKind::Meta if m.contains("wonder") => (4.0, 20.0),
-        ProviderKind::Meta if m.contains("ember") => (0.07, 0.35),
-        ProviderKind::Meta => (1.25, 4.25),
-        ProviderKind::Nvidia => (0.40, 1.20),
+        ProviderKind::DeepSeek if m.contains("pro") => (1.32, 3.96, 0.044 / 1.32),
+        ProviderKind::DeepSeek => (0.30, 1.20, 0.02),
+        ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
+            let (input, output, cache_read) = match m.as_str() {
+                _ if m.contains("mini") => (0.75, 4.50, 0.1),
+                _ if m.contains("astra") => (8.0, 40.0, 0.05),
+                _ if m.contains("terra") => (1.0, 5.0, 0.05),
+                _ if m.contains("luna") => (0.10, 0.50, 0.1),
+                _ => (2.0, 10.0, 0.05),
+            };
+            if prompt_tokens > 272_000 && !m.contains("mini") {
+                (input * 2.0, output * 1.5, cache_read)
+            } else {
+                (input, output, cache_read)
+            }
+        }
+        ProviderKind::Xai if prompt_tokens >= 200_000 => (4.0, 12.0, 0.25),
+        ProviderKind::Xai => (2.0, 6.0, 0.25),
+        ProviderKind::Meta if m.contains("wonder") => (4.0, 20.0, 1.0),
+        ProviderKind::Meta if m.contains("ember") => (0.07, 0.35, 1.0),
+        ProviderKind::Meta => (1.25, 4.25, 1.0),
+        ProviderKind::Nvidia => (0.40, 1.20, 1.0),
         // It reports what each request cost, so this is only for a reply that was cut off.
-        ProviderKind::OpenRouter if m.ends_with(":free") || m == "openrouter/free" => (0.0, 0.0),
-        _ => (1.0, 3.0),
+        ProviderKind::OpenRouter if m.ends_with(":free") || m == "openrouter/free" => {
+            (0.0, 0.0, 1.0)
+        }
+        _ => (1.0, 3.0, 1.0),
     };
-    (usage.input_tokens as f64 / 1_000_000.0) * in_per_m
-        + (usage.output_tokens as f64 / 1_000_000.0) * out_per_m
+    Rates {
+        input,
+        output,
+        cache_read,
+        cache_write: 0.25,
+    }
+}
+
+fn cost_at(rates: &Rates, usage: &TokenUsage) -> f64 {
+    let cached = usage.cached_tokens.min(usage.input_tokens);
+    let billed_input = (usage.input_tokens - cached) as f64
+        + cached as f64 * rates.cache_read
+        + usage.cache_write_tokens as f64 * rates.cache_write;
+    (billed_input * rates.input + usage.output_tokens as f64 * rates.output) / 1_000_000.0
+}
+
+/// Estimates what one request cost in dollars, from published list prices, which differ for input
+/// that came from the cache. Returns `0.0` for local and offline models. A cost that the provider
+/// reported is returned as is.
+///
+/// Some prices depend on the size of the request, so add up the results of single requests, not
+/// their tokens.
+pub fn estimate_cost_usd(spec: &ModelSpec, usage: &TokenUsage) -> f64 {
+    usage
+        .cost_usd
+        .unwrap_or_else(|| cost_at(&rates(spec, usage.input_tokens), usage))
+}
+
+/// The same with the user's own prices per million tokens. Without one for cached input, that costs
+/// as much less than other input as in the provider's list.
+pub fn estimate_cost_at_prices(
+    spec: &ModelSpec,
+    usage: &TokenUsage,
+    (input, output): (f64, f64),
+    cached_input: Option<f64>,
+) -> f64 {
+    let mut rates = rates(spec, usage.input_tokens);
+    if let Some(price) = cached_input.filter(|_| input > 0.0) {
+        rates.cache_read = price / input;
+    }
+    (rates.input, rates.output) = (input, output);
+    usage.cost_usd.unwrap_or_else(|| cost_at(&rates, usage))
 }

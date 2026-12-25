@@ -1,7 +1,6 @@
 use crate::llm::types::ToolDefinition;
 use crate::policy::{ActionKind, WorkspacePolicy};
 use crate::process::run_captured;
-use crate::sandbox::build_sandboxed_command;
 use crate::tools::search_tools::walk_files;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use crate::verify::{checks_for, CARGO_CHECK};
@@ -129,17 +128,10 @@ fn without_colors(text: &str) -> String {
 }
 
 fn run_once(policy: &WorkspacePolicy, cmd: &str, dir: &Path) -> Result<DiagnosticsReport> {
-    let root = &policy.canonical_root;
     // Checks run compilers and build scripts, so they need the same approval as `bash`.
     policy.check_action(&ActionKind::ShellCommand(cmd.to_string()))?;
 
-    let command = build_sandboxed_command(
-        cmd,
-        dir,
-        root,
-        policy.sandbox_mode,
-        &policy.sandbox_passthrough_env,
-    )?;
+    let command = policy.shell(cmd, dir, false)?;
     let run = run_captured(command, None, CHECK_TIMEOUT)?;
     let status_ok = run.success();
     let mut combined = without_colors(&format!("{}\n{}", run.stdout, run.stderr));

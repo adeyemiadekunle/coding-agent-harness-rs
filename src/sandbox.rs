@@ -35,7 +35,7 @@ impl SandboxMode {
     }
 }
 
-pub fn is_secret_env_var(key: &str) -> bool {
+pub(crate) fn names_a_credential(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -87,6 +87,37 @@ pub fn is_secret_env_var(key: &str) -> bool {
         || upper.ends_with("_DSN")
 }
 
+/// Names that nearly always hold a secret, though a few may not. So this decides what is hidden, and
+/// not which variables of an untrusted project may be read as keys.
+pub fn is_secret_env_var(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    names_a_credential(key)
+        || [
+            "_KEY",
+            "_PAT",
+            "_PASS",
+            "_PWD",
+            "_CONNECTION_STRING",
+            "_WEBHOOK_URL",
+        ]
+        .iter()
+        .any(|end| upper.ends_with(end))
+        || matches!(upper.as_str(), "POSTGRES_URL" | "MONGODB_URL" | "AMQP_URL")
+}
+
+/// The same, and also looks for a password in an address, as in `redis://me:password@host`. A
+/// command could not use the network without the address of a proxy, so that one is left.
+fn is_secret_env(key: &str, value: &str) -> bool {
+    let has_login = || {
+        let (_, rest) = value.split_once("://")?;
+        let (login, _) = rest.split(['/', '?', '#']).next()?.rsplit_once('@')?;
+        let (_, password) = login.split_once(':')?;
+        Some(!password.is_empty())
+    };
+    let is_proxy = key.to_ascii_uppercase().ends_with("_PROXY");
+    is_secret_env_var(key) || !is_proxy && has_login().unwrap_or(false)
+}
+
 /// Probes once whether the OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) works here. It
 /// may not, for instance inside another sandbox or a container.
 pub fn os_sandbox_available() -> bool {
@@ -107,6 +138,8 @@ pub fn os_sandbox_available() -> bool {
                 also_writable: Vec::new(),
                 protect_git: false,
                 network: false,
+                localhost: false,
+                private: Private::default(),
             };
             Command::new("bwrap")
                 .args(bwrap_args(Path::new("/tmp"), &access, &hidden_files()))
@@ -130,6 +163,144 @@ pub fn is_enforced(mode: SandboxMode) -> bool {
     }
 }
 
+/// What the user lets commands in the sandbox do beyond the usual.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SandboxExtra {
+    /// Folders outside of the project that commands may write to. `~` stands for the home folder.
+    pub writable: Vec<String>,
+    /// Folders with keys, such as `~/.ssh`, that commands may read.
+    pub readable: Vec<String>,
+    /// Lets commands use the network addresses of this computer itself, also without asking.
+    pub localhost: bool,
+}
+
+fn folders(names: &[String]) -> Vec<PathBuf> {
+    let home = dirs::home_dir().and_then(|home| home.canonical().ok());
+    names
+        .iter()
+        .filter_map(|name| match name.strip_prefix('~') {
+            Some(rest) => Some(home.clone()?.join(rest.trim_start_matches(['/', '\\']))),
+            None => Some(PathBuf::from(name)),
+        })
+        .filter_map(|dir| dir.is_absolute().then(|| dir.canonical().ok())?)
+        // The home folder has all kinds of files that programs run or trust.
+        .filter(|dir| home.as_ref().is_none_or(|home| !home.starts_with(dir)))
+        .collect()
+}
+
+/// Whether a command names one of these programs.
+fn mentions(command: &str, names: &[&str]) -> bool {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut words = command.split(|c| !word(c));
+    words.any(|w| names.contains(&w))
+}
+
+/// The places in the home folder where keys are kept that commands have no reason to read, and what
+/// may be read there nevertheless. A command that the user let use the network can read those of the
+/// programs it names, such as Git, which needs `~/.ssh` to push.
+#[derive(Debug, Default)]
+pub(crate) struct Private {
+    #[cfg_attr(windows, allow(dead_code))]
+    folders: Vec<PathBuf>,
+    #[cfg_attr(windows, allow(dead_code))]
+    readable: Vec<PathBuf>,
+}
+
+impl Private {
+    pub fn for_command(command: &str, network: bool, extra: &SandboxExtra) -> Self {
+        let home = dirs::home_dir();
+        home.map_or_else(Self::default, |home| {
+            Self::in_home(&home, command, network, &folders(&extra.readable))
+        })
+    }
+
+    fn in_home(home: &Path, command: &str, network: bool, allowed: &[PathBuf]) -> Self {
+        let uses = |names: &[&str]| network && mentions(command, names);
+        let ssh = uses(&["git", "ssh", "scp", "sftp", "rsync", "ssh-add"]);
+        let cloud = uses(&[
+            "aws",
+            "az",
+            "gcloud",
+            "gsutil",
+            "bq",
+            "kubectl",
+            "helm",
+            "terraform",
+            "tofu",
+            "pulumi",
+            "cdk",
+            "sam",
+        ]);
+        let mut found = Self::default();
+        for (name, is_used) in [
+            (".ssh", ssh),
+            (".gnupg", uses(&["gpg"])),
+            (".aws", cloud),
+            (".azure", cloud),
+            (".config/gcloud", cloud),
+            (".kube", cloud),
+        ] {
+            let Ok(dir) = home.join(name).canonical() else {
+                continue;
+            };
+            if is_used || !dir.is_dir() || allowed.iter().any(|a| dir.starts_with(a)) {
+                continue;
+            }
+            found
+                .readable
+                .extend(allowed.iter().filter(|a| a.starts_with(&dir)).cloned());
+            if name == ".ssh" {
+                let files = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+                found
+                    .readable
+                    .extend(files.map(|f| f.path()).filter(|file| {
+                        let name = file
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default();
+                        let is_public = name.ends_with(".pub")
+                            || ["config", "known_hosts", "allowed_signers"].contains(&name);
+                        // One that is a link may lead to a private one.
+                        is_public && file.symlink_metadata().is_ok_and(|m| m.is_file())
+                    }));
+            }
+            found.folders.push(dir);
+        }
+        found
+    }
+
+    /// Leaves out the folder that is worked in.
+    #[cfg_attr(windows, allow(dead_code))]
+    fn outside_of<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
+        self.folders
+            .iter()
+            .filter(move |dir| !root.starts_with(dir))
+    }
+}
+
+/// Whether the output of a command that failed shows that it was kept from reading keys.
+pub(crate) fn lacked_keys(output: &str) -> bool {
+    let refused = [
+        "Operation not permitted",
+        "Permission denied",
+        "No such file",
+    ];
+    [
+        ".ssh/",
+        ".gnupg",
+        ".aws/",
+        ".azure/",
+        ".config/gcloud",
+        ".kube/",
+    ]
+    .iter()
+    .any(|place| {
+        let mut lines = output.lines().filter(|line| line.contains(place));
+        lines.any(|line| refused.iter().any(|text| line.contains(text)))
+    })
+}
+
 /// Where the package managers in a command keep what they download. A command that may use the
 /// network may write there too, or it could not install anything.
 fn package_caches(command: &str) -> Vec<PathBuf> {
@@ -138,11 +309,7 @@ fn package_caches(command: &str) -> Vec<PathBuf> {
     };
     let own =
         |variable: &str, usual: PathBuf| std::env::var_os(variable).map_or(usual, PathBuf::from);
-    let mentions = |names: &[&str]| {
-        let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
-        let mut words = command.split(|c| !word(c));
-        words.any(|w| names.contains(&w))
-    };
+    let mentions = |names: &[&str]| mentions(command, names);
     let mut found = Vec::new();
     if mentions(&["npm", "npx"]) {
         found.push(own("npm_config_cache", home.join(".npm")));
@@ -175,6 +342,32 @@ fn package_caches(command: &str) -> Vec<PathBuf> {
     if mentions(&["go"]) {
         found.push(own("GOPATH", home.join("go")).join("pkg"));
         found.push(cache.join("go-build"));
+    }
+    if mentions(&["gradle", "gradlew"]) {
+        // Not the whole folder, whose scripts run in every project.
+        let gradle = own("GRADLE_USER_HOME", home.join(".gradle"));
+        let parts = [
+            ".tmp",
+            "caches",
+            "daemon",
+            "native",
+            "notifications",
+            "wrapper",
+        ];
+        found.extend(parts.map(|part| gradle.join(part)));
+    }
+    if mentions(&["mvn", "mvnw"]) {
+        found.extend([".m2/repository", ".m2/wrapper"].map(|dir| home.join(dir)));
+    }
+    if mentions(&["dotnet"]) {
+        found.push(own("NUGET_PACKAGES", home.join(".nuget/packages")));
+        found.push(home.join(".local/share/NuGet"));
+    }
+    if mentions(&["bundle", "bundler"]) {
+        found.push(home.join(".bundle/cache"));
+    }
+    if mentions(&["composer"]) {
+        found.extend([cache.join("composer"), home.join(".composer/cache")]);
     }
     // One that is a link could lead anywhere.
     found.retain(|dir| {
@@ -246,6 +439,10 @@ pub(crate) struct Access {
     /// to their data if the workspace is writable. See [`crate::git_dirs`].
     pub protect_git: bool,
     pub network: bool,
+    /// Only the addresses of this computer. On Linux each command has a network of its own anyway.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub localhost: bool,
+    pub private: Private,
 }
 
 #[cfg(target_os = "macos")]
@@ -258,6 +455,16 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
         .iter()
         .map(|p| format!("(deny file-read* (literal {}))\n", quoted(p)))
         .collect();
+    let private: String = access
+        .private
+        .outside_of(root)
+        .map(|dir| format!("(deny file-read* (subpath {}))\n", quoted(dir)))
+        .collect();
+    let readable = access.private.readable.iter();
+    let readable: String = readable
+        .map(|path| format!("(allow file-read* (subpath {}))\n", quoted(path)))
+        .collect();
+    let hidden = format!("{private}{readable}{hidden}");
     let git = if access.protect_git {
         git_dirs::find(root)
     } else {
@@ -303,6 +510,12 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
          (allow network-outbound (remote ip) (literal \"/private/var/run/mDNSResponder\"))\n\
          (allow network-bind (local ip))\n\
          (allow network-inbound (local ip))"
+    } else if access.localhost {
+        "(deny network*)\n\
+         (allow system-socket)\n\
+         (allow network-outbound (remote ip \"localhost:*\"))\n\
+         (allow network-bind (local ip \"localhost:*\"))\n\
+         (allow network-inbound (local ip \"localhost:*\"))"
     } else {
         "(deny network*)"
     };
@@ -393,6 +606,12 @@ fn bwrap_args(root: &Path, access: &Access, hidden: &[PathBuf]) -> Vec<std::ffi:
     let screen = Path::new("/tmp/.X11-unix");
     if screen.exists() {
         add("--tmpfs", &[screen]);
+    }
+    for dir in access.private.outside_of(root) {
+        add("--tmpfs", &[dir]);
+    }
+    for path in access.private.readable.iter().filter(|p| p.exists()) {
+        add("--ro-bind", &[path, path]);
     }
     if access.writable {
         add("--bind", &[root, root]);
@@ -499,7 +718,16 @@ pub fn build_sandboxed_command(
     mode: SandboxMode,
     passthrough_env: &[String],
 ) -> Result<Command> {
-    build_command(shell_cmd, cwd, workspace_root, mode, passthrough_env, false)
+    let extra = SandboxExtra::default();
+    build_command(
+        shell_cmd,
+        cwd,
+        workspace_root,
+        mode,
+        passthrough_env,
+        &extra,
+        false,
+    )
 }
 
 /// The same for a command that may use the network, if the user allowed that.
@@ -509,6 +737,7 @@ pub(crate) fn build_command(
     workspace_root: &Path,
     mode: SandboxMode,
     passthrough_env: &[String],
+    extra: &SandboxExtra,
     network: bool,
 ) -> Result<Command> {
     let enforced = is_enforced(mode);
@@ -516,13 +745,17 @@ pub(crate) fn build_command(
     let mut cmd = if enforced {
         let access = Access {
             writable: true,
-            also_writable: if network {
-                package_caches(shell_cmd)
-            } else {
-                Vec::new()
+            also_writable: {
+                let mut also = folders(&extra.writable);
+                if network {
+                    also.extend(package_caches(shell_cmd));
+                }
+                also
             },
             protect_git: true,
             network,
+            localhost: extra.localhost,
+            private: Private::for_command(shell_cmd, network, extra),
         };
         confined("sh", &args, workspace_root, &access)?
     } else {
@@ -536,7 +769,7 @@ pub(crate) fn build_command(
     if mode != SandboxMode::None {
         cmd.env_clear();
         for (k, v) in std::env::vars() {
-            if !is_secret_env_var(&k) || passthrough_env.iter().any(|p| p == &k) {
+            if !is_secret_env(&k, &v) || passthrough_env.iter().any(|p| p == &k) {
                 cmd.env(k, v);
             }
         }
@@ -588,12 +821,56 @@ mod tests {
             "APP_DATABASE_URL",
             "DB_PASSWORD",
             "SENTRY_DSN",
+            "STRIPE_KEY",
+            "GITHUB_PAT",
+            "DB_PASS",
+            "SLACK_WEBHOOK_URL",
         ] {
             assert!(is_secret_env_var(key), "{key} must be scrubbed");
         }
-        assert!(!is_secret_env_var("PATH"));
+        for key in ["PATH", "PWD", "OLDPWD", "KEYBOARD", "COMPASS"] {
+            assert!(!is_secret_env_var(key), "{key}");
+        }
+        assert!(is_secret_env("CACHE", "redis://me:pass@host/1"));
+        assert!(!is_secret_env("CACHE", "redis://host:6379/a:b@c"));
+        assert!(!is_secret_env("HTTPS_PROXY", "http://me:pass@proxy:3128"));
         assert!(!is_secret_env_var("SSH_AUTH_SOCK"));
         assert!(!is_secret_env_var("CARGO_HOME"));
+    }
+
+    #[test]
+    fn keys_in_the_home_folder_are_private_unless_needed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().canonical().unwrap();
+        for name in [".ssh", ".aws", ".kube"] {
+            std::fs::create_dir(home.join(name)).unwrap();
+        }
+        for name in ["id_ed25519", "id_ed25519.pub", "known_hosts"] {
+            std::fs::write(home.join(".ssh").join(name), "").unwrap();
+        }
+        let of = |command: &str, network: bool, allowed: &[PathBuf]| {
+            let found = Private::in_home(&home, command, network, allowed);
+            let names = |paths: Vec<PathBuf>| {
+                let mut names: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names.join(" ")
+            };
+            (names(found.folders), names(found.readable))
+        };
+        let public = "id_ed25519.pub known_hosts".to_string();
+        let all = (".aws .kube .ssh".to_string(), public.clone());
+        assert_eq!(of("npm install", true, &[]), all);
+        assert_eq!(of("git push", false, &[]), all);
+        assert_eq!(
+            of("git push", true, &[]),
+            (".aws .kube".into(), String::new())
+        );
+        assert_eq!(of("aws s3 ls", true, &[]), (".ssh".into(), public));
+        let allowed = [home.join(".ssh"), home.join(".aws")];
+        assert_eq!(of("make", false, &allowed), (".kube".into(), String::new()));
     }
 
     #[test]
@@ -613,6 +890,8 @@ mod tests {
             also_writable: Vec::new(),
             protect_git: true,
             network: false,
+            localhost: false,
+            private: Private::default(),
         };
         let secret = PathBuf::from("/home/me/key");
         let args = bwrap_args(&root, &access, &[secret]);

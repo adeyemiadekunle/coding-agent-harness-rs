@@ -110,13 +110,15 @@ impl Tool for TaskOutputTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "task_output".into(),
-            description: "Read recent stdout/stderr tail lines from a managed background task."
+            description: "Read recent stdout/stderr tail lines from a managed background task. Give \
+                          `wait_secs` to wait until it has ended, instead of asking again and again."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Background task ID (task-...)" },
-                    "tail_lines": { "type": "integer", "description": "Number of recent lines to return (default 80, max 500)" }
+                    "tail_lines": { "type": "integer", "description": "Number of recent lines to return (default 80, max 500)" },
+                    "wait_secs": { "type": "integer", "description": "Wait this long for the task to end first (at most 600)" }
                 },
                 "required": ["id"]
             }),
@@ -135,6 +137,10 @@ impl Tool for TaskOutputTool {
             .get("tail_lines")
             .and_then(|v| v.as_u64())
             .unwrap_or(80) as usize;
+        if let Some(secs) = args["wait_secs"].as_u64() {
+            let limit = std::time::Duration::from_secs(secs.min(600));
+            ctx.tasks.wait(id, limit);
+        }
         match ctx.tasks.output(id, tail) {
             Ok((summary, output)) => {
                 let header = format!(

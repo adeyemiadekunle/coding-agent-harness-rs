@@ -140,14 +140,24 @@ pub fn check_overwrite(path: &Path, new_text: &str) -> Result<(), String> {
     ))
 }
 
-/// Finds the `.env` files of a workspace. The list is kept for a few seconds because this runs
-/// after every tool call.
-fn env_files(root: &Path) -> Vec<PathBuf> {
-    type Listing = BTreeMap<PathBuf, (Instant, Vec<PathBuf>)>;
+type Listing = BTreeMap<PathBuf, (Instant, Vec<PathBuf>)>;
+
+fn listings() -> std::sync::MutexGuard<'static, Listing> {
     static LISTINGS: OnceLock<Mutex<Listing>> = OnceLock::new();
-    let mut listings = LISTINGS.get_or_init(Default::default).lock().unwrap();
-    if let Some((at, files)) = listings.get(root) {
-        if at.elapsed() < Duration::from_secs(5) {
+    LISTINGS.get_or_init(Default::default).lock().unwrap()
+}
+
+/// Makes the next look at a workspace search it for `.env` files again, as something may have
+/// written one.
+pub(crate) fn look_again() {
+    listings().clear();
+}
+
+/// Finds the `.env` files of a workspace. The list is kept for a while because this runs after
+/// every tool call.
+fn env_files(root: &Path) -> Vec<PathBuf> {
+    if let Some((at, files)) = listings().get(root) {
+        if at.elapsed() < Duration::from_secs(60) {
             return files.clone();
         }
     }
@@ -168,7 +178,7 @@ fn env_files(root: &Path) -> Vec<PathBuf> {
         .map(|e| e.into_path())
         .take(100)
         .collect();
-    listings.insert(root.to_path_buf(), (Instant::now(), files.clone()));
+    listings().insert(root.to_path_buf(), (Instant::now(), files.clone()));
     files
 }
 

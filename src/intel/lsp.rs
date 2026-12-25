@@ -10,9 +10,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -198,12 +198,12 @@ pub fn file_uri_to_rel(uri: &str, workspace_root: &Path) -> String {
         .slashed()
 }
 
-fn write_lsp_message(stdin: &mut ChildStdin, payload: &Value) -> Result<()> {
-    let body = serde_json::to_vec(payload)?;
-    write!(stdin, "Content-Length: {}\r\n\r\n", body.len())?;
-    stdin.write_all(&body)?;
-    stdin.flush()?;
-    Ok(())
+fn write_lsp_message(stdin: &mpsc::Sender<Vec<u8>>, payload: &Value) -> Result<()> {
+    let mut message = Vec::new();
+    crate::mcp::write_jsonrpc_message(&mut message, payload, true)?;
+    stdin
+        .send(message)
+        .map_err(|_| anyhow::anyhow!("LSP server exited"))
 }
 
 fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>> {
@@ -249,7 +249,7 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 struct LspSession {
     child: Mutex<Child>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU64,
     pending: PendingRequests,
     diagnostics_by_uri: Arc<Mutex<HashMap<String, Vec<Value>>>>,
@@ -289,6 +289,8 @@ impl LspSession {
                 also_writable: Vec::new(),
                 protect_git: true,
                 network: false,
+                localhost: false,
+                private: sandbox::Private::for_command("", false, &Default::default()),
             };
             let args: Vec<&str> = cfg.args.iter().map(String::as_str).collect();
             let mut cmd = sandbox::confined(&cfg.command, &args, workspace_root, &access)?;
@@ -329,14 +331,15 @@ impl LspSession {
             .take()
             .ok_or_else(|| anyhow::anyhow!("LSP server stdout unavailable"))?;
 
-        let stdin_arc = Arc::new(Mutex::new(stdin));
+        // The reader below also answers the server. Neither side may have to wait for the other.
+        let stdin = crate::mcp::write_in_background(stdin, || {});
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let diagnostics_by_uri: Arc<Mutex<HashMap<String, Vec<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         let reader_pending = pending.clone();
         let reader_diags = diagnostics_by_uri.clone();
-        let reader_stdin = stdin_arc.clone();
+        let reader_stdin = stdin.clone();
 
         let alive = Arc::new(AtomicBool::new(true));
         let reader_alive = alive.clone();
@@ -371,9 +374,7 @@ impl LspSession {
                         "id": msg["id"],
                         "result": result
                     });
-                    if let Ok(mut s) = reader_stdin.lock() {
-                        let _ = write_lsp_message(&mut s, &resp);
-                    }
+                    let _ = write_lsp_message(&reader_stdin, &resp);
                 } else if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
                     if method == "textDocument/publishDiagnostics" {
                         if let Some(params) = msg.get("params") {
@@ -395,7 +396,7 @@ impl LspSession {
         let session = Self {
             _group: crate::process::register_group(child.id()),
             child: Mutex::new(child),
-            stdin: stdin_arc,
+            stdin,
             next_id: AtomicU64::new(1),
             pending,
             diagnostics_by_uri,
@@ -447,12 +448,9 @@ impl LspSession {
             "method": method,
             "params": params,
         });
-        {
-            let mut s = self.stdin.lock().unwrap();
-            if let Err(e) = write_lsp_message(&mut s, &payload) {
-                self.pending.lock().unwrap().remove(&id);
-                return Err(e);
-            }
+        if let Err(e) = write_lsp_message(&self.stdin, &payload) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(e);
         }
 
         let resp = match rx.recv_timeout(self.timeout) {
@@ -478,8 +476,7 @@ impl LspSession {
             "method": method,
             "params": params,
         });
-        let mut s = self.stdin.lock().unwrap();
-        write_lsp_message(&mut s, &payload)
+        write_lsp_message(&self.stdin, &payload)
     }
 
     fn sync_document(&self, path: &Path) -> Result<String> {

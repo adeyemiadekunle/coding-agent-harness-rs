@@ -1,6 +1,7 @@
 pub use kestrel_core::capabilities;
 pub use kestrel_core::normalize;
 mod openrouter;
+#[doc(hidden)]
 pub mod providers;
 pub use kestrel_core::react_xml;
 pub mod transport;
@@ -52,7 +53,11 @@ pub struct ClientOptions {
     pub supports_vision: Option<bool>,
     pub supports_temperature: Option<bool>,
     pub input_cost_per_m: Option<f64>,
+    /// What input from the provider's cache costs.
+    pub cached_input_cost_per_m: Option<f64>,
     pub output_cost_per_m: Option<f64>,
+    /// Keeps the conversation in Claude's cache for an hour instead of 5 minutes, which costs more.
+    pub long_cache: bool,
     pub extra_headers: BTreeMap<String, String>,
     pub transport: Option<Arc<dyn HttpTransport>>,
 }
@@ -192,7 +197,9 @@ impl LlmClient {
 
         let provider: Arc<dyn LlmProvider> = match spec.provider {
             ProviderKind::Anthropic => {
-                Arc::new(AnthropicProvider::new(base_url, api_key, transport))
+                let mut claude = AnthropicProvider::new(base_url, api_key, transport);
+                claude.long_cache = opts.long_cache;
+                Arc::new(claude)
             }
             ProviderKind::Gemini => Arc::new(GeminiProvider::new(base_url, api_key, transport)),
             ProviderKind::Ollama => Arc::new(OllamaProvider::new(base_url, transport)),
@@ -273,25 +280,23 @@ impl LlmClient {
         }
     }
 
+    /// What one request cost. Add up the results, not the tokens: some prices depend on the size.
     pub fn estimate_cost_usd(&self, usage: &TokenUsage) -> f64 {
-        if let Some(cost) = usage.cost_usd {
-            return cost;
+        let cost = |usage: &TokenUsage| match self.cost_per_m {
+            Some(prices) => {
+                let cached = self.options.cached_input_cost_per_m;
+                capabilities::estimate_cost_at_prices(&self.spec, usage, prices, cached)
+            }
+            None => default_estimate_cost_usd(&self.spec, usage),
+        };
+        let normal = cost(usage);
+        if !(self.options.long_cache && self.spec.provider == ProviderKind::Anthropic) {
+            return normal;
         }
-        if let Some((in_per_m, out_per_m)) = self.cost_per_m {
-            // Configured prices have no cache rate. Claude charges at most a tenth for cache reads,
-            // which are often most of an agent's input.
-            let cached = match self.spec.provider {
-                ProviderKind::Anthropic => usage.cached_tokens.min(usage.input_tokens),
-                _ => 0,
-            };
-            let billed_input = (usage.input_tokens - cached) as f64
-                + cached as f64 * 0.1
-                + usage.cache_write_tokens as f64 * 0.25;
-            (billed_input / 1_000_000.0) * in_per_m
-                + (usage.output_tokens as f64 / 1_000_000.0) * out_per_m
-        } else {
-            default_estimate_cost_usd(&self.spec, usage)
-        }
+        // Keeping input for an hour costs as much again as the input, not a quarter of it.
+        let mut without = *usage;
+        without.cache_write_tokens = 0;
+        normal + 3.0 * (normal - cost(&without))
     }
 
     /// Executes a completion request, returning `(CompletionResponse, activated_xml_fallback)`.
@@ -531,6 +536,51 @@ pub(crate) fn auth_missing(provider: ProviderKind) -> LlmError {
         "no API key for {provider}{problem}. Run `kestrel auth login {account}`, or set {}",
         provider.env_api_key_vars().join(" or ")
     ))
+}
+
+/// What the user can do about a request that failed. The error itself comes after it.
+pub(crate) fn advice(err: &LlmError, client: &LlmClient) -> String {
+    let provider = client.spec.provider;
+    let base_url = effective_base_url(provider, client.base_url_override.as_deref());
+    let others = "or use another model: `/model` in the app, or `--model`";
+    if err.is_key_refused() {
+        let from = match (&client.api_key_override, key_source(provider, &base_url)) {
+            (Some(_), _) => " that was given for this model".to_string(),
+            (None, Some(source)) => format!(" from {source}"),
+            (None, None) => String::new(),
+        };
+        let account = crate::credentials::account(provider).unwrap_or(provider.as_str());
+        return format!(
+            "{provider} did not accept the API key{from}. Save another one with `kestrel auth login \
+             {account}`{}. It said",
+            if from.contains("environment") || from.contains(".env") {
+                ", and remove that one, which is used first"
+            } else {
+                ""
+            }
+        );
+    }
+    if err.is_out_of_credit() {
+        return format!(
+            "Your account at {provider} has no credit left. Add some there, {others}. It said"
+        );
+    }
+    if err.is_unknown_model() {
+        return format!(
+            "{provider} does not offer `{}`. See its models with `kestrel models --live {provider}`, \
+             {others}. It said",
+            client.spec.model
+        );
+    }
+    match err {
+        LlmError::Transport(_) if !crate::turn::stopped() && provider == ProviderKind::Ollama => {
+            format!("No answer from Ollama at {base_url}. Start it with `ollama serve`. The reason")
+        }
+        LlmError::Transport(_) if !crate::turn::stopped() && provider != ProviderKind::Command => {
+            format!("No complete answer from {provider} at {base_url}. Check your connection. The reason")
+        }
+        _ => format!("The request to {provider} failed"),
+    }
 }
 
 /// Why the last attempt to read a saved key failed, for use in [`auth_missing`].
@@ -984,10 +1034,10 @@ pub(crate) fn load_untrusted_dotenv(path: &std::path::Path) -> (Vec<String>, Vec
     let project = files.project();
     let project = files.untrusted.entry(project).or_default();
     for (k, v) in parse_dotenv(&raw) {
-        let secret = crate::sandbox::is_secret_env_var(&k);
-        if secret {
+        if crate::sandbox::is_secret_env_var(&k) {
             crate::secrets::register(&v);
         }
+        let secret = crate::sandbox::names_a_credential(&k);
         // Kestrel's own variables go before every saved key.
         if !secret || k.starts_with("KESTREL_API") || k.starts_with("HARNESS_API") {
             rejected.push(k);

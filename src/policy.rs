@@ -1,6 +1,6 @@
 use crate::paths::PathExt;
 use crate::rules::{CommandRule, RuleAction};
-use crate::sandbox::SandboxMode;
+use crate::sandbox::{SandboxExtra, SandboxMode};
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,16 @@ impl PermissionMode {
             Self::WorkspaceWrite => "workspace-write",
             Self::Interactive => "interactive",
         }
+    }
+
+    /// Whether this one lets the agent do less without asking.
+    pub fn is_stricter_than(&self, other: Self) -> bool {
+        let freedom = |mode| match mode {
+            Self::ReadOnly => 0,
+            Self::Interactive => 1,
+            Self::WorkspaceWrite => 2,
+        };
+        freedom(*self) < freedom(other)
     }
 }
 
@@ -77,7 +87,20 @@ impl ApprovalHandler for AutoApprovalHandler {
 }
 
 #[derive(Debug, Default)]
-pub struct StdinApprovalHandler;
+pub struct StdinApprovalHandler {
+    always_allowed: Mutex<HashSet<String>>,
+}
+
+impl StdinApprovalHandler {
+    fn meaning(answer: &str, can_save: bool) -> ApprovalDecision {
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => ApprovalDecision::AllowOnce,
+            "a" | "allow" | "always" => ApprovalDecision::AlwaysAllowCategory,
+            "s" | "save" if can_save => ApprovalDecision::AlwaysSave,
+            _ => ApprovalDecision::Deny,
+        }
+    }
+}
 
 impl ApprovalHandler for StdinApprovalHandler {
     fn can_ask(&self) -> bool {
@@ -89,16 +112,21 @@ impl ApprovalHandler for StdinApprovalHandler {
     }
 
     fn decide(&self, action_summary: &str) -> ApprovalDecision {
+        let category = ChannelApprovalHandler::category_for_summary(action_summary);
+        if self.always_allowed.lock().unwrap().contains(&category) {
+            return ApprovalDecision::AllowOnce;
+        }
         let can_save = action_summary.starts_with(COMMAND);
         let _hold = crate::status::hold();
         // Later lines are indented, so that they cannot pass for a prompt of their own.
         let shown = visible(action_summary).replace('\n', "\n    ");
-        let choices = if can_save {
-            "[y]es, [a]lways in this project, [N]o"
-        } else {
-            "y/N"
+        let what = ChannelApprovalHandler::always_label(action_summary);
+        // The same letters as in the terminal app.
+        let save = match can_save {
+            true => ", [s]ave for this project",
+            false => "",
         };
-        eprint!("[approval] Allow {shown}? ({choices}): ");
+        eprint!("[approval] Allow {shown}? ([y]es, [a]llow {what} for this session{save}, [N]o): ");
         let _ = io::stderr().flush();
         let _reading = crate::process::TERMINAL_INPUT.lock().unwrap();
         #[cfg(unix)]
@@ -111,11 +139,12 @@ impl ApprovalHandler for StdinApprovalHandler {
         }
         let mut line = String::new();
         if io::stdin().lock().read_line(&mut line).is_ok() {
-            return match line.trim().to_ascii_lowercase().as_str() {
-                "y" | "yes" => ApprovalDecision::AllowOnce,
-                "a" | "always" if can_save => ApprovalDecision::AlwaysSave,
-                _ => ApprovalDecision::Deny,
-            };
+            let decision = Self::meaning(&line, can_save);
+            if decision == ApprovalDecision::AlwaysAllowCategory {
+                self.always_allowed.lock().unwrap().insert(category);
+                return ApprovalDecision::AllowOnce;
+            }
+            return decision;
         }
         ApprovalDecision::Deny
     }
@@ -249,6 +278,7 @@ pub struct WorkspacePolicy {
     pub mode: PermissionMode,
     pub sandbox_mode: SandboxMode,
     pub sandbox_passthrough_env: Vec<String>,
+    pub sandbox_extra: SandboxExtra,
     pub approval: Arc<dyn ApprovalHandler>,
     pub rules: Arc<RwLock<Vec<CommandRule>>>,
     /// The settings file that new rules are saved in.
@@ -269,7 +299,8 @@ impl WorkspacePolicy {
             mode,
             sandbox_mode: SandboxMode::Auto,
             sandbox_passthrough_env: Vec::new(),
-            approval: Arc::new(StdinApprovalHandler),
+            sandbox_extra: SandboxExtra::default(),
+            approval: Arc::new(StdinApprovalHandler::default()),
             rules: Default::default(),
             rules_file: None,
         })
@@ -309,11 +340,32 @@ impl WorkspacePolicy {
     /// Takes over what the settings say about commands.
     pub fn use_config(&mut self, config: &crate::config::HarnessConfig) {
         self.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
+        self.sandbox_extra.writable = config.sandbox_writable.clone();
+        self.sandbox_extra.readable = config.sandbox_readable.clone();
+        self.sandbox_extra.localhost = config.sandbox_localhost;
         self.rules = Arc::new(RwLock::new(config.command_rules.clone()));
         self.rules_file = Some(crate::config::HarnessConfig::default_user_config_path(
             &self.workspace_root,
             false,
         ));
+    }
+
+    /// A command as it runs for this workspace, in the sandbox if there is one. Does not ask.
+    pub(crate) fn shell(
+        &self,
+        command: &str,
+        dir: &Path,
+        network: bool,
+    ) -> Result<std::process::Command> {
+        crate::sandbox::build_command(
+            command,
+            dir,
+            &self.canonical_root,
+            self.sandbox_mode,
+            &self.sandbox_passthrough_env,
+            &self.sandbox_extra,
+            network,
+        )
     }
 
     /// Whether running this command may put a question to the user.
@@ -581,4 +633,21 @@ fn is_catastrophic_shell_command(cmd: &str) -> bool {
         || lower.contains(":(){ :|:& };:")
         || lower.contains("mkfs.")
         || (lower.contains("dd ") && lower.contains("of=/dev/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_mean_the_same_everywhere() {
+        let meaning = StdinApprovalHandler::meaning;
+        assert_eq!(meaning(" Y\n", true), ApprovalDecision::AllowOnce);
+        assert_eq!(meaning("a", true), ApprovalDecision::AlwaysAllowCategory);
+        assert_eq!(meaning("s", true), ApprovalDecision::AlwaysSave);
+        for answer in ["", "n", "x"] {
+            assert_eq!(meaning(answer, true), ApprovalDecision::Deny);
+        }
+        assert_eq!(meaning("s", false), ApprovalDecision::Deny);
+    }
 }

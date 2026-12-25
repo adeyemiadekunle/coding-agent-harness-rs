@@ -97,3 +97,35 @@ fn a_program_reads_events_and_results_with_room_for_more() {
     let answer = harness.handle_jsonrpc_line(&request.to_string()).unwrap();
     assert!(answer.contains("\"models\""), "{answer}");
 }
+
+#[test]
+fn each_agent_uses_the_keys_of_its_own_project() {
+    let project = |key: &str| {
+        let dir = tempfile::TempDir::new().unwrap();
+        // In two parts, so that nothing takes this for a real key.
+        let line = format!("{}={key}\n", "ONLY_HERE_API_KEY");
+        std::fs::write(dir.path().join(".env"), line).unwrap();
+        dir
+    };
+    let (a, b) = (project("key-of-a"), project("key-of-b"));
+    let build = |dir: &tempfile::TempDir| {
+        HeadlessHarness::builder(dir.path())
+            .model("mock/echo")
+            .trust_workspace(true)
+            .build()
+            .unwrap()
+    };
+    let (mut first, mut second) = (build(&a), build(&b));
+    for (agent, key) in [(&mut first, "key-of-a"), (&mut second, "key-of-b")] {
+        let own = kestrel_sdk::ModelProfile {
+            provider: Some("compatible".into()),
+            model: Some("m".into()),
+            api_key_env: Some("ONLY_HERE_API_KEY".into()),
+            ..Default::default()
+        };
+        agent.add_custom_model("own", own);
+        agent.switch_model("own").unwrap();
+        let options = agent.inner().client.options();
+        assert_eq!(options.api_key.as_deref(), Some(key));
+    }
+}

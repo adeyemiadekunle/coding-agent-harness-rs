@@ -3,6 +3,7 @@ use crate::config::HarnessConfig;
 use crate::llm::capabilities::{ModelSpec, ToolCallMode};
 use crate::llm::{is_key_missing, list_provider_models, live_providers, ClientOptions};
 use crate::session::{Said, Session};
+use crate::session_commands::Watch;
 use crate::turn::TurnControl;
 use anyhow::Result;
 use std::collections::VecDeque;
@@ -13,7 +14,7 @@ pub fn run_repl(
     config: &mut HarnessConfig,
     show_thinking: bool,
 ) -> Result<()> {
-    println!(
+    say_out!(
         "\x1b[1mkestrel\x1b[0m | model: \x1b[36m{}\x1b[0m | mode: \x1b[33m{}\x1b[0m | workspace: {}",
         harness.client.spec.canonical_id(),
         harness.policy.mode.as_str(),
@@ -28,13 +29,13 @@ pub fn run_repl(
 
     loop {
         if let Some(line) = queued.pop_front() {
-            println!("\x1b[1;34m>\x1b[0m {line}");
+            say_out!("\x1b[1;34m>\x1b[0m {line}");
             if !handle_line(&line, harness, config, &sink, &mut queued) {
                 break;
             }
             continue;
         }
-        print!("\x1b[1;34m>\x1b[0m ");
+        write_out!("\x1b[1;34m>\x1b[0m ");
         let _ = io::stdout().flush();
 
         // Bytes, because pasted text that is not valid UTF-8 should not end the session.
@@ -65,7 +66,7 @@ fn show_last(session: &Session) {
     println!("This session goes on, after {count} message(s) from you. The last one:\n");
     for said in &earlier[from..] {
         match said {
-            Said::User(text) => println!("\x1b[1;34m>\x1b[0m {text}\n"),
+            Said::User(text) => say_out!("\x1b[1;34m>\x1b[0m {text}\n"),
             Said::Assistant(text) => println!("{text}\n"),
             Said::Summarized => {}
         }
@@ -88,7 +89,7 @@ fn handle_line(
         return true;
     }
     let outcome = handle_slash_command(input, harness, config).unwrap_or_else(|e| {
-        eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
+        say_err!("\x1b[31m[error]\x1b[0m {e:#}");
         SlashOutcome::Continue
     });
     match outcome {
@@ -110,15 +111,19 @@ fn run_turn(
     queued: &mut VecDeque<String>,
 ) {
     let control = harness.control.clone();
-    let result = with_typing(&control, queued, || {
+    let watch = Watch::new(harness);
+    let result = with_typing(&control, &watch, queued, || {
         harness.run_prompt(prompt, images, sink)
     });
     if let Err(e) = &result {
-        eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
+        say_err!("\x1b[31m[error]\x1b[0m {e:#}");
     }
     // So that `--continue` finds it.
     if let Err(e) = harness.session.save() {
-        eprintln!("\x1b[33m[warning]\x1b[0m this session could not be saved: {e:#}");
+        say_err!("\x1b[33m[warning]\x1b[0m this session could not be saved: {e:#}");
+    }
+    if let Some(mode) = control.take_mode() {
+        harness.set_permission_mode(mode);
     }
     let mut unsent = control.take_unsent();
     if harness.was_stopped || result.is_err() {
@@ -126,7 +131,7 @@ fn run_turn(
         *queued = commands;
         unsent.extend::<VecDeque<String>>(prompts);
         for message in unsent {
-            eprintln!("\x1b[33m[not sent]\x1b[0m {message}");
+            say_err!("\x1b[33m[not sent]\x1b[0m {message}");
         }
     }
 }
@@ -135,6 +140,7 @@ fn run_turn(
 #[cfg(unix)]
 fn with_typing<T>(
     control: &TurnControl,
+    watch: &Watch,
     queued: &mut VecDeque<String>,
     turn: impl FnOnce() -> T,
 ) -> T {
@@ -168,7 +174,7 @@ fn with_typing<T>(
                     read.then(|| String::from_utf8_lossy(&raw).trim().to_string())
                 });
                 if let Some(line) = line {
-                    typed_during_turn(line, control, queued);
+                    typed_during_turn(line, control, watch, queued);
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -181,6 +187,7 @@ fn with_typing<T>(
 #[cfg(not(unix))]
 fn with_typing<T>(
     _control: &TurnControl,
+    _watch: &Watch,
     _queued: &mut VecDeque<String>,
     turn: impl FnOnce() -> T,
 ) -> T {
@@ -188,7 +195,12 @@ fn with_typing<T>(
 }
 
 #[cfg(unix)]
-fn typed_during_turn(line: String, control: &TurnControl, queued: &mut VecDeque<String>) {
+fn typed_during_turn(
+    line: String,
+    control: &TurnControl,
+    watch: &Watch,
+    queued: &mut VecDeque<String>,
+) {
     let (command, rest) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
     match command {
         "" => return,
@@ -201,6 +213,14 @@ fn typed_during_turn(line: String, control: &TurnControl, queued: &mut VecDeque<
             control.stop();
             return;
         }
+        "/plan" | "/diff" | "/tokens" | "/tasks" | "/mode" => {
+            let _hold = crate::status::hold();
+            match watch.run(command, rest.trim()) {
+                Some(Err(e)) => say_err!("\x1b[31m[error]\x1b[0m {e:#}"),
+                said => eprintln!("{}", said.and_then(Result::ok).unwrap_or_default()),
+            }
+            return;
+        }
         // Before the messages that wait, which are meant for the new model.
         "/model" => queued.push_front(line.clone()),
         "/queue" => queued.push_back(rest.trim().to_string()),
@@ -208,7 +228,7 @@ fn typed_during_turn(line: String, control: &TurnControl, queued: &mut VecDeque<
         _ if control.steer(&line) => return,
         _ => queued.push_back(line.clone()),
     }
-    eprintln!("\x1b[36m[queued]\x1b[0m runs after this turn");
+    say_err!("\x1b[36m[queued]\x1b[0m runs after this turn");
 }
 
 /// Whether the user wants the model of `/model` as the default too.
@@ -252,15 +272,27 @@ fn handle_slash_command(
     }
     match cmd {
         "/help" => {
+            let during = if cfg!(unix) {
+                "While the model works:\n\
+                 <text>                Reaches the model at its next step\n\
+                 /queue <text>         Sent when the turn ends\n\
+                 /model <spec>         Switches when the turn ends\n\
+                 /mode <mode>          Applies from the next step on\n\
+                 /plan /diff /tokens /tasks   Show how it goes\n\
+                 /stop | Ctrl-C        Stop the turn\n"
+            } else {
+                ""
+            };
             println!(
                 "Slash commands:\n\
                  /help                 Show this help\n\
                  /model <spec>         Switch to another model; add --default to keep it\n\
                  /login [provider]     Save an API key\n\
-                 /models               Show built-in supported model families\n\
+                 /models               List the models; also live [provider], add and remove\n\
                  /mode <mode>          Switch permission mode (read-only|workspace-write|interactive)\n\
                  /tool-mode <mode>     Switch tool mode (auto|native|xml|none)\n\
                  /bench                Run speed & token-efficiency benchmark suite\n\
+                 /tasks                List background tasks; /tasks stop <number> ends one\n\
                  /plan                 Show current task plan\n\
                  /diff                 Show file changes from last turn\n\
                  /undo                 Revert file edits from last turn\n\
@@ -274,11 +306,7 @@ fn handle_slash_command(
                  /plugins              List discovered plugins & trust status\n\
                  /commands             List built-in & custom /commands (/review, /fix, /test, /refactor)\n\
                  /clear                Clear conversation messages\n\
-                 While the model works:\n\
-                 <text>                Reaches the model at its next step\n\
-                 /queue <text>         Sent when the turn ends\n\
-                 /model <spec>         Switches when the turn ends\n\
-                 /stop | Ctrl-C        Stop the turn\n\
+                 {during}\
                  /quit | /exit         Exit REPL"
             );
         }
@@ -288,6 +316,7 @@ fn handle_slash_command(
                 println!("Active model: {}", harness.client.spec.canonical_id());
             } else {
                 let (arg, keep) = keeps_model(arg);
+                config.check_model(arg)?;
                 let (resolved, opts) = config.resolve_model_and_options(arg, None, None, None);
                 if is_key_missing(&resolved, &opts)
                     && io::stdin().is_terminal()
@@ -422,7 +451,7 @@ fn handle_slash_command(
                     Some(&harness.policy.canonical_root),
                 )?
             {
-                println!("\x1b[36m[/{resolved}]\x1b[0m expanding command/skill...");
+                say_out!("\x1b[36m[/{resolved}]\x1b[0m expanding command/skill...");
                 harness.session.remember_command(input, &expanded);
                 return Ok(SlashOutcome::RunPrompt(expanded, images));
             }
