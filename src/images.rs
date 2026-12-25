@@ -20,7 +20,11 @@ pub fn from_file(path: &Path) -> Result<ContentPart, String> {
 }
 
 pub fn from_bytes(bytes: &[u8]) -> Result<ContentPart, String> {
-    let (media_type, data_base64) = check(&STANDARD.encode(bytes))?;
+    from_base64(&STANDARD.encode(bytes))
+}
+
+pub fn from_base64(data: &str) -> Result<ContentPart, String> {
+    let (media_type, data_base64) = check(data)?;
     Ok(ContentPart::Image {
         media_type: media_type.into(),
         data_base64,

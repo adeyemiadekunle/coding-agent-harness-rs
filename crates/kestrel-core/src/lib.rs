@@ -1,6 +1,10 @@
 pub mod capabilities;
+mod glyphs;
 pub mod normalize;
+pub mod notebook;
+pub mod pdf;
 pub mod react_xml;
+pub mod shown;
 pub mod skills;
 pub mod tool_search;
 pub mod types;

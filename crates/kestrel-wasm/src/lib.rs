@@ -2,7 +2,10 @@ use kestrel_core::capabilities::{
     builtin_model_catalog, estimate_cost_usd, ModelCapabilities, ModelSpec, ProviderKind,
 };
 use kestrel_core::normalize::prepare_request;
+use kestrel_core::notebook::Notebook;
+use kestrel_core::pdf;
 use kestrel_core::react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
+use kestrel_core::shown::ShownFile;
 use kestrel_core::skills::{parse_skill_markdown, ParsedSkill, PortableSkillCatalog, SkillSummary};
 use kestrel_core::tool_search::PortableToolCatalog;
 use kestrel_core::types::{CompletionRequest, StreamEvent, TokenUsage, ToolDefinition};
@@ -19,6 +22,10 @@ struct CustomWasmModel {
     provider: ProviderKind,
     context_window: usize,
     notes: String,
+}
+
+fn shown_json(shown: &ShownFile) -> String {
+    serde_json::to_string(shown).unwrap_or_else(|_| "{}".into())
 }
 
 /// `StreamEvent` cannot be serialized itself: its text variants hold a bare string, which has no
@@ -149,6 +156,37 @@ impl WasmHarness {
         let usage: TokenUsage =
             serde_json::from_str(usage_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(estimate_cost_usd(&self.parse_spec(spec), &usage))
+    }
+
+    /// The text of a PDF file, as JSON: `{"text", "pictures": [{"line", "data"}]}`. Each page starts
+    /// with a line such as `# Page 1 of 3`. A page that is only a picture, such as a scan, has a line
+    /// that says so, and is in `pictures` with the number of that line and the picture as base64.
+    pub fn read_pdf(&self, bytes: &[u8]) -> Result<String, JsValue> {
+        let shown = pdf::read(bytes).map_err(|e| JsValue::from_str(&e))?;
+        Ok(shown_json(&shown))
+    }
+
+    /// A Jupyter notebook with what its cells put out, for a model to read. The JSON is like that of
+    /// `read_pdf`, and `edit_notebook` takes a changed version of the text.
+    pub fn read_notebook(&self, notebook_json: &str) -> Result<String, JsValue> {
+        let notebook = Notebook::parse(notebook_json).map_err(|e| JsValue::from_str(&e))?;
+        Ok(shown_json(&notebook.shown()))
+    }
+
+    /// The JSON of a notebook with other cells. What did not change stays exactly as it was, and
+    /// code that changed loses its outputs, which cannot be changed themselves. Without `notebook_json` it makes a new notebook. Each cell
+    /// starts with a line `# %% cell 1 [code]`, or `# %% cell [markdown]` if it is new.
+    pub fn edit_notebook(
+        &self,
+        notebook_json: Option<String>,
+        cells: &str,
+    ) -> Result<String, JsValue> {
+        let notebook = match &notebook_json {
+            Some(json) => Notebook::parse(json),
+            None => Ok(Notebook::empty()),
+        };
+        let changed = notebook.and_then(|notebook| notebook.with_text(cells));
+        changed.map_err(|e| JsValue::from_str(&e))
     }
 
     /// Inspects inferred behavioral capabilities for any `provider/model` spec.
@@ -381,6 +419,18 @@ mod tests {
         assert!(cost("openai/gpt-6.2-sol", usage) > 0.0);
         let told = json!({ "input_tokens": 1, "output_tokens": 1, "cost_usd": 0.5 });
         assert_eq!(cost("my-web-llm", told), 0.5);
+    }
+
+    #[test]
+    fn notebooks_can_be_read_and_changed() {
+        let h = WasmHarness::new();
+        let cells = "# %% cell [code]\nprint(1)\n";
+        let made = h.edit_notebook(None, cells).unwrap();
+        let shown = "# %% cell 1 [code]\nprint(1)\n";
+        let read: Value = serde_json::from_str(&h.read_notebook(&made).unwrap()).unwrap();
+        assert_eq!(read, json!({ "text": shown, "pictures": [] }));
+        let same = h.edit_notebook(Some(made.clone()), shown).unwrap();
+        assert_eq!(same, made);
     }
 
     #[test]

@@ -482,7 +482,10 @@ impl WorkspacePolicy {
         let old = std::fs::read(path).unwrap_or_default();
         let old = String::from_utf8_lossy(&old);
         let change = match new {
-            Some(new) => crate::text_diff::between(&old, new, 400),
+            Some(new) => match crate::notebooks::change_of_cells(path, &old, new) {
+                Some((old, new)) => crate::text_diff::between(&old, &new, 400),
+                None => crate::text_diff::between(&old, new, 400),
+            },
             None => format!("(deletes the file, {} lines)", old.lines().count()),
         };
         let place = path.strip_prefix(&self.canonical_root).unwrap_or(path);

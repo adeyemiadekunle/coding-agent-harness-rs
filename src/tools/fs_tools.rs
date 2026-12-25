@@ -2,6 +2,7 @@ use crate::llm::types::ToolDefinition;
 use crate::policy::ActionKind;
 use crate::secrets::{check_overwrite, visible_text};
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
+use kestrel_core::shown::ShownFile;
 use kestrel_core::vm::MAX_STRING_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +27,7 @@ impl Tool for ReadFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "read_file".into(),
-            description: "Read a file from the workspace. Adds 1-indexed line numbers, except inside scripts. Supports optional start_line/end_line and image files.".into(),
+            description: "Read a file from the workspace. Adds 1-indexed line numbers, except inside scripts. Supports optional start_line/end_line, images, PDFs (as text) and Jupyter notebooks (as cells and their outputs).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -108,6 +109,13 @@ fn read_file(args: &Value, ctx: &ToolContext, exact: bool) -> ToolOutput {
     }
 
     ctx.checkpoints.mark_seen(&path, &bytes);
+    match shown_file(&path, &bytes, exact) {
+        Some(Ok(shown)) => return read_shown(args, ctx, raw_path, &shown, exact),
+        Some(Err(why)) => {
+            return ToolOutput::err(format!("the PDF {raw_path} cannot be read: {why}"))
+        }
+        None => {}
+    }
     if bytes.iter().take(4096).any(|&b| b == 0) {
         return ToolOutput::err(format!(
             "file {} appears to be binary ({} bytes)",
@@ -129,6 +137,49 @@ fn read_file(args: &Value, ctx: &ToolContext, exact: bool) -> ToolOutput {
         ));
     }
     let text = visible_text(&path, String::from_utf8_lossy(&bytes).into_owned());
+    read_lines(args, ctx, raw_path, &text, exact)
+}
+
+/// A PDF or a notebook as text.
+fn shown_file(path: &Path, bytes: &[u8], exact: bool) -> Option<Result<ShownFile, String>> {
+    if kestrel_core::pdf::is_pdf(bytes) {
+        return Some(kestrel_core::pdf::read(bytes));
+    }
+    // A script can work with the JSON, and may want to write it back.
+    if exact {
+        return None;
+    }
+    let notebook = crate::notebooks::parse(path, std::str::from_utf8(bytes).ok()?)?;
+    Some(Ok(notebook.shown()))
+}
+
+fn read_shown(
+    args: &Value,
+    ctx: &ToolContext,
+    raw_path: &str,
+    shown: &ShownFile,
+    exact: bool,
+) -> ToolOutput {
+    let line = |key: &str| args.get(key).and_then(Value::as_u64);
+    // Pictures cost much, so they are shown only one at a time.
+    let only = line("start_line").filter(|line_no| line("end_line") == Some(*line_no));
+    let picture = shown.pictures.iter().find(|p| Some(p.line as u64) == only);
+    let mut out = read_lines(args, ctx, raw_path, &shown.text, exact);
+    match picture.map(|picture| crate::images::from_base64(&picture.data)) {
+        Some(Ok(image)) => out.extra_parts.push(image),
+        Some(Err(why)) => return ToolOutput::err(format!("this picture cannot be shown: {why}")),
+        None => {}
+    }
+    out
+}
+
+fn read_lines(
+    args: &Value,
+    ctx: &ToolContext,
+    raw_path: &str,
+    text: &str,
+    exact: bool,
+) -> ToolOutput {
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     let start = args
@@ -143,7 +194,7 @@ fn read_file(args: &Value, ctx: &ToolContext, exact: bool) -> ToolOutput {
         .unwrap_or(total);
 
     if exact && total == 0 {
-        return ToolOutput::ok(text);
+        return ToolOutput::ok(text.to_string());
     }
     if total == 0 {
         return ToolOutput::ok(format!("File {raw_path} is empty (0 lines)."));
@@ -223,7 +274,7 @@ impl Tool for WriteFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "write_file".into(),
-            description: "Create a file, or replace all of its content. To change part of a file, use edit_file.".into(),
+            description: "Create a file, or replace all of its content. To change part of a file, use edit_file. Write a Jupyter notebook as cells that each start with a line `# %% cell [code]` or `# %% cell [markdown]`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -258,6 +309,12 @@ impl Tool for WriteFileTool {
         if let Err(e) = check_overwrite(&path, content) {
             return ToolOutput::err(e);
         }
+        let cells = match crate::notebooks::written_as_cells(&path, content) {
+            Some(Ok(json)) => Some(json),
+            Some(Err(why)) => return ToolOutput::err(format!("{raw_path} was not written: {why}")),
+            None => None,
+        };
+        let content = cells.as_deref().unwrap_or(content);
         // Not an edit, so nothing is recorded; a model that repeats itself has to notice.
         if std::fs::read(&path).is_ok_and(|now| now == content.as_bytes()) {
             ctx.checkpoints.mark_unchanged(&path, content.as_bytes());
@@ -295,7 +352,7 @@ impl Tool for EditFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "edit_file".into(),
-            description: "Replace exact text in an existing file. old_string must appear in it once, unless replace_all is true; include enough lines around the change to make it unique, without line numbers.".into(),
+            description: "Replace exact text in an existing file. old_string must appear in it once, unless replace_all is true; include enough lines around the change to make it unique, without line numbers. Edit a Jupyter notebook the way read_file shows it; a new cell starts with a line `# %% cell [code]` or `# %% cell [markdown]`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -339,18 +396,23 @@ impl Tool for EditFileTool {
         if old_str.is_empty() {
             return ToolOutput::err("old_string must not be empty; use write_file to create files");
         }
+        let notebook = crate::notebooks::parse(&path, &original);
+        // What is not in a cell, such as the metadata, can be changed as JSON.
+        let cells = notebook.as_ref().map(|notebook| notebook.shown().text);
+        let cells = cells.filter(|text| text.contains(old_str) || !original.contains(old_str));
+        let current = cells.as_ref().unwrap_or(&original);
         // read_file does not show line endings, so the model writes `\n` for files that use `\r\n`.
-        let all_crlf = original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
+        let all_crlf = current.contains("\r\n") && !current.replace("\r\n", "").contains('\n');
         let (old_crlf, new_crlf) = (with_crlf(old_str), with_crlf(new_str));
-        let (old_str, new_str) = if all_crlf || !original.contains(old_str) {
+        let (old_str, new_str) = if all_crlf || !current.contains(old_str) {
             (old_crlf.as_str(), new_crlf.as_str())
         } else {
             (old_str, new_str)
         };
-        let count = original.matches(old_str).count();
+        let count = current.matches(old_str).count();
         if count == 0 {
             let first_line = old_str.lines().next().unwrap_or("").trim();
-            let visible = visible_text(&path, original);
+            let visible = visible_text(&path, current.clone());
             let hints: Vec<String> = visible
                 .lines()
                 .enumerate()
@@ -386,9 +448,23 @@ impl Tool for EditFileTool {
             return ToolOutput::err(e);
         }
         let updated = if replace_all {
-            original.replace(old_str, new_str)
+            current.replace(old_str, new_str)
         } else {
-            original.replacen(old_str, new_str, 1)
+            current.replacen(old_str, new_str, 1)
+        };
+        let updated = match notebook.filter(|_| cells.is_some()) {
+            Some(notebook) => match notebook.with_text(&updated) {
+                Ok(json) if json == original => {
+                    return ToolOutput::err(format!(
+                        "{raw_path} was not changed: what a cell put out cannot be edited, only the cells."
+                    ));
+                }
+                Ok(json) => json,
+                Err(why) => {
+                    return ToolOutput::err(format!("{raw_path} was not changed: {why}"));
+                }
+            },
+            None => updated,
         };
         if let Err(e) = ctx.policy.ask_to_write(&path, Some(&updated)) {
             return ToolOutput::err(e.to_string());
@@ -410,8 +486,14 @@ impl Tool for EditFileTool {
         }
         ctx.checkpoints
             .mark_edited(&path, was_current.then_some(updated.as_bytes()));
+        let note = match cells {
+            Some(_) => {
+                " Outputs of the cells that changed are gone, as they came from the old code."
+            }
+            None => "",
+        };
         ToolOutput::ok(format!(
-            "Updated {raw_path} ({} replacement(s)).",
+            "Updated {raw_path} ({} replacement(s)).{note}",
             if replace_all { count } else { 1 }
         ))
     }

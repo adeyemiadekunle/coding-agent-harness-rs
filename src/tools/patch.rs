@@ -309,6 +309,11 @@ fn apply_ops(ops: Vec<FileOp>, ctx: &ToolContext) -> Result<String> {
         };
         match op {
             FileOp::Add { content, .. } => {
+                let cells = crate::notebooks::written_as_cells(&path, &content);
+                let content = match cells {
+                    Some(json) => json.map_err(|why| anyhow!("in {raw}: {why}"))?,
+                    None => content,
+                };
                 staged.insert(path, Some(content));
                 summary.push(format!("Added {raw}"));
             }
@@ -331,7 +336,19 @@ fn apply_ops(ops: Vec<FileOp>, ctx: &ToolContext) -> Result<String> {
                     _ => std::fs::read_to_string(&path)
                         .with_context(|| format!("failed reading {raw}"))?,
                 };
-                let updated = apply_hunks(&current, &hunks).with_context(|| format!("in {raw}"))?;
+                let notebook = crate::notebooks::parse(&path, &current);
+                let in_cells = notebook
+                    .as_ref()
+                    .map(|all| apply_hunks(&all.shown().text, &hunks));
+                let updated = match (notebook, in_cells) {
+                    (Some(notebook), Some(Ok(cells))) => notebook
+                        .with_text(&cells)
+                        .map_err(|why| anyhow!("in {raw}: {why}"))?,
+                    // It may be a patch for the JSON.
+                    (_, in_cells) => apply_hunks(&current, &hunks)
+                        .or_else(|e| in_cells.unwrap_or(Err(e)))
+                        .with_context(|| format!("in {raw}"))?,
+                };
                 staged.insert(path, Some(updated));
                 summary.push(format!("Updated {raw}"));
             }

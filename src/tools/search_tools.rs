@@ -217,7 +217,7 @@ impl Tool for GrepSearchTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "grep_search".into(),
-            description: "Search file contents in the workspace using a regular expression.".into(),
+            description: "Search file contents in the workspace using a regular expression. PDFs are searched only if `path` or `include` names them.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -294,13 +294,25 @@ impl Tool for GrepSearchTool {
                 let Ok(bytes) = std::fs::read(entry.path()) else {
                     continue;
                 };
-                if bytes.iter().take(2048).any(|&b| b == 0) {
+                let json = std::str::from_utf8(&bytes).unwrap_or_default();
+                let notebook = crate::notebooks::parse(entry.path(), json);
+                let text = if kestrel_core::pdf::is_pdf(&bytes) {
+                    // Reading them all takes long, so only if they are asked for.
+                    let is_wanted = root.is_file() || include.to_ascii_lowercase().contains("pdf");
+                    match is_wanted.then(|| kestrel_core::pdf::read(&bytes)) {
+                        Some(Ok(shown)) => shown.text,
+                        _ => continue,
+                    }
+                } else if let Some(notebook) = notebook {
+                    notebook.shown().text
+                } else if bytes.iter().take(2048).any(|&b| b == 0) {
                     continue;
-                }
-                let text = crate::secrets::visible_text(
-                    entry.path(),
-                    String::from_utf8_lossy(&bytes).into_owned(),
-                );
+                } else {
+                    crate::secrets::visible_text(
+                        entry.path(),
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    )
+                };
                 let lines: Vec<&str> = text.lines().collect();
                 let rel = entry
                     .path()

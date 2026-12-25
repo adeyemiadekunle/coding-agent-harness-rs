@@ -68,6 +68,7 @@ pub mod llm;
 pub(crate) mod markdown;
 pub mod mcp;
 pub mod memory;
+mod notebooks;
 mod own_files;
 #[doc(hidden)]
 pub mod paths;
