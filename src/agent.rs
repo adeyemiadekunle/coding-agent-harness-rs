@@ -20,7 +20,7 @@ use crate::router::{ModelRole, ModelRouter};
 use crate::session::{PlanStep, Session};
 use crate::status::{self, Activity};
 use crate::tools::subagent_tool::{SubagentPreset, SubagentRunner, SubagentSpec};
-use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
+use crate::tools::{ModelAccess, Tool, ToolContext, ToolOutput, ToolRegistry};
 use crate::turn::{StopSignal, TurnControl};
 use anyhow::Result;
 use serde::Serialize;
@@ -733,7 +733,7 @@ pub struct AgentHarness {
     pub hooks: Arc<crate::hooks::HookRunner>,
     pub audit: Arc<crate::hooks::AuditLogger>,
     pub subagent_presets: Vec<SubagentPreset>,
-    /// Tokens and cost of subagents that are not in the session's totals yet.
+    /// Tokens and cost of subagents and searches that are not in the session's totals yet.
     subagent_usage: Arc<Mutex<(TokenUsage, f64)>>,
     /// What is left of the spending limit, in dollars. The agent shares it with its subagents, so
     /// that several at once cannot each spend all of it.
@@ -796,6 +796,11 @@ struct Progress {
     steps: usize,
     /// What the model has said in a reply that is not in the conversation yet.
     unsaved_text: Mutex<String>,
+}
+
+fn usable_with(tools: &[Arc<dyn Tool>], client: &LlmClient) -> Vec<Arc<dyn Tool>> {
+    let usable = tools.iter().filter(|tool| tool.works_with(Some(client)));
+    usable.cloned().collect()
 }
 
 const BROWSER_GUIDE: &str = "\
@@ -1240,7 +1245,7 @@ impl AgentHarness {
         (self.tools, self.catalog) = ToolRegistry::with_catalog(
             self.policy.mode == PermissionMode::ReadOnly,
             self.depth < self.config.max_subagent_depth,
-            self.extra_deferred_tools.clone(),
+            usable_with(&self.extra_deferred_tools, &self.client),
         );
         for tool in before {
             self.load_tool(&tool.name);
@@ -1349,6 +1354,7 @@ impl AgentHarness {
         self.token_ratio = None;
         self.cached = None;
         self.compact_floor = 0;
+        self.rebuild_tools();
         Ok(caps)
     }
 
@@ -2714,6 +2720,11 @@ impl AgentHarness {
             lsp: self.lsp.clone(),
             tasks: self.tasks.clone(),
             browser: self.browser.clone(),
+            model: Some(ModelAccess::new(
+                self.client.clone(),
+                self.subagent_usage.clone(),
+                self.budget.clone(),
+            )),
             skills: self.skills.clone(),
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
@@ -3242,7 +3253,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
         let (t, c) = ToolRegistry::with_catalog_filtered(
             is_explore,
             next_depth < child.config.max_subagent_depth && !is_explore,
-            self.extra_deferred_tools.clone(),
+            usable_with(&self.extra_deferred_tools, &child.client),
             allow_opt,
         );
         child.tools = t;

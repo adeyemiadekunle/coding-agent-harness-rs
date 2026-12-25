@@ -8,6 +8,7 @@ use crate::llm::types::{
     parse_tool_arguments, CompletionRequest, CompletionResponse, ContentPart, Message, Role,
     StopReason, StreamEvent, TokenUsage, ToolCall, ToolChoice,
 };
+use crate::llm::web_search::{is_at, WebAnswer};
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -493,6 +494,22 @@ impl LlmProvider for OpenAiChatProvider {
         }
         let flags = self.adaptations.load(Ordering::Relaxed);
         self.execute_once(prep, caps, flags, &mut on_event)
+    }
+
+    fn has_web_search(&self) -> bool {
+        self.provider_kind == ProviderKind::OpenAi && is_at(&self.base_url, "api.openai.com")
+    }
+
+    fn web_search(
+        &self,
+        model: &str,
+        query: &str,
+        extra_headers: &BTreeMap<String, String>,
+    ) -> Result<WebAnswer, LlmError> {
+        // OpenAI only offers it in its newer API, for these models as well.
+        let (key, transport) = (self.api_key.clone(), self.transport.clone());
+        super::openai_responses::OpenAiResponsesProvider::new(self.base_url.clone(), key, transport)
+            .web_search(model, query, extra_headers)
     }
 }
 

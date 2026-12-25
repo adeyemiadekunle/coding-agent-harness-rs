@@ -37,7 +37,9 @@ use crate::intel::lsp::{
     LspSymbolsTool,
 };
 use crate::intel::repo_map::RepoMapTool;
-use crate::llm::types::{ContentPart, ToolDefinition};
+use crate::llm::types::{ContentPart, TokenUsage, ToolDefinition};
+use crate::llm::web_search::WebAnswer;
+use crate::llm::LlmClient;
 use crate::paths::PathExt;
 use crate::policy::WorkspacePolicy;
 use crate::session::PlanStep;
@@ -84,6 +86,8 @@ pub struct ToolContext {
     pub lsp: Arc<LspManager>,
     pub tasks: Arc<crate::tasks::BackgroundTaskManager>,
     pub browser: Arc<crate::browser::BrowserSlot>,
+    /// The model of the session, for tools that ask it something themselves.
+    pub model: Option<ModelAccess>,
     pub skills: Arc<crate::skills::SkillManager>,
     pub depth: usize,
     pub max_depth: usize,
@@ -107,6 +111,7 @@ impl ToolContext {
             lsp: Arc::new(LspManager::new(root.clone(), Vec::new())),
             tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(root)),
             browser: Arc::default(),
+            model: None,
             skills: Arc::new(crate::skills::SkillManager::empty()),
             depth: 0,
             max_depth: 1,
@@ -116,8 +121,55 @@ impl ToolContext {
     }
 }
 
+/// Lets a tool use the model of the session, and adds what that costs to the session.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ModelAccess {
+    pub client: Arc<LlmClient>,
+    spent: Arc<Mutex<(TokenUsage, f64)>>,
+    /// What is left of the spending limit, in dollars.
+    budget: Option<Arc<Mutex<f64>>>,
+}
+
+impl ModelAccess {
+    pub(crate) fn new(
+        client: Arc<LlmClient>,
+        spent: Arc<Mutex<(TokenUsage, f64)>>,
+        budget: Option<Arc<Mutex<f64>>>,
+    ) -> Self {
+        Self {
+            client,
+            spent,
+            budget,
+        }
+    }
+
+    /// Searches the web with the search of the model's company.
+    pub fn web_search(&self, query: &str) -> Result<WebAnswer, String> {
+        let left = self.budget.as_ref().map(|budget| *budget.lock().unwrap());
+        if left.is_some_and(|left| left.is_nan() || left <= 0.0) {
+            return Err("the spending limit is reached".into());
+        }
+        let (answer, cost) = self.client.web_search(query).map_err(|e| e.to_string())?;
+        if let Some(budget) = &self.budget {
+            *budget.lock().unwrap() -= cost;
+        }
+        let mut spent = self.spent.lock().unwrap();
+        spent.0.accumulate(&answer.usage);
+        spent.1 += cost;
+        if answer.text.trim().is_empty() {
+            return Err("the search came back without an answer".into());
+        }
+        Ok(answer)
+    }
+}
+
 pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
+    /// Whether the tool is of use with this model, or without one.
+    fn works_with(&self, _model: Option<&LlmClient>) -> bool {
+        true
+    }
     fn is_read_only(&self) -> bool {
         false
     }

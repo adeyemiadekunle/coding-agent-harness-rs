@@ -216,13 +216,21 @@ default_mode = "interactive"
 max_steps = 50                    # for one turn
 max_cost_usd = 5                  # stop when a session has cost this much
 verify_command = "npm test"       # check edits with this, instead of only compiling them
-web = true                        # let the model read web pages (off by default)
+web = true                        # let the model read web pages and search (off by default)
 web_hosts = ["docs.rs"]           # websites it may open without asking
 ```
 
 `max_cost_usd`, or `--max-cost 5` for one start, counts subagents too. It goes by list prices, or by what the provider reports, so your bill can differ. Requests that are running when the limit is reached still end, and can go a little over it. A project can only lower your limit, unless you trust it.
 
-With `web = true`, Kestrel asks before it opens a website, because an address can carry text from your project. You can allow one page, the website for this session, or the website from now on. When nobody can answer, as in a script, it only opens those in `web_hosts`; `"*.python.org"` includes all names below it, and `"*"` allows every website. Searches with a Brave Search key go to Brave without a question.
+With `web = true`, Kestrel asks before it opens a website, because an address can carry text from your project. You can allow one page, the website for this session, or the website from now on. When nobody can answer, as in a script, it only opens those in `web_hosts`; `"*.python.org"` includes all names below it, and `"*"` allows every website.
+
+`web = true` also lets the model search the web, without asking you first. From version 0.10.0 on, `web_search` chooses who searches:
+
+- `"auto"`, which you get without the setting, uses the search of the model's own company, with the key you have already: Claude (also through Google Cloud and Azure), GPT and Gemini (also through Google Cloud). For other models, or if that fails, it uses Brave Search, if `BRAVE_SEARCH_API_KEY` is set.
+- `"brave"` only uses Brave Search.
+- `"off"` leaves the search out. The model can still read pages.
+
+Anthropic and OpenAI charge about $10 for 1,000 searches, and Google $14 after a free amount each month. The tokens come on top of that. Kestrel counts both toward `max_cost_usd`. Google has [its own rules](https://ai.google.dev/gemini-api/terms#grounding-with-google-search) for results of its search: they are for the person who asked, and not for collecting or passing on automatically.
 
 Put instructions for the model, such as the rules of your project, in `AGENTS.md`, `CLAUDE.md` or `KESTREL.md`. If you start in a subfolder of a repository, those of the folders above count too. Kestrel reads up to 32,000 bytes of them, and says so if there is more.
 

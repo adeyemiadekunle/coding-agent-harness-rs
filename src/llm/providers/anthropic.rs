@@ -7,6 +7,7 @@ use crate::llm::types::{
     parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
     TokenUsage, ToolCall, ToolChoice,
 };
+use crate::llm::web_search::{self, WebAnswer};
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -68,6 +69,18 @@ impl AnthropicProvider {
             deployment: None,
             on_vertex: false,
         }
+    }
+
+    fn url(&self, model: &str, stream: bool) -> String {
+        if !self.on_vertex {
+            return format!("{}/messages", self.base_url);
+        }
+        let action = if stream {
+            "streamRawPredict"
+        } else {
+            "rawPredict"
+        };
+        format!("{}/models/{model}:{action}", self.base_url)
     }
 
     fn cache_mark(&self) -> Value {
@@ -477,6 +490,61 @@ impl LlmProvider for AnthropicProvider {
         let stripped = self.strip_thinking.load(Ordering::Relaxed);
         self.execute_once(prep, caps, stripped, &mut on_event)
     }
+
+    fn has_web_search(&self) -> bool {
+        // Amazon does not offer it.
+        self.on_vertex
+            || web_search::is_at(&self.base_url, "api.anthropic.com")
+            || web_search::is_at(&self.base_url, ".services.ai.azure.com")
+    }
+
+    fn web_search(
+        &self,
+        model: &str,
+        query: &str,
+        extra_headers: &BTreeMap<String, String>,
+    ) -> Result<WebAnswer, LlmError> {
+        let Some(key) = &self.api_key else {
+            return Err(crate::llm::auth_missing(
+                crate::llm::capabilities::ProviderKind::Anthropic,
+            ));
+        };
+        let url = self.url(model, false);
+        let headers = [
+            ("x-api-key", key.as_str()),
+            ("anthropic-version", "2023-06-01"),
+        ];
+        let mut body = json!({
+            "max_tokens": web_search::MAX_TOKENS,
+            "messages": [{ "role": "user", "content": web_search::question(query) }],
+            "tools": [web_search::claude_tool()],
+        });
+        if self.on_vertex {
+            body["anthropic_version"] = "vertex-2023-10-16".into();
+        } else {
+            body["model"] = json!(self.deployment.as_deref().unwrap_or(model));
+        }
+        let mut answer = WebAnswer::default();
+        let mut failed = None;
+        // A long search comes in several replies, each of which is sent back to get the next.
+        for _ in 0..4 {
+            let reply = web_search::post(&*self.transport, &url, &headers, extra_headers, &body)?;
+            answer
+                .usage
+                .accumulate(&parse_anthropic_usage(reply.get("usage")));
+            failed = web_search::add_claude(&mut answer, &reply).or(failed);
+            if reply["stop_reason"] != "pause_turn" {
+                break;
+            }
+            if let Some(messages) = body["messages"].as_array_mut() {
+                messages.push(json!({ "role": "assistant", "content": reply["content"] }));
+            }
+        }
+        match failed.filter(|_| answer.searches == 0) {
+            Some(why) => Err(LlmError::Transport(format!("the search failed: {why}"))),
+            None => Ok(answer),
+        }
+    }
 }
 
 impl AnthropicProvider {
@@ -493,17 +561,7 @@ impl AnthropicProvider {
             ));
         };
 
-        let url = match (self.on_vertex, prep.request.stream) {
-            (false, _) => format!("{}/messages", self.base_url),
-            (true, stream) => {
-                let action = if stream {
-                    "streamRawPredict"
-                } else {
-                    "rawPredict"
-                };
-                format!("{}/models/{}:{action}", self.base_url, prep.request.model)
-            }
-        };
+        let url = self.url(&prep.request.model, prep.request.stream);
         let payload = self.build_payload(prep, caps, strip_thinking);
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| LlmError::Parse(e.to_string()))?;

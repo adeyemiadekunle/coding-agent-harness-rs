@@ -7,6 +7,7 @@ pub mod providers;
 pub use kestrel_core::react_xml;
 pub mod transport;
 pub use kestrel_core::types;
+pub mod web_search;
 
 use capabilities::{
     estimate_cost_usd as default_estimate_cost_usd, ModelCapabilities, ModelSpec, ProviderKind,
@@ -40,6 +41,21 @@ pub trait LlmProvider: Send + Sync {
         caps: &ModelCapabilities,
         on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError>;
+
+    /// Whether the company behind the model can search the web for it.
+    fn has_web_search(&self) -> bool {
+        false
+    }
+
+    /// Lets the model answer `query` with a search that its company runs.
+    fn web_search(
+        &self,
+        _model: &str,
+        _query: &str,
+        _extra_headers: &BTreeMap<String, String>,
+    ) -> Result<web_search::WebAnswer, LlmError> {
+        Err(LlmError::Setup("this model cannot search the web".into()))
+    }
 }
 
 /// Configuration overrides when constructing an `LlmClient`.
@@ -318,6 +334,29 @@ impl LlmClient {
         normal + 3.0 * (normal - cost(&without))
     }
 
+    /// Whether the company behind the model can search the web for it.
+    pub fn has_web_search(&self) -> bool {
+        self.provider.has_web_search()
+    }
+
+    /// Searches the web with the search of the model's company. Returns what it cost as well, in US
+    /// dollars.
+    pub fn web_search(&self, query: &str) -> Result<(web_search::WebAnswer, f64), LlmError> {
+        if !self.has_web_search() {
+            let why = format!("{} cannot search the web", self.spec.canonical_id());
+            return Err(LlmError::Setup(why));
+        }
+        let answer = self
+            .provider
+            .web_search(&self.spec.model, query, &self.default_headers)?;
+        let per_search = match self.spec.original().provider {
+            ProviderKind::Gemini => 0.014,
+            _ => 0.01,
+        };
+        let cost = self.estimate_cost_usd(&answer.usage) + per_search * f64::from(answer.searches);
+        Ok((answer, cost))
+    }
+
     /// Executes a completion request, returning `(CompletionResponse, activated_xml_fallback)`.
     pub fn complete(
         &self,
@@ -481,7 +520,13 @@ fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
     match provider {
         ProviderKind::Ollama => get_env_var("OLLAMA_HOST"),
         ProviderKind::OpenAi | ProviderKind::OpenAiResponses => get_env_var("OPENAI_BASE_URL"),
-        ProviderKind::Anthropic => get_env_var("ANTHROPIC_BASE_URL"),
+        ProviderKind::Anthropic => get_env_var("ANTHROPIC_BASE_URL").map(|url| {
+            // Anthropic's own tools want the address without the version.
+            match url.trim_end_matches('/') {
+                "https://api.anthropic.com" => "https://api.anthropic.com/v1".into(),
+                _ => url,
+            }
+        }),
         ProviderKind::Gemini => get_env_var("GEMINI_BASE_URL"),
         ProviderKind::Xai => get_env_var("XAI_BASE_URL"),
         ProviderKind::Nvidia => get_env_var("NVIDIA_BASE_URL"),

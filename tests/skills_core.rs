@@ -58,6 +58,7 @@ fn make_skill_ctx(ws: &TempDir, skills: Arc<SkillManager>) -> ToolContext {
     let (_, catalog) = ToolRegistry::with_catalog(true, false, Vec::new());
     ToolContext {
         browser: Default::default(),
+        model: None,
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),

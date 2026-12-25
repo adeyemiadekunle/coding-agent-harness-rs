@@ -14,6 +14,7 @@ use crate::skills::SkillRecord;
 use crate::tools::custom_tools::CustomToolConfig;
 use crate::tools::fs_tools::LineNumbers;
 use crate::tools::subagent_tool::SubagentPreset;
+use crate::tools::web_tools::WebSearch;
 use crate::tools::Tool;
 use crate::trust::WorkspaceTrust;
 use anyhow::{Context, Result};
@@ -131,9 +132,12 @@ pub struct HarnessConfig {
     /// Skills not to use, by name.
     #[serde(default)]
     pub disabled_skills: Vec<String>,
-    /// Offer `web_fetch`, and `web_search` when `BRAVE_SEARCH_API_KEY` is set.
+    /// Offer `web_fetch`, and `web_search` if the model's company or Brave can search.
     #[serde(default)]
     pub web: bool,
+    /// Who searches the web: `auto` (the model's company, or else Brave), `brave` or `off`.
+    #[serde(default)]
+    pub web_search: WebSearch,
     /// Websites that `web_fetch` opens without asking, such as `docs.rs`, `*.python.org` or `*`.
     #[serde(default)]
     pub web_hosts: Vec<String>,
@@ -229,6 +233,7 @@ impl Default for HarnessConfig {
             builtin_skills: true,
             disabled_skills: Vec::new(),
             web: false,
+            web_search: WebSearch::default(),
             web_hosts: Vec::new(),
             browser: default_browser(),
             browser_path: None,
@@ -275,6 +280,7 @@ struct PartialHarnessConfig {
     #[serde(default)]
     disabled_skills: Vec<String>,
     web: Option<bool>,
+    web_search: Option<WebSearch>,
     #[serde(default)]
     web_hosts: Vec<String>,
     browser: Option<bool>,
@@ -407,6 +413,7 @@ impl PartialHarnessConfig {
             sandbox_localhost: _,
             verify_command: _,
             web: _,
+            web_search: _,
             web_hosts: _,
             browser: _,
             browser_path: _,
@@ -453,6 +460,14 @@ impl PartialHarnessConfig {
         }
         if self.web.take_if(|web| *web && !current.web).is_some() {
             ignored.push("web = true".into());
+        }
+        // It decides who gets to see what is searched for, and who is paid for it.
+        if self
+            .web_search
+            .take_if(|by| *by != WebSearch::Off)
+            .is_some()
+        {
+            ignored.push("web_search".into());
         }
         if self.browser.take_if(|on| *on && !current.browser).is_some() {
             ignored.push("browser = true".into());
@@ -733,6 +748,9 @@ impl HarnessConfig {
         if let Some(web) = parsed.web {
             self.web = web;
         }
+        if let Some(by) = parsed.web_search {
+            self.web_search = by;
+        }
         self.web_hosts.extend(parsed.web_hosts);
         if let Some(browser) = parsed.browser {
             self.browser = browser;
@@ -813,9 +831,16 @@ impl HarnessConfig {
                 transport: transport.clone(),
                 allow_private: false,
             }));
-            if let Some(api_key) = crate::llm::get_env_var(SEARCH_KEY_ENV) {
-                crate::secrets::register(&api_key);
-                tools.push(std::sync::Arc::new(WebSearchTool { transport, api_key }));
+            if self.web_search != WebSearch::Off {
+                let api_key = crate::llm::get_env_var(SEARCH_KEY_ENV);
+                if let Some(key) = &api_key {
+                    crate::secrets::register(key);
+                }
+                tools.push(std::sync::Arc::new(WebSearchTool {
+                    transport,
+                    api_key,
+                    use_model: self.web_search == WebSearch::Auto,
+                }));
             }
         }
         if let Some(program) = self.browser_program() {
@@ -1385,6 +1410,17 @@ mod tests {
                 toml::from_str(&format!("max_cost_usd = {project}")).unwrap();
             let ignored = partial.strip_untrusted(&current, &[]);
             assert_eq!(partial.max_cost_usd.is_some(), is_kept, "{project}");
+            assert_eq!(ignored.is_empty(), is_kept, "{ignored:?}");
+        }
+    }
+
+    #[test]
+    fn an_untrusted_workspace_can_only_turn_the_search_off() {
+        for (project, is_kept) in [("auto", false), ("brave", false), ("off", true)] {
+            let mut partial: PartialHarnessConfig =
+                toml::from_str(&format!("web_search = \"{project}\"")).unwrap();
+            let ignored = partial.strip_untrusted(&HarnessConfig::default(), &[]);
+            assert_eq!(partial.web_search.is_some(), is_kept, "{project}");
             assert_eq!(ignored.is_empty(), is_kept, "{ignored:?}");
         }
     }

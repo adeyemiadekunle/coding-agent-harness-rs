@@ -3,9 +3,11 @@
 
 use crate::llm::transport::{HttpTransport, LlmError};
 use crate::llm::types::ToolDefinition;
+use crate::llm::LlmClient;
 use crate::policy::ActionKind;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
@@ -26,7 +28,24 @@ pub struct WebFetchTool {
 #[non_exhaustive]
 pub struct WebSearchTool {
     pub transport: Arc<dyn HttpTransport>,
-    pub api_key: String,
+    /// The key for Brave Search, which is used when the model has no search of its own.
+    pub api_key: Option<String>,
+    /// Search with the model's own company first.
+    pub use_model: bool,
+}
+
+/// Who searches the web for the model, if `web = true`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum WebSearch {
+    /// The company of the model: Anthropic, OpenAI or Google. For other models, or if that fails,
+    /// Brave Search if there is a key.
+    #[default]
+    Auto,
+    /// Always Brave Search.
+    Brave,
+    Off,
 }
 
 impl WebFetchTool {
@@ -39,10 +58,12 @@ impl WebFetchTool {
 }
 
 impl WebSearchTool {
+    /// Searches with Brave only.
     pub fn new(transport: Arc<dyn HttpTransport>, api_key: impl Into<String>) -> Self {
         Self {
             transport,
-            api_key: api_key.into(),
+            api_key: Some(api_key.into()),
+            use_model: false,
         }
     }
 }
@@ -300,10 +321,14 @@ fn decode_entities(text: &str) -> String {
 }
 
 impl Tool for WebSearchTool {
+    fn works_with(&self, model: Option<&LlmClient>) -> bool {
+        self.api_key.is_some() || self.use_model && model.is_some_and(LlmClient::has_web_search)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "web_search".into(),
-            description: "Search the web. Returns titles, addresses and short descriptions; read a page with web_fetch.".into(),
+            description: "Search the web, for what you cannot know or have to check, such as recent versions and unusual errors. Returns an answer with its sources, or a list of results. A search can cost a cent or more: ask one exact question, with names and versions, and use web_fetch if you know the address.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -321,21 +346,27 @@ impl Tool for WebSearchTool {
         if let Err(e) = approve(ctx, "web_search", query) {
             return ToolOutput::err(e);
         }
-        let encoded: String = query
-            .bytes()
-            .map(|b| match b {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
-                    (b as char).to_string()
-                }
-                _ => format!("%{b:02X}"),
-            })
-            .collect();
+        let own = ctx.model.as_ref().filter(|model| {
+            // The model can have changed since the tool was offered.
+            self.use_model && model.client.has_web_search()
+        });
+        let failed = match own.map(|model| model.web_search(query)) {
+            Some(Ok(answer)) => {
+                return ToolOutput::ok(truncate_output(&answer.to_string(), 16_000, 300));
+            }
+            Some(Err(e)) => format!("search failed: {e}"),
+            None => "this model has no web search of its own".into(),
+        };
+        let Some(api_key) = &self.api_key else {
+            return ToolOutput::err(failed);
+        };
+        let encoded = crate::mcp::oauth::percent_encode(query);
         let response = self.transport.send(
             "GET",
             &format!("{SEARCH_URL}?q={encoded}&count=10"),
             &[
                 ("Accept", "application/json"),
-                ("X-Subscription-Token", &self.api_key),
+                ("X-Subscription-Token", api_key),
             ],
             None,
             TIMEOUT_SECS,

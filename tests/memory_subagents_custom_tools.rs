@@ -115,6 +115,7 @@ fn durable_memory_auto_recalls_across_separate_agent_sessions() {
     let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     let ctx = ToolContext {
         browser: Default::default(),
+        model: None,
         policy: policy.clone(),
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),
@@ -477,6 +478,7 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
     let (_, catalog) = ToolRegistry::with_catalog(false, false, custom_tools);
     let ctx = ToolContext {
         browser: Default::default(),
+        model: None,
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),
@@ -624,6 +626,7 @@ fn codex_review_regressions_readonly_refresh_and_alias() {
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
     let ro_ctx = ToolContext {
         browser: Default::default(),
+        model: None,
         policy: ro_policy,
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),

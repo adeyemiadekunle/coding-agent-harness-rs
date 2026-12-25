@@ -22,9 +22,12 @@ max_steps = 50
 # built-in checks, for example with your tests.
 # verify = false
 # verify_command = "cargo test --quiet"
-# Let the model read web pages, and search if BRAVE_SEARCH_API_KEY is set (default false). Kestrel
-# asks before it opens a website, but not before a search.
+# Let the model read web pages and search the web (default false). Kestrel asks before it opens a
+# website, but not before a search.
 # web = true
+# Who searches: "auto" (Claude, GPT and Gemini with their own search, which costs about a cent each
+# time, and other models with Brave if BRAVE_SEARCH_API_KEY is set), "brave" or "off"
+# web_search = "brave"
 # Websites to open without asking. "*" stands for all of them.
 # web_hosts = ["docs.rs", "*.python.org"]
 # Let the model try web apps in a browser (default true): files of the project, and servers on this
