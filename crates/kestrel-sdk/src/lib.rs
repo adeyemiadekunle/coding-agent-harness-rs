@@ -121,6 +121,7 @@ pub struct HeadlessHarnessBuilder {
     permission_mode: Option<PermissionMode>,
     sandbox_mode: Option<SandboxMode>,
     max_steps: Option<usize>,
+    max_cost_usd: Option<f64>,
     compact_at_tokens: Option<usize>,
     stream: Option<bool>,
     thinking_budget_tokens: Option<u32>,
@@ -149,6 +150,7 @@ impl HeadlessHarnessBuilder {
             permission_mode: None,
             sandbox_mode: None,
             max_steps: None,
+            max_cost_usd: None,
             compact_at_tokens: None,
             stream: None,
             thinking_budget_tokens: None,
@@ -203,6 +205,12 @@ impl HeadlessHarnessBuilder {
 
     pub fn max_steps(mut self, steps: usize) -> Self {
         self.max_steps = Some(steps);
+        self
+    }
+
+    /// What the session may cost, in US dollars, as estimated from list prices.
+    pub fn max_cost_usd(mut self, usd: f64) -> Self {
+        self.max_cost_usd = Some(usd);
         self
     }
 
@@ -388,6 +396,7 @@ impl HeadlessHarnessBuilder {
 
         let agent_cfg = AgentConfig {
             max_steps: self.max_steps.unwrap_or(config.max_steps),
+            max_cost_usd: self.max_cost_usd.or(config.max_cost_usd),
             compact_at_tokens: self.compact_at_tokens.or(config.compact_at_tokens),
             line_numbers: config.line_numbers,
             cached_summaries: config.cached_summaries,

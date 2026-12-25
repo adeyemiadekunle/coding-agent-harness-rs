@@ -112,6 +112,9 @@ pub struct HarnessConfig {
     pub sandbox_localhost: bool,
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
+    /// What one session may cost, in US dollars. A turn stops when that is reached.
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
     /// Context size at which to compact the conversation. Defaults to 200,000 tokens, or four
     /// fifths of the model's window if that is less.
     #[serde(default)]
@@ -210,6 +213,7 @@ impl Default for HarnessConfig {
             sandbox_readable: Vec::new(),
             sandbox_localhost: false,
             max_steps: default_max_steps(),
+            max_cost_usd: None,
             verify: true,
             verify_command: None,
             builtin_skills: true,
@@ -251,6 +255,7 @@ struct PartialHarnessConfig {
     sandbox_readable: Vec<String>,
     sandbox_localhost: Option<bool>,
     max_steps: Option<usize>,
+    max_cost_usd: Option<f64>,
     compact_at_tokens: Option<usize>,
     verify: Option<bool>,
     verify_command: Option<String>,
@@ -283,6 +288,21 @@ struct PartialHarnessConfig {
     plugin_catalogs: Vec<String>,
     #[serde(default)]
     profiles: BTreeMap<String, ModelProfile>,
+}
+
+/// Reads an amount in US dollars, such as `2.50` or `$2.50`.
+pub fn parse_usd(text: &str) -> std::result::Result<f64, String> {
+    let amount = text.trim().trim_start_matches('$').parse::<f64>().ok();
+    let amount = amount.filter(|usd| usd.is_finite() && *usd > 0.0);
+    amount.ok_or_else(|| format!("`{text}` is not an amount in US dollars, such as 2.50"))
+}
+
+/// Shows an amount in US dollars, with enough digits for small ones.
+pub(crate) fn usd(amount: f64) -> String {
+    match amount < 0.1 {
+        true => format!("${amount:.4}"),
+        false => format!("${amount:.2}"),
+    }
 }
 
 /// What an unknown setting was probably meant to be.
@@ -382,6 +402,7 @@ impl PartialHarnessConfig {
             hooks: _,
             plugin_catalogs: _,
             profiles: _,
+            max_cost_usd: _,
             // These are harmless. They change how much is done or spent, not what is allowed.
             max_steps: _,
             compact_at_tokens: _,
@@ -415,6 +436,14 @@ impl PartialHarnessConfig {
         }
         if self.web.take_if(|web| *web && !current.web).is_some() {
             ignored.push("web = true".into());
+        }
+        // Only a lower limit than the user's own.
+        let own_limit = current.max_cost_usd.unwrap_or(f64::INFINITY);
+        if let Some(limit) = self
+            .max_cost_usd
+            .take_if(|limit| limit.is_nan() || *limit > own_limit)
+        {
+            ignored.push(format!("max_cost_usd = {limit}"));
         }
         for var in std::mem::take(&mut self.sandbox_passthrough_env) {
             ignored.push(format!("sandbox_passthrough_env: {var}"));
@@ -661,6 +690,9 @@ impl HarnessConfig {
         }
         if let Some(ms) = parsed.max_steps {
             self.max_steps = ms;
+        }
+        if parsed.max_cost_usd.is_some() {
+            self.max_cost_usd = parsed.max_cost_usd;
         }
         if parsed.compact_at_tokens.is_some() {
             self.compact_at_tokens = parsed.compact_at_tokens;
@@ -1297,6 +1329,26 @@ fn remove_from_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_untrusted_workspace_can_only_lower_the_spending_limit() {
+        for (own, project, is_kept) in [
+            (Some(2.0), "1.5", true),
+            (Some(2.0), "2.5", false),
+            (Some(2.0), "inf", false),
+            (None, "5", true),
+        ] {
+            let current = HarnessConfig {
+                max_cost_usd: own,
+                ..Default::default()
+            };
+            let mut partial: PartialHarnessConfig =
+                toml::from_str(&format!("max_cost_usd = {project}")).unwrap();
+            let ignored = partial.strip_untrusted(&current, &[]);
+            assert_eq!(partial.max_cost_usd.is_some(), is_kept, "{project}");
+            assert_eq!(ignored.is_empty(), is_kept, "{ignored:?}");
+        }
+    }
 
     #[test]
     fn an_untrusted_workspace_cannot_leave_interactive_mode() {

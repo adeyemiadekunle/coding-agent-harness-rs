@@ -301,6 +301,7 @@ fn handle_slash_command(
                  /redo                 Bring back what was undone last\n\
                  /compact              Compact conversation history\n\
                  /tokens               Show token usage & context estimate\n\
+                 /limit <dollars>      Stop when this session has cost that much; /limit off\n\
                  /save                 Save session to .kestrel/sessions/\n\
                  /sessions             List saved sessions\n\
                  /resume <number>      Go on with a saved session\n\

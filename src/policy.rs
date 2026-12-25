@@ -69,6 +69,43 @@ pub trait ApprovalHandler: Send + Sync {
     fn can_ask(&self) -> bool {
         true
     }
+
+    /// Whether [`Self::ask`] reaches somebody. Only then does the model get a tool for questions.
+    fn can_answer(&self) -> bool {
+        false
+    }
+
+    /// Asks the user to decide something for the model. Returns one of the options, or what the
+    /// user wrote instead. `None` if they gave no answer.
+    fn ask(&self, _question: &Question) -> Option<String> {
+        None
+    }
+}
+
+/// Something that the model wants the user to decide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Question {
+    pub text: String,
+    /// Answers to choose from.
+    pub options: Vec<String>,
+}
+
+impl Question {
+    pub fn new(text: impl Into<String>, options: Vec<String>) -> Self {
+        Self {
+            text: text.into(),
+            options,
+        }
+    }
+
+    /// The answer that this input stands for: the number of an option, or the user's own words.
+    pub(crate) fn answer(&self, input: &str) -> Option<String> {
+        let input = input.trim();
+        let number = input.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        let option = number.and_then(|n| self.options.get(n)).cloned();
+        option.or_else(|| (!input.is_empty()).then(|| input.to_string()))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -100,9 +137,42 @@ impl StdinApprovalHandler {
             _ => ApprovalDecision::Deny,
         }
     }
+
+    /// Waits for a line of input. `None` if there is none, or if the turn is stopped.
+    fn read_line() -> Option<String> {
+        let _ = io::stderr().flush();
+        let _reading = crate::process::TERMINAL_INPUT.lock().unwrap();
+        #[cfg(unix)]
+        if io::IsTerminal::is_terminal(&io::stdin()) {
+            while !crate::process::line_ready(std::time::Duration::from_millis(100)) {
+                if crate::turn::stopped() {
+                    return None;
+                }
+            }
+        }
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line).ok()?;
+        Some(line)
+    }
 }
 
 impl ApprovalHandler for StdinApprovalHandler {
+    fn can_answer(&self) -> bool {
+        self.can_ask()
+    }
+
+    fn ask(&self, question: &Question) -> Option<String> {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _asking = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _hold = crate::status::hold();
+        eprintln!("[question] {}", question.text.replace('\n', "\n    "));
+        for (n, option) in question.options.iter().enumerate() {
+            eprintln!("    {}. {option}", n + 1);
+        }
+        eprint!("Type a number or your own answer, or only Enter for no answer: ");
+        question.answer(&Self::read_line()?)
+    }
+
     fn can_ask(&self) -> bool {
         io::IsTerminal::is_terminal(&io::stdin())
     }
@@ -128,18 +198,7 @@ impl ApprovalHandler for StdinApprovalHandler {
             false => "",
         };
         eprint!("[approval] Allow {shown}? ([y]es, [a]llow {what} for this session{save}, [N]o): ");
-        let _ = io::stderr().flush();
-        let _reading = crate::process::TERMINAL_INPUT.lock().unwrap();
-        #[cfg(unix)]
-        if io::IsTerminal::is_terminal(&io::stdin()) {
-            while !crate::process::line_ready(std::time::Duration::from_millis(100)) {
-                if crate::turn::stopped() {
-                    return ApprovalDecision::Deny;
-                }
-            }
-        }
-        let mut line = String::new();
-        if io::stdin().lock().read_line(&mut line).is_ok() {
+        if let Some(line) = Self::read_line() {
             let decision = Self::meaning(&line, can_save);
             if decision == ApprovalDecision::AlwaysAllowCategory {
                 self.always_allowed.lock().unwrap().insert(category);
@@ -185,6 +244,13 @@ impl ApprovalRequest {
     }
 }
 
+/// A question of the model to the user, which waits for an answer in `reply_tx`.
+#[non_exhaustive]
+pub struct QuestionRequest {
+    pub question: Question,
+    pub reply_tx: mpsc::Sender<Option<String>>,
+}
+
 /// How the question about a command starts.
 pub(crate) const COMMAND: &str = "run command ";
 
@@ -198,6 +264,7 @@ pub(crate) const TOOL_ARGUMENTS: &str = "\nwith ";
 /// to display a modal confirmation dialog without blocking or corrupting raw terminal mode.
 pub struct ChannelApprovalHandler {
     req_tx: Mutex<mpsc::Sender<ApprovalRequest>>,
+    questions: Option<Mutex<mpsc::Sender<QuestionRequest>>>,
     always_allowed: Mutex<HashSet<String>>,
 }
 
@@ -205,8 +272,15 @@ impl ChannelApprovalHandler {
     pub fn new(req_tx: mpsc::Sender<ApprovalRequest>) -> Self {
         Self {
             req_tx: Mutex::new(req_tx),
+            questions: None,
             always_allowed: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Sends questions of the model here. Without this, it cannot ask any.
+    pub fn with_questions(mut self, questions: mpsc::Sender<QuestionRequest>) -> Self {
+        self.questions = Some(Mutex::new(questions));
+        self
     }
 
     /// "Always allow" category. A command, a skill and a tool from elsewhere each have their own, so
@@ -262,6 +336,19 @@ impl ChannelApprovalHandler {
 }
 
 impl ApprovalHandler for ChannelApprovalHandler {
+    fn can_answer(&self) -> bool {
+        self.questions.is_some()
+    }
+
+    fn ask(&self, question: &Question) -> Option<String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let question = question.clone();
+        let request = QuestionRequest { question, reply_tx };
+        let questions = self.questions.as_ref()?;
+        questions.lock().unwrap().send(request).ok()?;
+        crate::turn::receive(&reply_rx, None)?
+    }
+
     fn confirm(&self, action_summary: &str) -> bool {
         self.decide(action_summary) != ApprovalDecision::Deny
     }

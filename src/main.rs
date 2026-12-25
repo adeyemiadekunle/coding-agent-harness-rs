@@ -483,7 +483,11 @@ fn main() -> Result<()> {
                 drop(harness);
                 std::process::exit(1);
             }
-            if harness.outcome == kestrel::agent::TurnOutcome::StepLimit {
+            use kestrel::agent::TurnOutcome;
+            if matches!(
+                harness.outcome,
+                TurnOutcome::StepLimit | TurnOutcome::SpendingLimit
+            ) {
                 // So that a script can tell this from work that is done.
                 drop(harness);
                 std::process::exit(3);
@@ -1673,6 +1677,7 @@ fn build_harness(
 
     let agent_cfg = AgentConfig {
         max_steps: cli.max_steps.unwrap_or(config.max_steps),
+        max_cost_usd: cli.max_cost.or(config.max_cost_usd),
         compact_at_tokens: cli.compact_at.or(config.compact_at_tokens),
         line_numbers: config.line_numbers,
         cached_summaries: config.cached_summaries,

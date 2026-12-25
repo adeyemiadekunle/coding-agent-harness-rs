@@ -15,6 +15,9 @@ default_mode = "workspace-write"
 # "env-scrub" only hides keys from commands, and "none" does not even do that.
 sandbox_mode = "auto"
 max_steps = 50
+# Stop when a session, with its subagents, has cost this many US dollars. Kestrel estimates that from
+# list prices, unless the provider reports it. `--max-cost` and `/limit` change it.
+# max_cost_usd = 5
 # Check that edited code compiles before finishing (default true). verify_command replaces the
 # built-in checks, for example with your tests.
 # verify = false

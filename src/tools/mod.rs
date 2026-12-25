@@ -1,4 +1,5 @@
 #[doc(hidden)]
+pub mod ask_tool;
 pub mod bash_tool;
 pub mod custom_tools;
 #[doc(hidden)]
@@ -255,6 +256,10 @@ impl ToolRegistry {
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         let name = tool.definition().name;
         self.tools.insert(name, tool);
+    }
+
+    pub(crate) fn remove(&mut self, name: &str) {
+        self.tools.remove(name);
     }
 
     pub fn definitions(&self) -> Vec<ToolDefinition> {

@@ -4,7 +4,9 @@ use crate::credentials::{account, clean_key};
 use crate::llm::capabilities::ProviderKind;
 use crate::llm::types::ContentPart;
 use crate::llm::{check_api_key, effective_base_url, is_key_missing, KeyCheck, LlmClient};
-use crate::policy::{ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode};
+use crate::policy::{
+    ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode, QuestionRequest,
+};
 use crate::session::{Said, Session};
 use crate::session_commands::Watch;
 use crate::status::{self, Activity};
@@ -264,6 +266,36 @@ pub struct KeyPrompt {
     checking: Option<(String, Receiver<KeyCheck>)>,
 }
 
+/// A question of the model, which the user is about to answer.
+pub struct OpenQuestion {
+    request: QuestionRequest,
+    /// The chosen row: one of the options, or the user's own answer after them.
+    row: usize,
+    own: String,
+}
+
+impl OpenQuestion {
+    fn new(request: QuestionRequest) -> Self {
+        Self {
+            request,
+            row: 0,
+            own: String::new(),
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        self.row = self.request.question.options.len();
+        self.own.push_str(&text.replace(char::is_control, " "));
+    }
+
+    /// The answer in the chosen row, if there is one.
+    fn answer(&self) -> Option<String> {
+        let option = self.request.question.options.get(self.row).cloned();
+        let own = self.own.trim();
+        option.or_else(|| (!own.is_empty()).then(|| own.to_string()))
+    }
+}
+
 /// Entry displayed in the TUI `F3` Skills & Commands Palette.
 #[derive(Debug, Clone)]
 pub struct PaletteEntry {
@@ -292,6 +324,10 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "/tokens",
         "Show the tokens used, and the size of the context",
+    ),
+    (
+        "/limit",
+        "Stop when this session has cost that much: /limit <dollars>",
     ),
     ("/plan", "Show the plan of the agent"),
     (
@@ -401,6 +437,7 @@ pub struct TuiApp {
     pub total_out_tokens: u64,
     total_cached_tokens: u64,
     pub total_cost_usd: f64,
+    max_cost_usd: Option<f64>,
     no_color: bool,
     /// Puts a text into the clipboard. Tests must not use the real one.
     copy: fn(&str) -> Result<Option<&'static str>, String>,
@@ -418,6 +455,7 @@ pub struct TuiApp {
     pub command_picker_idx: usize,
     pub palette_entries: Vec<PaletteEntry>,
     pub pending_approval: Option<ApprovalRequest>,
+    pub pending_question: Option<OpenQuestion>,
     /// The first line shown of what is to be approved.
     approval_scroll: std::cell::Cell<usize>,
     /// The first row shown in the open list of models or commands.
@@ -473,6 +511,7 @@ impl TuiApp {
 
     fn accepts_text(&self) -> bool {
         self.pending_approval.is_none()
+            && self.pending_question.is_none()
             && !self.show_model_picker
             && !self.show_command_palette
             && self.key_prompt.is_none()
@@ -774,6 +813,7 @@ impl TuiApp {
         if let Some(request) = self.pending_approval.take() {
             let _ = request.reply_tx.send(ApprovalDecision::Deny);
         }
+        self.pending_question = None;
         let is_box_open =
             self.key_prompt.is_some() || self.show_model_picker || self.show_command_palette;
         if is_box_open {
@@ -865,6 +905,7 @@ impl TuiApp {
             total_out_tokens: harness.session.total_usage.output_tokens,
             total_cached_tokens: harness.session.total_usage.cached_tokens,
             total_cost_usd: harness.session.total_cost_usd,
+            max_cost_usd: harness.config.max_cost_usd,
             no_color: crate::status::no_color(),
             copy: crate::clipboard::copy,
             watch: Watch::new(harness),
@@ -881,6 +922,7 @@ impl TuiApp {
             command_picker_idx: 0,
             palette_entries: Self::build_palette_entries(harness),
             pending_approval: None,
+            pending_question: None,
             approval_scroll: Default::default(),
             list_offset: Default::default(),
             turn_start: 0,
@@ -1287,6 +1329,87 @@ impl TuiApp {
     }
 
     /// Moves through the text of what is to be approved.
+    /// Answers the question that is open. Without an answer, the model has to go on by itself.
+    fn answer_question(&mut self, answer: Option<String>) {
+        let Some(open) = self.pending_question.take() else {
+            return;
+        };
+        self.finish_streaming();
+        self.chat.push(ChatEntry::System(format!(
+            "{}\nYour answer: {}",
+            open.request.question.text,
+            answer.as_deref().unwrap_or("none")
+        )));
+        self.status_message = "The model goes on".into();
+        let _ = open.request.reply_tx.send(answer);
+    }
+
+    fn render_question(&self, f: &mut Frame, open: &OpenQuestion) {
+        let screen = f.area();
+        let width = (screen.width * 4 / 5).clamp(40.min(screen.width), 110);
+        let inner = usize::from(width.saturating_sub(2)).max(1);
+        let question = &open.request.question;
+        let mut lines: Vec<Line> = question
+            .text
+            .replace('\t', "    ")
+            .split('\n')
+            .flat_map(|line| wrap_exactly(line, inner))
+            .map(Line::raw)
+            .collect();
+        lines.push(Line::raw(""));
+        let own = match open.own.is_empty() && open.row < question.options.len() {
+            true => "Type your own answer".to_string(),
+            false => format!("{}_", open.own),
+        };
+        let options = question.options.iter().enumerate();
+        let mut rows: Vec<String> = options
+            .map(|(n, option)| format!("{}. {option}", n + 1))
+            .collect();
+        rows.push(own);
+        let mut chosen = 0;
+        for (n, row) in rows.iter().enumerate() {
+            let is_chosen = n == open.row;
+            let (mark, style) = match is_chosen {
+                true => {
+                    let style = Style::default().fg(Color::Cyan);
+                    ("> ", style.add_modifier(Modifier::BOLD))
+                }
+                false => ("  ", Style::default()),
+            };
+            for (part, text) in wrap_exactly(row, inner.saturating_sub(2).max(1))
+                .into_iter()
+                .enumerate()
+            {
+                let mark = if part == 0 { mark } else { "  " };
+                lines.push(Line::styled(format!("{mark}{text}"), style));
+            }
+            if is_chosen {
+                chosen = lines.len();
+            }
+        }
+        // Keeps the chosen row in view if there is no room for all of it.
+        let height = (lines.len() as u16 + 3).min(screen.height);
+        let room = usize::from(height.saturating_sub(3)).max(1);
+        let from = chosen.saturating_sub(room);
+        let mut shown: Vec<Line> = lines.into_iter().skip(from).take(room).collect();
+        shown.push(Line::styled(
+            "[Up/Down] choose  [Enter] answer  [Esc] no answer",
+            Style::default().fg(Color::Yellow),
+        ));
+        let area = Rect {
+            x: screen.x + (screen.width - width) / 2,
+            y: screen.y + (screen.height - height) / 2,
+            width,
+            height,
+        };
+        f.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow))
+            .title(" The model asks ");
+        f.render_widget(Paragraph::new(shown).block(block), area);
+    }
+
     pub fn scroll_approval(&mut self, lines: isize) {
         let from = self.approval_scroll.get();
         self.approval_scroll.set(from.saturating_add_signed(lines));
@@ -1364,15 +1487,19 @@ impl TuiApp {
             0 => 0,
             all => 100 * self.total_cached_tokens / all,
         };
+        let limit = self
+            .max_cost_usd
+            .map(|limit| format!(" of {}", crate::config::usd(limit)));
+        let limit = limit.unwrap_or_default();
         let used = if is_narrow {
-            format!("  |  ${:.4}", self.total_cost_usd)
+            format!("  |  ${:.4}{limit}", self.total_cost_usd)
         } else {
             let cached = match cached {
                 0 => String::new(),
                 share => format!(", {share}% cached"),
             };
             format!(
-                "  |  tok:{}in/{}out (${:.4}{cached})",
+                "  |  tok:{}in/{}out (${:.4}{limit}{cached})",
                 self.total_in_tokens, self.total_out_tokens, self.total_cost_usd
             )
         };
@@ -1742,6 +1869,8 @@ impl TuiApp {
                     .title(" Kestrel asks: allow this? "),
             );
             f.render_widget(popup, area);
+        } else if let Some(open) = &self.pending_question {
+            self.render_question(f, open);
         }
     }
 }
@@ -1915,7 +2044,9 @@ fn run_tui_loop(
     show_thinking: bool,
 ) -> Result<()> {
     let (approval_tx, approval_rx) = mpsc::channel::<ApprovalRequest>();
-    harness.policy.approval = Arc::new(ChannelApprovalHandler::new(approval_tx));
+    let (question_tx, question_rx) = mpsc::channel::<QuestionRequest>();
+    let handler = ChannelApprovalHandler::new(approval_tx).with_questions(question_tx);
+    harness.policy.approval = Arc::new(handler);
     let mut app = TuiApp::from_harness(&harness, config, show_thinking);
     let mut harness_slot: Option<AgentHarness> = Some(harness);
     let mut worker_rx: Option<Receiver<WorkerMsg>> = None;
@@ -1924,8 +2055,14 @@ fn run_tui_loop(
     let mut changed = true;
     loop {
         // Poll pending interactive approval requests from the worker thread without blocking.
-        if app.pending_approval.is_none() {
-            if let Ok(req) = approval_rx.try_recv() {
+        let is_asked = app.pending_approval.is_some() || app.pending_question.is_some();
+        if !is_asked {
+            if let Ok(request) = question_rx.try_recv() {
+                app.status_message = "The model asks you something".into();
+                app.pending_question = Some(OpenQuestion::new(request));
+                app.ring = true;
+                changed = true;
+            } else if let Ok(req) = approval_rx.try_recv() {
                 let save = if req.can_be_saved() { " [s] save," } else { "" };
                 app.status_message = format!(
                     "Approval required — press [y] allow, [a] this session,{save} [n] deny"
@@ -1959,6 +2096,7 @@ fn run_tui_loop(
             app.ring |= took.is_some_and(|took| took > Duration::from_secs(10));
             app.steering.clear();
             app.pending_approval = None;
+            app.pending_question = None;
             let unsent = h.control.take_unsent();
             let go_on = res.is_ok() && !h.was_stopped;
             app.active_model = h.client.spec.canonical_id();
@@ -2045,6 +2183,11 @@ fn run_tui_loop(
                 Event::Paste(text) if app.key_prompt.is_some() => {
                     if let Some(p) = app.key_prompt.as_mut().filter(|p| p.checking.is_none()) {
                         p.input.push_str(&text);
+                    }
+                }
+                Event::Paste(text) if app.pending_question.is_some() => {
+                    if let Some(open) = app.pending_question.as_mut() {
+                        open.write(&text);
                     }
                 }
                 Event::Paste(text) if app.accepts_text() => {
@@ -2148,6 +2291,35 @@ fn handle_key_prompt(app: &mut TuiApp, key: KeyEvent, harness_slot: &mut Option<
                 });
             }
         },
+        _ => {}
+    }
+}
+
+fn handle_question(app: &mut TuiApp, key: KeyEvent) {
+    let Some(open) = app.pending_question.as_mut() else {
+        return;
+    };
+    let options = open.request.question.options.len();
+    match key.code {
+        KeyCode::Esc => app.answer_question(None),
+        KeyCode::Enter => {
+            if let Some(answer) = open.answer() {
+                app.answer_question(Some(answer));
+            }
+        }
+        KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+            open.row = moved(open.row, key.code, options + 1);
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => open.own.clear(),
+        KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {}
+        KeyCode::Char(c) => match c.to_digit(10).map(|n| n as usize) {
+            // In an answer of one's own, a digit is part of it.
+            Some(n) if open.row < options && (1..=options).contains(&n) => open.row = n - 1,
+            _ => open.write(c.encode_utf8(&mut [0; 4])),
+        },
+        KeyCode::Backspace if open.row == options => {
+            open.own.pop();
+        }
         _ => {}
     }
 }
@@ -2256,6 +2428,13 @@ fn handle_key(
                 let _ = req.reply_tx.send(dec);
             }
         }
+        return;
+    }
+
+    // Enter then sends what was typed.
+    let typed = typed || key.code == KeyCode::Enter;
+    if app.pending_question.is_some() && !(typed && app.is_typing()) {
+        handle_question(app, key);
         return;
     }
 
@@ -2580,6 +2759,7 @@ fn handle_tui_slash(
     if let Some(h) = harness_slot.as_mut() {
         if let Some(said) = crate::session_commands::run(cmd, arg, h, config) {
             app.permission_mode = h.policy.mode;
+            app.max_cost_usd = h.config.max_cost_usd;
             app.catalog = config.all_models();
             app.chat.push(match said {
                 Ok(said) => ChatEntry::System(said),
@@ -2982,6 +3162,48 @@ mod tests {
         app.last_typed = Instant::now().checked_sub(Duration::from_secs(2));
         press(&mut app, &mut config, &[KeyCode::Char('y')]);
         assert_eq!(reply.try_recv().unwrap(), ApprovalDecision::AllowOnce);
+    }
+
+    #[test]
+    fn a_question_is_answered_with_an_option_or_in_own_words() {
+        use KeyCode::{Backspace, Char, Down, Enter, Esc};
+        let tmp = TempDir::new().unwrap();
+        let (mut app, _harness, mut config) = working_app(&tmp);
+        let mut ask = |keys: &[KeyCode]| {
+            let (reply_tx, reply) = mpsc::channel();
+            let options = vec!["Keep it".to_string(), "Delete it".to_string()];
+            let question = crate::policy::Question::new("What about old.rs?", options);
+            let request = QuestionRequest { question, reply_tx };
+            app.pending_question = Some(OpenQuestion::new(request));
+            press(&mut app, &mut config, keys);
+            (reply.try_recv().ok(), screen(&app))
+        };
+        let some = |text: &str| Some(Some(text.to_string()));
+        assert_eq!(ask(&[Enter]).0, some("Keep it"));
+        assert_eq!(ask(&[Down, Enter]).0, some("Delete it"));
+        let (answer, shown) = ask(&[Char('2')]);
+        assert!(
+            answer.is_none() && shown.contains("> 2. Delete it"),
+            "{shown}"
+        );
+        assert!(shown.contains("What about old.rs?"), "{shown}");
+        assert_eq!(ask(&[Char('2'), Enter]).0, some("Delete it"));
+        let own = [Char('v'), Char('1'), Char('2'), Backspace, Enter];
+        assert_eq!(ask(&own).0, some("v1"));
+        // An empty answer is none yet, and Esc gives none.
+        assert_eq!(ask(&[Down, Down, Enter]).0, None);
+        let (answer, shown) = ask(&[Esc]);
+        assert_eq!(answer, Some(None));
+        assert!(shown.contains("Your answer: none"), "{shown}");
+
+        // Who is typing at that moment writes on, and does not answer.
+        press(&mut app, &mut config, &[Char('v')]);
+        let (reply_tx, reply) = mpsc::channel();
+        let question = crate::policy::Question::new("A or B?", vec!["A".into(), "B".into()]);
+        app.pending_question = Some(OpenQuestion::new(QuestionRequest { question, reply_tx }));
+        press(&mut app, &mut config, &[Char('2'), Enter]);
+        assert!(reply.try_recv().is_err() && app.pending_question.is_some());
+        assert!(app.input.is_empty() && app.steering == ["v2"]);
     }
 
     fn idle_app(tmp: &TempDir) -> (TuiApp, Option<AgentHarness>, HarnessConfig) {

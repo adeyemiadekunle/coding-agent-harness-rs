@@ -8,9 +8,12 @@ use crate::llm::has_provider_credentials;
 use crate::llm::types::{ContentPart, ToolCall};
 use crate::mcp::McpServerConfig;
 use crate::paths::PathExt;
-use crate::policy::{ApprovalDecision, ApprovalHandler, ChannelApprovalHandler, PermissionMode};
+use crate::policy::{
+    ApprovalDecision, ApprovalHandler, ChannelApprovalHandler, PermissionMode, Question,
+};
 use crate::session::{PlanStep, Said, Session};
 use crate::status;
+use crate::tools::ask_tool::ASK_USER;
 use crate::turn::{self, TurnControl};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -351,6 +354,11 @@ impl Server {
                 "description": "Show what Kestrel remembers between sessions",
                 "input": { "hint": "delete <number>" },
             }),
+            json!({
+                "name": "limit",
+                "description": "Stop when this session has cost that much",
+                "input": { "hint": "<dollars>, or off" },
+            }),
         ];
         let known = harness.commands.list();
         let known = known.iter().map(|c| (&c.name, &c.description));
@@ -361,6 +369,7 @@ impl Server {
             "redo".to_string(),
             "compact".to_string(),
             "memory".to_string(),
+            "limit".to_string(),
         ]);
         for (name, description) in known.chain(skills) {
             if seen.insert(name.to_ascii_lowercase()) {
@@ -487,9 +496,14 @@ impl Server {
             plan: harness.plan.clone(),
         };
         let command = line.trim();
-        let memory = command.strip_prefix("/memory");
-        let memory = memory.filter(|arg| arg.is_empty() || arg.starts_with(char::is_whitespace));
-        let own = memory.is_some() || matches!(command, "/undo" | "/redo" | "/compact");
+        let argument = |name: &str| {
+            let arg = command.strip_prefix(name)?;
+            (arg.is_empty() || arg.starts_with(char::is_whitespace)).then_some(arg)
+        };
+        let (memory, limit) = (argument("/memory"), argument("/limit"));
+        let own = memory.is_some()
+            || limit.is_some()
+            || matches!(command, "/undo" | "/redo" | "/compact");
         let result = match command {
             _ if own => {
                 let turn = harness.control.run();
@@ -498,6 +512,9 @@ impl Server {
                 let said = match command {
                     _ if memory.is_some() => {
                         crate::session_commands::memory(&harness.memory, memory.unwrap_or_default())
+                    }
+                    _ if limit.is_some() => {
+                        crate::session_commands::limit(harness, limit.unwrap_or_default().trim())
                     }
                     "/undo" => harness.undo().map(|undone| {
                         let note = undone.note().map(|note| format!(" {note}"));
@@ -537,9 +554,10 @@ impl Server {
         if !own && !view.state.lock().unwrap().text {
             self.wire.say(&id, "agent_message_chunk", &answer);
         }
-        let reason = match harness.outcome == crate::agent::TurnOutcome::StepLimit {
-            true => "max_turn_requests",
-            false => "end_turn",
+        use crate::agent::TurnOutcome;
+        let reason = match harness.outcome {
+            TurnOutcome::StepLimit | TurnOutcome::SpendingLimit => "max_turn_requests",
+            _ => "end_turn",
         };
         Ok(json!({ "stopReason": reason }))
     }
@@ -557,6 +575,28 @@ impl Drop for PutBack<'_> {
 impl View {
     fn id(&self) -> String {
         self.id.lock().unwrap().clone()
+    }
+
+    /// Lets the user choose one of these options, and returns its id. Also ends when the turn is
+    /// stopped.
+    fn choose(&self, call: &Value, options: &[Value]) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        let id = self.wire.next_id.fetch_add(1, Ordering::Relaxed);
+        self.wire.waiting.lock().unwrap().insert(id, tx);
+        let params = json!({ "sessionId": self.id(), "toolCall": call, "options": options });
+        self.wire.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/request_permission",
+            "params": params,
+        }));
+        let answer = crate::turn::receive(&rx, None);
+        self.wire.waiting.lock().unwrap().remove(&id);
+        let outcome = &answer?["outcome"];
+        let chosen = outcome["optionId"].as_str();
+        chosen
+            .filter(|_| outcome["outcome"] == "selected")
+            .map(ToString::to_string)
     }
 
     fn update(&self, update: Value) {
@@ -805,23 +845,8 @@ impl ApprovalHandler for Approval {
         }
         options.push(json!({ "optionId": "no", "name": "Deny", "kind": "reject_once" }));
 
-        let (tx, rx) = mpsc::channel();
-        let id = view.wire.next_id.fetch_add(1, Ordering::Relaxed);
-        view.wire.waiting.lock().unwrap().insert(id, tx);
-        let params = json!({ "sessionId": view.id(), "toolCall": call, "options": options });
-        view.wire.send(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/request_permission",
-            "params": params,
-        }));
-        // Also ends when the turn is stopped.
-        let answer = crate::turn::receive(&rx, None);
-        view.wire.waiting.lock().unwrap().remove(&id);
-        let answer = answer.unwrap_or_default();
-        let outcome = &answer["outcome"];
-        let decision = match outcome["optionId"].as_str() {
-            _ if outcome["outcome"] != "selected" => ApprovalDecision::Deny,
+        let chosen = view.choose(&call, &options);
+        let decision = match chosen.as_deref() {
             Some("once") => ApprovalDecision::AllowOnce,
             Some("session") => {
                 view.always_allowed.lock().unwrap().insert(category);
@@ -840,6 +865,40 @@ impl ApprovalHandler for Approval {
             },
         }));
         decision
+    }
+
+    fn can_answer(&self) -> bool {
+        true
+    }
+
+    /// Editors can only show answers to choose from.
+    fn ask(&self, question: &Question) -> Option<String> {
+        let view = self.0.upgrade()?;
+        let mut call = json!({
+            "title": status::fit(question.text.lines().next().unwrap_or_default(), 160),
+            "status": "pending",
+            "kind": "other",
+            "content": [block(&question.text, "")],
+        });
+        let mut state = view.state.lock().unwrap();
+        let known = state.running.iter().rev();
+        let known = known
+            .filter(|(_, _, call)| call.name == ASK_USER)
+            .find(|(_, _, call)| call.arguments["question"] == json!(question.text))
+            .map(|(_, id, _)| id.clone());
+        call["toolCallId"] = json!(known.unwrap_or_else(|| {
+            state.calls += 1;
+            format!("call-{}", state.calls)
+        }));
+        drop(state);
+        let options = question.options.iter().enumerate();
+        let options = options.map(|(n, option)| {
+            json!({ "optionId": n.to_string(), "name": option, "kind": "allow_once" })
+        });
+        let mut options: Vec<Value> = options.collect();
+        options.push(json!({ "optionId": "none", "name": "No answer", "kind": "reject_once" }));
+        let chosen = view.choose(&call, &options)?;
+        question.options.get(chosen.parse::<usize>().ok()?).cloned()
     }
 }
 

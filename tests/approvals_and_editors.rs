@@ -535,6 +535,38 @@ fn said(seen: &[Value], kind: &str) -> String {
 }
 
 #[test]
+fn an_editor_shows_what_the_model_asks() {
+    let dir = TempDir::new().unwrap();
+    let mut editor = Editor::new(|n, _| match n {
+        1 | 2 => call(
+            "ask_user",
+            json!({ "question": "Which one?", "options": ["The first", "The second"] }),
+        ),
+        _ => Message::assistant_text("All done."),
+    });
+    let session = editor.open(dir.path());
+    let turn = editor.prompt(&session, "Do it");
+    for (choice, told) in [("1", "answered: The second"), ("none", "gave no answer")] {
+        let question = editor.until(is_question).pop().unwrap();
+        let params = &question["params"];
+        assert_eq!(params["toolCall"]["title"], "Which one?", "{question}");
+        assert_eq!(params["options"][1]["name"], "The second", "{question}");
+        editor.choose(&question, choice);
+        let done = editor
+            .until(|m| m["params"]["update"]["status"] == "completed")
+            .pop()
+            .unwrap();
+        assert!(done.to_string().contains(told), "{done}");
+    }
+    editor.until(|m| m["id"] == json!(turn));
+
+    let limit = editor.prompt(&session, "/limit 2.50");
+    let seen = editor.until(|m| m["id"] == json!(limit));
+    let said = said(&seen, "agent_message_chunk");
+    assert!(said.contains("stops at $2.50"), "{said}");
+}
+
+#[test]
 fn an_editor_shows_the_work_and_answers_questions() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();

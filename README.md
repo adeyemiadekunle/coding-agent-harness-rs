@@ -66,6 +66,7 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `/sessions`, `/resume <number>` | List earlier sessions, and go on with one |
 | `/model <model> --default` | Change the model, and keep it for the next start |
 | `/mode <mode>` | Change what Kestrel may do |
+| `/limit <dollars>` | Stop when this session has cost that much; `/limit off` removes the limit |
 | `/plan`, `/diff`, `/tokens` | Show the plan, the changes, or the use of tokens, also while it works |
 | `/memory`, `/memory delete <number>` | Show what Kestrel remembers between sessions, and delete some of it |
 | `/tasks`, `/tasks stop <number>` | List what runs in the background, such as a server, and stop it |
@@ -176,10 +177,13 @@ Settings are in `kestrel.toml`, in the project or for all projects. `kestrel doc
 default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "interactive"
 max_steps = 50                    # for one turn
+max_cost_usd = 5                  # stop when a session has cost this much
 verify_command = "npm test"       # check edits with this, instead of only compiling them
 web = true                        # let the model read web pages (off by default)
 web_hosts = ["docs.rs"]           # websites it may open without asking
 ```
+
+`max_cost_usd`, or `--max-cost 5` for one start, counts subagents too. It goes by list prices, or by what the provider reports, so your bill can differ. Requests that are running when the limit is reached still end, and can go a little over it. A project can only lower your limit, unless you trust it.
 
 With `web = true`, Kestrel asks before it opens a website, because an address can carry text from your project. You can allow one page, the website for this session, or the website from now on. When nobody can answer, as in a script, it only opens those in `web_hosts`; `"*.python.org"` includes all names below it, and `"*"` allows every website. Searches with a Brave Search key go to Brave without a question.
 
