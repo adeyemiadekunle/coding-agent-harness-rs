@@ -328,7 +328,7 @@ impl Tool for WebSearchTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "web_search".into(),
-            description: "Search the web, for what you cannot know or have to check, such as recent versions and unusual errors. Returns an answer with its sources, or a list of results. A search can cost a cent or more: ask one exact question, with names and versions, and use web_fetch if you know the address.".into(),
+            description: "Search the web, for what you cannot know or have to check, such as recent versions and unusual errors. Returns an answer with its sources, or a list of results. A search can cost a few cents: ask one exact question, with names and versions, and use web_fetch if you know the address.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
