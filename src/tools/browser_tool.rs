@@ -140,7 +140,7 @@ impl BrowserTool {
                     }
                     text
                 };
-                done.map_err(&add).map(|mut output| {
+                done.map_err(add).map(|mut output| {
                     output.content = add(output.content);
                     output
                 })
