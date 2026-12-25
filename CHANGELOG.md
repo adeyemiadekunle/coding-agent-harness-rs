@@ -54,7 +54,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kestrel eval --suite long` has seven tasks for long and unusual work, such as a conversation that is compacted, going on after a restart, and work for subagents. `--jobs` runs several tasks at a time, and `--only` those you name.
 - `kestrel eval` gives each run a score, the share of the checks it passed, and shows failed calls, compactions and subagents. `--compare` uses the scores, and also compares time, tokens, cost and steps.
 - `NO_COLOR` turns colors off.
-- GitHub can confirm that a downloaded program was built from this repository: `gh attestation verify <file> --repo adeyemiadekunle/kestrel`.
 - For Rust programs: `ToolContext::new`, `HookConfig::new` and `CompletionResponse::new`, and a `Default` for `ToolDefinition`, `ToolOutput`, `ToolCall`, `ToolResultData`, `LspServerConfig` and `PlanStep`.
 - For Rust programs: a `Default` for `McpPromptSpec`, `McpPromptArg`, `OAuthTokenBundle`, `VmToolOutput` and `VmToolSearchHit`, and `ApprovalRequest::new`, `WebFetchTool::new` and `WebSearchTool::new`.
 - `handle_jsonrpc_line` of the Rust SDK answers the same requests as `kestrel serve`, except `tools.register`, `session.stop` and `session.steer`. It knew only four of them, and did not expand `/commands`.
@@ -63,10 +62,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The list of suggested models is up to date: new are Gemini 4 Hydrogen, Nemotron 3.5 Lightning, and, with OpenRouter, GLM 5.4, a free GLM 5.3, Kimi K3.1 Pro, Qwen4 Max, MiniMax M4 and Mistral Large 4.
 - When a long conversation has to be summarized, Kestrel asks for the summary inside of it if that is cheaper, as most providers charge much less for what they have in their cache. The model then also sees all of the conversation, not a shortened text. `cached_summaries = false` turns it off.
 - **Instructions for the model count from the whole repository**: if you start in a subfolder, `AGENTS.md` and the like in the folders above are read too. Up to 32,000 bytes are used, not 8,000, and Kestrel tells you if there is more. The same text in two files is sent once.
-- **Kestrel asks before it opens a website** if you use `web = true`. You can allow it once, for this session or from now on. **Scripts that nobody watches need `web_hosts = ["docs.rs"]`** with the websites they use, or `["*"]` for all.
-- **Commands in the sandbox cannot use the macOS Keychain.** `git`, `gh`, `docker` and the signing tools still can once you allow the network. To sign Mac apps without that, set `sandbox_readable = ["~/Library/Keychains"]`.
-- On Linux, commands in the sandbox cannot reach Docker Desktop, Colima, Lima, Rancher Desktop, containerd, LXD, Incus or libvirt, nor what `DOCKER_HOST` names. Until now this was only so for the usual places of Docker and Podman.
-- **Commands in the sandbox cannot read your keys** in `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube` and `~/.gnupg`. Programs that need them, such as `git push`, still can once you allow the network. To sign commits with an SSH key, set `sandbox_readable = ["~/.ssh"]`.
 - `a` allows something for this session everywhere, and `s` saves a rule. In `kestrel repl` and `kestrel run`, `a` used to save one.
 - Subagents that change files get as many steps as you allow for a turn, not 12. If one runs out of steps, its unfinished work is not merged.
 - A session that goes on keeps its mode if that is the stricter one, and one that is open in another Kestrel goes on as a copy, so that neither overwrites the other.
@@ -85,6 +80,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `session.undo` of `kestrel serve` also names the files that changed while a command ran, and the folder with copies of them.
 - The answers of `/v1/prompt` say whether the turn was stopped, as `stopped`.
 - `/skills`, `/plugins`, `/undo`, `/save` and `/sessions` say the same in the terminal app and in `kestrel repl`.
+
+### Security
+- **Kestrel asks before it opens a website** if you use `web = true`. You can allow it once, for this session or from now on. **Scripts that nobody watches need `web_hosts = ["docs.rs"]`** with the websites they use, or `["*"]` for all.
+- **Commands in the sandbox cannot use the macOS Keychain.** `git`, `gh`, `docker` and the signing tools still can once you allow the network. To sign Mac apps without that, set `sandbox_readable = ["~/Library/Keychains"]`.
+- On Linux, commands in the sandbox cannot reach Docker Desktop, Colima, Lima, Rancher Desktop, containerd, LXD, Incus or libvirt, nor what `DOCKER_HOST` names. Until now this was only so for the usual places of Docker and Podman.
+- **Commands in the sandbox cannot read your keys** in `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube` and `~/.gnupg`. Programs that need them, such as `git push`, still can once you allow the network. To sign commits with an SSH key, set `sandbox_readable = ["~/.ssh"]`.
+- More variables that hold keys and passwords are hidden from commands.
+- The sandbox also protects the Git settings and hooks of submodules, other worktrees, and repositories inside of your project. Until now it only did so for the project's own.
+- The log of a background task is never written through a link that a command left in its place.
+- GitHub can confirm that a downloaded program was built from this repository: `gh attestation verify <file> --repo adeyemiadekunle/kestrel`.
 
 ### Fixed
 - `ANTHROPIC_BASE_URL=https://api.anthropic.com`, the way Anthropic's own tools write it, now works. Kestrel left out the `/v1` and got an error.
@@ -108,7 +113,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kestrel serve` answers a line that is not JSON with an error. It used to end.
 - A hook that fails is reported. It used to be skipped without a word.
 - `kestrel rules` recognizes more ways to write the same command.
-- More variables that hold keys and passwords are hidden from commands.
 - On Windows, stopping a command ends all that it started. Some programs went on.
 - `kestrel doctor` says if `curl` is missing.
 - In a program with several agents of the Rust SDK, each one uses the keys of its own project.
@@ -116,11 +120,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The types of the Node.js SDK match what Kestrel sends.
 - **`/undo` no longer loses what you wrote while a command ran.** Kestrel cannot tell your changes from those of the command, so it undid both without a word. Now it names these files, keeps a copy of each in `.kestrel/undone/`, and `/redo` brings them back. The same goes for scripts that are rolled back.
 - **The model can commit when you start Kestrel in a subfolder of a repository, in a linked worktree or in a submodule.** The sandbox did not let commands write to the repository there. They still cannot change its settings and hooks, nor files outside of the folder you started in.
-- The sandbox also protects the Git settings and hooks of submodules, other worktrees, and repositories inside of your project. Until now it only did so for the project's own.
 - A reply that breaks off is tried again with every provider. With Gemini, Ollama and the Responses API of OpenAI, it was taken for the whole answer.
 - When a command reaches its time limit, the model is told how to give it more time. It was told that the network may be missing, and asked you for access that did not help.
 - When a long output or file is shortened, the model is told the right number of missing lines, and for a file which ones to read next.
-- The log of a background task is never written through a link that a command left in its place.
 - An MCP server on your computer that has crashed, or that is still stuck in a call after you stopped the turn, is started again at the next call. It used to stay unusable until you restarted Kestrel.
 - When Kestrel ends an MCP server, it also ends the programs that the server started.
 

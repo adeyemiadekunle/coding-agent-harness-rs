@@ -55,6 +55,7 @@ It says `better`, `worse` or `no clear difference`, and how often chance alone w
 
 1. Set the new version in every `Cargo.toml` and `package.json`, in `pyproject.toml` and in `kestrel_sdk/__init__.py`, and give the unreleased notes in [CHANGELOG.md](CHANGELOG.md) that version.
    `scripts/check-versions.sh` finds one that you missed.
+   Each entry has to be under `Added`, `Changed`, `Security` or `Fixed`: the page of the release shows them the same way. `scripts/release-notes.sh vX.Y.Z` prints it.
 2. After the merge, start **Cross-Platform Nightly** on `main`. It needs to pass on Windows and Linux.
 3. Push the tag `vX.Y.Z`. [release.yml](.github/workflows/release.yml) builds the programs, publishes the GitHub release and updates the Homebrew formula.
 4. Start **Publish Packages** ([publish.yml](.github/workflows/publish.yml)) on GitHub's Actions page with that tag. It does a trial run for crates.io, npm and PyPI unless you tick `publish`. A published version can never be replaced.
