@@ -1,4 +1,5 @@
 pub use kestrel_core::capabilities;
+pub(crate) mod clouds;
 pub use kestrel_core::normalize;
 mod openrouter;
 #[doc(hidden)]
@@ -194,11 +195,22 @@ impl LlmClient {
         if let Some(key) = &api_key {
             crate::secrets::register(key);
         }
+        let deployment = spec.deployment().map(ToString::to_string);
+        let (base_url, api_key, transport) = if spec.provider.is_cloud() {
+            let (base_url, transport) = clouds::connect(&spec, &base_url, api_key, transport);
+            // The connection adds the key.
+            (base_url, Some(String::new()), transport)
+        } else {
+            (base_url, api_key, transport)
+        };
 
-        let provider: Arc<dyn LlmProvider> = match spec.provider {
+        // A cloud takes requests in the format of the company that made the model.
+        let provider: Arc<dyn LlmProvider> = match spec.original().provider {
             ProviderKind::Anthropic => {
                 let mut claude = AnthropicProvider::new(base_url, api_key, transport);
                 claude.long_cache = opts.long_cache;
+                claude.deployment = deployment;
+                claude.on_vertex = spec.provider == ProviderKind::Vertex;
                 Arc::new(claude)
             }
             ProviderKind::Gemini => Arc::new(GeminiProvider::new(base_url, api_key, transport)),
@@ -212,17 +224,18 @@ impl LlmClient {
                 Arc::new(OpenAiResponsesProvider::new(base_url, api_key, transport))
             }
             ProviderKind::OpenAiResponses => {
-                Arc::new(OpenAiResponsesProvider::new(base_url, api_key, transport))
+                let mut openai = OpenAiResponsesProvider::new(base_url, api_key, transport);
+                openai.deployment = deployment;
+                Arc::new(openai)
             }
             ProviderKind::Command => Arc::new(CommandProvider::new(spec.model.clone())),
             ProviderKind::Mock => Arc::new(MockProvider::new(spec.model.clone())),
             // All others speak OpenAI's protocol.
-            _ => Arc::new(OpenAiChatProvider::new(
-                spec.provider,
-                base_url,
-                api_key,
-                transport,
-            )),
+            _ => {
+                let mut chat = OpenAiChatProvider::new(spec.provider, base_url, api_key, transport);
+                chat.deployment = deployment;
+                Arc::new(chat)
+            }
         };
 
         let cost_per_m = match (opts.input_cost_per_m, opts.output_cost_per_m) {
@@ -287,10 +300,16 @@ impl LlmClient {
                 let cached = self.options.cached_input_cost_per_m;
                 capabilities::estimate_cost_at_prices(&self.spec, usage, prices, cached)
             }
-            None => default_estimate_cost_usd(&self.spec, usage),
+            None => {
+                let base_url =
+                    effective_base_url(self.spec.provider, self.base_url_override.as_deref());
+                default_estimate_cost_usd(&self.spec, usage)
+                    * clouds::surcharge(&self.spec, &base_url)
+            }
         };
         let normal = cost(usage);
-        if !(self.options.long_cache && self.spec.provider == ProviderKind::Anthropic) {
+        let is_claude = self.spec.original().provider == ProviderKind::Anthropic;
+        if !(self.options.long_cache && is_claude) {
             return normal;
         }
         // Keeping input for an hour costs as much again as the input, not a quarter of it.
@@ -447,11 +466,15 @@ fn make_tool_call_ids_unique(message: &mut Message, history: &[Message]) {
 /// The endpoint a client for `provider` talks to: `explicit`, the provider's own environment
 /// variable, or its default.
 pub fn effective_base_url(provider: ProviderKind, explicit: Option<&str>) -> String {
-    explicit
+    let base_url = explicit
         .map(ToString::to_string)
         .or_else(|| resolve_base_url_env(provider))
-        .or_else(|| provider.default_base_url().map(ToString::to_string))
-        .unwrap_or_default()
+        .or_else(|| provider.default_base_url().map(ToString::to_string));
+    if provider.is_cloud() {
+        let address = base_url.or_else(|| clouds::address(provider));
+        return address.map_or_else(String::new, |address| clouds::tidy(provider, address));
+    }
+    base_url.unwrap_or_default()
 }
 
 fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
@@ -467,6 +490,8 @@ fn resolve_base_url_env(provider: ProviderKind) -> Option<String> {
         }
         ProviderKind::DeepSeek => get_env_var("DEEPSEEK_BASE_URL"),
         ProviderKind::OpenRouter => get_env_var("OPENROUTER_BASE_URL"),
+        ProviderKind::Bedrock => get_env_var("BEDROCK_BASE_URL"),
+        ProviderKind::Vertex => get_env_var("VERTEX_BASE_URL"),
         _ => None,
     }
 }
@@ -493,6 +518,10 @@ pub fn live_providers(named: Option<&str>) -> Vec<ProviderKind> {
 /// Says where the key for this endpoint comes from, without revealing it or opening the system's
 /// credential store.
 pub fn key_source(provider: ProviderKind, base_url: &str) -> Option<String> {
+    if provider.is_cloud() && base_url.is_empty() {
+        // A key is of no use without knowing where to send it.
+        return None;
+    }
     for var in provider.env_api_key_vars() {
         if std::env::var(var).is_ok_and(|v| !v.trim().is_empty()) {
             return Some(format!("{var} in the environment"));
@@ -502,6 +531,7 @@ pub fn key_source(provider: ProviderKind, base_url: &str) -> Option<String> {
         }
     }
     let saved = crate::credentials::find(provider, base_url).map(|k| k.location);
+    let saved = saved.or_else(|| clouds::sign_in(provider, base_url));
     saved.or_else(|| {
         let mut vars = provider.env_api_key_vars().iter();
         let var = vars.find(|var| get_env_var(var).is_some())?;
@@ -525,6 +555,15 @@ pub fn is_key_missing(spec: &str, opts: &ClientOptions) -> bool {
 
 /// The error for a request that has no API key to send.
 pub(crate) fn auth_missing(provider: ProviderKind) -> LlmError {
+    if provider.is_cloud() {
+        return match effective_base_url(provider, None).is_empty() {
+            true => clouds::address_missing(provider),
+            false => LlmError::AuthMissing(format!(
+                "there is no key or sign-in for {provider}. {}",
+                clouds::how_to_sign_in(provider)
+            )),
+        };
+    }
     let account = crate::credentials::account(provider).unwrap_or(provider.as_str());
     let problem = saved_key_problem()
         .lock()
@@ -543,6 +582,16 @@ pub(crate) fn advice(err: &LlmError, client: &LlmClient) -> String {
     let provider = client.spec.provider;
     let base_url = effective_base_url(provider, client.base_url_override.as_deref());
     let others = "or use another model: `/model` in the app, or `--model`";
+    if err.is_key_refused() && provider.is_cloud() && client.api_key_override.is_none() {
+        let from = key_source(provider, &base_url).unwrap_or_else(|| "your key".into());
+        let next = match clouds::is_sign_in(&from) {
+            // It may also be a model or a region that the account may not use.
+            true => "Check that your account may use this model, or sign in again with",
+            false => "Replace it, or remove it and sign in with",
+        };
+        let command = clouds::program(provider).1;
+        return format!("{provider} did not accept {from}. {next} `{command}`. It said");
+    }
     if err.is_key_refused() {
         let from = match (&client.api_key_override, key_source(provider, &base_url)) {
             (Some(_), _) => " that was given for this model".to_string(),
@@ -652,7 +701,7 @@ pub fn check_api_key(
         },
         Err(LlmError::HttpStatus { status, body })
             if status == 401
-                || (status == 400
+                || ((status == 400 || (status == 403 && provider.is_cloud()))
                     && ["api key", "api_key"]
                         .iter()
                         .any(|t| body.to_ascii_lowercase().contains(t))) =>
@@ -720,6 +769,12 @@ pub fn list_provider_models(
         .transport
         .clone()
         .unwrap_or_else(|| Arc::new(DefaultHttpTransport));
+    if provider.is_cloud() {
+        let place = effective_base_url(provider, opts.base_url.as_deref());
+        let key = opts.api_key.clone();
+        let key = key.or_else(|| resolve_api_key(provider, &place));
+        return clouds::list_models(provider, opts.base_url.as_deref(), key, transport);
+    }
     let base_url = effective_base_url(provider, opts.base_url.as_deref())
         .trim_end_matches('/')
         .to_string();
@@ -1089,6 +1144,10 @@ fn resolve_api_key(provider: ProviderKind, base_url: &str) -> Option<String> {
         Err(e) => (None, Some(format!("{e:#}"))),
     };
     *saved_key_problem().lock().unwrap() = problem;
+    if key.is_none() && clouds::sign_in(provider, base_url).is_some() {
+        // The user's own sign-in goes before a key that came with the project.
+        return None;
+    }
     key.or_else(|| {
         let mut vars = provider.env_api_key_vars().iter();
         vars.find_map(|var| get_env_var(var))

@@ -72,7 +72,8 @@ fn main() -> Result<()> {
             if let Some(act) = action {
                 cmd_models_action(act, &workspace)?;
             } else {
-                if let Some(spec) = spec {
+                let is_provider = |name: &&String| ProviderKind::from_prefix(name).is_some();
+                if let Some(spec) = spec.as_ref().filter(|s| !(*live && is_provider(s))) {
                     config.check_model(spec)?;
                 }
                 let main = cli.model.as_ref().unwrap_or(&config.default_model).clone();
@@ -699,6 +700,9 @@ fn cmd_models(
             };
 
             println!("Live models for provider `{provider}`:");
+            if provider == ProviderKind::Azure {
+                println!("  (These can be deployed. If you gave a deployment another name, write azure/<model>@<deployment>.)");
+            }
             match list_provider_models(provider, &opts) {
                 Ok(models) if models.is_empty() => {
                     println!("  (0 models returned)");

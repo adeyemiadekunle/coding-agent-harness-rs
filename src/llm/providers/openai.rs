@@ -60,6 +60,8 @@ pub struct OpenAiChatProvider {
     pub api_key: Option<String>,
     pub transport: Arc<dyn HttpTransport>,
     pub adaptations: AtomicU8,
+    /// The name to send, if the user's cloud has another one for the model.
+    pub deployment: Option<String>,
 }
 
 /// The same for every request of a conversation, and different for others.
@@ -88,6 +90,7 @@ impl OpenAiChatProvider {
             api_key,
             transport,
             adaptations: AtomicU8::new(0),
+            deployment: None,
         }
     }
 
@@ -201,7 +204,8 @@ impl OpenAiChatProvider {
         }
 
         let mut body = serde_json::Map::new();
-        body.insert("model".into(), json!(req.model));
+        let model = self.deployment.as_ref().unwrap_or(&req.model);
+        body.insert("model".into(), json!(model));
         body.insert("messages".into(), Value::Array(messages_json));
         body.insert("stream".into(), json!(req.stream));
 

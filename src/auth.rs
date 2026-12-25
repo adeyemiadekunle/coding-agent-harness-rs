@@ -147,6 +147,20 @@ fn check_and_save(
     Ok(Some(models))
 }
 
+/// Whether it is known where the user's models are, which differs between users of a cloud.
+pub(crate) fn check_address(provider: ProviderKind, base_url: &str) -> Result<()> {
+    if provider.is_cloud() && base_url.is_empty() {
+        bail!("{}", crate::llm::clouds::address_missing(provider));
+    }
+    Ok(())
+}
+
+/// Leaves out clouds that nothing is known about yet, as few people use them.
+fn is_offered(provider: ProviderKind) -> bool {
+    provider != ProviderKind::OpenAiCompatible
+        && check_address(provider, &effective_base_url(provider, None)).is_ok()
+}
+
 /// `kestrel auth login`.
 pub fn login(name: &str, base_url: Option<&str>, no_verify: bool) -> Result<()> {
     let provider = parse_provider(name)?;
@@ -154,6 +168,7 @@ pub fn login(name: &str, base_url: Option<&str>, no_verify: bool) -> Result<()> 
         bail!("say which server the key is for with --base-url");
     }
     let base_url = effective_base_url(provider, base_url);
+    check_address(provider, &base_url)?;
     let interactive = both_terminals();
     let prompt = format!("Paste the {provider} API key for {base_url} (hidden): ");
     let Some(raw) = read_key(&prompt)? else {
@@ -192,12 +207,17 @@ pub fn logout(name: &str, base_url: Option<&str>) -> Result<()> {
 /// Prints where each provider's key comes from. Used by `kestrel auth list` and `kestrel doctor`.
 pub fn print_sources() {
     for provider in keyed_providers() {
-        let source = key_source(provider, &effective_base_url(provider, None));
-        println!(
-            "  {:<12} {}",
-            provider.as_str(),
-            source.as_deref().unwrap_or("no key")
-        );
+        let base_url = effective_base_url(provider, None);
+        let source = key_source(provider, &base_url).unwrap_or_else(|| {
+            match check_address(provider, &base_url) {
+                Ok(()) => "no key".into(),
+                Err(_) => format!(
+                    "not set up (needs {})",
+                    crate::llm::clouds::what_to_set(provider)
+                ),
+            }
+        });
+        println!("  {:<12} {source}", provider.as_str());
     }
     match credentials::list() {
         Ok(saved) => {
@@ -224,6 +244,10 @@ pub fn print_sources() {
 /// Asks for the key a model needs before the session starts. Returns true if one was saved.
 pub fn prompt_for_key(provider: ProviderKind, base_url: Option<&str>) -> Result<bool> {
     let base_url = effective_base_url(provider, base_url);
+    if let Err(why) = check_address(provider, &base_url) {
+        println!("{why:#}");
+        return Ok(false);
+    }
     println!("There is no API key for {provider} yet. Input is hidden; press Esc to continue without one.");
     Ok(prompt_until_saved(provider, &base_url)?.is_some())
 }
@@ -249,7 +273,7 @@ fn prompt_until_saved(
 /// What to do when no model is chosen yet, with a model for a key that is already there.
 pub fn no_model_message() -> String {
     let ready = keyed_providers()
-        .filter(|p| *p != ProviderKind::OpenAiCompatible)
+        .filter(|p| is_offered(*p))
         .find(|p| key_source(*p, &effective_base_url(*p, None)).is_some())
         .and_then(|p| starting_model(p, &[]));
     match ready {
@@ -264,9 +288,7 @@ pub fn no_model_message() -> String {
 /// default. Returns that model, or `None` to go on with the offline demo.
 pub fn first_run_setup(config_path: &std::path::Path) -> Result<Option<String>> {
     println!("Welcome to Kestrel. No model is set up yet. Which provider do you want to use?\n");
-    let providers: Vec<ProviderKind> = keyed_providers()
-        .filter(|p| *p != ProviderKind::OpenAiCompatible)
-        .collect();
+    let providers: Vec<ProviderKind> = keyed_providers().filter(|p| is_offered(*p)).collect();
     for (i, p) in providers.iter().enumerate() {
         let found = key_source(*p, &effective_base_url(*p, None))
             .map(|s| format!("  (key found: {s})"))

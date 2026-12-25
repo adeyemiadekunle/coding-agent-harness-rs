@@ -416,7 +416,15 @@ mod tests {
 
         let cost = |spec: &str, usage: Value| h.estimate_cost(spec, &usage.to_string()).unwrap();
         let usage = json!({ "input_tokens": 1000, "output_tokens": 1000 });
-        assert!(cost("openai/gpt-6.2-sol", usage) > 0.0);
+        assert!(cost("openai/gpt-6.2-sol", usage.clone()) > 0.0);
+        assert_eq!(
+            cost("azure/gpt-6.2-sol@ours", usage.clone()),
+            cost("openai/gpt-6.2-sol", usage)
+        );
+        for cloud in ["bedrock", "vertex", "azure"] {
+            let models: Value = serde_json::from_str(&h.list_models(Some(cloud.into()))).unwrap();
+            assert!(models[0]["context_window"].as_u64().unwrap() > 900_000);
+        }
         let told = json!({ "input_tokens": 1, "output_tokens": 1, "cost_usd": 0.5 });
         assert_eq!(cost("my-web-llm", told), 0.5);
     }

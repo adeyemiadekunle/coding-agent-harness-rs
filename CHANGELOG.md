@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Claude, GPT, Gemini and others through your company's account at Amazon Bedrock, Google Vertex AI or Microsoft Azure, such as `bedrock/global.anthropic.claude-sonnet-5-6`, `vertex/gemini-4-neon` and `azure/gpt-6.2-sol`. Kestrel uses your sign-in from `aws`, `gcloud` or `az`, or a key. [How to set it up](README.md#models-in-your-companys-cloud).
+  - It works in the terminal, editors, `kestrel serve`, the GitHub Action, and the Rust, Python and Node.js SDKs, without changes to your programs.
+  - WebAssembly knows the names, abilities and prices of these models. It connects to no model itself, so your page brings the connection and the sign-in.
 - A GitHub Action, `adeyemiadekunle/kestrel`, for workflows on Linux and macOS, such as [reviewing pull requests](https://adeyemiadekunle.github.io/kestrel/code/#github-actions). It only reads unless you allow more, and stops at $5 unless you choose another limit.
 - The model can ask you to decide something while it works, such as which of two behaviours you want. You choose an answer, or write your own in the terminal. It works in the terminal app, `kestrel repl`, `kestrel run` in a terminal, editors and your own programs. Without anybody to answer, as in a script, the model does not get this tool.
 - A spending limit: `max_cost_usd` in the settings, `--max-cost` or `/limit` stop a session, with its subagents, when it has cost that much. The model is told shortly before, so it can leave the code in a working state. `kestrel run` then ends with code 3, and the `outcome` of `turn_finished` is `spending_limit`.

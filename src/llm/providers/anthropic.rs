@@ -46,6 +46,10 @@ pub struct AnthropicProvider {
     pub drop_reasoning_before: AtomicUsize,
     /// Keeps the conversation in the provider's cache for an hour instead of 5 minutes.
     pub long_cache: bool,
+    /// The name to send, if the user's cloud has another one for the model.
+    pub deployment: Option<String>,
+    /// Google Cloud wants the model in the address, and the version in the body.
+    pub on_vertex: bool,
 }
 
 impl AnthropicProvider {
@@ -61,6 +65,8 @@ impl AnthropicProvider {
             strip_thinking: AtomicBool::new(false),
             drop_reasoning_before: AtomicUsize::new(0),
             long_cache: false,
+            deployment: None,
+            on_vertex: false,
         }
     }
 
@@ -174,7 +180,12 @@ impl AnthropicProvider {
         mark_for_cache(&mut messages_json, &self.cache_mark());
         let mut max_tokens = req.max_tokens.unwrap_or(caps.default_max_tokens);
         let mut body = serde_json::Map::new();
-        body.insert("model".into(), json!(req.model));
+        if self.on_vertex {
+            body.insert("anthropic_version".into(), json!("vertex-2023-10-16"));
+        } else {
+            let model = self.deployment.as_ref().unwrap_or(&req.model);
+            body.insert("model".into(), json!(model));
+        }
         body.insert("messages".into(), Value::Array(messages_json));
         body.insert("stream".into(), json!(req.stream));
 
@@ -482,7 +493,17 @@ impl AnthropicProvider {
             ));
         };
 
-        let url = format!("{}/messages", self.base_url);
+        let url = match (self.on_vertex, prep.request.stream) {
+            (false, _) => format!("{}/messages", self.base_url),
+            (true, stream) => {
+                let action = if stream {
+                    "streamRawPredict"
+                } else {
+                    "rawPredict"
+                };
+                format!("{}/models/{}:{action}", self.base_url, prep.request.model)
+            }
+        };
         let payload = self.build_payload(prep, caps, strip_thinking);
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| LlmError::Parse(e.to_string()))?;
