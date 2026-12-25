@@ -214,8 +214,9 @@ impl Tool for BashTool {
             && crate::sandbox::lacked_keys(&combined);
         if lacked_keys {
             content.push_str(
-                "\n[Commands cannot read the keys in places such as ~/.ssh or ~/.aws. If this one has to, tell the \
-                 user, who can allow a place with `sandbox_readable` in the settings.]",
+                "\n[Commands cannot read the keys in places such as ~/.ssh, ~/.aws or the macOS Keychain. If this one \
+                 has to, tell the user, who can allow a place with `sandbox_readable` in the settings, such as \
+                 ~/Library/Keychains.]",
             );
         } else if is_refused && !lacked_network(&combined) && !crate::git_dirs::is_part(root) {
             content.push_str(

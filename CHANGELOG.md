@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Instructions for the model count from the whole repository**: if you start in a subfolder, `AGENTS.md` and the like in the folders above are read too. Up to 32,000 bytes are used, not 8,000, and Kestrel tells you if there is more. The same text in two files is sent once.
+- **Kestrel asks before it opens a website** if you use `web = true`. You can allow it once, for this session or from now on. **Scripts that nobody watches need `web_hosts = ["docs.rs"]`** with the websites they use, or `["*"]` for all.
+- **Commands in the sandbox cannot use the macOS Keychain.** `git`, `gh`, `docker` and the signing tools still can once you allow the network. To sign Mac apps without that, set `sandbox_readable = ["~/Library/Keychains"]`.
+- On Linux, commands in the sandbox cannot reach Docker Desktop, Colima, Lima, Rancher Desktop, containerd, LXD, Incus or libvirt, nor what `DOCKER_HOST` names. Until now this was only so for the usual places of Docker and Podman.
 - **Commands in the sandbox cannot read your keys** in `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube` and `~/.gnupg`. Programs that need them, such as `git push`, still can once you allow the network. To sign commits with an SSH key, set `sandbox_readable = ["~/.ssh"]`.
 - `a` allows something for this session everywhere, and `s` saves a rule. In `kestrel repl` and `kestrel run`, `a` used to save one.
 - Subagents that change files get as many steps as you allow for a turn, not 12. If one runs out of steps, its unfinished work is not merged.
@@ -41,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kestrel exec-code` follows `default_mode`.
 - A model or provider that does not exist is refused, with a suggestion. It used to be looked for on your own computer.
 - For Rust programs: Kestrel needs Rust 1.91 or newer, and says so.
-- For Rust programs: `HarnessConfig`, `McpServerConfig`, `HookConfig`, `ModelProfile` and `TurnFinished` have new fields. `PluginManager::expand_plugin_command` is gone; use `CommandRegistry`.
+- For Rust programs: `HarnessConfig`, `McpServerConfig`, `HookConfig`, `ModelProfile`, `TurnFinished` and `WorkspacePolicy` have new fields. `PluginManager::expand_plugin_command` is gone; use `CommandRegistry`.
 - **For Rust programs, new versions will break less.** Most enums, and the types that Kestrel hands to you, can now get new variants and fields without breaking your program. For that, a `match` on such an enum now needs a `_ =>` arm, a pattern for a `HarnessEvent` or a result type needs `..`, and you can no longer build result types yourself. End types that you fill in with `..Default::default()`.
 - For Rust programs: the modules of `kestrel-code` that only serve the program are no longer in its documentation, and can change at any time.
 - For Rust programs: `McpServerConfig` has a new field, `copies`.

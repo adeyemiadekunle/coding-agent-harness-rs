@@ -189,6 +189,9 @@ fn folders(names: &[String]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Where macOS keeps the user's passwords.
+const KEYCHAINS: &str = "Library/Keychains";
+
 /// Whether a command names one of these programs.
 fn mentions(command: &str, names: &[&str]) -> bool {
     let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
@@ -232,6 +235,17 @@ impl Private {
             "cdk",
             "sam",
         ]);
+        let keychain = uses(&[
+            "git",
+            "gh",
+            "glab",
+            "docker",
+            "security",
+            "codesign",
+            "xcodebuild",
+            "xcrun",
+            "fastlane",
+        ]);
         let mut found = Self::default();
         for (name, is_used) in [
             (".ssh", ssh),
@@ -240,6 +254,7 @@ impl Private {
             (".azure", cloud),
             (".config/gcloud", cloud),
             (".kube", cloud),
+            (KEYCHAINS, keychain),
         ] {
             let Ok(dir) = home.join(name).canonical() else {
                 continue;
@@ -293,12 +308,14 @@ pub(crate) fn lacked_keys(output: &str) -> bool {
         ".azure/",
         ".config/gcloud",
         ".kube/",
+        KEYCHAINS,
     ]
     .iter()
     .any(|place| {
         let mut lines = output.lines().filter(|line| line.contains(place));
         lines.any(|line| refused.iter().any(|text| line.contains(text)))
-    })
+    }) || output.contains("could not be found in the keychain")
+        || output.contains(": no identity found")
 }
 
 /// Where the package managers in a command keep what they download. A command that may use the
@@ -465,6 +482,17 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
         .map(|path| format!("(allow file-read* (subpath {}))\n", quoted(path)))
         .collect();
     let hidden = format!("{private}{readable}{hidden}");
+    // Reading the files is not enough to protect them: a service of the system hands out what is in
+    // them. Checking certificates is up to another service, `trustd`.
+    let mut folders = access.private.folders.iter();
+    let keychain = if folders.any(|dir| dir.ends_with(KEYCHAINS)) {
+        "(deny mach-lookup (global-name \"com.apple.SecurityServer\") \
+         (global-name \"com.apple.securityd.xpc\") (global-name \"com.apple.securityd.general\") \
+         (global-name \"com.apple.securityd.system\") (global-name \"com.apple.security.agent\") \
+         (global-name \"com.apple.secd\"))\n"
+    } else {
+        ""
+    };
     let git = if access.protect_git {
         git_dirs::find(root)
     } else {
@@ -526,6 +554,7 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
          (allow sysctl-read)\n\
          (allow mach-lookup)\n\
          (deny mach-lookup (global-name \"com.apple.pasteboard.1\"))\n\
+         {keychain}\
          (allow file-read*)\n\
          {hidden}\
          (allow file-write* {writable}(subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/var/folders\") (subpath \"/dev\"))\n\
@@ -534,15 +563,18 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
 }
 
 /// Files and sockets through which a command could get at the keys or out of the sandbox: the
-/// user's session bus reaches the credential store and can start programs, and so can Docker.
+/// user's session bus reaches the credential store and can start programs, and so can Docker and
+/// the like.
 #[cfg(target_os = "linux")]
 fn hidden_files() -> Vec<PathBuf> {
     let mut files = key_files();
+    let named = CONTAINER_VARIABLES.map(|name| std::env::var(name).unwrap_or_default());
+    let home = dirs::home_dir().unwrap_or_default();
+    let containers = container_sockets(&home, &named);
     files.extend(
-        ["/run/docker.sock", "/run/podman/podman.sock"]
-            .iter()
-            .map(PathBuf::from)
-            .filter(|p| p.exists()),
+        containers
+            .into_iter()
+            .filter(|p| !p.starts_with("/run/user")),
     );
     let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
     files.extend(
@@ -557,6 +589,72 @@ fn hidden_files() -> Vec<PathBuf> {
     files.sort();
     files.dedup();
     files
+}
+
+/// Variables that say where the socket of a program for containers is.
+#[cfg(target_os = "linux")]
+const CONTAINER_VARIABLES: [&str; 4] = [
+    "DOCKER_HOST",
+    "CONTAINER_HOST",
+    "CONTAINERD_ADDRESS",
+    "BUILDKIT_HOST",
+];
+
+/// Sockets of programs that run containers and virtual machines. Whoever reaches one can start a
+/// container that sees the whole disk.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn container_sockets(home: &Path, named: &[String]) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    const OF_THE_SYSTEM: &[&str] = &[
+        "/run/docker.sock",
+        "/run/podman/podman.sock",
+        "/run/containerd/containerd.sock",
+        "/run/k3s/containerd/containerd.sock",
+        "/run/crio/crio.sock",
+        "/run/buildkit/buildkitd.sock",
+        "/run/libvirt/libvirt-sock",
+        "/run/libvirt/virtqemud-sock",
+        "/var/lib/lxd/unix.socket",
+        "/var/snap/lxd/common/lxd/unix.socket",
+        "/var/lib/incus/unix.socket",
+    ];
+    // Docker Desktop, Colima, Lima, Rancher Desktop, Kiri and Podman.
+    const IN_HOME: &[&str] = &[
+        ".docker",
+        ".colima",
+        ".config/colima",
+        ".lima",
+        ".rd",
+        ".kiri",
+        ".local/share/containers/podman/machine",
+    ];
+    let named = named.iter().map(|address| {
+        let path = address.strip_prefix("unix:").unwrap_or(address);
+        // As in `unix:///run/docker.sock`.
+        PathBuf::from(path.strip_prefix("//").unwrap_or(path))
+    });
+    let mut found: Vec<PathBuf> = OF_THE_SYSTEM
+        .iter()
+        .map(PathBuf::from)
+        .chain(named)
+        .filter(|path| path.is_absolute())
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| {
+            path.metadata()
+                .is_ok_and(|data| data.file_type().is_socket())
+        })
+        .collect();
+    for dir in IN_HOME.iter().map(|name| home.join(name)) {
+        found.extend(sockets_in(&dir));
+        // Lima has a folder for each machine, with one for its sockets.
+        let machines = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        found.extend(
+            machines
+                .take(100)
+                .flat_map(|machine| sockets_in(&machine.path().join("sock"))),
+        );
+    }
+    found
 }
 
 /// Sockets of the user's programs, such as tmux or the SSH agent. Through them a command could
@@ -806,6 +904,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn sockets_of_containers_are_found() {
+        let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let mut sockets = [
+            ".docker/desktop/docker.sock",
+            ".colima/default/docker.sock",
+            ".lima/one/sock/docker.sock",
+            ".rd/docker.sock",
+            "own.sock",
+        ]
+        .map(|name| home.join(name));
+        let _open = sockets.each_ref().map(|path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::os::unix::net::UnixListener::bind(path).unwrap()
+        });
+        std::fs::write(home.join("plain"), "").unwrap();
+        let named = [
+            format!("unix://{}/own.sock", home.display()),
+            format!("{}/plain", home.display()),
+            "tcp://127.0.0.1:2375".into(),
+            String::new(),
+        ];
+        let mut found = container_sockets(&home, &named);
+        found.retain(|path| path.starts_with(&home));
+        found.sort();
+        sockets.sort();
+        assert_eq!(found, sockets);
+    }
+
+    #[test]
     fn secret_env_scrubbing_covers_legacy_and_current_provider_tokens() {
         assert!(is_secret_env_var("HF_TOKEN"));
         assert!(is_secret_env_var("AWS_BEARER_TOKEN_BEDROCK"));
@@ -842,8 +971,8 @@ mod tests {
     fn keys_in_the_home_folder_are_private_unless_needed() {
         let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path().canonical().unwrap();
-        for name in [".ssh", ".aws", ".kube"] {
-            std::fs::create_dir(home.join(name)).unwrap();
+        for name in [".ssh", ".aws", ".kube", KEYCHAINS] {
+            std::fs::create_dir_all(home.join(name)).unwrap();
         }
         for name in ["id_ed25519", "id_ed25519.pub", "known_hosts"] {
             std::fs::write(home.join(".ssh").join(name), "").unwrap();
@@ -861,15 +990,18 @@ mod tests {
             (names(found.folders), names(found.readable))
         };
         let public = "id_ed25519.pub known_hosts".to_string();
-        let all = (".aws .kube .ssh".to_string(), public.clone());
+        let all = (".aws .kube .ssh Keychains".to_string(), public.clone());
         assert_eq!(of("npm install", true, &[]), all);
         assert_eq!(of("git push", false, &[]), all);
         assert_eq!(
             of("git push", true, &[]),
             (".aws .kube".into(), String::new())
         );
-        assert_eq!(of("aws s3 ls", true, &[]), (".ssh".into(), public));
-        let allowed = [home.join(".ssh"), home.join(".aws")];
+        assert_eq!(
+            of("aws s3 ls", true, &[]),
+            (".ssh Keychains".into(), public)
+        );
+        let allowed = [".ssh", ".aws", KEYCHAINS].map(|name| home.join(name));
         assert_eq!(of("make", false, &allowed), (".kube".into(), String::new()));
     }
 

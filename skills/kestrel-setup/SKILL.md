@@ -58,6 +58,6 @@ command = "./scripts/format.sh"
 
 Add `required = true` to a hook that guards something, so that nothing goes through if the hook itself fails.
 
-**The sandbox** keeps commands in the project. `sandbox_writable = ["~/.gradle"]` lets them write to another folder, `sandbox_readable = ["~/.ssh"]` lets them read a folder with keys, and `sandbox_localhost = true` lets tests start a server on macOS. These loosen a protection, so set them only if the user agrees.
+**The sandbox** keeps commands in the project. `sandbox_writable = ["~/.gradle"]` lets them write to another folder, `sandbox_readable = ["~/.ssh"]` lets them read a folder with keys (`"~/Library/Keychains"` for the macOS Keychain), and `sandbox_localhost = true` lets tests start a server on macOS. These loosen a protection, so set them only if the user agrees.
 
 Starting a new server, plugin or hook runs somebody's program. Tell the user what it will run, and let them decide.

@@ -116,13 +116,14 @@ impl ApprovalHandler for StdinApprovalHandler {
         if self.always_allowed.lock().unwrap().contains(&category) {
             return ApprovalDecision::AllowOnce;
         }
-        let can_save = action_summary.starts_with(COMMAND);
+        let can_save = ChannelApprovalHandler::save_label(action_summary).is_some();
         let _hold = crate::status::hold();
         // Later lines are indented, so that they cannot pass for a prompt of their own.
         let shown = visible(action_summary).replace('\n', "\n    ");
         let what = ChannelApprovalHandler::always_label(action_summary);
         // The same letters as in the terminal app.
         let save = match can_save {
+            true if action_summary.starts_with(WEBSITE) => ", [s]ave for all projects",
             true => ", [s]ave for this project",
             false => "",
         };
@@ -155,7 +156,7 @@ impl ApprovalHandler for StdinApprovalHandler {
 pub enum ApprovalDecision {
     AllowOnce,
     AlwaysAllowCategory,
-    /// For a command: allow it in this project from now on, also in later sessions.
+    /// Allow it from now on, also in later sessions: a command in this project, or a website.
     AlwaysSave,
     Deny,
 }
@@ -178,14 +179,17 @@ impl ApprovalRequest {
         }
     }
 
-    /// Whether the user can answer that it is always allowed in this project.
+    /// Whether the user can answer that it is allowed from now on.
     pub fn can_be_saved(&self) -> bool {
-        self.action_summary.starts_with(COMMAND)
+        ChannelApprovalHandler::save_label(&self.action_summary).is_some()
     }
 }
 
 /// How the question about a command starts.
 pub(crate) const COMMAND: &str = "run command ";
+
+/// How the question about a website starts. Its name follows, and the address on the next line.
+const WEBSITE: &str = "open the website ";
 
 /// Comes between the name of a tool from elsewhere and what it is called with.
 pub(crate) const TOOL_ARGUMENTS: &str = "\nwith ";
@@ -215,6 +219,9 @@ impl ChannelApprovalHandler {
                 .unwrap_or(summary)
                 .to_string();
         }
+        if summary.starts_with(WEBSITE) {
+            return summary.lines().next().unwrap_or(summary).to_string();
+        }
         if summary.starts_with(COMMAND) || summary.starts_with("load skill ") {
             return summary.to_string();
         }
@@ -229,6 +236,8 @@ impl ChannelApprovalHandler {
     pub fn always_label(summary: &str) -> &'static str {
         if summary.starts_with(COMMAND) {
             "this exact command"
+        } else if summary.starts_with(WEBSITE) {
+            "this website"
         } else if summary.starts_with("use external tool ") {
             "this tool"
         } else if summary.starts_with("load skill ") {
@@ -237,6 +246,17 @@ impl ChannelApprovalHandler {
             "all file changes"
         } else {
             "this"
+        }
+    }
+
+    /// What `AlwaysSave` would allow, for the user. `None` if it cannot be saved.
+    pub fn save_label(summary: &str) -> Option<&'static str> {
+        if summary.starts_with(COMMAND) {
+            Some("this exact command in this project")
+        } else if summary.starts_with(WEBSITE) {
+            Some("this website in all projects")
+        } else {
+            None
         }
     }
 }
@@ -281,8 +301,12 @@ pub struct WorkspacePolicy {
     pub sandbox_extra: SandboxExtra,
     pub approval: Arc<dyn ApprovalHandler>,
     pub rules: Arc<RwLock<Vec<CommandRule>>>,
-    /// The settings file that new rules are saved in.
+    /// The settings file that new rules and websites are saved in.
     pub rules_file: Option<PathBuf>,
+    /// Websites that may be opened without asking, such as `docs.rs`, `*.python.org` or `*`.
+    pub web_hosts: Arc<RwLock<Vec<String>>>,
+    /// Held during a question about a website, so that the answer counts for others that wait.
+    pub(crate) asking: Arc<Mutex<()>>,
 }
 
 impl WorkspacePolicy {
@@ -303,6 +327,8 @@ impl WorkspacePolicy {
             approval: Arc::new(StdinApprovalHandler::default()),
             rules: Default::default(),
             rules_file: None,
+            web_hosts: Default::default(),
+            asking: Default::default(),
         })
     }
 
@@ -337,13 +363,14 @@ impl WorkspacePolicy {
         Ok(())
     }
 
-    /// Takes over what the settings say about commands.
+    /// Takes over what the settings say about commands and websites.
     pub fn use_config(&mut self, config: &crate::config::HarnessConfig) {
         self.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
         self.sandbox_extra.writable = config.sandbox_writable.clone();
         self.sandbox_extra.readable = config.sandbox_readable.clone();
         self.sandbox_extra.localhost = config.sandbox_localhost;
         self.rules = Arc::new(RwLock::new(config.command_rules.clone()));
+        self.web_hosts = Arc::new(RwLock::new(config.web_hosts.clone()));
         self.rules_file = Some(crate::config::HarnessConfig::default_user_config_path(
             &self.workspace_root,
             false,
@@ -422,6 +449,45 @@ impl WorkspacePolicy {
             ApprovalDecision::AlwaysSave => self.save_rule(command, network),
             ApprovalDecision::Deny => bail!("user denied shell command: {command}"),
         }
+    }
+
+    /// Whether a page of this website may be opened. An address can carry text to its website.
+    pub(crate) fn check_website(&self, host: &str, url: &str) -> Result<()> {
+        // `Docs.RS.` is the same website as `docs.rs`.
+        let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        let host = host.as_str();
+        if self.mode == PermissionMode::ReadOnly {
+            bail!("web pages cannot be opened in read-only mode: {url}");
+        }
+        let is_allowed = || {
+            let hosts = self.web_hosts.read().unwrap();
+            hosts.iter().any(|allowed| is_website(allowed, host))
+        };
+        if is_allowed() {
+            return Ok(());
+        }
+        let _asking = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+        if is_allowed() {
+            return Ok(());
+        }
+        if !self.approval.can_ask() {
+            bail!(
+                "opening {host} needs the user's approval, and nobody can be asked here. The user \
+                 can allow it beforehand with `web_hosts = [\"{host}\"]` in their settings"
+            );
+        }
+        match self.approval.decide(&format!("{WEBSITE}{host}\n{url}")) {
+            ApprovalDecision::AllowOnce | ApprovalDecision::AlwaysAllowCategory => {}
+            ApprovalDecision::AlwaysSave => {
+                if let Some(file) = &self.rules_file {
+                    crate::config::HarnessConfig::add_web_host(file, host)
+                        .context("the website could not be saved, so it was not opened")?;
+                }
+                self.web_hosts.write().unwrap().push(host.into());
+            }
+            ApprovalDecision::Deny => bail!("the user does not want {host} to be opened"),
+        }
+        Ok(())
     }
 
     /// Allows this exact command in this project from now on.
@@ -563,6 +629,18 @@ impl WorkspacePolicy {
 pub(crate) fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
     let policy = WorkspacePolicy::new(root.to_path_buf(), PermissionMode::ReadOnly).ok()?;
     policy.resolve_workspace_path(&path.to_string_lossy()).ok()
+}
+
+/// Whether an entry of `web_hosts` stands for this website.
+fn is_website(allowed: &str, host: &str) -> bool {
+    let allowed = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
+    match allowed.strip_prefix("*.") {
+        // `python.org` and what is below it, but not `notpython.org`.
+        Some(top) => host
+            .strip_suffix(top)
+            .is_some_and(|below| !top.is_empty() && (below.is_empty() || below.ends_with('.'))),
+        None => allowed == "*" || allowed == host,
+    }
 }
 
 /// Shows control characters instead of sending them to the terminal, where they could hide a part

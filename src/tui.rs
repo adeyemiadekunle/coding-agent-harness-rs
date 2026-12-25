@@ -1676,9 +1676,9 @@ impl TuiApp {
                 ),
                 ("[n / Esc] Deny".to_string(), Color::Red),
             ];
-            if req.can_be_saved() {
-                let label = "[s] Allow this exact command in this project from now on";
-                choices.insert(2, (label.into(), Color::Cyan));
+            if let Some(label) = ChannelApprovalHandler::save_label(&req.action_summary) {
+                let label = format!("[s] Allow {label} from now on");
+                choices.insert(2, (label, Color::Cyan));
             }
             // The choices always show. The text scrolls if there is no room for all of it.
             let others = choices.len() as u16 + 4;

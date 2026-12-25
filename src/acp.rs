@@ -742,7 +742,7 @@ impl ApprovalHandler for Approval {
         let known = {
             let state = view.state.lock().unwrap();
             let named = |call: &ToolCall| {
-                let args = ["command", "path"].map(|arg| call.arguments[arg].as_str());
+                let args = ["command", "path", "url"].map(|arg| call.arguments[arg].as_str());
                 let mut args = args.into_iter().flatten();
                 args.any(|arg| !arg.is_empty() && subject.contains(arg))
             };
@@ -782,10 +782,10 @@ impl ApprovalHandler for Approval {
                 "kind": "allow_always",
             }),
         ];
-        if summary.starts_with(crate::policy::COMMAND) {
+        if let Some(label) = ChannelApprovalHandler::save_label(summary) {
             options.push(json!({
                 "optionId": "project",
-                "name": "Always allow this exact command in this project",
+                "name": format!("Always allow {label}"),
                 "kind": "allow_always",
             }));
         }

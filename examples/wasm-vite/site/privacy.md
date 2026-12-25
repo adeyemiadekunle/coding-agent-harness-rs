@@ -16,7 +16,7 @@ In short: Kunemi Technology Limited, which makes Kestrel, receives nothing from 
 Kestrel talks straight to the services that you set up:
 
 - **The model you choose** gets your messages, the parts of files that Kestrel reads, the output of commands, your project's instructions such as `AGENTS.md`, the full path of the project's folder, which can contain your user name, and its Git branch and list of changed files. The provider's own terms say what happens to it. With a model on your own computer, through Ollama, it stays there.
-- **Web pages**, and Brave Search if you give it a key, are only used if you set `web = true`. The model then chooses the addresses without asking you, and an address can carry text from your project.
+- **Web pages**, and Brave Search if you give it a key, are only used if you set `web = true`. An address can carry text from your project, so Kestrel asks before it opens a website that you have not allowed. It does not ask before a search.
 - **MCP servers, plugins, hooks and your own tools** get what they are called with. You choose which ones to add.
 - **Commands** that Kestrel runs for you, such as `npm install`, can use the network only if you allow it, on macOS and on Linux with `bubblewrap`. Elsewhere, on Windows for example, there is no sandbox, so they always can.
 

@@ -2886,6 +2886,8 @@ impl SubagentRunner for HarnessSubagentSpawner {
             p.approval = self.policy.approval.clone();
             p.rules = self.policy.rules.clone();
             p.rules_file = self.policy.rules_file.clone();
+            p.web_hosts = self.policy.web_hosts.clone();
+            p.asking = self.policy.asking.clone();
             p
         } else {
             self.policy.clone()

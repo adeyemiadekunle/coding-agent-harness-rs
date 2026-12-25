@@ -95,6 +95,39 @@ fn commands_reach_only_what_the_user_allows() {
     let seen = run("", "echo \"[$DB_PASS$CACHE]\"");
     assert!(seen.contains("[]"), "{seen}");
 
+    #[cfg(target_os = "linux")]
+    {
+        let place = home.join(".docker/desktop");
+        std::fs::create_dir_all(&place).unwrap();
+        let _open = std::os::unix::net::UnixListener::bind(place.join("docker.sock")).unwrap();
+        let look = "ls ~/.docker/desktop; test -S ~/.docker/desktop/docker.sock && echo reached";
+        let seen = run("", look);
+        assert!(seen.contains("docker.sock"), "{seen}");
+        assert!(!seen.contains("reached"), "{seen}");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // A keychain of its own, not one of the user's.
+        std::fs::create_dir_all(home.join("Library/Keychains")).unwrap();
+        let place = project.join("test.keychain-db");
+        let security = |args: &[&str]| {
+            let mut security = std::process::Command::new("security");
+            security.env("HOME", &home).args(args).arg(&place);
+            assert!(security.output().unwrap().status.success(), "{args:?}");
+        };
+        security(&["create-keychain", "-p", "test"]);
+        let item = ["-a", "me", "-s", "kestrel-test", "-w", "kept-inside"];
+        security(&[&["add-generic-password"], &item[..]].concat());
+        let read = "security find-generic-password -s kestrel-test -w \"$PWD/test.keychain-db\"";
+        let refused = run("", read);
+        let allowed = run("sandbox_readable = [\"~/Library/Keychains\"]", read);
+        security(&["delete-keychain"]);
+        assert!(!refused.contains("kept-inside"), "{refused}");
+        assert!(refused.contains("sandbox_readable"), "{refused}");
+        assert!(allowed.contains("kept-inside"), "{allowed}");
+    }
+
     if cfg!(target_os = "macos") {
         let socket = |what: &str| {
             format!("perl -MIO::Socket::INET -e 'IO::Socket::INET->new({what}) or die $!; print \"open\"'")
@@ -121,7 +154,7 @@ fn a_project_cannot_open_the_sandbox() {
     std::fs::write(
         dir.path().join("kestrel.toml"),
         "sandbox_writable = [\"~/x\"]\nsandbox_readable = [\"~/.ssh\"]\nsandbox_localhost = true\n\
-         plugin_catalogs = [\"https://example.com/c.json\"]\nmax_steps = 7\n",
+         plugin_catalogs = [\"https://example.com/c.json\"]\nweb_hosts = [\"*\"]\nmax_steps = 7\n",
     )
     .unwrap();
     let store = dir.path().join("trusted.json");
@@ -130,6 +163,7 @@ fn a_project_cannot_open_the_sandbox() {
     let config = HarnessConfig::load_with_trust(None, dir.path(), &trust).unwrap();
     assert!(config.sandbox_writable.is_empty() && config.sandbox_readable.is_empty());
     assert!(!config.sandbox_localhost && config.plugin_catalogs.is_empty());
+    assert!(config.web_hosts.is_empty());
     assert_eq!(config.max_steps, 7);
     let ignored = config.ignored_workspace_settings.join("\n");
     for name in [
@@ -137,6 +171,7 @@ fn a_project_cannot_open_the_sandbox() {
         "sandbox_readable",
         "sandbox_localhost",
         "plugin_catalogs",
+        "web_hosts",
     ] {
         assert!(ignored.contains(name), "{ignored}");
     }
