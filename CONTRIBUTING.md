@@ -35,7 +35,10 @@ Kestrel compiles with Rust 1.91 or newer. The SDK tests use the program in `targ
 kestrel bench --assert-budgets                               # speed and memory
 kestrel eval --suite real-repo --models mock://eval-solver   # without a model
 kestrel eval --suite polyglot --models gemini/gemini-4-neon  # harder tasks, with a real one
+kestrel eval --suite long --models gemini/gemini-4-neon      # long and unusual work, see below
 ```
+
+The tasks of `long` are in [evals/long](evals/long). They cover what the others leave out: a long conversation that is compacted, going on after a restart, a rule from an earlier session, work that subagents can share, a very long file, a program in the background, and a question that needs no change.
 
 To see whether a change makes Kestrel better, run the same tasks with the version before and the one after it. A model does not answer the same way twice, so repeat each task:
 
@@ -46,7 +49,7 @@ git switch my-change && cargo build --release
 ./target/release/kestrel eval --suite all --models <model> --repeat 5 --compare before.json
 ```
 
-It says `better`, `worse` or `no clear difference`, and how often chance alone would make such a difference. Many runs are needed to show a small one.
+It says `better`, `worse` or `no clear difference`, and how often chance alone would make such a difference. A run scores by the share of the checks it passes, so work that is almost right counts for more than none. Time, tokens, cost and steps are compared too. Many runs are needed to show a small difference, and `--jobs 4` does four at a time. Use the same number for both versions, as it changes the time. In the JSON, `check_output` says which checks a run failed.
 
 ## Release
 

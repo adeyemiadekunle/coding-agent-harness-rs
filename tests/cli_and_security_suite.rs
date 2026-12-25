@@ -40,6 +40,15 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
     }
 }
 
+/// The program, without a way to change what the user of this computer trusts.
+fn cli(bin: impl AsRef<std::ffi::OsStr>) -> Command {
+    static TRUSTED: std::sync::LazyLock<TempDir> =
+        std::sync::LazyLock::new(|| TempDir::new().unwrap());
+    let mut command = Command::new(bin);
+    command.env("KESTREL_TRUST_STORE", TRUSTED.path().join("trusted.json"));
+    command
+}
+
 #[test]
 fn cli_binary_end_to_end_subcommands_memory_tools_exec_code_and_stdio_rpc() {
     let bin = env!("CARGO_BIN_EXE_kestrel");
@@ -47,7 +56,7 @@ fn cli_binary_end_to_end_subcommands_memory_tools_exec_code_and_stdio_rpc() {
     std::fs::write(ws.path().join("sample.txt"), "hello cli\n").unwrap();
 
     // 1. doctor & models & tools
-    let doctor = Command::new(bin)
+    let doctor = cli(bin)
         .args(["--workspace", ws.path().to_str().unwrap(), "doctor"])
         .output()
         .unwrap();
@@ -56,7 +65,7 @@ fn cli_binary_end_to_end_subcommands_memory_tools_exec_code_and_stdio_rpc() {
     assert!(doc_out.contains("Kestrel Doctor"));
     assert!(doc_out.contains("Detected Language Servers"));
 
-    let models = Command::new(bin)
+    let models = cli(bin)
         .args([
             "--workspace",
             ws.path().to_str().unwrap(),
@@ -70,7 +79,7 @@ fn cli_binary_end_to_end_subcommands_memory_tools_exec_code_and_stdio_rpc() {
     assert!(String::from_utf8_lossy(&models.stdout).contains("gemini/"));
 
     // 2. Durable memory across separate CLI processes
-    let mem_save = Command::new(bin)
+    let mem_save = cli(bin)
         .args([
             "--workspace",
             ws.path().to_str().unwrap(),
@@ -88,7 +97,7 @@ fn cli_binary_end_to_end_subcommands_memory_tools_exec_code_and_stdio_rpc() {
         .unwrap();
     assert!(mem_save.status.success());
 
-    let mem_search = Command::new(bin)
+    let mem_search = cli(bin)
         .args([
             "--workspace",
             ws.path().to_str().unwrap(),
@@ -101,7 +110,7 @@ fn cli_binary_end_to_end_subcommands_memory_tools_exec_code_and_stdio_rpc() {
     assert!(mem_search.status.success());
     assert!(String::from_utf8_lossy(&mem_search.stdout).contains("Always run clippy before PR"));
 
-    let mem_del = Command::new(bin)
+    let mem_del = cli(bin)
         .args([
             "--workspace",
             ws.path().to_str().unwrap(),
@@ -114,7 +123,7 @@ fn cli_binary_end_to_end_subcommands_memory_tools_exec_code_and_stdio_rpc() {
     assert!(mem_del.status.success());
 
     // 3. Declarative custom tool add -> list -> remove (--local)
-    let tool_add = Command::new(bin)
+    let tool_add = cli(bin)
         .args([
             "--workspace",
             ws.path().to_str().unwrap(),
@@ -132,14 +141,14 @@ fn cli_binary_end_to_end_subcommands_memory_tools_exec_code_and_stdio_rpc() {
         .unwrap();
     assert!(tool_add.status.success());
 
-    let tool_list = Command::new(bin)
+    let tool_list = cli(bin)
         .args(["--workspace", ws.path().to_str().unwrap(), "tools"])
         .output()
         .unwrap();
     assert!(tool_list.status.success());
     assert!(String::from_utf8_lossy(&tool_list.stdout).contains("cli_ping"));
 
-    let tool_rm = Command::new(bin)
+    let tool_rm = cli(bin)
         .args([
             "--workspace",
             ws.path().to_str().unwrap(),
@@ -153,7 +162,7 @@ fn cli_binary_end_to_end_subcommands_memory_tools_exec_code_and_stdio_rpc() {
     assert!(tool_rm.status.success());
 
     // 4. exec-code --dry-run rolls back file mutation
-    let dry = Command::new(bin)
+    let dry = cli(bin)
         .args([
             "--workspace",
             ws.path().to_str().unwrap(),
@@ -171,7 +180,7 @@ fn cli_binary_end_to_end_subcommands_memory_tools_exec_code_and_stdio_rpc() {
     );
 
     // 5. serve --stdio JSON-RPC 2.0 round-trip
-    let mut rpc_child = Command::new(bin)
+    let mut rpc_child = cli(bin)
         .args([
             "--workspace",
             ws.path().to_str().unwrap(),
@@ -534,7 +543,7 @@ fn kestrel_primary_and_legacy_harness_fallback_compatibility() {
 
     // 4. Env var fallback: `HARNESS_MODEL` works and `KESTREL_MODEL` overrides it.
     let bin = env!("CARGO_BIN_EXE_kestrel");
-    let legacy_env = Command::new(bin)
+    let legacy_env = cli(bin)
         .args(["--workspace", fresh_ws.path().to_str().unwrap(), "doctor"])
         .env_remove("KESTREL_MODEL")
         .env("HARNESS_MODEL", "openai/gpt-4o-mini")
@@ -545,7 +554,7 @@ fn kestrel_primary_and_legacy_harness_fallback_compatibility() {
         String::from_utf8_lossy(&legacy_env.stdout).contains("Default Model: openai/gpt-4o-mini")
     );
 
-    let kestrel_env = Command::new(bin)
+    let kestrel_env = cli(bin)
         .args(["--workspace", fresh_ws.path().to_str().unwrap(), "doctor"])
         .env("HARNESS_MODEL", "openai/gpt-4o-mini")
         .env("KESTREL_MODEL", "gemini/gemini-3.5-flash")
@@ -597,7 +606,7 @@ fn kestrel_primary_and_legacy_harness_fallback_compatibility() {
         "[profiles.legacy_alias]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\n\n[[custom_tools]]\nname = \"legacy_tool\"\ndescription = \"legacy shell tool\"\ncommand = \"echo hi\"\n",
     )
     .unwrap();
-    let rm_model = Command::new(bin)
+    let rm_model = cli(bin)
         .args([
             "--workspace",
             rm_ws.path().to_str().unwrap(),
@@ -613,7 +622,7 @@ fn kestrel_primary_and_legacy_harness_fallback_compatibility() {
         String::from_utf8_lossy(&rm_model.stdout).contains("Removed custom model `legacy_alias`")
     );
 
-    let rm_tool = Command::new(bin)
+    let rm_tool = cli(bin)
         .args([
             "--workspace",
             rm_ws.path().to_str().unwrap(),

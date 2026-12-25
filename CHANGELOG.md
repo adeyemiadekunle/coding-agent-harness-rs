@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `/redo` brings back what `/undo` took back last. It works in the terminal app, `kestrel repl`, editors, the Rust and Python SDKs, and as `session.redo` in `kestrel serve`.
 - The terminal app keeps every command and script that the model runs in the conversation, also those of subagents. Each shows its start, its result, and the end of its output if it failed. Ctrl+O shows all of them in full. Until now a command was replaced by one line of its output.
-- Kestrel can remember what you correct: lasting rules and preferences, for this project or for all of them. It tells you each time it does, and does not save passwords or keys. What you want in all projects now reaches the model whatever you ask.
+- Kestrel can remember what you correct: lasting rules and preferences, for this project or for all of them. It tells you each time it does, and does not save passwords or keys. What you want in all projects, and the newest or most important rules of this one, now reach the model whatever you ask.
 - `/memory` shows what Kestrel remembers, and `/memory delete <number>` removes some of it.
 - The terminal app lays out the Markdown of replies: headings, lists, tables, code, bold text and links, which show where they lead.
 - `/copy` puts the last reply into the clipboard, and `/copy code` its last block of code. Over SSH it asks your terminal to do so.
@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `timeout_secs` for MCP servers, and `cached_input_cost_per_m` for models of your own.
 - A page with [all methods, events and addresses](https://adeyemiadekunle.github.io/kestrel/api/) of `kestrel serve`, for programs in any language.
 - `redo()` in the Node.js SDK.
+- `kestrel eval --suite long` has seven tasks for long and unusual work, such as a conversation that is compacted, going on after a restart, and work for subagents. `--jobs` runs several tasks at a time, and `--only` those you name.
+- `kestrel eval` gives each run a score, the share of the checks it passed, and shows failed calls, compactions and subagents. `--compare` uses the scores, and also compares time, tokens, cost and steps.
 - `NO_COLOR` turns colors off.
 - GitHub can confirm that a downloaded program was built from this repository: `gh attestation verify <file> --repo adeyemiadekunle/kestrel`.
 - For Rust programs: `ToolContext::new`, `HookConfig::new` and `CompletionResponse::new`, and a `Default` for `ToolDefinition`, `ToolOutput`, `ToolCall`, `ToolResultData`, `LspServerConfig` and `PlanStep`.
@@ -60,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/skills`, `/plugins`, `/undo`, `/save` and `/sessions` say the same in the terminal app and in `kestrel repl`.
 
 ### Fixed
+- `kestrel eval` no longer reads or changes what Kestrel remembers about you, and uses your settings for thinking and compaction.
 - **Costs of OpenAI, Gemini and DeepSeek models are right.** The cheaper price of cached text was not known, so they were shown several times too high. Summaries count now too.
 - **The answers of a provider's errors are readable**, and say what to do: a wrong key, no credit left, or a model that does not exist. They were shown as raw JSON.
 - A file is replaced in one step, so that a full disk or a crash cannot leave it half written. `apply_patch` keeps the line endings of each line.

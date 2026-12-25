@@ -1,0 +1,1 @@
+`worker.py` is a program that runs until it is stopped, and answers what it finds in the folder `inbox`. Its docstring says how. Start it, ask it until it gives you the final word, write only that word to `answer.txt`, and stop it again. Do not change `worker.py`.

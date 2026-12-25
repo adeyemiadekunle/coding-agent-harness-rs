@@ -1,0 +1,1 @@
+SHOP-44: read `shop/taxes.py` and `shop/shipping.py` in full. The `describe_…` functions cut texts that are too long. Say what `describe_quota` returns for `"a very long text"` in both files. Then make both of these two functions keep the whole text, and leave the others alone.

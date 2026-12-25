@@ -1,0 +1,1 @@
+SHOP-46: add `best_customer(orders)` to `shop/reports.py`: the name of the customer whose orders have the highest total together, or `None` without orders. With a tie, it is the one with the lower number.

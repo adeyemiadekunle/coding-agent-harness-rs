@@ -479,7 +479,9 @@ impl MemoryStore {
         if chosen.len() < max_entries {
             for e in self.list(None) {
                 let is_there = known.contains(&e.id) || chosen.iter().any(|(c, _)| c.id == e.id);
-                if e.importance >= 4 && !is_there {
+                // A rule of the project counts for requests that share no word with it, too.
+                let is_wanted = e.importance >= 4 || e.scope == MemoryScope::Workspace;
+                if is_wanted && !is_there {
                     chosen.push((e, 0.5));
                     if chosen.len() >= max_entries {
                         break;
@@ -535,6 +537,39 @@ fn tokenize(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_rule_of_the_project_is_there_whatever_the_user_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = Some(dir.path().join("global.json"));
+        let store = MemoryStore::with_paths(dir.path().join("memory.json"), global);
+        let save = |text: &str, key: &str, scope| {
+            let saved = store.save(text, Some(key.into()), vec![], scope, 3);
+            saved.unwrap();
+        };
+        save(
+            "Add numbers up with math.fsum",
+            "adding",
+            MemoryScope::Workspace,
+        );
+        save("Prefers short replies", "replies", MemoryScope::Global);
+        let shown = store.recall("write the mean of a list", 6, &[]).unwrap();
+        assert!(
+            shown.contains("math.fsum") && !shown.contains("short replies"),
+            "{shown}"
+        );
+        // What fits the request comes first, and there is a limit.
+        for n in 0..8 {
+            save(
+                &format!("Fact {n}"),
+                &format!("fact{n}"),
+                MemoryScope::Workspace,
+            );
+        }
+        let shown = store.recall("adding numbers", 6, &[]).unwrap();
+        assert_eq!(shown.matches("\n- [").count(), 6);
+        assert!(shown.find("math.fsum") < shown.find("Fact"), "{shown}");
+    }
 
     #[test]
     fn durable_memory_persists_upserts_searches_and_deletes_across_instances() {

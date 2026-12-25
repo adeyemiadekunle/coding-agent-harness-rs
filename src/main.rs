@@ -264,6 +264,8 @@ fn main() -> Result<()> {
             attempts,
             modes: _,
             repeat,
+            only,
+            jobs,
             compare,
             report_md,
             json,
@@ -274,7 +276,11 @@ fn main() -> Result<()> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let tasks = kestrel::eval::load_eval_suite(suite.as_deref())?;
+            let mut tasks = kestrel::eval::load_eval_suite(suite.as_deref())?;
+            if let Some(id) = only.iter().find(|id| !tasks.iter().any(|t| t.id == **id)) {
+                anyhow::bail!("there is no task `{id}` in this suite");
+            }
+            tasks.retain(|task| only.is_empty() || only.contains(&task.id));
             if let Some(first) = model_list.first() {
                 config.resolve_main_model(first, cli.base_url.clone(), cli.api_key.clone(), None);
             }
@@ -292,16 +298,18 @@ fn main() -> Result<()> {
                 }
                 None => None,
             };
-            let report = match repeat {
-                Some(runs) => kestrel::eval::run_eval_suite_with(
-                    &model_list,
-                    &tasks,
-                    &config,
-                    kestrel::eval::EvalRuns::Always(*runs),
-                    &|line| eprintln!("{line}"),
-                ),
-                None => kestrel::eval::run_eval_suite_k(&model_list, &tasks, &config, *attempts),
+            let runs = match repeat {
+                Some(runs) => kestrel::eval::EvalRuns::Always(*runs),
+                None => kestrel::eval::EvalRuns::UntilPassed((*attempts).clamp(1, 5)),
             };
+            let report = kestrel::eval::run_eval_suite_jobs(
+                &model_list,
+                &tasks,
+                &config,
+                runs,
+                *jobs,
+                &|line| eprintln!("{line}"),
+            );
             if let Some(md_path) = report_md {
                 let md = kestrel::eval::format_eval_markdown(&report);
                 std::fs::write(md_path, md)?;
