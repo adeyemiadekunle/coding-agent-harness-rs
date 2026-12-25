@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The model can try the web app it works on in a real browser: open it, click, type, take screenshots, use the size of a phone, and read console errors and failed requests. It uses the Chrome, Edge, Chromium or Brave on your computer, without a window and with an empty profile. Pages only reach your project's files, `localhost` if you allow it, and websites you allow. [How it works](README.md#trying-web-apps).
+  - It works in the terminal, editors, `kestrel serve`, the GitHub Action, and the Rust, Python and Node.js SDKs. WebAssembly runs inside of a page and can start no program, so it has none.
+  - `browser = false` turns it off, and `browser_path` chooses the browser. In Rust, `ToolContext` has the new field `browser`; `ToolContext::new` fills it in.
 - Claude, GPT, Gemini and others through your company's account at Amazon Bedrock, Google Vertex AI or Microsoft Azure, such as `bedrock/global.anthropic.claude-sonnet-5-6`, `vertex/gemini-4-neon` and `azure/gpt-6.2-sol`. Kestrel uses your sign-in from `aws`, `gcloud` or `az`, or a key. [How to set it up](README.md#models-in-your-companys-cloud).
   - It works in the terminal, editors, `kestrel serve`, the GitHub Action, and the Rust, Python and Node.js SDKs, without changes to your programs.
   - WebAssembly knows the names, abilities and prices of these models. It connects to no model itself, so your page brings the connection and the sign-in.

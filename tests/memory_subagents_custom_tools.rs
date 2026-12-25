@@ -114,6 +114,7 @@ fn durable_memory_auto_recalls_across_separate_agent_sessions() {
     let store1 = Arc::new(MemoryStore::with_paths(mem_path.clone(), None));
     let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     let ctx = ToolContext {
+        browser: Default::default(),
         policy: policy.clone(),
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),
@@ -461,7 +462,9 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
     };
     HarnessConfig::add_custom_tool(&toml_path, shell_cfg).unwrap();
 
-    let loaded = HarnessConfig::load(Some(&toml_path), tmp.path()).unwrap();
+    let mut loaded = HarnessConfig::load(Some(&toml_path), tmp.path()).unwrap();
+    // It would come with a tool of its own, where there is one.
+    loaded.browser = false;
     assert_eq!(loaded.custom_tools.len(), 1);
     let custom_tools = loaded.build_custom_tools();
     assert_eq!(custom_tools.len(), 1);
@@ -473,6 +476,7 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
     policy.sandbox_mode = SandboxMode::EnvScrub;
     let (_, catalog) = ToolRegistry::with_catalog(false, false, custom_tools);
     let ctx = ToolContext {
+        browser: Default::default(),
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),
@@ -619,6 +623,7 @@ fn codex_review_regressions_readonly_refresh_and_alias() {
     let ro_policy =
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
     let ro_ctx = ToolContext {
+        browser: Default::default(),
         policy: ro_policy,
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),

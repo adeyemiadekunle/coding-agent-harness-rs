@@ -181,6 +181,7 @@ jobs:
       - name: Integration, Protocol, Security & CLI Suites
         env:
           KESTREL_TEST_EXPECT_SANDBOX: '1'
+          KESTREL_TEST_EXPECT_BROWSER: '1'
           REQUIRE_ALL_EVAL_TOOLS: '1'
         run: cargo test --workspace --tests
       # This model only repeats what it is asked.

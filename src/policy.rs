@@ -586,6 +586,12 @@ impl WorkspacePolicy {
         }
     }
 
+    /// Whether the user has allowed this website before, by its name in small letters.
+    pub(crate) fn allows_website(&self, host: &str) -> bool {
+        let hosts = self.web_hosts.read().unwrap();
+        hosts.iter().any(|allowed| is_website(allowed, host))
+    }
+
     /// Whether a page of this website may be opened. An address can carry text to its website.
     pub(crate) fn check_website(&self, host: &str, url: &str) -> Result<()> {
         // `Docs.RS.` is the same website as `docs.rs`.
@@ -594,10 +600,7 @@ impl WorkspacePolicy {
         if self.mode == PermissionMode::ReadOnly {
             bail!("web pages cannot be opened in read-only mode: {url}");
         }
-        let is_allowed = || {
-            let hosts = self.web_hosts.read().unwrap();
-            hosts.iter().any(|allowed| is_website(allowed, host))
-        };
+        let is_allowed = || self.allows_website(host);
         if is_allowed() {
             return Ok(());
         }

@@ -13,5 +13,6 @@ tags: [tests, unit, integration, coverage]
 6. **Keep tests independent:** no shared files, fixed ports, real network, or current time. Use temporary folders. Replace only what is slow or outside the project.
 7. **See each test fail.** Break the code for a moment (or run without the fix) and check that the test notices. Then put it back.
 8. **Run the whole suite** at the end.
+9. **For a web page or web app**, also use it with the `browser` tool, if you have it: do what a user would, and read the errors it reports.
 
 If a test shows a bug in the code, do not write the test to match the bug. Fix it if that is part of the task, and report it otherwise.

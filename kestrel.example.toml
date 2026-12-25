@@ -27,6 +27,11 @@ max_steps = 50
 # web = true
 # Websites to open without asking. "*" stands for all of them.
 # web_hosts = ["docs.rs", "*.python.org"]
+# Let the model try web apps in a browser (default true): files of the project, and servers on this
+# computer once you allow "localhost". Other websites need `web = true` as well.
+# browser = false
+# The browser to use, if not the first that is found (Chrome, Chromium, Edge, Brave)
+# browser_path = "/opt/chromium/chrome"
 stream = true
 # Let the model think before it answers, with at most this many tokens (default: the model decides)
 # thinking_budget_tokens = 4096

@@ -1,6 +1,8 @@
 #[doc(hidden)]
 pub mod ask_tool;
 pub mod bash_tool;
+#[doc(hidden)]
+pub mod browser_tool;
 pub mod custom_tools;
 #[doc(hidden)]
 pub mod fs_tools;
@@ -81,6 +83,7 @@ pub struct ToolContext {
     pub memory: Arc<crate::memory::MemoryStore>,
     pub lsp: Arc<LspManager>,
     pub tasks: Arc<crate::tasks::BackgroundTaskManager>,
+    pub browser: Arc<crate::browser::BrowserSlot>,
     pub skills: Arc<crate::skills::SkillManager>,
     pub depth: usize,
     pub max_depth: usize,
@@ -103,6 +106,7 @@ impl ToolContext {
             memory: Arc::new(crate::memory::MemoryStore::new(&root)),
             lsp: Arc::new(LspManager::new(root.clone(), Vec::new())),
             tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(root)),
+            browser: Arc::default(),
             skills: Arc::new(crate::skills::SkillManager::empty()),
             depth: 0,
             max_depth: 1,

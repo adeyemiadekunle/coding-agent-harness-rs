@@ -378,7 +378,10 @@ read_only = true
         )],
         &store,
     );
-    let mut cfg = HarnessConfig::default();
+    let mut cfg = HarnessConfig {
+        browser: false,
+        ..Default::default()
+    };
     mgr.apply_to_config(&mut cfg);
     let tools = cfg.build_custom_tools();
     assert_eq!(tools.len(), 1);
@@ -388,6 +391,7 @@ read_only = true
         WorkspacePolicy::new(ws.path().to_path_buf(), PermissionMode::ReadOnly).unwrap();
     policy.sandbox_mode = SandboxMode::EnvScrub;
     let ctx = ToolContext {
+        browser: Default::default(),
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),

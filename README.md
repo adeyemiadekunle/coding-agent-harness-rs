@@ -194,6 +194,18 @@ A command with network access can also save packages in the cache of the package
 
 A project's own `kestrel.toml` can start programs, so those settings stay off until you have read the file and run `kestrel trust` there.
 
+### Trying web apps
+
+From version 0.10.0 on, the model can open the web app it works on in a real browser: click, type, choose, take screenshots, change the size of the window to that of a phone, and read errors and failed requests. Ask for it, such as "add a dark mode and check it in the browser". It needs Chrome, Edge, Chromium or Brave on your computer.
+
+- The browser has no window and an empty profile. It has none of your sign-ins, passwords or cookies.
+- An HTML file of the project opens without a question, and without a server.
+- Kestrel asks before it opens a server on your computer. Your answer counts for `localhost` with all of its ports. For scripts, and to not be asked, set `web_hosts = ["localhost"]`.
+- Pages can only load from what you allowed. Kestrel names what is missing, such as fonts from another website. To allow that, set `web = true` and add the website to `web_hosts`.
+- Downloads are not saved, and nothing works in `read-only` mode. In `interactive` mode, Kestrel asks before each click and key.
+
+`browser = false` turns it off, and `browser_path` chooses another browser.
+
 ## Settings
 
 Settings are in `kestrel.toml`, in the project or for all projects. `kestrel doctor` shows both places and what is set up. [kestrel.example.toml](https://github.com/adeyemiadekunle/kestrel/blob/main/kestrel.example.toml) explains them all; these are the ones you are most likely to want:

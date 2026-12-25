@@ -821,6 +821,15 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
             false => "not found. Install it, as Kestrel reaches all providers over https with it",
         }
     );
+    println!(
+        "Browser:       {}",
+        match (config.browser, config.browser_program()) {
+            (false, _) => "turned off with `browser = false`".into(),
+            (_, Some(path)) => path.display().to_string(),
+            (_, None) =>
+                "not found. With Chrome, Edge or Chromium, the model can try web apps".into(),
+        }
+    );
     println!("\nConfig Search Paths:");
     for p in HarnessConfig::config_search_paths(workspace) {
         let status = if p.is_file() { "FOUND" } else { "missing" };

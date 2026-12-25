@@ -137,6 +137,12 @@ pub struct HarnessConfig {
     /// Websites that `web_fetch` opens without asking, such as `docs.rs`, `*.python.org` or `*`.
     #[serde(default)]
     pub web_hosts: Vec<String>,
+    /// Let the model try web apps in a browser, if there is one on this computer.
+    #[serde(default = "default_browser")]
+    pub browser: bool,
+    /// The browser to use, if not the first that is found: Chrome, Edge, Chromium or Brave.
+    #[serde(default)]
+    pub browser_path: Option<String>,
     #[serde(default = "default_stream")]
     pub stream: bool,
     #[serde(default)]
@@ -194,6 +200,10 @@ fn default_verify() -> bool {
     true
 }
 
+fn default_browser() -> bool {
+    true
+}
+
 fn default_builtin_skills() -> bool {
     true
 }
@@ -220,6 +230,8 @@ impl Default for HarnessConfig {
             disabled_skills: Vec::new(),
             web: false,
             web_hosts: Vec::new(),
+            browser: default_browser(),
+            browser_path: None,
             compact_at_tokens: None,
             stream: default_stream(),
             thinking_budget_tokens: None,
@@ -265,6 +277,8 @@ struct PartialHarnessConfig {
     web: Option<bool>,
     #[serde(default)]
     web_hosts: Vec<String>,
+    browser: Option<bool>,
+    browser_path: Option<String>,
     stream: Option<bool>,
     thinking_budget_tokens: Option<u32>,
     long_cache: Option<bool>,
@@ -394,6 +408,8 @@ impl PartialHarnessConfig {
             verify_command: _,
             web: _,
             web_hosts: _,
+            browser: _,
+            browser_path: _,
             router: _,
             mcp_servers: _,
             custom_tools: _,
@@ -437,6 +453,12 @@ impl PartialHarnessConfig {
         }
         if self.web.take_if(|web| *web && !current.web).is_some() {
             ignored.push("web = true".into());
+        }
+        if self.browser.take_if(|on| *on && !current.browser).is_some() {
+            ignored.push("browser = true".into());
+        }
+        if let Some(path) = self.browser_path.take() {
+            ignored.push(format!("browser_path = {path}"));
         }
         // Only a lower limit than the user's own.
         let own_limit = current.max_cost_usd.unwrap_or(f64::INFINITY);
@@ -712,6 +734,12 @@ impl HarnessConfig {
             self.web = web;
         }
         self.web_hosts.extend(parsed.web_hosts);
+        if let Some(browser) = parsed.browser {
+            self.browser = browser;
+        }
+        if parsed.browser_path.is_some() {
+            self.browser_path = parsed.browser_path;
+        }
         if let Some(long_cache) = parsed.long_cache {
             self.long_cache = long_cache;
         }
@@ -790,7 +818,17 @@ impl HarnessConfig {
                 tools.push(std::sync::Arc::new(WebSearchTool { transport, api_key }));
             }
         }
+        if let Some(program) = self.browser_program() {
+            let tool = crate::tools::browser_tool::BrowserTool::new(program, self.web);
+            tools.push(std::sync::Arc::new(tool));
+        }
         tools
+    }
+
+    /// The browser that the model can use, unless there is none or the user does not want that.
+    pub fn browser_program(&self) -> Option<PathBuf> {
+        let found = || crate::browser::find(self.browser_path.as_deref());
+        self.browser.then(found).flatten()
     }
 
     /// Persists a user-defined declarative tool into `[[custom_tools]]`.
