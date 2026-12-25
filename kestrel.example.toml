@@ -44,6 +44,9 @@ fallback_models = ["openai/gpt-6.2-sol", "ollama/qwen4:35b-a3b"]
 # name = "filesystem"
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# # For a server that can only do one thing at a time: run up to 4 copies of it (1 to 8). Leave it
+# # out for a server that remembers something between calls, such as an open browser.
+# # copies = 4
 #
 # On the web. Run `kestrel mcp login github` (auto-detects OAuth 2.1 browser sign-in or API key),
 # or name a variable with `api_key_env`. For OAuth servers without Dynamic Client Registration,

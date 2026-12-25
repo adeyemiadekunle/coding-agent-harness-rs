@@ -9,6 +9,7 @@ use std::fmt;
 /// `OpenAiCompatible`, `Command`, `Mock`) for user-added models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum ProviderKind {
     Gemini,
     OpenAi,
@@ -127,6 +128,7 @@ impl fmt::Display for ProviderKind {
 /// How tools are exposed to and parsed from a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ToolCallMode {
     /// Use native wire tool calling, and automatically fall back to PromptXml if unsupported.
     #[default]
@@ -142,6 +144,7 @@ pub enum ToolCallMode {
 /// How system instructions should be formatted for a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SystemRoleMode {
     #[default]
     System,
@@ -243,6 +246,7 @@ impl ModelSpec {
 
 /// Behavioral capabilities inferred or configured for any LLM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelCapabilities {
     pub provider: ProviderKind,
     pub tool_call_mode: ToolCallMode,
@@ -545,6 +549,7 @@ pub fn compaction_threshold(context_window: usize, configured: Option<usize>) ->
 
 /// Entry in the built-in curated model catalog displayed by `harness models`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CatalogEntry {
     pub spec: &'static str,
     pub provider: ProviderKind,

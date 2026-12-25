@@ -28,6 +28,7 @@ struct File {
 }
 
 /// A skill on an MCP server. Its files are fetched when they are needed.
+#[non_exhaustive]
 pub struct McpSkill {
     client: Arc<McpClient>,
     uri: String,

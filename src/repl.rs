@@ -1,8 +1,7 @@
 use crate::agent::{AgentHarness, TerminalEventSink};
-use crate::config::{HarnessConfig, ModelProfile};
-use crate::llm::capabilities::{ModelSpec, ProviderKind, ToolCallMode};
-use crate::llm::{has_provider_credentials, is_key_missing, list_provider_models, ClientOptions};
-use crate::policy::PermissionMode;
+use crate::config::HarnessConfig;
+use crate::llm::capabilities::{ModelSpec, ToolCallMode};
+use crate::llm::{is_key_missing, list_provider_models, live_providers, ClientOptions};
 use crate::session::{Said, Session};
 use crate::turn::TurnControl;
 use anyhow::Result;
@@ -212,37 +211,6 @@ fn typed_during_turn(line: String, control: &TurnControl, queued: &mut VecDeque<
     eprintln!("\x1b[36m[queued]\x1b[0m runs after this turn");
 }
 
-pub(crate) fn plan_report(harness: &AgentHarness) -> String {
-    let plan = harness.plan.lock().unwrap();
-    if plan.is_empty() {
-        return "There is no plan at the moment.".into();
-    }
-    let steps = plan.iter().enumerate();
-    let steps = steps.map(|(i, step)| format!("  {}. [{}] {}", i + 1, step.status, step.title));
-    steps.collect::<Vec<_>>().join("\n")
-}
-
-pub(crate) fn changes_report(harness: &AgentHarness) -> String {
-    match harness.checkpoints.changes_of_last_turn() {
-        changes if changes.is_empty() => "The last turn changed no files.".into(),
-        changes => crate::policy::visible(&changes.join("\n\n")),
-    }
-}
-
-pub(crate) fn usage_report(harness: &AgentHarness) -> String {
-    let used = &harness.session.total_usage;
-    format!(
-        "Session usage: in={}, out={}, reasoning={}, cached={}, context={}/{} (compacts at {})",
-        used.input_tokens,
-        used.output_tokens,
-        used.reasoning_tokens,
-        used.cached_tokens,
-        harness.context_tokens(),
-        harness.client.capabilities.context_window,
-        harness.compact_at()
-    )
-}
-
 /// Whether the user wants the model of `/model` as the default too.
 pub(crate) fn keeps_model(arg: &str) -> (&str, bool) {
     match arg.strip_suffix("--default") {
@@ -278,6 +246,10 @@ fn handle_slash_command(
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
 
+    if let Some(said) = crate::session_commands::run(cmd, arg, harness, config) {
+        println!("{}", said?);
+        return Ok(SlashOutcome::Continue);
+    }
     match cmd {
         "/help" => {
             println!(
@@ -365,17 +337,7 @@ fn handle_slash_command(
                             prov_arg = Some(tok);
                         }
                     }
-                    let targets: Vec<ProviderKind> = if let Some(p) = prov_arg {
-                        vec![ProviderKind::from_prefix(p)
-                            .unwrap_or_else(|| ModelSpec::parse(p).provider)]
-                    } else {
-                        ProviderKind::all()
-                            .iter()
-                            .copied()
-                            .filter(|p| has_provider_credentials(*p))
-                            .collect()
-                    };
-                    for provider in targets {
+                    for provider in live_providers(prov_arg) {
                         println!("Live models for `{provider}`:");
                         match list_provider_models(provider, &ClientOptions::default()) {
                             Ok(models) => {
@@ -397,62 +359,6 @@ fn handle_slash_command(
                         }
                     }
                 }
-                Some("add") => {
-                    let alias = parts.next();
-                    let spec_str = parts.next();
-                    let base_url = parts.next().map(ToString::to_string);
-                    if let (Some(alias), Some(spec_str)) = (alias, spec_str) {
-                        let parsed = ModelSpec::parse(spec_str);
-                        let prof = ModelProfile {
-                            provider: Some(parsed.provider.as_str().to_string()),
-                            model: Some(parsed.model.clone()),
-                            base_url,
-                            ..Default::default()
-                        };
-                        let cfg_path = HarnessConfig::default_user_config_path(
-                            &harness.policy.canonical_root,
-                            false,
-                        );
-                        HarnessConfig::add_custom_model(&cfg_path, alias, prof.clone())?;
-                        config.profiles.insert(alias.to_string(), prof);
-                        println!(
-                            "Added custom model `{alias}` -> `{}` (saved to {})",
-                            parsed.canonical_id(),
-                            cfg_path.display()
-                        );
-                    } else {
-                        println!("Usage: /models add <alias> <provider/model> [base_url]");
-                    }
-                }
-                Some("remove") => {
-                    if let Some(alias) = parts.next() {
-                        let mut paths = HarnessConfig::user_config_removal_paths(
-                            &harness.policy.canonical_root,
-                            false,
-                        );
-                        paths.extend(HarnessConfig::user_config_removal_paths(
-                            &harness.policy.canonical_root,
-                            true,
-                        ));
-                        let mut removed_any = false;
-                        for cfg_path in &paths {
-                            if crate::trust::preserving_trust(
-                                &harness.policy.canonical_root,
-                                || HarnessConfig::remove_custom_model(cfg_path, alias),
-                            )? {
-                                removed_any = true;
-                            }
-                        }
-                        if removed_any {
-                            config.profiles.remove(alias);
-                            println!("Removed custom model `{alias}`.");
-                        } else {
-                            println!("Custom model `{alias}` not found.");
-                        }
-                    } else {
-                        println!("Usage: /models remove <alias>");
-                    }
-                }
                 _ => {
                     for entry in config.all_models() {
                         let label = match &entry.alias {
@@ -462,21 +368,6 @@ fn handle_slash_command(
                         println!("  {:<46} {:<18} {}", label, entry.family, entry.notes);
                     }
                 }
-            }
-        }
-        "/mode" => {
-            let new_mode = match arg {
-                "read-only" => Some(PermissionMode::ReadOnly),
-                "workspace-write" | "workspace" => Some(PermissionMode::WorkspaceWrite),
-                "interactive" => Some(PermissionMode::Interactive),
-                _ => None,
-            };
-            match new_mode {
-                Some(m) => {
-                    harness.set_permission_mode(m);
-                    println!("Permission mode set to {}", m.as_str());
-                }
-                None => println!("Usage: /mode <read-only|workspace-write|interactive>"),
             }
         }
         "/bench" => {
@@ -504,74 +395,14 @@ fn handle_slash_command(
                 None => println!("Usage: /tool-mode <auto|native|xml|none>"),
             }
         }
-        "/plan" => {
-            println!("{}", plan_report(harness));
-        }
-        "/diff" => {
-            println!("{}", changes_report(harness));
-        }
-        "/undo" => {
-            let restored = harness.checkpoints.undo_last_turn()?;
-            if restored.is_empty() {
-                println!("Nothing to undo.");
-            } else {
-                println!("Reverted {} file(s):", restored.len());
-                for p in restored {
-                    println!("  {}", p.display());
-                }
-            }
-        }
         "/compact" => {
             println!("Summarizing the conversation...");
             let (before, after) = harness.compact_now(0)?;
             println!("Compacted context: {before} -> {after} est. tokens");
         }
-        "/tokens" => {
-            println!("{}", usage_report(harness));
-        }
-        "/save" => {
-            let path = harness.session.save()?;
-            println!("Saved session {} to {}", harness.session.id, path.display());
-        }
-        "/sessions" => match crate::session::session_list(&harness.policy.workspace_root)? {
-            Some(list) => println!("{list}\nGo on with one: /resume <number>"),
-            None => println!("No saved sessions."),
-        },
         "/resume" => {
             let title = harness.change_session(arg)?;
             println!("Going on with: {}", crate::policy::visible(&title));
-        }
-        "/skills" => {
-            if harness.skills.is_empty() {
-                println!("No SKILL.md skills discovered.");
-            } else {
-                for sk in harness.skills.list() {
-                    println!(
-                        "  /{:<22} [{}] {}",
-                        sk.meta.name,
-                        sk.source.label(),
-                        sk.meta.description
-                    );
-                }
-            }
-        }
-        "/plugins" => {
-            if harness.plugins.is_empty() {
-                println!("No plugins installed.");
-            } else {
-                for pl in harness.plugins.list() {
-                    let st = if pl.enabled { "enabled" } else { "disabled" };
-                    println!(
-                        "  {:<22} v{:<8} [{:<9} | {:<8} | {}] {}",
-                        pl.manifest.name,
-                        pl.manifest.version,
-                        pl.scope.label(),
-                        st,
-                        pl.trust.label(),
-                        pl.manifest.description
-                    );
-                }
-            }
         }
         "/commands" => {
             for c in harness.commands.list() {

@@ -21,6 +21,7 @@ pub struct SkillFrontmatter {
 
 /// Fully parsed portable `SKILL.md` document (frontmatter + Markdown body).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ParsedSkill {
     pub frontmatter: SkillFrontmatter,
     pub body: String,
@@ -28,6 +29,7 @@ pub struct ParsedSkill {
 
 /// Compact metadata entry stored in [`PortableSkillCatalog`] for progressive disclosure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SkillSummary {
     pub name: String,
     pub description: String,

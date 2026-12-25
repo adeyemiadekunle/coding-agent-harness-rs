@@ -11,6 +11,10 @@ categories = ["development-tools", "wasm"]
 [lib]
 name = "kestrel_core"
 
+# Programs end types that they fill in with `..Default::default()`; see the documentation.
+[package.metadata.cargo-semver-checks.lints]
+constructible_struct_adds_field = "allow"
+
 [dependencies]
 anyhow = "1"
 regex = "1"

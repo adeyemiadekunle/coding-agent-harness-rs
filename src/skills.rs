@@ -34,6 +34,7 @@ const MAX_AUTO_ACTIVATED_CHARS: usize = 12_000;
 /// Origin of a discovered skill, ordered by discovery precedence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SkillSource {
     WorkspaceKestrel,
     WorkspaceAgents,
@@ -74,6 +75,7 @@ impl SkillSource {
 
 /// Discovered skill loaded from disk or embedded as a built-in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SkillRecord {
     pub meta: SkillFrontmatter,
     pub body: String,

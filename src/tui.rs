@@ -1,7 +1,7 @@
 use crate::agent::{AgentHarness, EventSink, HarnessEvent};
-use crate::config::{CatalogItem, HarnessConfig, ModelProfile};
+use crate::config::{CatalogItem, HarnessConfig};
 use crate::credentials::{account, clean_key};
-use crate::llm::capabilities::{ModelSpec, ProviderKind};
+use crate::llm::capabilities::ProviderKind;
 use crate::llm::types::ContentPart;
 use crate::llm::{check_api_key, effective_base_url, is_key_missing, KeyCheck, LlmClient};
 use crate::policy::{ApprovalDecision, ApprovalRequest, ChannelApprovalHandler, PermissionMode};
@@ -2251,6 +2251,17 @@ fn handle_tui_slash(
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
 
+    if let Some(h) = harness_slot.as_mut() {
+        if let Some(said) = crate::session_commands::run(cmd, arg, h, config) {
+            app.permission_mode = h.policy.mode;
+            app.catalog = config.all_models();
+            app.chat.push(match said {
+                Ok(said) => ChatEntry::System(said),
+                Err(e) => ChatEntry::Error(format!("{e:#}")),
+            });
+            return false;
+        }
+    }
     match cmd {
         "/quit" | "/exit" => {
             app.should_quit = true;
@@ -2283,31 +2294,15 @@ fn handle_tui_slash(
             app.chat.push(ChatEntry::System(help));
         }
         "/compact" => return true,
-        "/diff" | "/tokens" | "/plan" | "/save" | "/sessions" | "/resume" => {
+        "/resume" => {
             let Some(h) = harness_slot.as_mut() else {
                 return false;
             };
-            let root = h.policy.workspace_root.clone();
-            let said = match cmd {
-                "/diff" => Ok(crate::repl::changes_report(h)),
-                "/tokens" => Ok(crate::repl::usage_report(h)),
-                "/plan" => Ok(crate::repl::plan_report(h)),
-                "/save" => h
-                    .session
-                    .save()
-                    .map(|path| format!("Saved in {}", path.display())),
-                "/sessions" => crate::session::session_list(&root).map(|list| match list {
-                    Some(list) => format!("\n{list}\nGo on with one: /resume <number>"),
-                    None => "There are no earlier sessions in this project.".into(),
-                }),
-                _ => app
-                    .change_session(h, arg)
-                    .map(|()| "The session before this one is saved.".into()),
-            };
-            app.chat.push(match said {
-                Ok(said) => ChatEntry::System(said),
+            let said = match app.change_session(h, arg) {
+                Ok(()) => ChatEntry::System("The session before this one is saved.".into()),
                 Err(e) => ChatEntry::Error(format!("{e:#}")),
-            });
+            };
+            app.chat.push(said);
         }
         "/image" => {
             // Quotes or escapes are fine here too.
@@ -2321,53 +2316,6 @@ fn handle_tui_slash(
                 app.attach_file(&path);
             }
         }
-        "/skills" => {
-            if let Some(h) = harness_slot.as_ref() {
-                if h.skills.is_empty() {
-                    app.chat
-                        .push(ChatEntry::System("No SKILL.md skills discovered.".into()));
-                } else {
-                    let lines: Vec<String> = h
-                        .skills
-                        .list()
-                        .into_iter()
-                        .map(|s| {
-                            format!(
-                                "/{} [{}] — {}",
-                                s.meta.name,
-                                s.source.label(),
-                                s.meta.description
-                            )
-                        })
-                        .collect();
-                    app.chat.push(ChatEntry::System(lines.join("\n")));
-                }
-            }
-        }
-        "/plugins" => {
-            if let Some(h) = harness_slot.as_ref() {
-                if h.plugins.is_empty() {
-                    app.chat
-                        .push(ChatEntry::System("No plugins installed.".into()));
-                } else {
-                    let lines: Vec<String> = h
-                        .plugins
-                        .list()
-                        .into_iter()
-                        .map(|p| {
-                            format!(
-                                "{} v{} [{} | {}]",
-                                p.manifest.name,
-                                p.manifest.version,
-                                if p.enabled { "enabled" } else { "disabled" },
-                                p.trust.label()
-                            )
-                        })
-                        .collect();
-                    app.chat.push(ChatEntry::System(lines.join("\n")));
-                }
-            }
-        }
         "/commands" => {
             if let Some(h) = harness_slot.as_ref() {
                 app.palette_entries = TuiApp::build_palette_entries(h);
@@ -2377,44 +2325,10 @@ fn handle_tui_slash(
             app.show_command_palette = true;
         }
         "/models" => {
-            let mut sub = arg.split_whitespace();
-            if sub.next() == Some("add") {
-                if let (Some(alias), Some(spec_str)) = (sub.next(), sub.next()) {
-                    let base_url = sub.next().map(ToString::to_string);
-                    let parsed = ModelSpec::parse(spec_str);
-                    let prof = ModelProfile {
-                        provider: Some(parsed.provider.as_str().to_string()),
-                        model: Some(parsed.model.clone()),
-                        base_url,
-                        ..Default::default()
-                    };
-                    let ws = harness_slot
-                        .as_ref()
-                        .map(|h| h.policy.canonical_root.clone())
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    let cfg_path = HarnessConfig::default_user_config_path(&ws, false);
-                    match HarnessConfig::add_custom_model(&cfg_path, alias, prof.clone()) {
-                        Ok(()) => {
-                            config.profiles.insert(alias.to_string(), prof);
-                            app.catalog = config.all_models();
-                            app.chat.push(ChatEntry::System(format!(
-                                "Added custom model `{alias}` -> `{}`",
-                                parsed.canonical_id()
-                            )));
-                        }
-                        Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
-                    }
-                } else {
-                    app.chat.push(ChatEntry::System(
-                        "Usage: /models add <alias> <provider/model> [base_url]".into(),
-                    ));
-                }
-            } else {
-                app.catalog = config.all_models();
-                app.model_filter.clear();
-                app.model_picker_idx = 0;
-                app.show_model_picker = true;
-            }
+            app.catalog = config.all_models();
+            app.model_filter.clear();
+            app.model_picker_idx = 0;
+            app.show_model_picker = true;
         }
         "/login" => {
             let current = harness_slot.as_ref().map(|h| &h.client);
@@ -2452,39 +2366,6 @@ fn handle_tui_slash(
                             Ok(said) => ChatEntry::System(said),
                             Err(e) => ChatEntry::Error(format!("{e:#}")),
                         });
-                }
-            }
-        }
-        "/mode" => {
-            let m = match arg {
-                "read-only" => Some(PermissionMode::ReadOnly),
-                "workspace-write" | "workspace" => Some(PermissionMode::WorkspaceWrite),
-                "interactive" => Some(PermissionMode::Interactive),
-                _ => None,
-            };
-            if let (Some(mode), Some(h)) = (m, harness_slot.as_mut()) {
-                h.set_permission_mode(mode);
-                app.permission_mode = mode;
-                app.status_message = format!("Permission mode: {}", mode.as_str());
-            } else {
-                app.chat.push(ChatEntry::System(
-                    "Usage: /mode <read-only|workspace-write|interactive>".into(),
-                ));
-            }
-        }
-        "/undo" => {
-            if let Some(h) = harness_slot.as_ref() {
-                match h.checkpoints.undo_last_turn() {
-                    Ok(paths) if paths.is_empty() => {
-                        app.chat.push(ChatEntry::System("Nothing to undo.".into()));
-                    }
-                    Ok(paths) => {
-                        app.chat.push(ChatEntry::System(format!(
-                            "Reverted {} file(s).",
-                            paths.len()
-                        )));
-                    }
-                    Err(e) => app.chat.push(ChatEntry::Error(e.to_string())),
                 }
             }
         }

@@ -95,6 +95,7 @@ impl<F: Fn(&HarnessEvent) + Send + Sync> EventSink for CallbackSink<F> {
 
 /// Structured result of a headless prompt turn.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct TurnResult {
     pub reply: String,
     pub model: String,

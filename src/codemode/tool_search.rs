@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct CatalogToolEntry {
     pub tool: Arc<dyn Tool>,
     pub definition: ToolDefinition,
@@ -17,6 +18,7 @@ pub struct CatalogToolEntry {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ToolSearchHit {
     pub name: String,
     pub score: f64,

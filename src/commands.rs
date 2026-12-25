@@ -12,6 +12,7 @@ use std::sync::Arc;
 /// Origin of a discovered slash command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CommandSource {
     Workspace,
     Plugin(String),
@@ -34,6 +35,7 @@ impl CommandSource {
 
 /// Live binding to a remote MCP prompt (`prompts/get`).
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct McpPromptBinding {
     pub client: Arc<McpClient>,
     pub spec: McpPromptSpec,
@@ -50,6 +52,7 @@ impl std::fmt::Debug for McpPromptBinding {
 
 /// Custom, MCP, or built-in Markdown slash command (`/<name> [arguments]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SlashCommand {
     pub name: String,
     pub description: String,

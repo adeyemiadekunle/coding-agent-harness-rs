@@ -29,27 +29,33 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum HarnessEvent {
+    #[non_exhaustive]
     StepStarted {
         step: usize,
         max_steps: usize,
         model: String,
     },
     /// What the agent does from now on. `detail` names the model or says what a tool does.
+    #[non_exhaustive]
     Status {
         activity: Activity,
         detail: String,
     },
     ThinkingDelta(String),
     TextDelta(String),
+    #[non_exhaustive]
     FallbackActivated {
         reason: String,
     },
+    #[non_exhaustive]
     ToolCallRequested {
         id: String,
         name: String,
         arguments: serde_json::Value,
     },
+    #[non_exhaustive]
     ToolCallCompleted {
         id: String,
         name: String,
@@ -57,10 +63,12 @@ pub enum HarnessEvent {
         preview: String,
         duration_ms: u64,
     },
+    #[non_exhaustive]
     ContextCompacted {
         before_est_tokens: usize,
         after_est_tokens: usize,
     },
+    #[non_exhaustive]
     RetryScheduled {
         attempt: usize,
         wait_ms: u64,
@@ -68,41 +76,68 @@ pub enum HarnessEvent {
     },
     /// The part of a reply that has come in so far is void, as the reply starts again.
     ReplyDiscarded,
+    #[non_exhaustive]
     ModelFailover {
         from: String,
         to: String,
         reason: String,
     },
+    #[non_exhaustive]
     ArchitectPlanGenerated {
         model: String,
         plan_preview: String,
     },
     /// Edited code was checked before finishing.
+    #[non_exhaustive]
     EditsChecked {
         passed: bool,
         report: String,
     },
     /// The model is given a message that the user sent during the turn.
+    #[non_exhaustive]
     Steered {
         text: String,
     },
     /// A hook refused a message that the user sent during the turn.
+    #[non_exhaustive]
     SteeringBlocked {
         reason: String,
     },
     /// The user stopped the turn. `TurnFinished` follows.
     TurnStopped,
+    #[non_exhaustive]
     TurnFinished {
         steps: usize,
         usage: TokenUsage,
     },
     /// Something a subagent did while a tool call of the main agent was running.
+    #[non_exhaustive]
     Subagent {
         /// The same for all events of one subagent.
         id: u64,
         role: String,
         event: Box<HarnessEvent>,
     },
+}
+
+/// For tests of what shows these events.
+#[doc(hidden)]
+impl HarnessEvent {
+    pub fn step_started(step: usize, max_steps: usize, model: &str) -> Self {
+        Self::StepStarted {
+            step,
+            max_steps,
+            model: model.into(),
+        }
+    }
+
+    pub fn retry_scheduled(attempt: usize, wait_ms: u64, reason: &str) -> Self {
+        Self::RetryScheduled {
+            attempt,
+            wait_ms,
+            reason: reason.into(),
+        }
+    }
 }
 
 impl HarnessEvent {
@@ -610,6 +645,7 @@ fn is_context_overflow(err: &anyhow::Error) -> bool {
         .is_some_and(LlmError::is_context_overflow)
 }
 
+#[non_exhaustive]
 pub struct AgentHarness {
     pub client: Arc<LlmClient>,
     pub router: ModelRouter,

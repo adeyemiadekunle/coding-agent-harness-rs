@@ -1,6 +1,7 @@
 //! Keys for MCP servers over HTTP, and the `kestrel mcp` commands.
 
 use super::oauth::{self, OAuthLoginOptions};
+use super::stdio::{Launch, MAX_COPIES};
 use super::{McpClient, McpServerConfig};
 use crate::config::HarnessConfig;
 use crate::credentials;
@@ -111,7 +112,12 @@ impl McpServerConfig {
     pub fn connect(&self, passthrough_env: &[String]) -> Result<Arc<McpClient>> {
         match (&self.command, &self.url) {
             (Some(cmd), _) => {
-                McpClient::connect_stdio(&self.name, cmd, &self.args, &self.env, passthrough_env)
+                let copies = self.copies.unwrap_or(1);
+                if !(1..=MAX_COPIES).contains(&copies) {
+                    bail!("`copies` must be from 1 to {MAX_COPIES}");
+                }
+                let launch = Launch::new(&self.name, cmd, &self.args, &self.env, passthrough_env);
+                McpClient::connect_copies(&self.name, launch, copies)
             }
             (None, Some(url)) => self.connect_with_key(url, None),
             (None, None) => bail!("it has neither a `command` nor a `url`"),

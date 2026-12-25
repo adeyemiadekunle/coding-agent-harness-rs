@@ -13,6 +13,7 @@ const MAX_TIME: Duration = Duration::from_secs(3);
 const MAX_READ: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SymbolKind {
     Function,
     Type,
@@ -34,6 +35,7 @@ impl SymbolKind {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct FileSymbols {
     pub rel_path: String,
     pub symbols: Vec<(usize, SymbolKind, String)>,

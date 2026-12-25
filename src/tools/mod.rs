@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// Result returned by executing a tool.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
@@ -73,6 +73,28 @@ pub struct ToolContext {
     pub max_depth: usize,
     /// Hook + audit choke point applied to every tool call made through this context.
     pub gate: gate::ToolGate,
+}
+
+impl ToolContext {
+    /// A context for calling tools without an agent. It has no subagents, skills or hooks.
+    pub fn new(policy: WorkspacePolicy) -> Self {
+        let root = policy.workspace_root.clone();
+        Self {
+            policy,
+            checkpoints: Arc::default(),
+            plan: Arc::default(),
+            subagent_runner: None,
+            catalog: None,
+            vm_state: Arc::default(),
+            memory: Arc::new(crate::memory::MemoryStore::new(&root)),
+            lsp: Arc::new(LspManager::new(root.clone(), Vec::new())),
+            tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(root)),
+            skills: Arc::new(crate::skills::SkillManager::empty()),
+            depth: 0,
+            max_depth: 1,
+            gate: Default::default(),
+        }
+    }
 }
 
 pub trait Tool: Send + Sync {

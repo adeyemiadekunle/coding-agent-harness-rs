@@ -270,6 +270,7 @@ fn collect_bundle_files(
 
 /// Declarative `kestrel-plugin.toml` manifest schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PluginManifest {
     pub name: String,
     #[serde(default = "default_plugin_version")]
@@ -344,6 +345,7 @@ impl PluginManifest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PluginScope {
     Workspace,
     User,
@@ -362,6 +364,7 @@ impl PluginScope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PluginTrustStatus {
     /// Prompt-only plugin (skills, commands, subagent presets only) — auto-trusted.
     PromptOnly,
@@ -389,6 +392,7 @@ impl PluginTrustStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PluginRecord {
     pub manifest: PluginManifest,
     pub root_dir: PathBuf,
@@ -603,6 +607,7 @@ impl PluginStateStore {
 
 /// Lockfile entry pinned on `kestrel plugin install` (`plugins-lock.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PluginLockEntry {
     pub name: String,
     pub version: String,
@@ -619,6 +624,7 @@ pub struct PluginLockEntry {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PluginLockfile {
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginLockEntry>,
@@ -644,6 +650,7 @@ impl PluginLockfile {
 
 /// Static marketplace catalog entry (JSON or TOML) for `kestrel plugin search`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PluginCatalogEntry {
     pub name: String,
     pub description: String,

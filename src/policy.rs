@@ -11,6 +11,7 @@ use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum PermissionMode {
     /// Reads files, and changes and runs nothing.
     ReadOnly,
@@ -33,6 +34,7 @@ impl PermissionMode {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ActionKind {
     ReadFile(PathBuf),
     WriteFile(PathBuf),
@@ -120,6 +122,7 @@ impl ApprovalHandler for StdinApprovalHandler {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ApprovalDecision {
     AllowOnce,
     AlwaysAllowCategory,
@@ -227,6 +230,7 @@ impl ApprovalHandler for ChannelApprovalHandler {
 }
 
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct WorkspacePolicy {
     pub workspace_root: PathBuf,
     pub canonical_root: PathBuf,

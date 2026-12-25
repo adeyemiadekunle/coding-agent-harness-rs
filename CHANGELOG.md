@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `copies = 4` lets an MCP server on your computer that can only do one thing at a time run up to four times, so that one slow call no longer holds up the others. It is off by default, as each copy has a memory of its own.
+- `/models remove <alias>` works in the terminal app too.
+- For Rust programs: `ToolContext::new`, `HookConfig::new` and `CompletionResponse::new`, and a `Default` for `ToolDefinition`, `ToolOutput`, `ToolCall`, `ToolResultData`, `LspServerConfig` and `PlanStep`.
+- `handle_jsonrpc_line` of the Rust SDK answers the same requests as `kestrel serve`, except `tools.register`, `session.stop` and `session.steer`. It knew only four of them, and did not expand `/commands`.
+
+### Changed
+- **For Rust programs, new versions will break less.** Most enums, and the types that Kestrel hands to you, can now get new variants and fields without breaking your program. For that, a `match` on such an enum now needs a `_ =>` arm, a pattern for a `HarnessEvent` or a result type needs `..`, and you can no longer build result types yourself. End types that you fill in with `..Default::default()`.
+- For Rust programs: the modules of `kestrel-code` that only serve the program are no longer in its documentation, and can change at any time.
+- For Rust programs: `McpServerConfig` has a new field, `copies`.
+- The answers of `/v1/prompt` say whether the turn was stopped, as `stopped`.
+- `/skills`, `/plugins`, `/undo`, `/save` and `/sessions` say the same in the terminal app and in `kestrel repl`.
+
+### Fixed
+- An MCP server on your computer that has crashed, or that is still stuck in a call after you stopped the turn, is started again at the next call. It used to stay unusable until you restarted Kestrel.
+- When Kestrel ends an MCP server, it also ends the programs that the server started.
+
 ## [0.9.2] - 2026-12-25
 
 Commands can use the network when you allow it, Kestrel works inside your editor, and long tasks no longer lose work.

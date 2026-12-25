@@ -30,7 +30,7 @@ pub(crate) fn write_atomically(path: &Path, data: &str) -> std::io::Result<()> {
         })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PlanStep {
     pub title: String,
     pub status: String,
@@ -38,6 +38,7 @@ pub struct PlanStep {
 
 /// A saved session, as shown in a list.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SessionInfo {
     pub id: String,
     pub title: String,
@@ -88,6 +89,7 @@ pub fn session_list(workspace_root: &Path) -> Result<Option<String>> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Session {
     pub id: String,
     pub created_at_epoch_secs: u64,
@@ -118,6 +120,7 @@ fn hash_of(prompt: &str) -> String {
 
 /// Something in a conversation that a person would remember of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Said {
     User(String),
     Assistant(String),

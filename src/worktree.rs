@@ -10,6 +10,7 @@ static WT_SEQ: AtomicU64 = AtomicU64::new(1);
 static GIT_WORKTREE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WorktreeInfo {
     pub id: String,
     pub branch: String,
@@ -18,6 +19,7 @@ pub struct WorktreeInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WorktreeMergeOutcome {
     pub id: String,
     pub branch: String,

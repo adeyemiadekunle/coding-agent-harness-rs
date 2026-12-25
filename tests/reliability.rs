@@ -1,7 +1,7 @@
 //! Programs that Kestrel starts, or that start Kestrel, and do not behave.
 #![cfg(unix)]
 
-use kestrel::mcp::McpClient;
+use kestrel::mcp::{McpClient, McpServerConfig};
 use kestrel::policy::{PermissionMode, WorkspacePolicy};
 use kestrel::sandbox::SandboxMode;
 use kestrel::tasks::{BackgroundTaskManager, BackgroundTaskState};
@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -116,6 +117,131 @@ fn a_slow_mcp_call_holds_up_no_other_and_is_cancelled_with_the_turn() {
         client.call_tool("quick", json!({})).unwrap().content,
         "quick answer"
     );
+}
+
+/// Like a server that does one thing at a time: `slow` waits for the file `go`, `crash` ends it,
+/// and `who` says which copy answers.
+const ONE_AT_A_TIME: &str = r#"
+echo started >> starts
+[ -e helper ] || { sleep 300 > helper.out & echo $! > helper; }
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  said=""
+  case "$line" in
+    *'"slow"'*) echo asked >> asked; while [ ! -e go ]; do sleep 0.05; done; said=slow ;;
+    *'"crash"'*) exit 1 ;;
+    *'"who"'*) said=$$ ;;
+    *initialize\"*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}}}}" ;;
+    *'"id"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"no\"}}" ;;
+  esac
+  [ -z "$said" ] || echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$said\"}]}}"
+done
+"#;
+
+fn one_at_a_time(dir: &TempDir, copies: Option<usize>) -> anyhow::Result<Arc<McpClient>> {
+    let script = format!("cd '{}'\n{ONE_AT_A_TIME}", dir.path().display());
+    let server = McpServerConfig {
+        name: "single".into(),
+        command: Some("sh".into()),
+        args: vec!["-c".into(), script],
+        copies,
+        ..Default::default()
+    };
+    server.connect(&[])
+}
+
+fn lines(file: std::path::PathBuf) -> usize {
+    std::fs::read_to_string(file).map_or(0, |text| text.lines().count())
+}
+
+#[test]
+fn copies_of_an_mcp_server_work_side_by_side_up_to_the_limit() {
+    let dir = TempDir::new().unwrap();
+    let client = one_at_a_time(&dir, Some(2)).unwrap();
+    // One is enough while nothing overlaps.
+    let first = client.call_tool("who", json!({})).unwrap().content;
+    assert_eq!(client.call_tool("who", json!({})).unwrap().content, first);
+    assert_eq!(lines(dir.path().join("starts")), 1);
+
+    let slow = |client: &Arc<McpClient>| {
+        let client = client.clone();
+        std::thread::spawn(move || client.call_tool("slow", json!({})).unwrap().content)
+    };
+    let mut running = vec![slow(&client)];
+    until("the first call did not start", || {
+        lines(dir.path().join("asked")) == 1
+    });
+    let start = Instant::now();
+    let second = client.call_tool("who", json!({})).unwrap().content;
+    assert_ne!(second, first);
+    assert!(start.elapsed() < Duration::from_secs(4));
+
+    running.push(slow(&client));
+    until("the second call did not start", || {
+        lines(dir.path().join("asked")) == 2
+    });
+    // Both are busy now, and there may be no third.
+    let last = std::thread::spawn({
+        let client = client.clone();
+        move || client.call_tool("who", json!({})).unwrap().content
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!last.is_finished());
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    for call in running {
+        assert_eq!(call.join().unwrap(), "slow");
+    }
+    assert!([first, second].contains(&last.join().unwrap()));
+    assert_eq!(lines(dir.path().join("starts")), 2);
+}
+
+#[test]
+fn an_mcp_server_that_is_stuck_or_has_stopped_is_started_again() {
+    let dir = TempDir::new().unwrap();
+    let client = one_at_a_time(&dir, None).unwrap();
+    let first = client.call_tool("who", json!({})).unwrap().content;
+    let signal = StopSignal::default();
+    let slow = std::thread::spawn({
+        let (client, signal) = (client.clone(), signal.clone());
+        move || {
+            let _turn = join(Some(signal));
+            client.call_tool("slow", json!({}))
+        }
+    });
+    until("the call did not start", || {
+        lines(dir.path().join("asked")) == 1
+    });
+    signal.stop();
+    slow.join().unwrap().unwrap_err();
+
+    // It still works on the call that nobody waits for. Two calls at once start only one more.
+    let calls = [(); 2].map(|()| {
+        let client = client.clone();
+        std::thread::spawn(move || client.call_tool("who", json!({})).unwrap().content)
+    });
+    let [one, two] = calls.map(|call| call.join().unwrap());
+    assert_eq!(one, two);
+    assert_ne!(one, first);
+    until("the stuck server still runs", || !runs(&first));
+    let helper = std::fs::read_to_string(dir.path().join("helper")).unwrap();
+    until("what it started still runs", || !runs(helper.trim()));
+    assert_eq!(lines(dir.path().join("starts")), 2);
+
+    // The call that ends it is not repeated: it may have done something already.
+    let crash = client.call_tool("crash", json!({})).unwrap_err();
+    assert!(crash.to_string().contains("stopped"), "{crash}");
+    assert_ne!(client.call_tool("who", json!({})).unwrap().content, one);
+    assert_eq!(lines(dir.path().join("starts")), 3);
+}
+
+#[test]
+fn the_number_of_copies_of_an_mcp_server_has_a_limit() {
+    for copies in [0, 9] {
+        let dir = TempDir::new().unwrap();
+        let refused = one_at_a_time(&dir, Some(copies)).err().unwrap();
+        assert!(refused.to_string().contains("from 1 to 8"), "{refused}");
+        assert_eq!(lines(dir.path().join("starts")), 0);
+    }
 }
 
 #[test]

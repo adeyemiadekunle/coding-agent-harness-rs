@@ -172,6 +172,7 @@ fn run(
             HarnessEvent::ContextCompacted {
                 before_est_tokens,
                 after_est_tokens,
+                ..
             } => Some((*before_est_tokens, *after_est_tokens)),
             _ => None,
         })

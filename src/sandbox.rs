@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 /// Controls environment scrubbing and OS-level process sandboxing for child commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum SandboxMode {
     /// Use OS kernel sandbox when available, otherwise fall back cleanly to EnvScrub.
     #[default]

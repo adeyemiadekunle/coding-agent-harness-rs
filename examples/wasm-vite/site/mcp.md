@@ -47,6 +47,19 @@ kestrel mcp list
 
 This shows whether each server is connected, how you are signed in, and what it offers.
 
+### If a server is slow
+
+Some servers on your computer can only do one thing at a time, so one slow call makes the others wait. With version 0.10.0 or newer, you can let Kestrel run more copies of such a server when it needs them:
+
+```toml
+[[mcp_servers]]
+name = "search"
+command = "search-mcp"
+copies = 4
+```
+
+Each copy has a memory of its own. Leave this out for a server that remembers something between calls, such as an open browser.
+
 ## Sign in
 
 ```bash
