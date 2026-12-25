@@ -348,6 +348,7 @@ fn test_tool_ctx(
         skills: Arc::new(SkillManager::discover(ws, &[])),
         depth: 0,
         max_depth: 2,
+        line_numbers: Default::default(),
         gate: Default::default(),
     }
 }

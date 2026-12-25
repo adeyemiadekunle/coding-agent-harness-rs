@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kestrel run` ends with code 3 if the steps ran out. The event `turn_finished` says how the turn ended (`outcome`), what it cost and its session, and the new event `notice` has things you should know.
 - New settings for the sandbox: `sandbox_writable` and `sandbox_readable` for folders, and `sandbox_localhost` for tests that start a server on macOS. Only your own settings, or a project that you trust, can have them.
 - `long_cache = true` keeps the conversation in Claude's cache for an hour, for work with long pauses.
+- `line_numbers = "short"` shows files to the model with fewer tokens, about 11% in a test with this repository. It is off by default, as whole tasks did not get measurably cheaper.
 - `required = true` for a hook: if the hook itself fails, the call does not go through.
 - `timeout_secs` for MCP servers, and `cached_input_cost_per_m` for models of your own.
 - A page with [all methods, events and addresses](https://adeyemiadekunle.github.io/kestrel/api/) of `kestrel serve`, for programs in any language.

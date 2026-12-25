@@ -1073,6 +1073,7 @@ fn talk(
             verify_command: config.verify_command.clone(),
             thinking_budget_tokens: config.thinking_budget_tokens,
             compact_at_tokens: task.compact_at_tokens.or(config.compact_at_tokens),
+            line_numbers: config.line_numbers,
             ..Default::default()
         };
         let mut harness = AgentHarness::new(client, policy.clone(), settings);

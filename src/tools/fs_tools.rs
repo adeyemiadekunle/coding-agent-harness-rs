@@ -3,9 +3,22 @@ use crate::policy::ActionKind;
 use crate::secrets::{check_overwrite, visible_text};
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use kestrel_core::vm::MAX_STRING_BYTES;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
+
+/// How `read_file` shows the numbers of lines. They cost about a third of the tokens of a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum LineNumbers {
+    /// `  12 | text`
+    #[default]
+    Full,
+    /// The number, a tab and the text, which is about a tenth less.
+    Short,
+}
 
 pub struct ReadFileTool;
 
@@ -147,14 +160,14 @@ fn read_file(args: &Value, ctx: &ToolContext, exact: bool) -> ToolOutput {
         return ToolOutput::ok(lines.collect::<String>());
     }
     let shown = &lines[start - 1..end.min(total).max(start - 1)];
-    ToolOutput::ok(numbered_with_gap(shown, start))
+    ToolOutput::ok(numbered_with_gap(shown, start, ctx.line_numbers))
 }
 
 /// Numbers the lines. If there are too many to show, leaves some out in the middle, and says which.
-fn numbered_with_gap(lines: &[&str], first: usize) -> String {
+fn numbered_with_gap(lines: &[&str], first: usize, style: LineNumbers) -> String {
     const MAX_BYTES: usize = 32_000;
     const MAX_LINES: usize = 500;
-    let all = number_lines(lines, first);
+    let all = number_lines(lines, first, style);
     if all.len() <= MAX_BYTES && lines.len() <= MAX_LINES {
         return all;
     }
@@ -183,15 +196,18 @@ fn numbered_with_gap(lines: &[&str], first: usize) -> String {
     format!(
         "{}\n[... lines {from} to {to} are not shown. To see them, read this file with start_line {from} \
          ...]\n\n{}",
-        number_lines(&lines[..gap.start], first),
-        number_lines(&lines[gap.end..], first + gap.end)
+        number_lines(&lines[..gap.start], first, style),
+        number_lines(&lines[gap.end..], first + gap.end, style)
     )
 }
 
-pub(crate) fn number_lines(lines: &[&str], first: usize) -> String {
+pub(crate) fn number_lines(lines: &[&str], first: usize, style: LineNumbers) -> String {
     let numbered = lines.iter().zip(first..);
     numbered
-        .map(|(line, n)| format!("{n:>4} | {line}\n"))
+        .map(|(line, n)| match style {
+            LineNumbers::Full => format!("{n:>4} | {line}\n"),
+            LineNumbers::Short => format!("{n}\t{line}\n"),
+        })
         .collect()
 }
 
@@ -402,3 +418,36 @@ impl Tool for EditFileTool {
 }
 
 pub use crate::tools::patch::ApplyPatchTool;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorter_line_numbers_keep_every_line_and_say_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let text: String = (1..=1200).map(|n| format!("\tline {n}\n")).collect();
+        std::fs::write(dir.path().join("a.txt"), &text).unwrap();
+        let policy = crate::policy::WorkspacePolicy::new(
+            dir.path().into(),
+            crate::policy::PermissionMode::ReadOnly,
+        );
+        let mut ctx = ToolContext::new(policy.unwrap());
+        let mut read = |style, args: Value| {
+            ctx.line_numbers = style;
+            ReadFileTool.execute(args, &ctx).content
+        };
+        let part = json!({ "path": "a.txt", "start_line": 8, "end_line": 11 });
+        assert_eq!(
+            read(LineNumbers::Full, part.clone()),
+            "   8 | \tline 8\n   9 | \tline 9\n  10 | \tline 10\n  11 | \tline 11\n"
+        );
+        assert_eq!(
+            read(LineNumbers::Short, part.clone()),
+            "8\t\tline 8\n9\t\tline 9\n10\t\tline 10\n11\t\tline 11\n"
+        );
+        let all = read(LineNumbers::Short, json!({ "path": "a.txt" }));
+        let after = all.split("...]\n\n").nth(1).unwrap();
+        assert!(after.starts_with("1001\t\tline 1001\n"), "{after}");
+    }
+}

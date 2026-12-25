@@ -76,6 +76,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        line_numbers: Default::default(),
         gate: Default::default(),
     }
 }
@@ -277,6 +278,7 @@ fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        line_numbers: Default::default(),
         gate: Default::default(),
     };
 

@@ -12,6 +12,7 @@ use crate::rules::{CommandRule, RuleAction};
 use crate::sandbox::SandboxMode;
 use crate::skills::SkillRecord;
 use crate::tools::custom_tools::CustomToolConfig;
+use crate::tools::fs_tools::LineNumbers;
 use crate::tools::subagent_tool::SubagentPreset;
 use crate::tools::Tool;
 use crate::trust::WorkspaceTrust;
@@ -140,6 +141,9 @@ pub struct HarnessConfig {
     /// Keeps the conversation in Claude's cache for an hour instead of 5 minutes, which costs more.
     #[serde(default)]
     pub long_cache: bool,
+    /// How `read_file` shows the numbers of lines.
+    #[serde(default)]
+    pub line_numbers: LineNumbers,
     #[serde(default)]
     pub router: RouterConfig,
     #[serde(default)]
@@ -209,6 +213,7 @@ impl Default for HarnessConfig {
             stream: default_stream(),
             thinking_budget_tokens: None,
             long_cache: false,
+            line_numbers: LineNumbers::default(),
             router: RouterConfig::default(),
             mcp_servers: Vec::new(),
             custom_tools: Vec::new(),
@@ -250,6 +255,7 @@ struct PartialHarnessConfig {
     stream: Option<bool>,
     thinking_budget_tokens: Option<u32>,
     long_cache: Option<bool>,
+    line_numbers: Option<LineNumbers>,
     #[serde(default)]
     router: RouterConfig,
     #[serde(default)]
@@ -376,6 +382,7 @@ impl PartialHarnessConfig {
             stream: _,
             thinking_budget_tokens: _,
             long_cache: _,
+            line_numbers: _,
         } = &*self;
 
         if let Some(m) = self.default_model.take_if(|m| is_refused(m)) {
@@ -664,6 +671,9 @@ impl HarnessConfig {
         self.web_hosts.extend(parsed.web_hosts);
         if let Some(long_cache) = parsed.long_cache {
             self.long_cache = long_cache;
+        }
+        if let Some(line_numbers) = parsed.line_numbers {
+            self.line_numbers = line_numbers;
         }
         if let Some(st) = parsed.stream {
             self.stream = st;

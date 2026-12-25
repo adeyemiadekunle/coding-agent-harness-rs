@@ -83,6 +83,7 @@ pub struct ToolContext {
     pub skills: Arc<crate::skills::SkillManager>,
     pub depth: usize,
     pub max_depth: usize,
+    pub line_numbers: fs_tools::LineNumbers,
     /// Hook + audit choke point applied to every tool call made through this context.
     pub gate: gate::ToolGate,
 }
@@ -104,6 +105,7 @@ impl ToolContext {
             skills: Arc::new(crate::skills::SkillManager::empty()),
             depth: 0,
             max_depth: 1,
+            line_numbers: Default::default(),
             gate: Default::default(),
         }
     }

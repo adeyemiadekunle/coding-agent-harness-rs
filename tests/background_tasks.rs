@@ -36,6 +36,7 @@ fn background_task_lifecycle_logs_tail_and_stop() {
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        line_numbers: Default::default(),
         gate: Default::default(),
     };
 

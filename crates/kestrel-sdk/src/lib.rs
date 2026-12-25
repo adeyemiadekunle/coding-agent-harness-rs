@@ -389,6 +389,7 @@ impl HeadlessHarnessBuilder {
         let agent_cfg = AgentConfig {
             max_steps: self.max_steps.unwrap_or(config.max_steps),
             compact_at_tokens: self.compact_at_tokens.or(config.compact_at_tokens),
+            line_numbers: config.line_numbers,
             verify: config.verify,
             verify_command: config.verify_command.clone(),
             stream: self.stream.unwrap_or(config.stream),

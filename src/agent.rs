@@ -653,6 +653,7 @@ pub struct AgentConfig {
     pub verify: bool,
     /// Runs instead of the built-in checks.
     pub verify_command: Option<String>,
+    pub line_numbers: crate::tools::fs_tools::LineNumbers,
 }
 
 /// How often one turn sends failed checks back to the model.
@@ -676,6 +677,7 @@ impl Default for AgentConfig {
             compact_at_tokens: None,
             verify: true,
             verify_command: None,
+            line_numbers: Default::default(),
         }
     }
 }
@@ -2306,7 +2308,8 @@ impl AgentHarness {
             let text = crate::secrets::visible_text(&path, text.to_string());
             let text = crate::secrets::redact(&text, &root).unwrap_or(text);
             let lines: Vec<&str> = text.lines().collect();
-            let numbered = crate::tools::fs_tools::number_lines(&lines, 1);
+            let numbered =
+                crate::tools::fs_tools::number_lines(&lines, 1, self.config.line_numbers);
             let known = self.session.messages.iter().flat_map(|m| &m.parts).any(
                 |part| matches!(part, ContentPart::ToolResult(res) if res.content == numbered),
             );
@@ -2514,6 +2517,7 @@ impl AgentHarness {
             skills: self.skills.clone(),
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
+            line_numbers: self.config.line_numbers,
             gate: crate::tools::gate::ToolGate {
                 hooks: self.hooks.clone(),
                 audit: Some(self.audit.clone()),
