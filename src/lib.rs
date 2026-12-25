@@ -97,6 +97,8 @@ pub mod trust;
 pub mod tui;
 pub mod turn;
 #[doc(hidden)]
+pub mod undo_store;
+#[doc(hidden)]
 pub mod verify;
 pub mod worktree;
 mod writes;

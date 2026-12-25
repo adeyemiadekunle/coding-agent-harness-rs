@@ -343,7 +343,7 @@ impl Session {
         Ok(path)
     }
 
-    fn check_id(id: &str) -> Result<()> {
+    pub(crate) fn check_id(id: &str) -> Result<()> {
         if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
             anyhow::bail!("invalid session id '{id}'");
         }

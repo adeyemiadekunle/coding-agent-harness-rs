@@ -392,6 +392,103 @@ fn a_script_that_fails_does_not_lose_what_the_user_wrote_meanwhile() {
     assert_eq!(kept, "my notes\n");
 }
 
+#[test]
+fn undo_and_redo_work_after_a_restart() {
+    let (dir, private) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let start = || {
+        let write = |name: &str, content: &str| {
+            let args = json!({ "path": name, "content": content });
+            call("write_file", args)
+        };
+        let client = client(200_000, move |n, _| {
+            Ok(match n {
+                1 => write("a.txt", "two\n"),
+                3 => call(
+                    "bash",
+                    json!({ "command": "echo three > a.txt; echo x > new.txt" }),
+                ),
+                _ => Message::assistant_text("done"),
+            })
+        });
+        let mut h = harness(dir.path(), client);
+        h.undo_dir = Some(private.path().join("undo"));
+        h
+    };
+    let mut h = start();
+    h.run_prompt("first", Vec::new(), &Quiet::default())
+        .unwrap();
+    h.run_prompt("second", Vec::new(), &Quiet::default())
+        .unwrap();
+    h.session.save().unwrap();
+    let id = h.session.id.clone();
+    drop(h);
+    let go_on = || {
+        let mut h = start();
+        h.resume(kestrel::session::Session::load(dir.path(), &id).unwrap());
+        assert!(h.notes.is_empty(), "{:?}", h.notes);
+        h
+    };
+
+    let mut h = go_on();
+    let undone = h.undo().unwrap();
+    assert_eq!(undone.restored.len(), 2);
+    assert!(undone.note().is_some(), "a command changed them");
+    assert_eq!(
+        (read("a.txt"), read("new.txt")),
+        (Some("two\n".into()), None)
+    );
+    drop(h);
+    let mut h = go_on();
+    assert_eq!(h.redo().unwrap().len(), 2);
+    assert_eq!(read("a.txt").unwrap(), "three\n");
+    drop(h);
+    let mut h = go_on();
+    h.undo().unwrap();
+    // What the user does while Kestrel is closed is safe too.
+    drop(h);
+    std::fs::write(dir.path().join("a.txt"), "mine\n").unwrap();
+    let mut h = go_on();
+    let err = h.undo().unwrap_err().to_string();
+    assert!(err.contains("changed after this turn"), "{err}");
+    assert_eq!(read("a.txt").unwrap(), "mine\n");
+    drop(h);
+    let mut h = go_on();
+    h.undo().unwrap();
+    assert_eq!(read("a.txt").unwrap(), "one\n");
+    drop(h);
+    assert!(go_on().undo().unwrap().restored.is_empty());
+
+    // Another session has changes of its own.
+    let mut h = start();
+    h.run_prompt("first", Vec::new(), &Quiet::default())
+        .unwrap();
+    h.change_session(&id).unwrap();
+    assert!(h.undo().unwrap().restored.is_empty());
+    assert_eq!(read("a.txt").unwrap(), "two\n");
+}
+
+/// A command can put a link where a copy was, to a file that commands cannot read.
+#[cfg(unix)]
+#[test]
+fn redo_does_not_read_through_links() {
+    let (dir, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let secret = elsewhere.path().join("key");
+    std::fs::write(&secret, "secret").unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let h = idle(dir.path());
+    h.checkpoints.begin_turn();
+    h.execute_tool("bash", json!({ "command": "echo two > a.txt" }));
+    let copy = h.checkpoints.undo().unwrap().copies.unwrap().join("a.txt");
+    std::fs::remove_file(&copy).unwrap();
+    std::os::unix::fs::symlink(&secret, &copy).unwrap();
+    let err = h.checkpoints.redo().unwrap_err().to_string();
+    assert!(err.contains("link"), "{err}");
+    let now = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+    assert_eq!(now, "one\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn undo_leaves_a_file_alone_if_it_cannot_keep_a_copy() {

@@ -733,6 +733,9 @@ pub struct AgentHarness {
     /// Saves the session after each step, so that little is lost if the program is ended during a
     /// turn. Off unless the program that embeds the agent wants it.
     pub save_each_step: bool,
+    /// The folder for what `/undo` needs after this program has ended. Not one that commands can
+    /// write to, as undoing writes what is there into the project. `None` keeps nothing.
+    pub undo_dir: Option<std::path::PathBuf>,
     /// Keeps other Kestrels from saving this session too.
     open_session: Option<Arc<crate::session::OpenSession>>,
     pub(crate) usage_now: Arc<Mutex<crate::session_commands::Usage>>,
@@ -865,6 +868,7 @@ impl AgentHarness {
             undone: Vec::new(),
             notes: Vec::new(),
             save_each_step: false,
+            undo_dir: None,
             open_session: None,
             usage_now: Default::default(),
         }
@@ -892,6 +896,19 @@ impl AgentHarness {
             self.note_state();
             self.claim_session();
             let _ = self.session.save();
+            self.save_undo();
+        }
+    }
+
+    fn undo_place(&self) -> Option<std::path::PathBuf> {
+        let base = self.undo_dir.as_deref().filter(|_| self.depth == 0)?;
+        crate::undo_store::place(base, &self.policy.canonical_root, &self.session.id)
+    }
+
+    /// Lets `/undo` work after Kestrel is closed. If that fails, nothing else is lost.
+    fn save_undo(&self) {
+        if let Some(place) = self.undo_place() {
+            let _ = self.checkpoints.save(&place);
         }
     }
 
@@ -990,7 +1007,9 @@ impl AgentHarness {
 
     /// Takes back what the last turn did to files. The model hears of it with the next message.
     pub fn undo(&mut self) -> Result<crate::checkpoint::Undone> {
-        let undone = self.checkpoints.undo()?;
+        let undone = self.checkpoints.undo();
+        self.save_undo();
+        let undone = undone?;
         self.undone
             .push(("undid your changes to", undone.restored.clone()));
         Ok(undone)
@@ -998,7 +1017,9 @@ impl AgentHarness {
 
     /// Does again what [`Self::undo`] took back last, and returns the files.
     pub fn redo(&mut self) -> Result<Vec<std::path::PathBuf>> {
-        let files = self.checkpoints.redo()?;
+        let files = self.checkpoints.redo();
+        self.save_undo();
+        let files = files?;
         self.undone
             .push(("brought back your changes to", files.clone()));
         Ok(files)
@@ -1025,7 +1046,15 @@ impl AgentHarness {
         earlier.model_spec = self.client.spec.canonical_id();
         *self.plan.lock().unwrap() = earlier.plan.clone();
         *self.vm_state.lock().unwrap() = earlier.vm_state.clone();
+        self.save_undo();
         self.session = earlier;
+        if let Some(place) = self.undo_place() {
+            let root = &self.policy.canonical_root;
+            if let Err(e) = self.checkpoints.load(&place, root) {
+                let note = format!("/undo cannot take back earlier changes of this session: {e:#}");
+                self.notes.push(note);
+            }
+        }
         if !self.claim_session() {
             // Whoever saves last would undo what the other one did.
             let root = self.session.workspace_root.clone();
@@ -1046,13 +1075,13 @@ impl AgentHarness {
             self.session.save()?;
         }
         let title = other.title().unwrap_or_default();
-        let id = other.id.clone();
+        let known = self.notes.len();
         self.resume(other);
-        if self.session.id != id {
-            self.notes.pop();
-            return Ok(format!("{title}. Note: {COPY_NOTE}"));
-        }
-        Ok(title)
+        let notes = self.notes.split_off(known).into_iter();
+        Ok(std::iter::once(title)
+            .chain(notes)
+            .collect::<Vec<_>>()
+            .join(". Note: "))
     }
 
     /// Starts a new session. The conversation so far stays saved as the old one.
@@ -1073,6 +1102,7 @@ impl AgentHarness {
         // Saved after the old one, so that `--continue` finds it.
         old.save()?;
         self.session.save()?;
+        self.save_undo();
         Ok(())
     }
 
@@ -1260,6 +1290,7 @@ impl AgentHarness {
         self.outcome = TurnOutcome::default();
         let mut progress = Progress::default();
         let result = self.run_turn(user_prompt, images, sink, &mut progress, &turn.signal);
+        self.save_undo();
         let final_text = if turn.signal.is_stopped() && !progress.prompt.is_empty() {
             // Whatever failed did so because it was stopped.
             self.was_stopped = true;
@@ -1292,6 +1323,7 @@ impl AgentHarness {
                     Some(&progress.prompt),
                 )
             });
+            self.save_undo();
             self.report_failed_hooks(sink);
         }
         Ok(final_text)

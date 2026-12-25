@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `/redo` brings back what `/undo` took back last. It works in the terminal app, `kestrel repl`, editors, the Rust and Python SDKs, and as `session.redo` in `kestrel serve`.
 - The terminal app keeps every command and script that the model runs in the conversation, also those of subagents. Each shows its start, its result, and the end of its output if it failed. Ctrl+O shows all of them in full. Until now a command was replaced by one line of its output.
+- `/undo`, `/redo` and `/diff` work after you close Kestrel and go on with a session, for its last 20 turns that changed files. The old contents are kept outside of the project, where commands in the sandbox cannot change them, for 30 days. Programs that use `AgentHarness` can set `undo_dir` for this.
 - If the output of a command or of your own tool is too long to show, the model gets the place of a file with all of it, so it can search there instead of running the command again. Kestrel keeps the last 50 in `.kestrel/output/`, without the API keys it knows.
 - `copies = 4` lets an MCP server on your computer that can only do one thing at a time run up to four times, so that one slow call no longer holds up the others. It is off by default, as each copy has a memory of its own.
 - `/models remove <alias>` works in the terminal app too.
@@ -59,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The answers of a provider's errors are readable**, and say what to do: a wrong key, no credit left, or a model that does not exist. They were shown as raw JSON.
 - A file is replaced in one step, so that a full disk or a crash cannot leave it half written. `apply_patch` keeps the line endings of each line.
 - With OpenAI models, the model keeps its reasoning between tool calls.
+- After you change to another session with `/resume`, `/undo` takes back the changes of that one.
 - After `/clear` and `/resume`, the model knows its skills again. After `/undo`, it knows what was taken back.
 - Going on with a session on a model of another provider works. Some refused the reasoning of the first one.
 - A model that you add during a session also works for subagents.

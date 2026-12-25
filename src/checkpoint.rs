@@ -24,7 +24,9 @@ pub struct FileSnapshot {
 }
 
 /// Why a file that a command changed cannot be undone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[non_exhaustive]
 pub enum NotUndone {
     TooLarge,
@@ -85,7 +87,7 @@ impl Undone {
 
 /// What a file held before it was undone.
 #[derive(Debug)]
-enum Held {
+pub(crate) enum Held {
     Nothing,
     Bytes(Vec<u8>),
     /// The same, in a copy on disk.
@@ -94,12 +96,20 @@ enum Held {
 
 /// A turn that was undone, with what it takes to do it again.
 #[derive(Debug)]
-struct UndoneTurn {
-    turn: TurnCheckpoint,
-    held: BTreeMap<PathBuf, (Held, Option<std::fs::Permissions>)>,
+pub(crate) struct UndoneTurn {
+    pub turn: TurnCheckpoint,
+    pub held: BTreeMap<PathBuf, (Held, Option<std::fs::Permissions>)>,
 }
 
 impl TurnCheckpoint {
+    /// Whether undoing it does something, or at least has something to say.
+    pub(crate) fn did_something(&self) -> bool {
+        !self.snapshots.is_empty()
+            || !self.not_undone.is_empty()
+            || self.unwatched_command
+            || self.unwatched_ignored
+    }
+
     /// The hash of what someone else wrote to the file after this turn, if undoing would lose it.
     fn changed_by_others(&self, snap: &FileSnapshot) -> Option<u64> {
         let left_as = self.left_as.get(&snap.path)?;
@@ -131,6 +141,9 @@ pub struct CheckpointManager {
     clock: AtomicUsize,
     watch: ProjectWatch,
     told_unwatched: AtomicBool,
+    /// Whether anything changed since it was saved, and the folder it was saved in.
+    is_unsaved: AtomicBool,
+    saved_in: Mutex<Option<PathBuf>>,
 }
 
 fn content_hash(bytes: &[u8]) -> u64 {
@@ -150,6 +163,35 @@ impl CheckpointManager {
             root: Mutex::new(Some(root.to_path_buf())),
             ..Self::default()
         }
+    }
+
+    /// Saves what undo and redo need, unless that folder has it already.
+    pub(crate) fn save(&self, dir: &Path) -> Result<()> {
+        let mut saved_in = self.saved_in.lock().unwrap();
+        let is_new = self.is_unsaved.swap(false, Ordering::Relaxed);
+        if !is_new && saved_in.as_deref() == Some(dir) {
+            return Ok(());
+        }
+        if saved_in.is_none() {
+            crate::undo_store::forget_old(dir);
+        }
+        *saved_in = None;
+        let turns = self.turns.lock().unwrap();
+        crate::undo_store::save(dir, &turns, &self.undone.lock().unwrap())?;
+        *saved_in = Some(dir.to_path_buf());
+        Ok(())
+    }
+
+    /// Goes on with what was saved in a folder, instead of what is known now.
+    pub(crate) fn load(&self, dir: &Path, root: &Path) -> Result<()> {
+        let found = crate::undo_store::load(dir, root);
+        let (found, result) = match found {
+            Ok(found) => (found, Ok(())),
+            Err(e) => (Default::default(), Err(e)),
+        };
+        (*self.turns.lock().unwrap(), *self.undone.lock().unwrap()) = found;
+        self.is_unsaved.store(true, Ordering::Relaxed);
+        result
     }
 
     /// Notes the content of a file that the model now knows.
@@ -310,6 +352,7 @@ impl CheckpointManager {
 
     /// Works on the running turn.
     fn with_turn<T>(&self, work: impl FnOnce(&mut TurnCheckpoint) -> T) -> T {
+        self.is_unsaved.store(true, Ordering::Relaxed);
         let mut turns = self.turns.lock().unwrap();
         if turns.is_empty() {
             turns.push(TurnCheckpoint {
@@ -351,7 +394,8 @@ impl CheckpointManager {
 
     pub fn begin_turn(&self) -> usize {
         let mut guard = self.turns.lock().unwrap();
-        let idx = guard.len() + 1;
+        // Turns that were undone or not saved leave gaps.
+        let idx = guard.last().map_or(1, |turn| turn.turn_index + 1);
         guard.push(TurnCheckpoint {
             turn_index: idx,
             ..Default::default()
@@ -384,6 +428,7 @@ impl CheckpointManager {
         }
         drop(sp_guard);
 
+        self.is_unsaved.store(true, Ordering::Relaxed);
         let mut turns_guard = self.turns.lock().unwrap();
         if turns_guard.is_empty() {
             turns_guard.push(TurnCheckpoint {
@@ -642,14 +687,9 @@ impl CheckpointManager {
 
     /// The same, and says which files may have held work of the user, and where copies of it are.
     pub fn undo(&self) -> Result<Undone> {
+        self.is_unsaved.store(true, Ordering::Relaxed);
         let mut guard = self.turns.lock().unwrap();
-        let changed = |t: &TurnCheckpoint| {
-            !t.snapshots.is_empty()
-                || !t.not_undone.is_empty()
-                || t.unwatched_command
-                || t.unwatched_ignored
-        };
-        let Some(idx) = guard.iter().rposition(changed) else {
+        let Some(idx) = guard.iter().rposition(TurnCheckpoint::did_something) else {
             return Ok(Undone::default());
         };
         let mut turn = guard.remove(idx);
@@ -708,7 +748,7 @@ impl CheckpointManager {
         for (why, text) in [
             (
                 NotUndone::TooLarge,
-                "a command changed files that were too large to keep a copy of",
+                "some files were too large to keep a copy of",
             ),
             (
                 NotUndone::Ignored,
@@ -752,6 +792,7 @@ impl CheckpointManager {
     /// Does again what was undone last, and returns the files. Leaves files alone that have changed
     /// since, and says so.
     pub fn redo(&self) -> Result<Vec<PathBuf>> {
+        self.is_unsaved.store(true, Ordering::Relaxed);
         let Some(UndoneTurn { mut turn, held }) = self.undone.lock().unwrap().pop() else {
             return Ok(Vec::new());
         };
@@ -772,7 +813,7 @@ impl CheckpointManager {
                 let bytes = match &before {
                     Held::Nothing => Ok(None),
                     Held::Bytes(bytes) => Ok(Some(bytes.clone())),
-                    Held::Copy(copy) => std::fs::read(copy).map(Some),
+                    Held::Copy(copy) => read_copy(copy).map(Some),
                 };
                 bytes
                     .and_then(|previous_bytes| {
@@ -815,6 +856,15 @@ impl CheckpointManager {
         }
         Ok(files)
     }
+}
+
+/// Reads a copy in the data folder. A command can put a link in its place, which may lead to a file
+/// that commands cannot read.
+fn read_copy(copy: &Path) -> std::io::Result<Vec<u8>> {
+    if copy.canonical()? != copy {
+        return Err(std::io::Error::other("its copy was replaced by a link"));
+    }
+    std::fs::read(copy)
 }
 
 /// The first few paths, and how many more there are.

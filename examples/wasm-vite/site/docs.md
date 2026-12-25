@@ -56,7 +56,7 @@ So that neither overwrites the other, this one goes on with a copy of the sessio
 
 ### It changed something it should not have
 
-`/undo` takes back the file changes of the last turn. It leaves files alone that you changed after it, and says so. If a file changed while a command ran, Kestrel cannot tell whether that was the command or you. It takes the change back, names the file, and keeps a copy in `.kestrel/undone/`. `/redo` brings back what was undone last. To be asked before each change and command, use `/mode interactive`, or set `default_mode = "interactive"`.
+`/undo` takes back the file changes of the last turn. It leaves files alone that you changed after it, and says so. If a file changed while a command ran, Kestrel cannot tell whether that was the command or you. It takes the change back, names the file, and keeps a copy in `.kestrel/undone/`. `/redo` brings back what was undone last. Both also work after you close Kestrel and go on with the session, for its last 20 turns that changed files and up to 20 MB of their old contents. To be asked before each change and command, use `/mode interactive`, or set `default_mode = "interactive"`.
 
 ### Still stuck?
 
