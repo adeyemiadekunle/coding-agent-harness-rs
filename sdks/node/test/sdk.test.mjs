@@ -304,3 +304,85 @@ test("closing during a turn also ends the command that it runs", async () => {
     server.close();
   }
 });
+
+/** A model that gives `answer(n)` to request n. */
+async function scriptedModel(answer) {
+  const asked = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (part) => (body += part));
+    req.on("end", () => {
+      const choices = [{ delta: answer(asked.push(body) - 1), finish_reason: "stop" }];
+      const usage = { prompt_tokens: 100_000, completion_tokens: 0 };
+      res.setHeader("content-type", "text/event-stream");
+      res.end(`data: ${JSON.stringify({ choices, usage })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  const options = {
+    workspace: fs.mkdtempSync(path.join(os.tmpdir(), "kestrel-model-")),
+    model: "openai/gpt-6.2-sol",
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    apiKey: "test-key",
+    binaryPath: resolveKestrelBinary(),
+  };
+  const close = () => {
+    server.closeAllConnections();
+    server.close();
+  };
+  return { asked, options, close };
+}
+
+const toolCall = (name, args) => ({
+  tool_calls: [{ index: 0, id: "c", type: "function", function: { name, arguments: JSON.stringify(args) } }],
+});
+
+test("the user can answer questions of the model", async () => {
+  const question = { question: "Which color?", options: ["Red", "Blue"] };
+  const model = await scriptedModel((n) => (n % 2 ? { content: "Done." } : toolCall("ask_user", question)));
+  const seen = [];
+  const answers = [
+    async () => "Blue",
+    () => undefined,
+    () => {
+      throw new Error("no dialog");
+    },
+  ];
+  const onQuestion = (asked) => {
+    seen.push(asked);
+    return answers.shift()();
+  };
+  const warned = new Promise((resolve) => process.once("warning", resolve));
+  const client = await KestrelClient.connect({ ...model.options, onQuestion });
+  const silent = await KestrelClient.connect(model.options);
+  try {
+    await client.prompt("go");
+    assert.match(model.asked.at(-1), /The user answered: Blue/);
+    for await (const _ of client.streamPrompt("go"));
+    assert.match(model.asked.at(-1), /gave no answer/);
+    assert.equal((await client.prompt("go")).outcome, "finished");
+    assert.match((await warned).message, /no dialog/);
+    assert.deepEqual(seen, Array(3).fill({ text: "Which color?", options: ["Red", "Blue"] }));
+    await silent.prompt("go");
+    assert.doesNotMatch(model.asked.at(-1), /Ask the user to choose/);
+  } finally {
+    await client.close();
+    await silent.close();
+    model.close();
+  }
+});
+
+test("a session stops at its spending limit", async () => {
+  const model = await scriptedModel((n) => (n < 3 ? toolCall("glob_files", { pattern: `*.${n}` }) : { content: "Done." }));
+  const client = await KestrelClient.connect({ ...model.options, maxCostUsd: 0.001 });
+  try {
+    assert.equal((await client.prompt("go")).outcome, "spending_limit");
+    assert.equal(model.asked.length, 1);
+    await assert.rejects(client.setMaxCost(0), /more than 0/);
+    await client.setMaxCost(null);
+    assert.equal((await client.prompt("go on")).outcome, "finished");
+  } finally {
+    await client.close();
+    model.close();
+  }
+});

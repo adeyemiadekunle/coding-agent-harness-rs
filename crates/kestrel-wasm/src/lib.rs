@@ -1,11 +1,11 @@
 use kestrel_core::capabilities::{
-    builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind,
+    builtin_model_catalog, estimate_cost_usd, ModelCapabilities, ModelSpec, ProviderKind,
 };
 use kestrel_core::normalize::prepare_request;
 use kestrel_core::react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
 use kestrel_core::skills::{parse_skill_markdown, ParsedSkill, PortableSkillCatalog, SkillSummary};
 use kestrel_core::tool_search::PortableToolCatalog;
-use kestrel_core::types::{CompletionRequest, StreamEvent, ToolDefinition};
+use kestrel_core::types::{CompletionRequest, StreamEvent, TokenUsage, ToolDefinition};
 use kestrel_core::vm::{CodeModeVm, VmHost, VmLimits, VmToolOutput, VmToolSearchHit};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -136,15 +136,24 @@ impl WasmHarness {
         Ok(rendered)
     }
 
+    fn parse_spec(&self, spec: &str) -> ModelSpec {
+        let custom = self.custom_models.iter().find(|c| c.alias == spec);
+        ModelSpec::parse(custom.map_or(spec, |c| c.spec.as_str()))
+    }
+
+    /// Estimates what one reply cost in US dollars, from list prices, for example to stop an agent
+    /// at a spending limit. `usage_json` has `input_tokens` and `output_tokens`, and can have
+    /// `cached_tokens`, `cache_write_tokens` and `cost_usd`, which is returned if the provider said
+    /// it. Local models cost 0.
+    pub fn estimate_cost(&self, spec: &str, usage_json: &str) -> Result<f64, JsValue> {
+        let usage: TokenUsage =
+            serde_json::from_str(usage_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(estimate_cost_usd(&self.parse_spec(spec), &usage))
+    }
+
     /// Inspects inferred behavioral capabilities for any `provider/model` spec.
     pub fn inspect_model(&self, spec: &str) -> String {
-        let resolved = self
-            .custom_models
-            .iter()
-            .find(|c| c.alias == spec)
-            .map(|c| c.spec.as_str())
-            .unwrap_or(spec);
-        let parsed = ModelSpec::parse(resolved);
+        let parsed = self.parse_spec(spec);
         let caps = ModelCapabilities::infer(&parsed);
         serde_json::to_string(&json!({
             "spec": parsed.canonical_id(),
@@ -366,6 +375,12 @@ mod tests {
         assert!(added.contains("my-web-llm"));
         let inspected: Value = serde_json::from_str(&h.inspect_model("my-web-llm")).unwrap();
         assert_eq!(inspected["provider"], "compatible");
+
+        let cost = |spec: &str, usage: Value| h.estimate_cost(spec, &usage.to_string()).unwrap();
+        let usage = json!({ "input_tokens": 1000, "output_tokens": 1000 });
+        assert!(cost("openai/gpt-6.2-sol", usage) > 0.0);
+        let told = json!({ "input_tokens": 1, "output_tokens": 1, "cost_usd": 0.5 });
+        assert_eq!(cost("my-web-llm", told), 0.5);
     }
 
     #[test]

@@ -10,7 +10,8 @@ export interface Delta {
   text?: string;
   toolCalls?: ToolCallDelta[];
   thinking?: string;
-  tokens?: { input: number; output: number };
+  /** `cost` is in US dollars. Only some providers say it. */
+  tokens?: { input: number; output: number; cost?: number };
   /** The model reached its output limit in the middle of the reply. */
   cutOff?: boolean;
 }
@@ -100,7 +101,13 @@ function readEvent(event: any): Delta {
       signature: call.extra_content?.google?.thought_signature,
     })),
     cutOff: choice?.finish_reason === "length",
-    tokens: usage ? { input: usage.prompt_tokens ?? 0, output: usage.completion_tokens ?? 0 } : undefined,
+    tokens: usage
+      ? {
+          input: usage.prompt_tokens ?? 0,
+          output: usage.completion_tokens ?? 0,
+          ...(typeof usage.cost === "number" ? { cost: usage.cost } : {}),
+        }
+      : undefined,
   };
 }
 

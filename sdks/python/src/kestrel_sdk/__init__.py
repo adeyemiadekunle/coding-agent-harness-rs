@@ -7,6 +7,7 @@ from .client import (
     KestrelHttpClient,
     KestrelRpcError,
     PromptResult,
+    Question,
 )
 
 __version__ = "0.9.2"
@@ -16,6 +17,7 @@ __all__ = [
     "KestrelHttpClient",
     "KestrelRpcError",
     "PromptResult",
+    "Question",
     "CodeExecResult",
     "__version__",
 ]

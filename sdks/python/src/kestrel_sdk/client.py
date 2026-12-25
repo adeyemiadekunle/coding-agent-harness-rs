@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import inspect
 import json
+import logging
 import os
 import queue
 import subprocess
@@ -13,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import (
     Any,
     AsyncIterator,
+    Awaitable,
     Callable,
     Deque,
     Dict,
@@ -20,7 +23,10 @@ from typing import (
     List,
     Optional,
     Tuple,
+    Union,
 )
+
+_log = logging.getLogger("kestrel_sdk")
 
 
 class KestrelRpcError(RuntimeError):
@@ -43,6 +49,9 @@ class PromptResult:
     """Whether `stop()` ended the turn early."""
     unsent: List[str] = field(default_factory=list)
     """Messages given to `steer()` that the model never saw, because the turn was stopped."""
+    outcome: str = ""
+    """How the turn ended: `finished`, `step_limit`, `spending_limit`, `checks_failed` or
+    `stopped`. New versions can add others."""
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PromptResult":
@@ -54,7 +63,17 @@ class PromptResult:
             session_id=str(data.get("session_id", "")),
             stopped=bool(data.get("stopped", False)),
             unsent=list(data.get("unsent", [])),
+            outcome=str(data.get("outcome", "")),
         )
+
+
+@dataclass
+class Question:
+    """Something that the model wants the user to decide."""
+
+    text: str
+    options: List[str]
+    """Answers to choose from, the one the model recommends first."""
 
 
 @dataclass
@@ -199,9 +218,18 @@ class KestrelClient:
         binary_path: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
         timeout: Optional[float] = 120.0,
+        max_cost_usd: Optional[float] = None,
+        on_question: Optional[Callable[[Question], Optional[str]]] = None,
     ) -> None:
         """`timeout` limits each RPC in seconds, except prompts and Code Mode runs, which take
-        their own `timeout` argument and by default may run as long as they need."""
+        their own `timeout` argument and by default may run as long as they need.
+
+        `max_cost_usd` stops the session, with its subagents, when it has cost that much. The
+        cost is estimated from list prices.
+
+        `on_question` lets the model ask the user something. It returns one of the options, other
+        words, or None for no answer. The turn waits for it as long as it takes. It runs in a
+        thread of its own. Without it, the model decides by itself."""
         self._workspace = workspace
         self._model = model
         self._mode = mode
@@ -212,6 +240,8 @@ class KestrelClient:
         self._binary_path = binary_path or os.environ.get("KESTREL_BIN") or "kestrel"
         self._extra_env = dict(env or {})
         self._timeout = timeout
+        self._max_cost_usd = max_cost_usd
+        self._on_question = on_question
 
         self._proc: Optional[subprocess.Popen[str]] = None
         self._write_lock = threading.Lock()
@@ -253,6 +283,8 @@ class KestrelClient:
             args.extend(["--base-url", str(self._base_url)])
         if self._config_path:
             args.extend(["--config", str(self._config_path)])
+        if self._max_cost_usd is not None:
+            args.extend(["--max-cost", str(self._max_cost_usd)])
         args.extend(["serve", "--stdio"])
 
         proc_env = os.environ.copy()
@@ -364,9 +396,10 @@ class KestrelClient:
                 self._event_queue.put((ev, listeners))
             return
 
-        if method == "tool.invoke" and "id" in msg:
+        if method in ("tool.invoke", "question.ask") and "id" in msg:
+            is_tool = method == "tool.invoke"
             threading.Thread(
-                target=self._dispatch_host_tool,
+                target=self._dispatch_host_tool if is_tool else self._dispatch_question,
                 args=(msg["id"], msg.get("params") or {}),
                 daemon=True,
             ).start()
@@ -406,6 +439,20 @@ class KestrelClient:
             self._write_json(reply)
         except KestrelRpcError:
             pass  # the client was closed while the tool ran
+
+    def _dispatch_question(self, req_id: Any, params: Dict[str, Any]) -> None:
+        answer = None
+        if self._on_question is not None:
+            question = Question(str(params.get("text", "")), list(params.get("options", [])))
+            try:
+                answer = self._on_question(question)
+            except Exception:
+                _log.exception("on_question failed, so the model gets no answer")
+        result = {"answer": None if answer is None else str(answer)}
+        try:
+            self._write_json({"jsonrpc": "2.0", "id": req_id, "result": result})
+        except KestrelRpcError:
+            pass  # the client was closed while the user thought about it
 
     def rpc(
         self,
@@ -467,7 +514,12 @@ class KestrelClient:
         try:
             res = self.rpc(
                 "session.prompt",
-                {"prompt": prompt_text, "expand_commands": expand_commands, "queue": queue},
+                {
+                    "prompt": prompt_text,
+                    "expand_commands": expand_commands,
+                    "queue": queue,
+                    "questions": self._on_question is not None,
+                },
                 timeout=timeout,
             )
             return PromptResult.from_dict(res)
@@ -592,6 +644,11 @@ class KestrelClient:
             timeout=None if queue else _DEFAULT_TIMEOUT,
         )
 
+    def set_max_cost(self, usd: Optional[float]) -> None:
+        """Changes what the session may cost in total, or removes the limit with None. This is
+        how to go on after `spending_limit`. It fails while a turn runs."""
+        self.rpc("session.set_max_cost", {"max_cost_usd": usd})
+
     def repo_map(
         self, *, query: Optional[str] = None, max_tokens: int = 1024
     ) -> str:
@@ -660,8 +717,33 @@ class KestrelClient:
 class AsyncKestrelClient:
     """Asyncio wrapper over `KestrelClient` with `async with` and `async for` streaming."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self._sync = KestrelClient(*args, **kwargs)
+    def __init__(
+        self,
+        *args: Any,
+        on_question: Optional[
+            Callable[[Question], Union[Optional[str], Awaitable[Optional[str]]]]
+        ] = None,
+        **kwargs: Any,
+    ) -> None:
+        """Takes what `KestrelClient` takes. `on_question` can also be an `async def`, which then
+        runs in the event loop of the prompt."""
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+        def ask(question: Question) -> Optional[str]:
+            assert on_question is not None
+            answer = on_question(question)
+            if not inspect.isawaitable(answer):
+                return answer
+
+            async def wait() -> Optional[str]:
+                return await answer
+
+            assert self._loop is not None
+            return asyncio.run_coroutine_threadsafe(wait(), self._loop).result()
+
+        self._sync = KestrelClient(
+            *args, on_question=None if on_question is None else ask, **kwargs
+        )
 
     async def info(self) -> Dict[str, Any]:
         return await asyncio.to_thread(self._sync.info)
@@ -669,6 +751,7 @@ class AsyncKestrelClient:
     async def prompt(
         self, prompt_text: str, *, expand_commands: bool = True, queue: bool = False
     ) -> PromptResult:
+        self._loop = asyncio.get_running_loop()
         return await asyncio.to_thread(
             self._sync.prompt, prompt_text, expand_commands=expand_commands, queue=queue
         )
@@ -682,10 +765,13 @@ class AsyncKestrelClient:
     async def switch_model(self, model: str, *, queue: bool = False) -> Dict[str, Any]:
         return await asyncio.to_thread(self._sync.switch_model, model, queue=queue)
 
+    async def set_max_cost(self, usd: Optional[float]) -> None:
+        await asyncio.to_thread(self._sync.set_max_cost, usd)
+
     async def stream_prompt(
         self, prompt_text: str, *, expand_commands: bool = True
     ) -> AsyncIterator[Dict[str, Any]]:
-        loop = asyncio.get_running_loop()
+        self._loop = loop = asyncio.get_running_loop()
         q: "asyncio.Queue[Tuple[str, Any]]" = asyncio.Queue()
 
         def worker() -> None:

@@ -20,6 +20,7 @@ const COMMANDS: Record<string, [usage: string, help: string, run: (rest: string)
   "/files": ["/files", "list the files", async () => note([...(await workspace.files()).keys()].join("\n"))],
   "/diff": ["/diff", "show what the last turn changed", showDiff],
   "/undo": ["/undo", "take back the last turn's changes", async () => note((await agent.undo()) ? "Taken back." : "Nothing to undo.")],
+  "/limit": ["/limit <dollars>", "stop when the replies have cost that much, or off", setLimit],
   "/script": ["/script <code>", "run a script yourself, e.g. /script return tools.list_files({}).lines()", runScript],
   "/clear": ["/clear", "start a new conversation, and keep the files", clear],
   "/reset": ["/reset", "start again, with the first files", reset],
@@ -41,6 +42,8 @@ let spec = "demo";
 let kestrelSpec = "demo";
 let model: Model = demoModel;
 let running: AbortController | undefined;
+/** Takes the next message as the answer to the model's question. */
+let answer: ((text: string) => void) | undefined;
 /** How long to wait for a model before saying that it is slow. */
 const SLOW_MS = 10_000;
 const history: string[] = [];
@@ -87,6 +90,19 @@ async function listModels() {
   if (!openRouter.savedKey()) note("With an OpenRouter key there are more, some of them free: /key");
 }
 
+function setLimit(amount: string) {
+  if (amount === "off") {
+    agent.maxCost = undefined;
+    return note("There is no limit any more.");
+  }
+  const limit = Number(amount.replace("$", ""));
+  if (amount && !(limit > 0)) return problem("Give an amount in US dollars, such as /limit 0.50, or off.");
+  if (amount) agent.maxCost = limit;
+  const { cost, maxCost } = agent;
+  note(`${maxCost ? `The limit is $${maxCost}` : "There is no limit"}, and the replies have cost ${dollars(cost)}.`);
+  if (!spec.startsWith("openrouter/")) note("Only OpenRouter says what a reply costs, so other models do not count.");
+}
+
 async function showDiff() {
   const before = agent.previousFiles;
   const changes = before ? compare(before, await workspace.files()) : [];
@@ -107,7 +123,9 @@ function clear() {
 
 function reset() {
   workspace = new Workspace(PROJECT);
+  const { cost, maxCost } = agent ?? {};
   agent = new Agent(kestrel, workspace);
+  Object.assign(agent, { cost: cost ?? 0, maxCost });
   log.replaceChildren();
   note("A small project with a failing test is ready. Type /help for commands.");
   if (spec === "demo") {
@@ -119,6 +137,7 @@ function reset() {
 // ---- Turns ----
 
 async function submit(line: string) {
+  if (line && answer) return answer(line);
   if (!line || running) return;
   history.push(line);
   recalled = history.length;
@@ -191,10 +210,31 @@ function listener(onOutput: () => void): Listener {
     toolStart: ({ name, arguments: args }) => {
       onOutput();
       shown = "";
+      card = undefined;
+      if (name === "ask_user") return;
       card = toolCard(name, String(args.command ?? args.code ?? args.path ?? args.pattern ?? ""));
     },
     toolEnd: (result) => card?.finish(result),
+    ask: askUser,
   };
+}
+
+/** The options become buttons. Their numbers work too, and so do other words. */
+async function askUser(question: string, options: string[], signal: AbortSignal): Promise<string> {
+  add("div", "reply", [question, ...options.map((option, i) => `${i + 1}. ${option}`)].join("\n"));
+  suggest(...options);
+  const said = await new Promise<string>((resolve) => {
+    answer = resolve;
+    signal.addEventListener("abort", () => resolve(""), { once: true });
+    showStatus();
+  });
+  answer = undefined;
+  suggest();
+  showStatus();
+  input.value = "";
+  const choice = /^\d+$/.test(said) ? (options[Number(said) - 1] ?? said) : said;
+  if (choice) add("div", "user", choice);
+  return choice;
 }
 
 // ---- What is on screen ----
@@ -281,10 +321,14 @@ function suggest(...lines: string[]) {
 
 function showStatus() {
   const { input: sent, output: received } = agent.tokens;
-  const parts = [running ? "working, Esc stops" : "ready", spec === "demo" ? "demo model" : spec];
+  const doing = answer ? "waiting for your answer" : running ? "working, Esc stops" : "ready";
+  const parts = [doing, spec === "demo" ? "demo model" : spec];
   if (sent + received) parts.push(`${sent.toLocaleString("en")} tokens in, ${received.toLocaleString("en")} out`);
+  if (agent.cost) parts.push(dollars(agent.cost));
   $("status").textContent = parts.join(" · ");
 }
+
+const dollars = (usd: number) => `$${usd.toFixed(usd < 0.1 ? 4 : 2)}`;
 
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 

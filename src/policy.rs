@@ -108,6 +108,51 @@ impl Question {
     }
 }
 
+/// Answers questions of the model with a function. Everything else is up to another handler.
+pub struct AnswerHandler {
+    approval: Arc<dyn ApprovalHandler>,
+    answer: Box<AnswerFn>,
+}
+
+type AnswerFn = dyn Fn(&Question) -> Option<String> + Send + Sync;
+
+impl AnswerHandler {
+    /// `answer` returns one of the options, other words, or `None` for no answer.
+    pub fn new(
+        approval: Arc<dyn ApprovalHandler>,
+        answer: impl Fn(&Question) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            approval,
+            answer: Box::new(answer),
+        }
+    }
+}
+
+impl ApprovalHandler for AnswerHandler {
+    fn confirm(&self, action_summary: &str) -> bool {
+        self.approval.confirm(action_summary)
+    }
+
+    fn decide(&self, action_summary: &str) -> ApprovalDecision {
+        self.approval.decide(action_summary)
+    }
+
+    fn can_ask(&self) -> bool {
+        self.approval.can_ask()
+    }
+
+    fn can_answer(&self) -> bool {
+        true
+    }
+
+    fn ask(&self, question: &Question) -> Option<String> {
+        let answer = (self.answer)(question)?;
+        let answer = answer.trim();
+        (!answer.is_empty()).then(|| answer.to_string())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AutoApprovalHandler {
     pub allow: bool,

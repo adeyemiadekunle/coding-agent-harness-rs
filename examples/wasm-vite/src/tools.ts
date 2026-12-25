@@ -22,6 +22,14 @@ export const FILE_TOOLS = [
 ];
 
 export const TOOLS = [
+  tool(
+    "ask_user",
+    "Ask the user to choose, and wait for the answer. Only for a decision that is theirs and changes " +
+      "what you do. Not for what you can find out yourself, for small choices with a usual answer, or " +
+      "for permission to go on. Give 2 to 6 short options, the one you recommend first.",
+    { question: text, options: { type: "array", items: text, minItems: 2, maxItems: 6 } },
+    ["question", "options"],
+  ),
   tool("bash", "Run a command in the project's folder. There is no network.", { command: text }, ["command"]),
   ...FILE_TOOLS,
   tool(

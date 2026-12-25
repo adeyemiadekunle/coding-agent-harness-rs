@@ -2,7 +2,9 @@
 //! CI pipelines, IDE extensions, and custom developer tools.
 
 use anyhow::Result;
-pub use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent};
+pub use kestrel::agent::{
+    AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent, TurnOutcome,
+};
 pub use kestrel::commands::{CommandRegistry, CommandSource, SlashCommand};
 pub use kestrel::config::{CatalogItem, HarnessConfig, ModelProfile};
 pub use kestrel::hooks::{AuditEntry, AuditLogger, HookConfig, HookEvent, HookRunner};
@@ -19,7 +21,9 @@ pub use kestrel::plugins::{
     PluginManager, PluginManifest, PluginRecord, PluginScope, PluginTrustStatus,
     TrustedPluginsStore,
 };
-pub use kestrel::policy::{PermissionMode, WorkspacePolicy};
+pub use kestrel::policy::{
+    AnswerHandler, ApprovalHandler, PermissionMode, Question, WorkspacePolicy,
+};
 pub use kestrel::router::ModelRouter;
 pub use kestrel::sandbox::SandboxMode;
 use kestrel::server::{handle_http_daemon_request, handle_jsonrpc_line};
@@ -102,8 +106,12 @@ pub struct TurnResult {
     pub turns_completed: usize,
     pub usage: TokenUsage,
     pub estimated_cost_usd: f64,
+    /// Whether the model finished, or why it had to stop.
+    pub outcome: TurnOutcome,
     pub events: Vec<HarnessEvent>,
 }
+
+type AnswerFn = Box<dyn Fn(&Question) -> Option<String> + Send + Sync>;
 
 /// Fluent builder for constructing an embedded `HeadlessHarness` (also aliased as `KestrelClientBuilder`).
 pub type KestrelClientBuilder = HeadlessHarnessBuilder;
@@ -136,6 +144,7 @@ pub struct HeadlessHarnessBuilder {
     plugin_dirs: Vec<PathBuf>,
     trust_store_path: Option<PathBuf>,
     trust_workspace: bool,
+    on_question: Option<AnswerFn>,
 }
 
 impl HeadlessHarnessBuilder {
@@ -165,6 +174,7 @@ impl HeadlessHarnessBuilder {
             plugin_dirs: Vec::new(),
             trust_store_path: None,
             trust_workspace: false,
+            on_question: None,
         }
     }
 
@@ -216,6 +226,16 @@ impl HeadlessHarnessBuilder {
 
     /// Context size at which to compact the conversation (default 200,000 tokens, at most 80% of
     /// the model's window).
+    /// Lets the model ask the user something. `answer` returns one of the options, other words, or
+    /// `None` for no answer, and the turn waits for it.
+    pub fn on_question(
+        mut self,
+        answer: impl Fn(&Question) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.on_question = Some(Box::new(answer));
+        self
+    }
+
     pub fn compact_at_tokens(mut self, tokens: usize) -> Self {
         self.compact_at_tokens = Some(tokens);
         self
@@ -393,6 +413,9 @@ impl HeadlessHarnessBuilder {
         let mut policy = WorkspacePolicy::new(self.workspace.clone(), perm_mode)?;
         policy.sandbox_mode = self.sandbox_mode.unwrap_or(config.sandbox_mode);
         policy.use_config(&config);
+        if let Some(answer) = self.on_question {
+            policy.approval = Arc::new(AnswerHandler::new(policy.approval.clone(), answer));
+        }
 
         let agent_cfg = AgentConfig {
             max_steps: self.max_steps.unwrap_or(config.max_steps),
@@ -498,6 +521,12 @@ impl HeadlessHarness {
         self.inner.switch_model(&resolved, opts)
     }
 
+    /// Changes what the session may cost in total, in US dollars, or removes the limit. This is how
+    /// to go on after [`TurnOutcome::SpendingLimit`].
+    pub fn set_max_cost(&mut self, usd: Option<f64>) {
+        self.inner.config.max_cost_usd = usd;
+    }
+
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {
         self.inner.set_permission_mode(mode);
     }
@@ -590,17 +619,21 @@ impl HeadlessHarness {
     pub fn prompt(&mut self, instruction: &str) -> Result<TurnResult> {
         let sink = CollectingEventSink::default();
         let reply = self.inner.run_prompt(instruction, Vec::new(), &sink)?;
-        let events = sink.events.lock().unwrap().clone();
-        let usage = self.inner.session.total_usage;
-        let cost = self.inner.session.total_cost_usd;
-        Ok(TurnResult {
+        let events = sink.events.into_inner().unwrap();
+        Ok(self.turn_result(reply, events))
+    }
+
+    fn turn_result(&self, reply: String, events: Vec<HarnessEvent>) -> TurnResult {
+        let session = &self.inner.session;
+        TurnResult {
             reply,
             model: self.inner.client.spec.canonical_id(),
-            turns_completed: self.inner.session.turns_completed,
-            usage,
-            estimated_cost_usd: cost,
+            turns_completed: session.turns_completed,
+            usage: session.total_usage,
+            estimated_cost_usd: session.total_cost_usd,
+            outcome: self.inner.outcome,
             events,
-        })
+        }
     }
 
     /// Runs a prompt turn while streaming every `HarnessEvent` to a user callback.
@@ -610,16 +643,7 @@ impl HeadlessHarness {
     {
         let sink = CallbackSink(on_event);
         let reply = self.inner.run_prompt(instruction, Vec::new(), &sink)?;
-        let usage = self.inner.session.total_usage;
-        let cost = self.inner.session.total_cost_usd;
-        Ok(TurnResult {
-            reply,
-            model: self.inner.client.spec.canonical_id(),
-            turns_completed: self.inner.session.turns_completed,
-            usage,
-            estimated_cost_usd: cost,
-            events: Vec::new(),
-        })
+        Ok(self.turn_result(reply, Vec::new()))
     }
 
     /// Executes a TypeScript/JS Code Mode script directly in the workspace sandbox.

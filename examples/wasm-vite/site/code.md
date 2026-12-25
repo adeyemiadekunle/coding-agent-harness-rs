@@ -50,6 +50,8 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
+From version 0.10.0 on, `.on_question(|question| …)` lets the model ask your user something, and `.max_cost_usd(2.0)` stops a session when it has cost that much. `turn.outcome` says whether it did.
+
 [docs.rs](https://docs.rs/kestrel-sdk) describes everything else.
 
 ## Browsers (WebAssembly)
@@ -76,6 +78,8 @@ const result = kestrel.execute_code(
 );
 console.log(JSON.parse(result));
 ```
+
+From version 0.10.0 on, `kestrel.estimate_cost(model, usage)` tells what a reply cost, so that your agent can stop at a limit. Questions to the user are a tool like any other that you give the model.
 
 The [demo on this site](../) is a whole coding agent made with it. [Its source](https://github.com/adeyemiadekunle/kestrel/tree/main/examples/wasm-vite) is a good place to start.
 
