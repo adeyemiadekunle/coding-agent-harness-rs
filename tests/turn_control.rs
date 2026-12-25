@@ -300,6 +300,31 @@ struct Rpc {
 }
 
 impl Rpc {
+    fn start(dir: &TempDir, home: &TempDir, model: &Model) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kestrel"))
+            .args([
+                "--no-stream",
+                "-m",
+                "openai/a",
+                "--base-url",
+                &model.url,
+                "serve",
+                "--stdio",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("KESTREL_CREDENTIAL_STORE", "file")
+            .env("OPENAI_API_KEY", "test-key")
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        Self { child, lines }
+    }
+
     fn send(&mut self, id: u32, method: &str, params: Value) {
         let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         writeln!(self.child.stdin.as_mut().unwrap(), "{request}").unwrap();
@@ -323,28 +348,7 @@ fn json_rpc_steers_queues_and_stops() {
         TempDir::new().unwrap(),
         Model::start(),
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kestrel"))
-        .args([
-            "--no-stream",
-            "-m",
-            "openai/a",
-            "--base-url",
-            &model.url,
-            "serve",
-            "--stdio",
-        ])
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap())
-        .env("HOME", home.path())
-        .env("KESTREL_CREDENTIAL_STORE", "file")
-        .env("OPENAI_API_KEY", "test-key")
-        .current_dir(dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut rpc = Rpc { child, lines };
+    let mut rpc = Rpc::start(&dir, &home, &model);
 
     // Sent at once: the steering must wait for the prompt to start.
     rpc.send(1, "session.prompt", json!({ "prompt": "hi" }));
@@ -406,5 +410,67 @@ fn json_rpc_steers_queues_and_stops() {
     rpc.send(10, "session.steer", json!({ "message": "late" }));
     assert_eq!(rpc.reply()["result"]["accepted"], false);
     drop(rpc.child.stdin.take());
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[test]
+fn json_rpc_passes_questions_on_to_the_program() {
+    let (dir, home, model) = (
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        Model::start(),
+    );
+    let mut rpc = Rpc::start(&dir, &home, &model);
+    let question = json!({ "question": "Which color?", "options": ["Red", "Blue"] });
+    let answer = |rpc: &mut Rpc, id: &Value, text: &str| {
+        let answer = json!({ "jsonrpc": "2.0", "id": id, "result": { "answer": text } });
+        writeln!(rpc.child.stdin.as_mut().unwrap(), "{answer}").unwrap();
+    };
+
+    // A program that does not say so cannot answer.
+    rpc.send(1, "session.prompt", json!({ "prompt": "hi" }));
+    assert!(!model.say("one")["tools"].to_string().contains("ask_user"));
+    assert_eq!(rpc.reply()["result"]["outcome"], "finished");
+
+    let ask = json!({ "prompt": "hi", "questions": true });
+    rpc.send(2, "session.prompt", ask.clone());
+    model.call("ask_user", question.clone());
+    let asked = rpc.reply();
+    assert_eq!(asked["method"], "question.ask");
+    let expected = json!({ "text": "Which color?", "options": ["Red", "Blue"] });
+    assert_eq!(asked["params"], expected);
+    answer(&mut rpc, &asked["id"], " Green ");
+    let told = model.say("two")["messages"].to_string();
+    assert!(told.contains("The user answered: Green"), "{told}");
+    assert_eq!(rpc.reply()["result"]["reply"], "two");
+
+    // A stop does not wait for the answer, and one that comes too late does no harm.
+    rpc.send(3, "session.prompt", ask.clone());
+    model.call("ask_user", question.clone());
+    let asked = rpc.reply();
+    rpc.send(4, "session.stop", json!({}));
+    let mut replies = [rpc.reply(), rpc.reply()];
+    replies.sort_by_key(|r| r["id"].as_u64());
+    assert_eq!(replies[0]["result"]["outcome"], "stopped");
+    answer(&mut rpc, &asked["id"], "Red");
+
+    for (limit, is_fine) in [(json!(0), false), (json!("1"), false), (json!(2.5), true)] {
+        rpc.send(5, "session.set_max_cost", json!({ "max_cost_usd": limit }));
+        assert_eq!(rpc.reply()["error"].is_null(), is_fine, "{limit}");
+    }
+    rpc.send(6, "session.set_max_cost", json!({ "max_cost_usd": null }));
+    assert!(rpc.reply()["result"]["max_cost_usd"].is_null());
+
+    // Once the input has ended, nobody can answer.
+    rpc.send(7, "session.prompt", ask);
+    let (_, mut stream) = model.next();
+    drop(rpc.child.stdin.take());
+    std::thread::sleep(Duration::from_millis(200));
+    let function = json!({ "name": "ask_user", "arguments": question.to_string() });
+    let call = json!({ "id": "c1", "type": "function", "function": function });
+    let message = json!({ "role": "assistant", "content": "", "tool_calls": [call] });
+    Model::answer(&mut stream, message);
+    let told = model.say("three")["messages"].to_string();
+    assert!(told.contains("The user gave no answer"), "{told}");
     assert!(rpc.child.wait().unwrap().success());
 }

@@ -129,3 +129,28 @@ fn each_agent_uses_the_keys_of_its_own_project() {
         assert_eq!(options.api_key.as_deref(), Some(key));
     }
 }
+
+#[test]
+fn a_program_can_answer_questions_and_limit_the_cost() {
+    use kestrel_sdk::{Question, TurnOutcome};
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut harness = HeadlessHarness::builder(dir.path())
+        .model("mock/echo")
+        .max_cost_usd(1.0)
+        .on_question(|question| question.options.last().cloned())
+        .build()
+        .unwrap();
+    let approval = harness.inner().policy.approval.clone();
+    let question = Question::new("Which?", vec!["A".into(), "B".into()]);
+    assert!(approval.can_answer());
+    assert_eq!(approval.ask(&question).as_deref(), Some("B"));
+
+    assert_eq!(harness.prompt("hi").unwrap().outcome, TurnOutcome::Finished);
+    let offered = |h: &HeadlessHarness| h.inner().tools.get("ask_user").is_some();
+    assert!(offered(&harness));
+    harness.inner_mut().session.total_cost_usd = 1.0;
+    let limited = harness.prompt("hi").unwrap();
+    assert_eq!(limited.outcome, TurnOutcome::SpendingLimit);
+    harness.set_max_cost(None);
+    assert_eq!(harness.prompt("hi").unwrap().outcome, TurnOutcome::Finished);
+}

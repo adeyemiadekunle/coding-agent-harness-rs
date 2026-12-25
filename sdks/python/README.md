@@ -42,6 +42,26 @@ client.stop()                                   # ends the turn; its result has 
 
 `client.prompt(..., queue=True)` also waits for the running turn, and is dropped if that turn is stopped. Do not queue from inside a host tool: the turn waits for the tool, so neither would end.
 
+## Questions and a spending limit
+
+These need Kestrel 0.10.0. With `on_question`, the model can ask the user something while it works, such as which of two behaviours they want:
+
+```python
+def ask(question):
+    print(question.text, question.options)
+    return input("> ") or None  # one of the options, other words, or None for no answer
+
+with KestrelClient(workspace=".", max_cost_usd=2.00, on_question=ask) as client:
+    result = client.prompt("Add a dark mode")
+    if result.outcome == "spending_limit":
+        client.set_max_cost(5.00)       # for the whole session; None removes the limit
+        client.prompt("Go on")
+```
+
+The turn waits for the answer as long as it takes. `AsyncKestrelClient` also takes an `async def`. Without `on_question`, the model decides by itself.
+
+`outcome` is `finished`, `step_limit`, `spending_limit`, `checks_failed` or `stopped`. Costs are estimated from list prices.
+
 ## HTTP daemon
 
 `kestrel serve --http` requires a bearer token. It prints one at startup unless `KESTREL_HTTP_TOKEN` is set, which this client also reads:
@@ -52,3 +72,5 @@ from kestrel_sdk import KestrelHttpClient
 client = KestrelHttpClient("http://127.0.0.1:7788", token="...")
 print(client.prompt("Check diagnostics").reply)
 ```
+
+Set a spending limit when you start it: `kestrel --max-cost 2 serve --http 127.0.0.1:7788`. The model cannot ask questions over HTTP.

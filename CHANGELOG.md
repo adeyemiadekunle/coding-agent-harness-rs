@@ -9,9 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - A GitHub Action, `adeyemiadekunle/kestrel`, for workflows on Linux and macOS, such as [reviewing pull requests](https://adeyemiadekunle.github.io/kestrel/code/#github-actions). It only reads unless you allow more, and stops at $5 unless you choose another limit.
-- The model can ask you to decide something while it works, such as which of two behaviours you want. You choose an answer, or write your own in the terminal. It works in the terminal app, `kestrel repl`, `kestrel run` in a terminal, and editors. Without anybody to answer, as in a script, the model does not get this tool.
+- The model can ask you to decide something while it works, such as which of two behaviours you want. You choose an answer, or write your own in the terminal. It works in the terminal app, `kestrel repl`, `kestrel run` in a terminal, editors and your own programs. Without anybody to answer, as in a script, the model does not get this tool.
 - A spending limit: `max_cost_usd` in the settings, `--max-cost` or `/limit` stop a session, with its subagents, when it has cost that much. The model is told shortly before, so it can leave the code in a working state. `kestrel run` then ends with code 3, and the `outcome` of `turn_finished` is `spending_limit`.
-- For Rust programs: `ApprovalHandler::ask` and `can_answer` for questions of the model, `ChannelApprovalHandler::with_questions`, and `max_cost_usd` in `AgentConfig` and the SDK.
+- Questions and the spending limit in every package:
+  - Python and Node.js: `on_question`/`onQuestion`, `max_cost_usd`/`maxCostUsd`, `set_max_cost`/`setMaxCost`, and the `outcome` of a prompt.
+  - Rust: `on_question`, `max_cost_usd`, `set_max_cost` and `TurnResult::outcome` in the SDK, and `ApprovalHandler::ask`, `AnswerHandler` and `ChannelApprovalHandler::with_questions` for your own interface.
+  - `kestrel serve --stdio`: `questions` in `session.prompt`, the request `question.ask`, and `session.set_max_cost`.
+  - WebAssembly: `estimate_cost` tells what a reply cost.
+  - The demo on the website: the model can ask you, and `/limit` stops it when an OpenRouter model has cost that much.
 - `/redo` brings back what `/undo` took back last. It works in the terminal app, `kestrel repl`, editors, the Rust and Python SDKs, and as `session.redo` in `kestrel serve`.
 - The terminal app keeps every command and script that the model runs in the conversation, also those of subagents. Each shows its start, its result, and the end of its output if it failed. Ctrl+O shows all of them in full. Until now a command was replaced by one line of its output.
 - Kestrel can remember what you correct: lasting rules and preferences, for this project or for all of them. It tells you each time it does, and does not save passwords or keys. What you want in all projects, and the newest or most important rules of this one, now reach the model whatever you ask.

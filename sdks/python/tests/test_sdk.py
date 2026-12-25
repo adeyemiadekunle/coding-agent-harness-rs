@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import os
 import pathlib
@@ -8,12 +9,18 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable
+from typing import Callable, Iterator, List, Optional, Tuple
 
 import re
 import subprocess
 
-from kestrel_sdk import AsyncKestrelClient, KestrelClient, KestrelHttpClient, KestrelRpcError
+from kestrel_sdk import (
+    AsyncKestrelClient,
+    KestrelClient,
+    KestrelHttpClient,
+    KestrelRpcError,
+    Question,
+)
 
 
 def resolve_kestrel_binary() -> str:
@@ -29,7 +36,103 @@ def resolve_kestrel_binary() -> str:
     return "kestrel"
 
 
+@contextlib.contextmanager
+def scripted_model(answer: Callable[[int], dict]) -> Iterator[Tuple[str, List[str]]]:
+    """A model that gives `answer(n)` to request n. Yields its address, and what it was asked."""
+    asked: List[str] = []
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            asked.append(self.rfile.read(int(self.headers["content-length"])).decode())
+            choice = {"delta": answer(len(asked) - 1), "finish_reason": "stop"}
+            usage = {"prompt_tokens": 100_000, "completion_tokens": 0}
+            event = json.dumps({"choices": [choice], "usage": usage})
+            body = f"data: {event}\n\ndata: [DONE]\n\n".encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", asked
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def tool_call(name: str, args: dict) -> dict:
+    function = {"name": name, "arguments": json.dumps(args)}
+    return {"tool_calls": [{"index": 0, "id": "c", "type": "function", "function": function}]}
+
+
+def ask_then_finish(n: int) -> dict:
+    question = {"question": "Which color?", "options": ["Red", "Blue"]}
+    return tool_call("ask_user", question) if n % 2 == 0 else {"content": "Done."}
+
+
 class TestPythonKestrelSdk(unittest.TestCase):
+    def test_the_user_can_answer_questions_of_the_model(self) -> None:
+        answers = ["Blue", None]
+
+        def answer(question: Question) -> Optional[str]:
+            self.assertEqual(question, Question("Which color?", ["Red", "Blue"]))
+            return answers.pop(0)  # The third time, there is none left, which is an error.
+
+        async def answer_later(question: Question) -> str:
+            await asyncio.sleep(0.01)
+            return question.options[0]
+
+        async def ask_async(options: dict) -> None:
+            async with AsyncKestrelClient(on_question=answer_later, **options) as client:
+                self.assertEqual((await client.prompt("go")).reply, "Done.")
+
+        with tempfile.TemporaryDirectory() as ws, scripted_model(ask_then_finish) as (url, asked):
+            options = {
+                "workspace": ws,
+                "model": "openai/a",
+                "base_url": url,
+                "api_key": "test-key",
+                "binary_path": resolve_kestrel_binary(),
+            }
+            with KestrelClient(on_question=answer, **options) as client:
+                client.prompt("go")
+                self.assertIn("The user answered: Blue", asked[-1])
+                client.prompt("go")
+                self.assertIn("gave no answer", asked[-1])
+                with self.assertLogs("kestrel_sdk", "ERROR"):
+                    self.assertEqual(client.prompt("go").outcome, "finished")
+            asyncio.run(ask_async(options))
+            self.assertIn("The user answered: Red", asked[-1])
+            with KestrelClient(**options) as client:
+                list(client.stream_prompt("go"))
+            self.assertNotIn("Ask the user to choose", asked[-1])
+
+    def test_a_session_stops_at_its_spending_limit(self) -> None:
+        def look(n: int) -> dict:
+            return tool_call("glob_files", {"pattern": f"*.{n}"}) if n < 3 else {"content": "Done."}
+
+        with tempfile.TemporaryDirectory() as ws, scripted_model(look) as (url, asked):
+            with KestrelClient(
+                workspace=ws,
+                model="openai/gpt-6.2-sol",
+                base_url=url,
+                api_key="test-key",
+                binary_path=resolve_kestrel_binary(),
+                max_cost_usd=0.001,
+            ) as client:
+                self.assertEqual(client.prompt("go").outcome, "spending_limit")
+                self.assertEqual(len(asked), 1)
+                with self.assertRaisesRegex(KestrelRpcError, "more than 0"):
+                    client.set_max_cost(0)
+                client.set_max_cost(None)
+                self.assertEqual(client.prompt("go on").outcome, "finished")
+
     def test_sync_client_streaming_callbacks_skills_commands_and_memory(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kestrel-py-sdk-") as tmp:
             ws = pathlib.Path(tmp)

@@ -212,7 +212,9 @@ pub enum StopReason {
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
     pub reasoning_tokens: u64,
+    #[serde(default)]
     pub cached_tokens: u64,
     /// The part of the input that was put into the cache, where the provider charges more for that.
     #[serde(default)]

@@ -24,6 +24,7 @@ function setUp() {
     thinking: () => {},
     toolStart: (call) => seen.push(`[${call.name}]`),
     toolEnd: (result) => seen.push(result.is_error ? "[error]" : "[ok]"),
+    ask: async () => "",
   };
   return { agent: new Agent(kestrel, workspace), workspace, seen, on, signal: new AbortController().signal };
 }
@@ -90,7 +91,7 @@ test("a provider's own tool calls arrive in pieces and go back in its format", a
   };
   await agent.run("Go", "gemini/gemini-4-neon", model, on, signal);
   assert.equal((await workspace.files()).get("a.txt"), "hi");
-  assert.equal(asked[0].tools?.length, 7);
+  assert.equal(asked[0].tools?.length, 8);
   const [calls, first, second] = asked[1].messages.slice(-3) as any[];
   assert.equal(calls.tool_calls[0].extra_content.google.thought_signature, "sig");
   assert.deepEqual([first.role, first.tool_call_id], ["tool", calls.tool_calls[0].id]);
@@ -123,4 +124,37 @@ test("a question holds the first edit back once", async () => {
     assert.equal(asked.length, sent.length, prompt);
     assert.equal(!(await workspace.run("cat a.txt")).is_error, edited, prompt);
   }
+});
+
+test("the model can ask the user to decide", async () => {
+  const { agent, seen, on, signal } = setUp();
+  const answers = ["Keep both", ""];
+  const asking: Listener = {
+    ...on,
+    ask: async (question, options) => {
+      seen.push(`${question} ${options.join("/")}`);
+      return answers.shift() ?? "";
+    },
+  };
+  const ask = (...options: string[]) => call("ask_user", { question: "Which one?", options });
+  const { model, asked } = replies(ask("Old", "New", "New") + ask("A", "B") + ask("Only one"), "Done.");
+  await agent.run("Go", "demo", model, asking, signal);
+  assert.match(seen.join(""), /Which one\? Old\/New\[ok\]/);
+  const results = asked[1].messages.slice(-3).map((m) => m.content).join("\n");
+  assert.match(results, /answered: Keep both[^]*gave no answer[^]*2 to 6 different options/);
+});
+
+test("the agent stops when the replies have cost as much as they may", async () => {
+  const { agent, on, signal } = setUp();
+  let asked = 0;
+  const model: Model = async function* () {
+    asked++;
+    yield { text: call("bash", { command: "true" }), tokens: { input: 1, output: 1, cost: 0.2 } };
+  };
+  agent.maxCost = 0.5;
+  await assert.rejects(agent.run("Go", "demo", model, on, signal), /limit of \$0\.5/);
+  assert.equal(asked, 3);
+  agent.maxCost = 0.7;
+  await assert.rejects(agent.run("Go on", "demo", model, on, signal), /limit of \$0\.7/);
+  assert.equal(asked, 4);
 });

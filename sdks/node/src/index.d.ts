@@ -11,7 +11,34 @@ export interface KestrelConnectOptions {
   configPath?: string;
   binaryPath?: string;
   env?: Record<string, string | undefined>;
+  /**
+   * Stops the session, with its subagents, when it has cost that much, as estimated from list
+   * prices.
+   */
+  maxCostUsd?: number;
+  /**
+   * Lets the model ask the user something. Return one of the options, other words, or nothing for
+   * no answer. The turn waits for it as long as it takes. Without it, the model decides by itself.
+   */
+  onQuestion?: (
+    question: Question
+  ) => string | null | undefined | Promise<string | null | undefined>;
 }
+
+/** Something that the model wants the user to decide. */
+export interface Question {
+  text: string;
+  /** Answers to choose from, the one the model recommends first. */
+  options: string[];
+}
+
+/** How a turn ended. New versions can add others. */
+export type TurnOutcome =
+  | "finished"
+  | "step_limit"
+  | "spending_limit"
+  | "checks_failed"
+  | "stopped";
 
 export interface HarnessInfo {
   version: string;
@@ -40,6 +67,7 @@ export interface PromptResult {
   session_id: string;
   /** Whether `stop()` ended the turn early. */
   stopped: boolean;
+  outcome: TurnOutcome;
   /** Messages given to `steer()` that the model never saw. Not set over HTTP. */
   unsent?: string[];
 }
@@ -192,6 +220,11 @@ export class KestrelClient {
   ): Promise<{ registered: string; read_only: boolean }>;
   /** With `queue`, waits for the running turn to end instead of failing. */
   switchModel(model: string, opts?: { queue?: boolean }): Promise<{ model: string; context_window: number; base_url: string | null }>;
+  /**
+   * Changes what the session may cost in total, or removes the limit with `null`. This is how to go
+   * on after `spending_limit`. It fails while a turn runs.
+   */
+  setMaxCost(usd: number | null): Promise<void>;
   repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;
   diagnostics(command?: string): Promise<Record<string, unknown>>;
   undo(): Promise<string[]>;

@@ -14,3 +14,13 @@ const overHttp: boolean = (await http.prompt("Hello")).stopped;
 // @ts-expect-error There is no such mode.
 await KestrelClient.connect({ mode: "yolo" });
 export { address, cached, cost, files, overHttp, stopped };
+
+export async function decide(): Promise<number | undefined> {
+  const client = await KestrelClient.connect({
+    maxCostUsd: 2,
+    onQuestion: async ({ text, options }) => (text.endsWith("?") ? options[0] : null),
+  });
+  const { outcome, estimated_cost_usd } = await client.prompt("hi");
+  await client.setMaxCost(outcome === "spending_limit" ? 5 : null);
+  return estimated_cost_usd;
+}

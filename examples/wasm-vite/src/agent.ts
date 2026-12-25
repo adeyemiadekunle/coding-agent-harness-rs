@@ -33,6 +33,8 @@ export interface Listener {
   thinking(delta: string): void;
   toolStart(call: ToolCall): void;
   toolEnd(result: ToolResult): void;
+  /** Lets the user decide: one of the options, other words, or nothing for no answer. */
+  ask(question: string, options: string[], signal: AbortSignal): Promise<string>;
 }
 
 /**
@@ -41,6 +43,10 @@ export interface Listener {
  */
 export class Agent {
   readonly tokens = { input: 0, output: 0 };
+  /** What the replies have cost in US dollars, if the provider says so. OpenRouter does. */
+  cost = 0;
+  /** Asks the model nothing more once the replies have cost this much. */
+  maxCost?: number;
   private messages: Message[] = [];
   private beforeTurn?: Files;
 
@@ -76,6 +82,9 @@ export class Agent {
 
     let confirmEdits = /[?？؟](?![\p{L}\p{N}.])/u.test(prompt);
     for (let step = 0; step < MAX_STEPS; step++) {
+      if (this.maxCost !== undefined && this.cost >= this.maxCost) {
+        throw new Error(`Stopped at your limit of $${this.maxCost}. The work may be half done. /limit changes it.`);
+      }
       const { reply, nativeCalls, cutOff } = await this.ask(spec, model, on, signal);
       const { visible_text, tool_calls } = JSON.parse(
         this.kestrel.extract_xml(reply, JSON.stringify(TOOLS.map((t) => t.name)), true),
@@ -107,7 +116,7 @@ export class Agent {
         }
         const stopped = { is_error: true, content: "Not run: the user stopped the turn." };
         if (!signal.aborted) on.toolStart(call);
-        const result = signal.aborted ? stopped : await this.call(call, signal);
+        const result = signal.aborted ? stopped : await this.call(call, on, signal);
         if (!signal.aborted) on.toolEnd(result);
         this.messages.push({
           role: "tool",
@@ -147,6 +156,7 @@ export class Agent {
         if (delta.tokens) {
           this.tokens.input += delta.tokens.input;
           this.tokens.output += delta.tokens.output;
+          this.cost += delta.tokens.cost ?? 0;
         }
         cutOff ||= delta.cutOff ?? false;
       }
@@ -187,9 +197,10 @@ export class Agent {
     return { messages, tools: TOOLS.map((tool) => ({ type: "function", function: tool })) };
   }
 
-  private async call({ name, arguments: args }: ToolCall, signal: AbortSignal): Promise<ToolResult> {
+  private async call({ name, arguments: args }: ToolCall, on: Listener, signal: AbortSignal): Promise<ToolResult> {
     try {
       if ("__malformed_arguments" in args) return { is_error: true, content: "The arguments are not valid JSON." };
+      if (name === "ask_user") return await askUser(args, on, signal);
       if (name === "bash") return await this.workspace.run(String(args.command ?? ""), signal);
       if (name === "code_execute") return await this.script(String(args.code ?? ""));
       const files = await this.workspace.files();
@@ -223,6 +234,20 @@ export class Agent {
 
 /** The demo writes its calls as text. OpenAI's newest models take tools only through another API. */
 const toolsAsText = (spec: string) => spec === "demo" || spec.startsWith("openai/");
+
+async function askUser(args: Record<string, unknown>, on: Listener, signal: AbortSignal): Promise<ToolResult> {
+  const question = String(args.question ?? "").trim();
+  const given = Array.isArray(args.options) ? args.options.map((option) => String(option).trim()) : [];
+  const options = [...new Set(given.filter(Boolean))];
+  if (!question || options.length < 2 || options.length > 6) {
+    return { is_error: true, content: "ask_user needs a question and 2 to 6 different options." };
+  }
+  const answer = (await on.ask(question, options, signal)).trim();
+  const content = answer
+    ? `The user answered: ${answer}`
+    : "The user gave no answer. Do what is safest and easiest to undo, and say what you decided.";
+  return { is_error: false, content };
+}
 
 function parseArguments(json: string): Record<string, unknown> {
   try {

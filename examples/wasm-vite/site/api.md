@@ -6,7 +6,7 @@
 | `kestrel serve --http 127.0.0.1:7788` | Requests over HTTP. [A part of it](#over-http) works there |
 | `kestrel run "…" --json-events` | One task. It prints an [event](#events) per line |
 
-`--workspace`, `--model` and `--mode` choose the project, the model and what Kestrel may do. This page describes version 0.10.0.
+`--workspace`, `--model` and `--mode` choose the project, the model and what Kestrel may do, and `--max-cost 2` stops a session when it has cost $2. This page describes version 0.10.0.
 
 ## Send a request
 
@@ -28,10 +28,11 @@ A `?` marks what you can leave out.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `session.prompt` | `prompt`, `expand_commands?` (default true: a `/command` stands for its text), `queue?` (wait for the running turn instead of failing) | `reply`, `stopped`, `usage`, `estimated_cost_usd`, `turns_completed`, `session_id`, `unsent` (messages that the model never saw) |
+| `session.prompt` | `prompt`, `expand_commands?` (default true: a `/command` stands for its text), `queue?` (wait for the running turn instead of failing), `questions?` (the model [can ask you](#questions-of-the-model)) | `reply`, `stopped`, `outcome` (as in [`turn_finished`](#events)), `usage`, `estimated_cost_usd`, `turns_completed`, `session_id`, `unsent` (messages that the model never saw) |
 | `session.steer` | `message`, for the running turn | `accepted` |
 | `session.stop` | | `stopped`: whether a turn was running |
 | `session.switch_model` | `model`, `base_url?`, `api_key?`, `queue?` | `model`, `context_window`, `base_url` |
+| `session.set_max_cost` | `max_cost_usd`: what the whole session may cost, or null for no limit | `max_cost_usd` |
 | `session.diff` | | `diffs`: a line for each file that the last turn changed |
 | `session.undo` | | `restored`, `changed_during_commands`, `copies` |
 | `session.redo` | | `restored` |
@@ -76,6 +77,17 @@ When the model calls it, Kestrel sends you a request, `tool.invoke`. Answer it w
 {"jsonrpc":"2.0","id":"cb-1","method":"tool.invoke","params":{"name":"ticket_lookup","arguments":{"id":"42"}}}
 {"jsonrpc":"2.0","id":"cb-1","result":{"content":"Ticket 42 is open","is_error":false}}
 ```
+
+## Questions of the model
+
+With `"questions": true` in a `session.prompt`, the model can ask your user to decide something. Kestrel then sends you a request, `question.ask`, and waits for the answer as long as it takes. Answer with one of the options, other words, or null for no answer:
+
+```json
+{"jsonrpc":"2.0","id":"cb-2","method":"question.ask","params":{"text":"Which color?","options":["Red","Blue"]}}
+{"jsonrpc":"2.0","id":"cb-2","result":{"answer":"Blue"}}
+```
+
+If the turn is stopped, the question is void. Without `questions`, and always over HTTP, the model decides by itself.
 
 ## Events
 

@@ -9,7 +9,7 @@ use crate::llm::{list_provider_models, live_providers, ClientOptions};
 use crate::mcp::{read_jsonrpc_message, write_jsonrpc_message, NotJson};
 use crate::memory::{MemoryScope, MemoryStore};
 use crate::plugins::PluginManager;
-use crate::policy::{ActionKind, WorkspacePolicy};
+use crate::policy::{ActionKind, AnswerHandler, Question, WorkspacePolicy};
 use crate::skills::SkillManager;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use crate::turn::TurnControl;
@@ -45,36 +45,48 @@ impl EventSink for StdioJsonRpcSink {
 struct RpcCallbackBridge {
     out: Arc<Mutex<io::Stdout>>,
     use_content_length: Arc<AtomicBool>,
-    waiters: Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>>,
+    waiters: Waiters,
     next_id: AtomicU64,
 }
 
+/// Who waits for which answer of the program. `None` once it cannot answer any more.
+type Waiters = Arc<Mutex<Option<HashMap<String, mpsc::Sender<Value>>>>>;
+
 impl RpcCallbackBridge {
-    fn invoke(&self, name: &str, args: Value) -> ToolOutput {
-        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req_id = format!("cb-{seq}");
+    /// Sends the program a request and waits for the answer. `None` if there is none in time, the
+    /// turn is stopped or the program is gone.
+    fn request(&self, method: &str, params: Value, limit: Option<Duration>) -> Option<Value> {
+        let id = format!("cb-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = mpsc::channel();
-        self.waiters.lock().unwrap().insert(req_id.clone(), tx);
-
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "tool.invoke",
-            "params": {
-                "name": name,
-                "arguments": args,
-            }
-        });
-        {
-            let mut g = self.out.lock().unwrap();
+        self.waiters
+            .lock()
+            .unwrap()
+            .as_mut()?
+            .insert(id.clone(), tx);
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let sent = {
+            let mut out = self.out.lock().unwrap();
             let use_cl = self.use_content_length.load(Ordering::Relaxed);
-            if let Err(e) = write_jsonrpc_message(&mut *g, &req, use_cl) {
-                self.waiters.lock().unwrap().remove(&req_id);
-                return ToolOutput::err(format!("failed sending tool.invoke RPC: {e}"));
-            }
+            write_jsonrpc_message(&mut *out, &message, use_cl)
+        };
+        let answer = sent.ok().and_then(|()| crate::turn::receive(&rx, limit));
+        if let Some(waiters) = self.waiters.lock().unwrap().as_mut() {
+            waiters.remove(&id);
         }
+        answer
+    }
 
-        match crate::turn::receive(&rx, Some(Duration::from_secs(60))) {
+    /// Lets the user of the program answer a question of the model.
+    fn ask(&self, question: &Question) -> Option<String> {
+        let params = json!({ "text": question.text, "options": question.options });
+        // People take as long as they need.
+        let reply = self.request("question.ask", params, None)?;
+        reply["result"]["answer"].as_str().map(ToString::to_string)
+    }
+
+    fn invoke(&self, name: &str, args: Value) -> ToolOutput {
+        let params = json!({ "name": name, "arguments": args });
+        match self.request("tool.invoke", params, Some(Duration::from_secs(60))) {
             Some(resp) => {
                 if let Some(err) = resp.get("error") {
                     let msg = err
@@ -105,12 +117,9 @@ impl RpcCallbackBridge {
                     ToolOutput::ok(result.to_string())
                 }
             }
-            None => {
-                self.waiters.lock().unwrap().remove(&req_id);
-                ToolOutput::err(format!(
-                    "host callback for tool '{name}' timed out or disconnected"
-                ))
-            }
+            None => ToolOutput::err(format!(
+                "host callback for tool '{name}' timed out or disconnected"
+            )),
         }
     }
 }
@@ -629,6 +638,7 @@ fn turn_result(harness: &AgentHarness, reply: String) -> Value {
     json!({
         "reply": reply,
         "stopped": harness.was_stopped,
+        "outcome": harness.outcome,
         "usage": harness.session.total_usage,
         "estimated_cost_usd": harness.session.total_cost_usd,
         "turns_completed": harness.session.turns_completed,
@@ -688,6 +698,16 @@ fn answer_session_rpc(
                 "base_url": harness.client.base_url_override,
             })
         }
+        "session.set_max_cost" => {
+            let limit = &params["max_cost_usd"];
+            let usd = limit.as_f64().filter(|usd| *usd > 0.0);
+            if usd.is_none() && params.get("max_cost_usd") != Some(&Value::Null) {
+                let why = format!("max_cost_usd has to be more than 0, or null: {limit}");
+                return Err(RpcError::new(BAD_PARAMS, why));
+            }
+            harness.config.max_cost_usd = usd;
+            json!({ "max_cost_usd": usd })
+        }
         // There are no execution modes any more. Older clients may still set one.
         "session.set_execution_mode" => json!({}),
         "session.undo" => {
@@ -737,7 +757,11 @@ fn register_host_tool(
 fn refused_now(method: &str) -> RpcError {
     let hint = match method {
         "session.prompt" | "session.switch_model" => " (pass \"queue\": true to run it afterwards)",
-        "session.undo" | "session.redo" | "tools.register" | "codemode.exec" => "",
+        "session.undo"
+        | "session.redo"
+        | "session.set_max_cost"
+        | "tools.register"
+        | "codemode.exec" => "",
         _ => return RpcError::unknown(method),
     };
     let message = format!(
@@ -752,8 +776,7 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
     let use_cl_flag = Arc::new(AtomicBool::new(false));
     let in_flight = Arc::new(AtomicBool::new(false));
     let shared_state = Arc::new(RwLock::new(SharedRpcState::from_harness(harness)));
-    let waiters: Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let waiters: Waiters = Arc::new(Mutex::new(Some(HashMap::new())));
     let bridge = Arc::new(RpcCallbackBridge {
         out: stdout.clone(),
         use_content_length: use_cl_flag.clone(),
@@ -830,13 +853,14 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                if let Some(tx) = waiters_reader.lock().unwrap().remove(&id_key) {
+                let mut waiters = waiters_reader.lock().unwrap();
+                if let Some(tx) = waiters.as_mut().and_then(|w| w.remove(&id_key)) {
                     let _ = tx.send(msg);
                 }
             }
         }
-        // Drop all pending callback waiters on EOF so blocked calls unblock promptly.
-        waiters_reader.lock().unwrap().clear();
+        // Nobody can answer any more, so whoever waits for that goes on.
+        waiters_reader.lock().unwrap().take();
         drop(req_tx);
         // Requests that were piped in are still answered, unless nobody reads the answers.
         loop {
@@ -856,6 +880,7 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
         }
     }
 
+    let approval = harness.policy.approval.clone();
     while let Ok((msg, use_cl, stops)) = req_rx.recv() {
         let _answered = Answered(&queue);
         use_cl_flag.store(use_cl, Ordering::Relaxed);
@@ -880,6 +905,14 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
             let sink = StdioJsonRpcSink {
                 out: stdout.clone(),
                 use_content_length: use_cl,
+            };
+            harness.policy.approval = match flag(&params, "questions", false) {
+                true => {
+                    let bridge = bridge.clone();
+                    let answer = move |question: &Question| bridge.ask(question);
+                    Arc::new(AnswerHandler::new(approval.clone(), answer))
+                }
+                false => approval.clone(),
             };
             answer_session_rpc(harness, method, params, &sink, &in_flight)
         };
