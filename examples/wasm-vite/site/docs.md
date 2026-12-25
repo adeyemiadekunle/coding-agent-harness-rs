@@ -48,7 +48,7 @@ Settings that can start programs, change where requests go or loosen permissions
 
 ### A command cannot find a key, or write to a folder
 
-The sandbox hides folders with keys, such as `~/.ssh`, and lets commands write only to the project and temporary folders. `sandbox_readable` and `sandbox_writable` in your own settings [allow more](#what-kestrel-may-do).
+The sandbox hides folders with keys, such as `~/.ssh`, and lets commands write only to the project and temporary folders. On Windows, commands also do not run in your home folder itself. `sandbox_readable` and `sandbox_writable` in your own settings [allow more](#what-kestrel-may-do).
 
 ### "This session is open in another Kestrel"
 

@@ -50,6 +50,28 @@ impl User {
     }
 }
 
+fn has_sandbox() -> bool {
+    kestrel::sandbox::use_helper(Path::new(env!("CARGO_BIN_EXE_kestrel")));
+    os_sandbox_available()
+}
+
+/// A folder that commands in the sandbox cannot write to. They can always use temporary folders,
+/// but on Windows only their own one.
+fn elsewhere() -> TempDir {
+    if cfg!(windows) {
+        TempDir::new().unwrap()
+    } else {
+        TempDir::new_in(env!("CARGO_MANIFEST_DIR")).unwrap()
+    }
+}
+
+/// As Git and the shell know it, which is without the `\\?\` of Windows.
+fn canonical(dir: &Path) -> PathBuf {
+    let path = dir.canonicalize().unwrap();
+    let plain = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"));
+    plain.map_or_else(|| path.clone(), PathBuf::from)
+}
+
 fn text(out: &Output) -> String {
     format!(
         "{}{}",
@@ -154,7 +176,7 @@ fn a_message_does_not_start_the_programs_in_the_git_settings() {
 #[cfg(unix)]
 #[test]
 fn worktrees_run_the_filters_of_a_repository_in_the_sandbox_only() {
-    if !os_sandbox_available() {
+    if !has_sandbox() {
         return;
     }
     let ws = TempDir::new().unwrap();
@@ -377,7 +399,7 @@ fn environment_of(pid: u32) -> Vec<u8> {
 #[test]
 fn there_is_a_sandbox_where_one_is_expected() {
     if std::env::var_os("KESTREL_TEST_EXPECT_SANDBOX").is_some() {
-        assert!(os_sandbox_available());
+        assert!(has_sandbox());
     }
 }
 
@@ -385,7 +407,7 @@ fn there_is_a_sandbox_where_one_is_expected() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_commands_see_no_other_programs() {
-    if !os_sandbox_available() {
+    if !has_sandbox() {
         return;
     }
     let ws = TempDir::new().unwrap();
@@ -400,14 +422,13 @@ fn linux_commands_see_no_other_programs() {
     assert!(out.status.success(), "{}", text(&out));
 }
 
-#[cfg(unix)]
 #[test]
 fn sandboxed_commands_cannot_change_git_settings_or_hooks() {
-    if !os_sandbox_available() {
+    if !has_sandbox() {
         return;
     }
     let ws = TempDir::new().unwrap();
-    let root = ws.path().canonicalize().unwrap();
+    let root = canonical(ws.path());
     git(&root, &["init", "-q"]);
     let sh = |script: &str| {
         build_sandboxed_command(script, &root, &root, SandboxMode::Auto, &[])
@@ -438,7 +459,6 @@ fn sandboxed_commands_cannot_change_git_settings_or_hooks() {
     assert!(commit.status.success(), "{}", text(&commit));
 }
 
-#[cfg(unix)]
 fn sandboxed_sh(root: &Path, script: &str) -> std::process::Output {
     build_sandboxed_command(script, root, root, SandboxMode::Auto, &[])
         .unwrap()
@@ -447,10 +467,9 @@ fn sandboxed_sh(root: &Path, script: &str) -> std::process::Output {
 }
 
 /// A repository outside of the temporary folders, which commands can always write to.
-#[cfg(unix)]
 fn repository_elsewhere() -> (TempDir, PathBuf) {
-    let dir = TempDir::new_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let main = dir.path().canonicalize().unwrap().join("main");
+    let dir = elsewhere();
+    let main = canonical(dir.path()).join("main");
     std::fs::create_dir_all(main.join("web")).unwrap();
     git(&main, &["init", "-q", "-b", "main"]);
     git(&main, &["config", "user.name", "a"]);
@@ -461,13 +480,11 @@ fn repository_elsewhere() -> (TempDir, PathBuf) {
     (dir, main)
 }
 
-#[cfg(unix)]
 const COMMIT: &str = "echo b > b.txt && git add b.txt && git commit -qm second && git status";
 
-#[cfg(unix)]
 #[test]
 fn commands_can_commit_in_a_subfolder_and_in_a_worktree() {
-    if !os_sandbox_available() {
+    if !has_sandbox() {
         return;
     }
     let (dir, main) = repository_elsewhere();
@@ -498,10 +515,9 @@ fn commands_can_commit_in_a_subfolder_and_in_a_worktree() {
 }
 
 /// A project can name any folder in its `.git` file.
-#[cfg(unix)]
 #[test]
 fn a_project_cannot_open_the_repository_of_another() {
-    if !os_sandbox_available() {
+    if !has_sandbox() {
         return;
     }
     let (_dir, main) = repository_elsewhere();
@@ -525,10 +541,9 @@ fn a_project_cannot_open_the_repository_of_another() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn settings_of_submodules_and_nested_repositories_are_protected() {
-    if !os_sandbox_available() {
+    if !has_sandbox() {
         return;
     }
     let (_dir, main) = repository_elsewhere();
@@ -581,7 +596,7 @@ fn settings_of_submodules_and_nested_repositories_are_protected() {
 fn doctor_shows_whether_there_is_a_sandbox() {
     let user = User::new();
     let out = text(&user.run(&["doctor"], &[]));
-    let wanted = if os_sandbox_available() {
+    let wanted = if has_sandbox() {
         "Sandbox:       on"
     } else {
         "Sandbox:       not available here"
@@ -595,12 +610,11 @@ fn doctor_shows_whether_there_is_a_sandbox() {
 }
 
 /// Language servers run code of the project.
-#[cfg(unix)]
 #[test]
 fn language_servers_are_confined() {
     let ws = TempDir::new().unwrap();
     // The sandbox lets programs write to temporary folders, so look somewhere else.
-    let outside = TempDir::new_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let outside = elsewhere();
     let ran = outside.path().join("RAN");
     let file = ws.path().join("a.rs");
     std::fs::write(&file, "fn main() {}\n").unwrap();

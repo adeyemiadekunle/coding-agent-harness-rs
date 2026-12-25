@@ -137,11 +137,15 @@ pub(crate) fn work(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<O
         let access = Access {
             writable: true,
             also_writable: repository_dirs(&dir),
+            caches: Vec::new(),
             protect_git: false,
             network: false,
             localhost: false,
             // Git itself may need a key, as to sign a commit.
-            private: Default::default(),
+            private: sandbox::Private {
+                is_used: true,
+                ..Default::default()
+            },
         };
         let mut cmd = sandbox::confined("git", &all, &dir, &access)?;
         cmd.current_dir(&dir);

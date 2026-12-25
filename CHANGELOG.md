@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A sandbox on Windows.** Commands and language servers can change files only in your project and in temporary folders, not the settings and hooks of its Git repositories, and cannot read your keys in places such as `~/.ssh`. It needs no administrator, only Git for Windows. [What is different there](README.md#the-sandbox-on-windows).
+  - **Commands now ask before they use the network on Windows too**, as on macOS and Linux. Scripts that nobody watches need a rule, such as `kestrel rules add "npm install *" --network`. Most programs have no network until then, but Windows lets some get around that.
+  - `sandbox_mode = "env-scrub"` runs commands as before.
+  - It works in the terminal, editors, `kestrel serve`, and the Python and Node.js SDKs. A program with the Rust SDK has to call `confine_if_asked()` first in its `main`. WebAssembly runs no commands on a computer.
 - With `web = true`, Claude, GPT and Gemini search the web with the search of their own company, so you need no account at Brave. Brave Search stays as an option: for other models, if the company's search fails, or for all searches with `web_search = "brave"`. [How it works](README.md#settings).
   - **This can cost more:** if you have set `web = true`, these models now search for a few cents each time, also if you have a key for Brave. It counts toward `max_cost_usd`. `web_search = "off"` leaves the search out.
   - It works in the terminal, editors, `kestrel serve`, the GitHub Action, and the Rust, Python and Node.js SDKs. WebAssembly has no web tools, as your page brings its own.

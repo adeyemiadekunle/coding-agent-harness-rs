@@ -287,6 +287,7 @@ impl LspSession {
             let access = Access {
                 writable: !only_reads,
                 also_writable: Vec::new(),
+                caches: Vec::new(),
                 protect_git: true,
                 network: false,
                 localhost: false,
@@ -297,7 +298,7 @@ impl LspSession {
             // The usual places for what Go keeps cannot be written to.
             for (name, dir) in [("GOCACHE", "go-build"), ("GOPLSCACHE", "gopls")] {
                 if std::env::var_os(name).is_none() {
-                    cmd.env(name, std::env::temp_dir().join("kestrel-lsp").join(dir));
+                    cmd.env(name, sandbox::temp_dir().join("kestrel-lsp").join(dir));
                 }
             }
             cmd

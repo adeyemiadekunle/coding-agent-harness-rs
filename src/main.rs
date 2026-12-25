@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn main() -> Result<()> {
+    kestrel::sandbox::confine_if_asked(); // before all else
     kestrel::process::hide_secret_environment();
     kestrel::process::stdin_is_terminal(); // before anything reads it
     let mut cli = Cli::parse();
@@ -813,6 +814,9 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
         "Sandbox:       {}",
         kestrel::sandbox::describe(config.sandbox_mode)
     );
+    if let Some(problem) = kestrel::sandbox::problem() {
+        println!("               {problem}");
+    }
     let curl = std::process::Command::new("curl").arg("--version").output();
     let has_curl = curl.is_ok_and(|run| run.status.success());
     println!(

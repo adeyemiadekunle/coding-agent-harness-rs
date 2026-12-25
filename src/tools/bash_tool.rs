@@ -56,9 +56,12 @@ fn advice(command: &str, output: &str, network: bool, success: bool, ctx: &ToolC
         );
     }
     let root = &policy.canonical_root;
-    let is_refused = ["Operation not permitted", "Read-only file system"]
-        .iter()
-        .any(|refusal| output.contains(refusal));
+    let refusals: &[&str] = if cfg!(windows) {
+        &["Permission denied", "Access is denied", "EPERM", "EACCES"]
+    } else {
+        &["Operation not permitted", "Read-only file system"]
+    };
+    let is_refused = refusals.iter().any(|refusal| output.contains(refusal));
     if crate::sandbox::lacked_keys(output) {
         advice.push_str(
             "\n[Commands cannot read the keys in places such as ~/.ssh, ~/.aws or the macOS Keychain. If this one \
@@ -132,7 +135,7 @@ fn lacked_network(output: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)could not resolve|couldn't resolve|name resolution|ENOTFOUND|EAI_AGAIN|getaddrinfo|nodename nor servname|network is unreachable|failed to lookup address|no such host|(connect|listen|bind|socket)\S* E(PERM|ACCES)|(connect|bind|listen|socket)[^\n]*operation not permitted|error sending request|failed to establish a new connection|error connecting to|gh auth login",
+            r"(?i)could not resolve|couldn't resolve|name resolution|ENOTFOUND|EAI_AGAIN|getaddrinfo|nodename nor servname|network is unreachable|failed to lookup address|no such host|(connect|listen|bind|socket)\S* E(PERM|ACCES)|(connect|bind|listen|socket)[^\n]*operation not permitted|error sending request|failed to establish a new connection|error connecting to|gh auth login|127\.0\.0\.1(:| port )9\b|proxy 127\.0\.0\.1|cannot connect to proxy",
         )
         .expect("valid")
     })

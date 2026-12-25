@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// What a sandboxed command may and may not do with the repositories of a project.
 #[derive(Debug, Default)]
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 pub(crate) struct GitDirs {
     /// Data folders outside of the project.
     pub writable: Vec<PathBuf>,
@@ -20,7 +23,10 @@ pub(crate) struct GitDirs {
 }
 
 /// The names in a data folder that hold settings. `commondir` names another folder with settings.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 pub(crate) const SETTINGS: [&str; 4] = ["config", "config.worktree", "commondir", "hooks"];
 
 fn is_real_dir(path: &Path) -> bool {

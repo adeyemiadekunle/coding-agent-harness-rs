@@ -48,7 +48,6 @@ jobs:
         run: echo "KESTREL_TEST_EXPECT_BROWSER=1" >> "$GITHUB_ENV"
       # Without a sandbox, the tests that need one skip themselves.
       - name: Expect a sandbox
-        if: runner.os != 'Windows'
         shell: bash
         run: echo "KESTREL_TEST_EXPECT_SANDBOX=1" >> "$GITHUB_ENV"
       # This test replaces what is in the clipboard. On Linux there is none here.

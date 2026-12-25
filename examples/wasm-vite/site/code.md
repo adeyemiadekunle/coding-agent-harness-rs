@@ -54,6 +54,8 @@ From version 0.10.0 on, `.on_question(|question| …)` lets the model ask your u
 
 From version 0.10.0 on, the model can also [try web apps in a browser](../docs/#trying-web-apps), here and in the Node.js and Python packages. Nobody may be there to answer its question about `localhost`, so allow it in the settings.
 
+For a sandbox on Windows, which is new in 0.10.0, make `kestrel_sdk::confine_if_asked();` the first line of your `main`. Kestrel starts your program again there to confine a command. Without the call, commands run on Windows without a sandbox. The Node.js and Python packages need nothing.
+
 [docs.rs](https://docs.rs/kestrel-sdk) describes everything else.
 
 ## Browsers (WebAssembly)

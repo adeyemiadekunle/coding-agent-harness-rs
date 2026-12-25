@@ -105,6 +105,8 @@ pub mod turn;
 pub mod undo_store;
 #[doc(hidden)]
 pub mod verify;
+#[cfg(windows)]
+mod windows_sandbox;
 pub mod worktree;
 mod writes;
 
