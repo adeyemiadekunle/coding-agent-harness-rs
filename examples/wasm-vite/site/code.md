@@ -81,6 +81,16 @@ console.log(JSON.parse(result));
 
 From version 0.10.0 on, `kestrel.estimate_cost(model, usage)` tells what a reply cost, so that your agent can stop at a limit. Questions to the user are a tool like any other that you give the model.
 
+It can also read PDFs and Jupyter notebooks, so that your tools can show them to the model:
+
+```js
+const { text, pictures } = JSON.parse(kestrel.read_pdf(bytes)); // a Uint8Array
+const cells = JSON.parse(kestrel.read_notebook(notebook)).text; // "# %% cell 1 [code]\nprice = 5\n…"
+const changed = kestrel.edit_notebook(notebook, cells.replace("price = 5", "price = 6"));
+```
+
+`pictures` has each scanned page or plot as base64, with the line of `text` it belongs to.
+
 The [demo on this site](../) is a whole coding agent made with it. [Its source](https://github.com/adeyemiadekunle/kestrel/tree/main/examples/wasm-vite) is a good place to start.
 
 ## GitHub Actions

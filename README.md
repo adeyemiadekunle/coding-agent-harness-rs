@@ -45,6 +45,8 @@ kestrel run "Fix the failing tests"
 
 It also reads what you pipe in: `cargo test 2>&1 | kestrel run "Explain these errors"`. Without a key, choose Ollama on the first start to use a model on your own computer.
 
+Kestrel also reads PDFs and pictures in your project, and works on the cells of Jupyter notebooks: `kestrel run "Plot the prices from report.pdf in sales.ipynb"`.
+
 Add `--json-events` for output that other programs can read, or `--image shot.png` to attach a picture. In a script, code 0 means that the task is done, 3 that it ran out of steps (`--max-steps`), and 1 that it failed.
 
 ### Keys and commands
