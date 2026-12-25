@@ -7,7 +7,7 @@ use crate::policy::ActionKind;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 
 const MAX_PAGE_BYTES: usize = 2_000_000;
@@ -71,9 +71,13 @@ impl WebFetchTool {
         let mut url = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
             let host = host_and_port(&url)?;
-            if !self.allow_private {
-                refuse_private(&host)?;
-            }
+            // Asked for once, as the name could lead to another address the next time.
+            let addresses = if self.allow_private {
+                Vec::new()
+            } else {
+                public_addresses(&host)?
+            };
+            let _only = crate::llm::transport::connect_only_to(&host.0, addresses);
             let mut body = Vec::new();
             let mut too_long = false;
             let result = self.transport.send_stream(
@@ -154,16 +158,15 @@ fn host_and_port(url: &str) -> Result<(String, u16), String> {
 }
 
 /// Keeps pages from steering the model to services on this machine or its network.
-fn refuse_private(host: &(String, u16)) -> Result<(), String> {
+fn public_addresses(host: &(String, u16)) -> Result<Vec<SocketAddr>, String> {
     let addresses = (host.0.as_str(), host.1)
         .to_socket_addrs()
         .map_err(|e| format!("could not find {}: {e}", host.0))?;
-    for address in addresses {
-        if !is_public(address.ip()) {
-            return Err(format!("{} is on a private network", host.0));
-        }
+    let addresses: Vec<_> = addresses.collect();
+    if addresses.iter().any(|address| !is_public(address.ip())) {
+        return Err(format!("{} is on a private network", host.0));
     }
-    Ok(())
+    Ok(addresses)
 }
 
 fn is_public(ip: IpAddr) -> bool {

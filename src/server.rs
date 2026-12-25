@@ -318,6 +318,31 @@ struct RpcQueue {
     stops: AtomicUsize,
 }
 
+/// Whether the program at the other end of this pipe has closed it or ended.
+#[cfg(unix)]
+fn reader_is_gone(output: &mut io::Stdout) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut poll = libc::pollfd {
+        fd: output.as_raw_fd(),
+        // macOS only tells when asked.
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    // SAFETY: a plain syscall with one valid entry, which does not wait.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    ready > 0 && poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+}
+
+/// Whether the program at the other end of this pipe has closed it or ended.
+#[cfg(not(unix))]
+fn reader_is_gone(output: &mut io::Stdout) -> bool {
+    // Between two messages, an empty line means nothing.
+    output
+        .write_all(b"\n")
+        .and_then(|()| output.flush())
+        .is_err()
+}
+
 /// Answers `session.stop` and `session.steer`, which act on the turn that is running.
 fn control_turn(control: &TurnControl, queue: &RpcQueue, method: &str, params: &Value) -> Value {
     // The prompt may have been read just now and not have started yet.
@@ -826,6 +851,15 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
         }
         // Drop all pending callback waiters on EOF so blocked calls unblock promptly.
         waiters_reader.lock().unwrap().clear();
+        drop(req_tx);
+        // Requests that were piped in are still answered, unless nobody reads the answers.
+        loop {
+            if reader_is_gone(&mut stdout_reader.lock().unwrap()) {
+                queue_reader.stops.fetch_add(1, Ordering::AcqRel);
+                control.stop();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     });
 
     /// Counts a request as answered, however that came about.

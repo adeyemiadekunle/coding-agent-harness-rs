@@ -259,6 +259,37 @@ impl WorkspacePolicy {
         })
     }
 
+    /// Whether a tool may prepare a change to this file. In interactive mode, `ask_to_write` has to
+    /// follow, once it is clear what changes.
+    pub fn may_write(&self, path: &Path) -> Result<()> {
+        if self.mode == PermissionMode::Interactive && !self.is_in_git_folder(path) {
+            return Ok(());
+        }
+        self.check_action(&ActionKind::WriteFile(path.to_path_buf()))
+    }
+
+    /// Shows the user the change to a file and asks for permission, in interactive mode. `None`
+    /// stands for no file.
+    pub fn ask_to_write(&self, path: &Path, new: Option<&str>) -> Result<()> {
+        if self.mode != PermissionMode::Interactive {
+            return Ok(());
+        }
+        let old = std::fs::read(path).unwrap_or_default();
+        let old = String::from_utf8_lossy(&old);
+        let change = match new {
+            Some(new) => crate::text_diff::between(&old, new, 400),
+            None => format!("(deletes the file, {} lines)", old.lines().count()),
+        };
+        let place = path.strip_prefix(&self.canonical_root).unwrap_or(path);
+        if !self
+            .approval
+            .confirm(&format!("write to {}\n{change}", place.display()))
+        {
+            bail!("user denied write to {}", path.display());
+        }
+        Ok(())
+    }
+
     /// Takes over what the settings say about commands.
     pub fn use_config(&mut self, config: &crate::config::HarnessConfig) {
         self.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
@@ -332,6 +363,7 @@ impl WorkspacePolicy {
             action: RuleAction::Allow,
             network,
             project: Some(self.canonical_root.clone()),
+            exact: command.trim().ends_with('*'),
         };
         if let Some(file) = &self.rules_file {
             crate::config::HarnessConfig::add_command_rule(file, &rule)
@@ -401,9 +433,29 @@ impl WorkspacePolicy {
         Ok(resolved)
     }
 
+    /// Whether a path in the workspace is a `.git`, or in one.
+    fn is_in_git_folder(&self, path: &Path) -> bool {
+        let inside = path.strip_prefix(&self.canonical_root).unwrap_or(path);
+        inside.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            // macOS and Windows ignore case, and Windows also what follows here.
+            let name = name.split(':').next().unwrap_or_default();
+            name.trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(".git")
+        })
+    }
+
     pub fn check_action(&self, action: &ActionKind) -> Result<()> {
         match action {
             ActionKind::ReadFile(_) => Ok(()),
+            // Its settings and hooks can name programs, which the user's next Git command would
+            // start outside of the sandbox. The sandbox keeps commands from them too.
+            ActionKind::WriteFile(path) if self.is_in_git_folder(path) => {
+                bail!(
+                    "write blocked: {} belongs to Git itself. Use Git commands instead",
+                    path.display()
+                )
+            }
             ActionKind::WriteFile(path) => match self.mode {
                 PermissionMode::ReadOnly => {
                     bail!("write blocked in read-only mode: {}", path.display())
@@ -476,10 +528,40 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Whether a command deletes the whole disk, a folder at its top, or the user's home. Deeper
+/// folders are for the sandbox to protect.
+fn removes_everything(command: &str) -> bool {
+    let separators = [';', '&', '|', '(', ')', '{', '}', '`', '\n', '"', '\''];
+    let home = dirs::home_dir().map(|home| home.to_string_lossy().to_ascii_lowercase());
+    command.split(separators).any(|part| {
+        let mut words = part.split_whitespace().skip_while(|w| !w.ends_with("rm"));
+        if !words
+            .next()
+            .is_some_and(|w| w == "rm" || w.ends_with("/rm"))
+        {
+            return false;
+        }
+        let (flags, places): (Vec<_>, Vec<_>) = words.partition(|w| w.starts_with('-'));
+        let short = |flag: char| {
+            let mut flags = flags.iter().filter(|f| !f.starts_with("--"));
+            flags.any(|f| f.contains(flag))
+        };
+        if !(short('r') || flags.contains(&"--recursive")) {
+            return false;
+        }
+        places.iter().any(|place| {
+            let place = place.trim_end_matches('*').trim_end_matches('/');
+            let is_home = matches!(place, "~" | "$home") || home.as_deref() == Some(place);
+            let steps = place.split('/').filter(|s| !matches!(*s, "" | "."));
+            let is_top = place.is_empty() || place.starts_with('/') && steps.count() <= 1;
+            is_home || is_top
+        })
+    })
+}
+
 fn is_catastrophic_shell_command(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
-    lower.contains("rm -rf /")
-        || lower.contains("rm -fr /")
+    removes_everything(&lower)
         || lower.contains(":(){ :|:& };:")
         || lower.contains("mkfs.")
         || (lower.contains("dd ") && lower.contains("of=/dev/"))

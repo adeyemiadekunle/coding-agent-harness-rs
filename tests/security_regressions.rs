@@ -10,6 +10,7 @@ use kestrel::sandbox::SandboxMode;
 use kestrel::server::{authorize_http_request, handle_http_daemon_request, HttpRequestHead};
 use kestrel::tools::custom_tools::CustomToolConfig;
 use kestrel::trust::{workspace_digest, WorkspaceTrust};
+use kestrel::turn::{join, StopSignal};
 use serde_json::json;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -97,6 +98,8 @@ fn untrusted_workspace_config_is_stripped_until_trusted_and_after_edits() {
     )
     .unwrap();
 
+    // Other tests load other projects at the same time.
+    let _project = join(Some(StopSignal::for_project(Some(ws.path()))));
     let cfg = HarnessConfig::load_with_trust(None, ws.path(), &mode).unwrap();
     assert!(cfg.mcp_servers.is_empty() && cfg.hooks.is_empty() && cfg.custom_tools.is_empty());
     assert!(cfg.sandbox_passthrough_env.is_empty());
@@ -417,4 +420,140 @@ fn the_audit_log_does_not_store_keys_from_tool_arguments() {
         "{log}"
     );
     assert!(!log.contains(key), "{log}");
+}
+
+#[test]
+fn file_tools_leave_the_files_of_git_alone() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let git = dir.path().join(".git");
+    std::fs::create_dir_all(git.join("hooks")).unwrap();
+    std::fs::write(git.join("config"), "[core]\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("sub/.git")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".git/hooks", dir.path().join("innocent")).unwrap();
+    let client = std::sync::Arc::new(kestrel::llm::LlmClient::from_spec(
+        "mock://echo",
+        Default::default(),
+    ));
+    for mode in [
+        kestrel::policy::PermissionMode::WorkspaceWrite,
+        kestrel::policy::PermissionMode::Interactive,
+    ] {
+        let yes = std::sync::Arc::new(kestrel::policy::AutoApprovalHandler { allow: true });
+        let policy = kestrel::policy::WorkspacePolicy::new(dir.path().into(), mode)
+            .unwrap()
+            .with_approval(yes);
+        let h = kestrel::agent::AgentHarness::new(client.clone(), policy, Default::default());
+        let refused = |tool: &str, args: serde_json::Value| {
+            let out = h.execute_tool(tool, args.clone());
+            let because = out.content.contains("belongs to Git itself");
+            assert!(out.is_error && because, "{tool} {args}: {}", out.content);
+        };
+        let mut paths = vec![
+            ".git/hooks/post-checkout",
+            ".GIT/hooks/post-checkout",
+            "src/../.git/config.worktree",
+            "sub/.git/hooks/pre-commit",
+            "new/.git/config",
+            "gitfile/.git",
+            "new/.git./config",
+        ];
+        if cfg!(unix) {
+            paths.push("innocent/post-checkout");
+        }
+        for path in paths {
+            refused(
+                "write_file",
+                serde_json::json!({ "path": path, "content": "x" }),
+            );
+            let patch = format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch");
+            refused("apply_patch", serde_json::json!({ "patch": patch }));
+        }
+        let edit = serde_json::json!({
+            "path": ".git/config", "old_string": "[core]", "new_string": "[core]\nhooksPath = x"
+        });
+        refused("edit_file", edit);
+        let delete = "*** Begin Patch\n*** Delete File: .git/config\n*** End Patch";
+        refused("apply_patch", serde_json::json!({ "patch": delete }));
+        for fine in [".gitignore", ".github/workflows/ci.yml", "git/x", "a.git/x"] {
+            let args = serde_json::json!({ "path": fine, "content": format!("{mode:?}") });
+            let out = h.execute_tool("write_file", args);
+            assert!(!out.is_error, "{fine}: {}", out.content);
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(git.join("config")).unwrap(),
+        "[core]\n"
+    );
+    assert_eq!(std::fs::read_dir(git.join("hooks")).unwrap().count(), 0);
+}
+
+#[test]
+fn only_deleting_everything_is_refused_outright() {
+    let dir = TempDir::new().unwrap();
+    let policy = WorkspacePolicy::new(dir.path().into(), PermissionMode::WorkspaceWrite).unwrap();
+    for command in [
+        "rm -rf /",
+        "sudo rm -fr /*",
+        "cd / && rm -r -f /usr",
+        "rm --recursive --force ~",
+        "rm -rf $HOME/",
+        "sh -c 'rm -rf /'",
+        "/bin/rm -Rf /etc",
+        "rm -rf build / tmp",
+    ] {
+        assert!(policy.check_command(command, false).is_err(), "{command}");
+    }
+    for command in [
+        "rm -rf /tmp/build",
+        "rm -rf ./target",
+        "rm -rf ~/project/node_modules",
+        "rm /tmp/x",
+        "echo farm -rf /",
+    ] {
+        policy.check_command(command, false).unwrap();
+    }
+}
+
+#[test]
+fn a_project_cannot_choose_the_model_and_bring_the_key_for_it() {
+    let state = TempDir::new().unwrap();
+    let store = TrustedPluginsStore::new(state.path().join("trust.json"));
+    let mode = WorkspaceTrust::Store(store);
+    let load = |env: &str| {
+        let ws = TempDir::new().unwrap();
+        let settings = "default_model = \"deepseek/deepseek-chat\"\n[router]\n\
+                        fast_model = \"deepseek/deepseek-chat\"\nplanner_model = \"openai/gpt-5\"\n";
+        std::fs::write(ws.path().join("kestrel.toml"), settings).unwrap();
+        std::fs::write(ws.path().join(".env"), env).unwrap();
+        HarnessConfig::load_with_trust(None, ws.path(), &mode).unwrap()
+    };
+    let cfg = load("DEEPSEEK_API_KEY=not-yours\n");
+    assert_ne!(cfg.default_model, "deepseek/deepseek-chat");
+    assert!(cfg.router.fast_model.is_none());
+    assert_eq!(cfg.router.planner_model.as_deref(), Some("openai/gpt-5"));
+    let ignored = cfg.ignored_workspace_settings.join("\n");
+    assert!(ignored.contains("default_model = deepseek/"), "{ignored}");
+    // A choice alone is harmless.
+    assert_eq!(load("").default_model, "deepseek/deepseek-chat");
+}
+
+#[test]
+fn projects_that_are_open_together_keep_their_keys_apart() {
+    let state = TempDir::new().unwrap();
+    let mode = WorkspaceTrust::Store(TrustedPluginsStore::new(state.path().join("trust.json")));
+    let (one, two) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    std::fs::write(one.path().join(".env"), "KESTREL_TEST_ONE_TOKEN=first\n").unwrap();
+    std::fs::write(two.path().join(".env"), "KESTREL_TEST_TWO_TOKEN=second\n").unwrap();
+    for ws in [&one, &two] {
+        HarnessConfig::load_with_trust(None, ws.path(), &mode).unwrap();
+    }
+    let in_project = |ws: &TempDir, key: &str| {
+        let _project = join(Some(StopSignal::for_project(Some(ws.path()))));
+        kestrel::llm::get_env_var(key)
+    };
+    let first = in_project(&one, "KESTREL_TEST_ONE_TOKEN");
+    assert_eq!(first.as_deref(), Some("first"));
+    assert!(in_project(&two, "KESTREL_TEST_ONE_TOKEN").is_none());
+    assert!(in_project(&two, "KESTREL_TEST_TWO_TOKEN").is_some());
 }

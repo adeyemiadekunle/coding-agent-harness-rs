@@ -19,7 +19,7 @@ brew tap adeyemiadekunle/kestrel https://github.com/adeyemiadekunle/kestrel
 brew install adeyemiadekunle/kestrel/kestrel
 ```
 
-**Windows**: download the `.zip` from the [latest release](https://github.com/adeyemiadekunle/kestrel/releases/latest).
+**Windows**: download the `.zip` from the [latest release](https://github.com/adeyemiadekunle/kestrel/releases/latest). Commands need the shell of [Git for Windows](https://git-scm.com/download/win), so install that too.
 
 **With Rust, on any system**
 
@@ -41,6 +41,8 @@ The first time, Kestrel asks for a provider and an API key. Then type what you w
 kestrel run "Fix the failing tests"
 ```
 
+It also reads what you pipe in: `cargo test 2>&1 | kestrel run "Explain these errors"`. Without a key, choose Ollama on the first start to use a model on your own computer.
+
 Add `--json-events` for output that other programs can read, or `--image shot.png` to attach a picture.
 
 ### Keys and commands
@@ -52,13 +54,18 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `Enter` while it works | Send a message that the model sees at its next step |
 | `Tab` while it works | Queue a message for when it is done |
 | `Esc` while it works | Stop. Finished edits stay |
+| `Ctrl+J` or `Alt+Enter` | Start a new line |
+| `Tab` after `/…` or `@…` | Complete a command or the name of a file |
+| `Ctrl+C` | Stop, then clear the input, then quit |
 | `Ctrl+V` | Attach the image in the clipboard. You can also drop an image file on the terminal, or use `/image <file>` |
-| `/undo` | Take back the file changes of the last turn |
+| `/diff`, `/undo` | Show, or take back, the file changes of the last turn |
+| `/sessions`, `/resume <number>` | List earlier sessions, and go on with one |
+| `/model <model> --default` | Change the model, and keep it for the next start |
 | `/mode <mode>` | Change what Kestrel may do |
 | `/review`, `/fix`, `/test`, `/refactor` | Common tasks |
 | `/help` | Everything else |
 
-`kestrel repl` is a plain, line-by-line version. `kestrel --continue` goes on with your last conversation in the project. `kestrel sessions` lists earlier ones, and `kestrel --resume <id>` continues one of them.
+`kestrel repl` is a plain, line-by-line version. `kestrel --continue` goes on with your last conversation in the project. `kestrel sessions` lists earlier ones, and `kestrel --resume <number>` continues one of them.
 
 ### In your editor
 
@@ -144,7 +151,7 @@ kestrel rules                                 # list them
 kestrel rules remove "npm install *"
 ```
 
-A command with network access can also send away what it can read, and reach other programs on your computer, so allow only those you know.
+A command with network access can also save packages in the cache of the package manager, where other projects use them. It can send away what it can read, and reach other programs on your computer, so allow only those you know.
 
 A project's own `kestrel.toml` can start programs, so those settings stay off until you have read the file and run `kestrel trust` there.
 

@@ -101,6 +101,12 @@ impl OpenAiResponsesProvider {
         body.insert("model".into(), json!(req.model));
         body.insert("input".into(), Value::Array(input_items));
         body.insert("stream".into(), json!(req.stream));
+        if self.base_url.contains("//api.openai.com") {
+            body.insert(
+                "prompt_cache_key".into(),
+                json!(super::openai::cache_key(req)),
+            );
+        }
 
         if let Some(sys) = &prep.system_prompt {
             body.insert("instructions".into(), json!(sys));

@@ -81,7 +81,7 @@ pub(crate) fn read_key(prompt: &str) -> Result<Option<String>> {
     Ok(Some(line))
 }
 
-fn ask(prompt: &str) -> Result<String> {
+pub fn ask(prompt: &str) -> Result<String> {
     print!("{prompt}");
     std::io::stdout().flush()?;
     let mut line = String::new();
@@ -273,6 +273,8 @@ pub fn first_run_setup(config_path: &std::path::Path) -> Result<Option<String>> 
             .unwrap_or_default();
         println!("  {}. {p}{found}", i + 1);
     }
+    let local = providers.len() + 1;
+    println!("  {local}. ollama  (models on this computer, without a key)");
     let provider = loop {
         let answer = ask("\nNumber, or Enter for the offline demo: ")?;
         if answer.is_empty() {
@@ -282,9 +284,16 @@ pub fn first_run_setup(config_path: &std::path::Path) -> Result<Option<String>> 
             .parse::<usize>()
             .ok()
             .and_then(|n| providers.get(n.checked_sub(1)?).copied());
+        if answer == local.to_string() || answer.eq_ignore_ascii_case("ollama") {
+            match local_model() {
+                Ok(model) => return choose(config_path, model).map(Some),
+                Err(why) => println!("{why}"),
+            }
+            continue;
+        }
         match by_number.or_else(|| parse_provider(&answer).ok()) {
             Some(p) if providers.contains(&p) => break p,
-            _ => println!("Please type a number from 1 to {}.", providers.len()),
+            _ => println!("Please type a number from 1 to {local}."),
         }
     };
     let base_url = effective_base_url(provider, None);
@@ -299,12 +308,32 @@ pub fn first_run_setup(config_path: &std::path::Path) -> Result<Option<String>> 
     let Some(model) = starting_model(provider, &live) else {
         return Ok(None);
     };
+    choose(config_path, model).map(Some)
+}
+
+fn choose(config_path: &std::path::Path, model: String) -> Result<String> {
     HarnessConfig::set_default_model(config_path, &model)?;
     println!(
-        "Using {model} from now on. Change it with /model, or in {}.\n",
+        "Using {model} from now on. Change it with `/model <model> --default`, or in {}.\n",
         config_path.display()
     );
-    Ok(Some(model))
+    Ok(model)
+}
+
+/// The first model of Ollama that suits coding, or what to do to get one.
+fn local_model() -> std::result::Result<String, String> {
+    let provider = ProviderKind::Ollama;
+    let models = crate::llm::list_provider_models(provider, &Default::default());
+    let models = models.map_err(|_| {
+        let place = effective_base_url(provider, None);
+        format!(
+            "Ollama does not answer at {place}. Install it from https://ollama.com, start it, and choose this again."
+        )
+    })?;
+    let model = models.into_iter().find(|m| m.coding_suitable);
+    model.map(|m| m.spec).ok_or_else(|| {
+        "Ollama has no model for coding yet. Get one with `ollama pull <model>`, and choose this again.".into()
+    })
 }
 
 /// Picks a curated model the account can use, else any coding model it can use.

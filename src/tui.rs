@@ -39,6 +39,50 @@ pub enum ChatEntry {
     Error(String),
 }
 
+impl ChatEntry {
+    fn text(&self) -> &str {
+        let (Self::User(text)
+        | Self::Assistant(text)
+        | Self::Thinking(text)
+        | Self::System(text)
+        | Self::Error(text)) = self;
+        text
+    }
+
+    /// Without wrapping, and with an empty line after it.
+    fn lines(&self, show_thinking: bool) -> Vec<Line<'static>> {
+        let style = Style::default();
+        let (mark, style) = match self {
+            Self::User(_) => ("you> ", style.fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Self::Assistant(_) => ("", style.fg(Color::White)),
+            Self::Thinking(_) if !show_thinking => return Vec::new(),
+            Self::Thinking(text) => return thinking_lines(text, true),
+            Self::System(_) => ("[sys] ", style.fg(Color::Yellow)),
+            Self::Error(_) => ("[err] ", style.fg(Color::Red)),
+        };
+        let text = format!("{mark}{}", self.text());
+        let color = |line: &str| match line.as_bytes() {
+            // The changes that /diff shows.
+            [b'+', b' ', ..] if mark == "[sys] " => style.fg(Color::Green),
+            [b'-', b' ', ..] if mark == "[sys] " => style.fg(Color::Red),
+            _ => style,
+        };
+        let lines = text
+            .lines()
+            .map(|line| Line::styled(line.to_string(), color(line)));
+        lines.chain([Line::raw("")]).collect()
+    }
+}
+
+fn thinking_lines(text: &str, is_done: bool) -> Vec<Line<'static>> {
+    let style = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::ITALIC);
+    let lines = text.lines();
+    let lines = lines.map(|line| Line::styled(format!("  [think] {line}"), style));
+    lines.chain(is_done.then(|| Line::raw(""))).collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolLogEntry {
     pub name: String,
@@ -78,6 +122,87 @@ pub struct PaletteEntry {
     pub kind: String,
     pub source: String,
     pub description: String,
+}
+
+/// The commands of the terminal app itself.
+const COMMANDS: &[(&str, &str)] = &[
+    (
+        "/model",
+        "Choose the model; `/model <model> --default` keeps it",
+    ),
+    ("/models", "List, add or remove models"),
+    ("/mode", "read-only, interactive or workspace-write"),
+    ("/diff", "Show what the last turn changed"),
+    ("/undo", "Take back the file changes of the last turn"),
+    ("/compact", "Shorten the conversation for the model"),
+    (
+        "/tokens",
+        "Show the tokens used, and the size of the context",
+    ),
+    ("/plan", "Show the plan of the agent"),
+    ("/sessions", "List the earlier sessions of this project"),
+    ("/resume", "Go on with an earlier session: /resume <number>"),
+    ("/clear", "Start a new conversation"),
+    ("/save", "Save this session now"),
+    (
+        "/image",
+        "Attach an image: from a file, or from the clipboard",
+    ),
+    ("/login", "Save an API key"),
+    ("/skills", "List the skills"),
+    ("/plugins", "List the plugins"),
+    ("/commands", "List the commands of this project"),
+    ("/help", "Show the commands and keys"),
+    ("/quit", "Leave Kestrel"),
+];
+
+/// Most rows of the input box, and of the suggestions above it.
+const INPUT_ROWS: usize = 8;
+
+/// The conversation, wrapped for the screen. Entries never change, so only new ones take work.
+#[derive(Default)]
+struct WrappedChat {
+    width: usize,
+    thinking: bool,
+    /// With the place of the text each was made from.
+    entries: Vec<((usize, usize), Vec<Line<'static>>)>,
+}
+
+impl WrappedChat {
+    fn update(&mut self, chat: &[ChatEntry], width: usize, thinking: bool) {
+        if (self.width, self.thinking) != (width, thinking) {
+            *self = Self {
+                width,
+                thinking,
+                entries: Vec::new(),
+            };
+        }
+        let place = |entry: &ChatEntry| {
+            let text = entry.text();
+            (text.as_ptr() as usize, text.len())
+        };
+        let known = self.entries.iter().zip(chat);
+        let known = known.take_while(|((from, _), entry)| *from == place(entry));
+        let known = known.count();
+        self.entries.truncate(known);
+        for entry in &chat[known..] {
+            let rows = entry.lines(thinking).into_iter();
+            let rows = rows.flat_map(|line| wrap_line(line, width)).collect();
+            self.entries.push((place(entry), rows));
+        }
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &Line<'static>> {
+        self.entries.iter().flat_map(|(_, rows)| rows)
+    }
+}
+
+/// The files of the project, for completing `@name`.
+#[derive(Default)]
+struct ProjectFiles {
+    names: Vec<String>,
+    read: Option<Instant>,
+    reading: Option<Receiver<Vec<String>>>,
 }
 
 /// Pure, backend-agnostic TUI application state (renderable to `CrosstermBackend` or `TestBackend`).
@@ -134,6 +259,21 @@ pub struct TuiApp {
     /// Images by the mark that stands for them in the text, such as `[image 1: shot.png]`.
     images: Vec<(String, ContentPart)>,
     workspace: PathBuf,
+    /// What was in the input box before the user went back to earlier messages.
+    draft: Option<String>,
+    /// The row chosen in the suggestions, if the user moved there.
+    suggestion: Option<usize>,
+    /// The text for which the user closed the suggestions.
+    closed_for: Option<String>,
+    files: ProjectFiles,
+    /// When Ctrl+C was pressed with nothing left to stop or clear.
+    quit_asked: Option<Instant>,
+    turn_started: Option<Instant>,
+    /// Whether the terminal should ring at the next chance.
+    ring: bool,
+    wrapped: std::cell::RefCell<WrappedChat>,
+    /// How far the conversation can be scrolled up.
+    max_scroll: std::cell::Cell<usize>,
 }
 
 impl TuiApp {
@@ -205,6 +345,7 @@ impl TuiApp {
         let line = std::mem::take(&mut self.input).trim().to_string();
         self.cursor = 0;
         self.history_idx = None;
+        self.draft = None;
         self.scroll_from_bottom = 0;
         if line.is_empty() {
             return None;
@@ -226,7 +367,9 @@ impl TuiApp {
             waiting.push(format!("then {model}"));
         }
         let mut hint = String::new();
-        if self.busy && !self.stopping {
+        if !self.suggestions().is_empty() {
+            hint.push_str(" Tab: complete | Up/Down: choose ");
+        } else if self.busy && !self.stopping {
             hint.push_str(" Enter: steer | Tab: queue | Esc: stop ");
         }
         if !waiting.is_empty() {
@@ -250,6 +393,215 @@ impl TuiApp {
     pub fn cursor_right(&mut self) {
         if let Some(c) = self.input[self.cursor..].chars().next() {
             self.cursor += c.len_utf8();
+        }
+    }
+
+    /// Where the line with the cursor starts and ends.
+    fn current_line(&self) -> (usize, usize) {
+        let (before, after) = self.input.split_at(self.cursor);
+        let start = before.rfind('\n').map_or(0, |at| at + 1);
+        let end = after
+            .find('\n')
+            .map_or(self.input.len(), |at| self.cursor + at);
+        (start, end)
+    }
+
+    /// Moves the cursor to the line above or below. Returns whether there is one.
+    fn cursor_line(&mut self, up: bool) -> bool {
+        let (start, end) = self.current_line();
+        let column = self.input[start..self.cursor].chars().count();
+        let line = if up && start > 0 {
+            let from = self.input[..start - 1].rfind('\n').map_or(0, |at| at + 1);
+            from..start - 1
+        } else if !up && end < self.input.len() {
+            let rest = &self.input[end + 1..];
+            end + 1..rest.find('\n').map_or(self.input.len(), |at| end + 1 + at)
+        } else {
+            return false;
+        };
+        let into = self.input[line.clone()].char_indices().nth(column);
+        self.cursor = into.map_or(line.end, |(at, _)| line.start + at);
+        true
+    }
+
+    /// The start of the word before the cursor, or the end of the one after it.
+    fn word_edge(&self, forward: bool) -> usize {
+        let is_word = |c: &char| c.is_alphanumeric() || *c == '_';
+        let length = |chars: &mut dyn Iterator<Item = char>| {
+            let mut chars = chars.peekable();
+            let mut length = 0;
+            while let Some(c) = chars.next_if(|c| !is_word(c)) {
+                length += c.len_utf8();
+            }
+            while let Some(c) = chars.next_if(is_word) {
+                length += c.len_utf8();
+            }
+            length
+        };
+        let (before, after) = self.input.split_at(self.cursor);
+        if forward {
+            self.cursor + length(&mut after.chars())
+        } else {
+            self.cursor - length(&mut before.chars().rev())
+        }
+    }
+
+    fn remove(&mut self, from: usize, to: usize) {
+        self.input.replace_range(from..to, "");
+        self.cursor = from;
+    }
+
+    fn show_history(&mut self, back: bool) {
+        let at = match (self.history_idx, back) {
+            (None, true) if !self.history.is_empty() => {
+                self.draft = Some(self.input.clone());
+                Some(self.history.len() - 1)
+            }
+            (None, _) => return,
+            (Some(at), true) => Some(at.saturating_sub(1)),
+            (Some(at), false) => Some(at + 1).filter(|at| *at < self.history.len()),
+        };
+        self.history_idx = at;
+        self.input = match at {
+            Some(at) => self.history[at].clone(),
+            None => self.draft.take().unwrap_or_default(),
+        };
+        self.cursor = self.input.len();
+    }
+
+    /// The part of the text that a suggestion replaces: a command, or a file after `@`.
+    fn unfinished_word(&self) -> Option<&str> {
+        let before = &self.input[..self.cursor];
+        let word = before.rsplit(char::is_whitespace).next()?;
+        let is_command = word.starts_with('/') && word.len() == before.len();
+        let after = self.input[self.cursor..].chars().next();
+        let at_end = after.is_none_or(char::is_whitespace);
+        (at_end && (is_command || word.starts_with('@'))).then_some(word)
+    }
+
+    /// How the unfinished word could go on, with an explanation of each.
+    fn suggestions(&self) -> Vec<(String, String)> {
+        let is_closed = self.closed_for.as_ref() == Some(&self.input);
+        if !self.accepts_text() || self.history_idx.is_some() || is_closed {
+            return Vec::new();
+        }
+        let Some(word) = self.unfinished_word() else {
+            return Vec::new();
+        };
+        let wanted = word.to_lowercase();
+        let mut found: Vec<(String, String)> = Vec::new();
+        if let Some(wanted) = wanted.strip_prefix('@') {
+            let mut files: Vec<_> = self
+                .files
+                .names
+                .iter()
+                .filter_map(|path| {
+                    let lower = path.to_lowercase();
+                    let name = lower.rsplit('/').next().unwrap_or(&lower);
+                    let rank = match () {
+                        _ if name.starts_with(wanted) => 0,
+                        _ if lower.starts_with(wanted) => 1,
+                        _ if lower.contains(wanted) => 2,
+                        _ => return None,
+                    };
+                    Some((rank, path.len(), path))
+                })
+                .collect();
+            files.sort();
+            let files = files.into_iter().take(INPUT_ROWS);
+            found.extend(files.map(|(_, _, path)| (format!("@{path}"), String::new())));
+        } else {
+            let own = COMMANDS.iter().map(|(name, what)| (*name, *what));
+            let others = self.palette_entries.iter();
+            let others = others.map(|e| (e.slash.as_str(), e.description.as_str()));
+            for (name, what) in own.chain(others) {
+                let is_new = found.iter().all(|(other, _)| other != name);
+                if name.to_lowercase().starts_with(&wanted) && is_new {
+                    found.push((name.to_string(), what.to_string()));
+                }
+            }
+        }
+        if found.len() == 1 && found[0].0 == word {
+            found.clear();
+        }
+        found
+    }
+
+    /// Puts the chosen suggestion, or the first one, in place of the unfinished word.
+    fn complete(&mut self) -> bool {
+        let chosen = self.suggestion.take().unwrap_or(0);
+        let Some((text, _)) = self.suggestions().into_iter().nth(chosen) else {
+            return false;
+        };
+        let start = self.cursor - self.unfinished_word().map_or(0, str::len);
+        self.remove(start, self.cursor);
+        self.insert_text(&text);
+        if !self.input[self.cursor..].starts_with(char::is_whitespace) {
+            self.insert_text(" ");
+        }
+        true
+    }
+
+    /// Reads the names of the files while the user starts to type one. Returns whether they came.
+    fn poll_files(&mut self) -> bool {
+        const FRESH: Duration = Duration::from_secs(20);
+        if let Some(names) = self.files.reading.as_ref().map(Receiver::try_recv) {
+            let is_open = matches!(names, Err(mpsc::TryRecvError::Empty));
+            if !is_open {
+                self.files.reading = None;
+                self.files.read = Some(Instant::now());
+            }
+            if let Ok(names) = names {
+                self.files.names = names;
+                return true;
+            }
+            return false;
+        }
+        let is_wanted = self.unfinished_word().is_some_and(|w| w.starts_with('@'));
+        let is_fresh = self.files.read.is_some_and(|at| at.elapsed() < FRESH);
+        if is_wanted && !is_fresh {
+            let (tx, rx) = mpsc::channel();
+            self.files.reading = Some(rx);
+            let root = self.workspace.clone();
+            std::thread::spawn(move || {
+                let files = crate::tools::search_tools::walk_files(&root, false, false);
+                let names = files.take(50_000).filter_map(|file| {
+                    let path = file.path().strip_prefix(&root).ok()?;
+                    Some(crate::paths::PathExt::slashed(path))
+                });
+                let _ = tx.send(names.collect());
+            });
+        }
+        false
+    }
+
+    /// Stops, closes or clears one thing after the other. Only a second press leaves Kestrel.
+    fn interrupt(&mut self) {
+        if let Some(request) = self.pending_approval.take() {
+            let _ = request.reply_tx.send(ApprovalDecision::Deny);
+        }
+        let is_box_open =
+            self.key_prompt.is_some() || self.show_model_picker || self.show_command_palette;
+        if is_box_open {
+            self.key_prompt = None;
+            self.show_model_picker = false;
+            self.show_command_palette = false;
+        } else if self.busy && !self.stopping {
+            self.stop_turn();
+        } else if !self.input.is_empty() {
+            // It can be brought back with Up.
+            if let Some(line) = self.take_input() {
+                self.status_message =
+                    format!("Cleared. Up brings it back: {}", status::fit(&line, 30));
+            }
+        } else if self
+            .quit_asked
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+        {
+            self.should_quit = true;
+        } else {
+            self.quit_asked = Some(Instant::now());
+            self.status_message = "Press Ctrl+C again to quit".into();
         }
     }
 
@@ -320,7 +672,7 @@ impl TuiApp {
             running_bg_tasks: harness.tasks.running_count(),
             activity: None,
             status_message:
-                "Ready — F2/Ctrl+P: Models | F3/Ctrl+K: Skills & Commands | F4: Thinking | Ctrl+C: Quit"
+                "Ready — F2/Ctrl+P: Models | F3/Ctrl+K: Skills & Commands | F4: Thinking | Ctrl+C twice: Quit"
                     .into(),
             show_model_picker: false,
             model_filter: String::new(),
@@ -344,6 +696,15 @@ impl TuiApp {
             last_typed: None,
             images: Vec::new(),
             workspace: harness.policy.canonical_root.clone(),
+            draft: None,
+            suggestion: None,
+            closed_for: None,
+            files: Default::default(),
+            quit_asked: None,
+            turn_started: None,
+            ring: false,
+            wrapped: Default::default(),
+            max_scroll: Default::default(),
         };
         app.chat.push(ChatEntry::System(format!(
             "Kestrel TUI — model={} mode={}. Type a prompt, /commands, or press F3 for Skills & Commands.",
@@ -391,6 +752,20 @@ impl TuiApp {
         self.chat.push(ChatEntry::System(
             "This session goes on from here. PgUp shows more of it.".into(),
         ));
+    }
+
+    /// Shows another session of this project instead of this one.
+    fn change_session(&mut self, harness: &mut AgentHarness, choice: &str) -> Result<()> {
+        harness.change_session(choice)?;
+        self.chat.clear();
+        self.tools_log.clear();
+        self.history.clear();
+        self.session_id = harness.session.id.clone();
+        self.total_in_tokens = harness.session.total_usage.input_tokens;
+        self.total_out_tokens = harness.session.total_usage.output_tokens;
+        self.total_cost_usd = harness.session.total_cost_usd;
+        self.show_earlier(&harness.session);
+        Ok(())
     }
 
     /// Notes that a turn ended with this reply, which was usually shown already while it came in.
@@ -484,6 +859,18 @@ impl TuiApp {
                 // What the model said before its tool calls is not a part of its answer.
                 self.finish_streaming();
                 self.status_message = format!("step {step}/{max_steps} on {model}");
+            }
+            HarnessEvent::RetryScheduled {
+                wait_ms, reason, ..
+            } => {
+                let wait = Duration::from_millis(wait_ms);
+                let when = match status::seconds(wait) {
+                    time if time.is_empty() => "now".to_string(),
+                    time => format!("in{time}"),
+                };
+                self.chat
+                    .push(ChatEntry::System(format!("Trying again {when}: {reason}")));
+                self.activity = Some((format!("Trying again {when}"), Instant::now()));
             }
             HarnessEvent::ReplyDiscarded => {
                 self.streaming_text.clear();
@@ -652,13 +1039,50 @@ impl TuiApp {
         self.approval_scroll.set(from.saturating_add_signed(lines));
     }
 
+    /// Draws the suggestions right above the input box.
+    fn render_suggestions(&self, f: &mut Frame, input: Rect) {
+        let found = self.suggestions();
+        if found.is_empty() {
+            return;
+        }
+        let rows = found.len().min(INPUT_ROWS).min(input.y as usize);
+        let area = Rect {
+            x: input.x + 1,
+            y: input.y - rows as u16,
+            width: input.width.saturating_sub(2).min(90),
+            height: rows as u16,
+        };
+        f.render_widget(Clear, area);
+        let items: Vec<ListItem> = found
+            .iter()
+            .enumerate()
+            .map(|(i, (text, what))| {
+                let chosen = Some(i) == self.suggestion;
+                let style = if chosen {
+                    Style::default().fg(Color::Black).bg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White).bg(Color::DarkGray)
+                };
+                let what = crate::policy::visible(what);
+                let what = what.lines().next().unwrap_or_default();
+                ListItem::new(format!(" {text:<14} {what}")).style(style)
+            })
+            .collect();
+        let mut state = ListState::default().with_selected(self.suggestion);
+        f.render_stateful_widget(List::new(items), area, &mut state);
+    }
+
     pub fn render(&self, f: &mut Frame) {
+        // Two columns for the frame, two for the mark at the start.
+        let input_w = f.area().width.saturating_sub(4) as usize;
+        let (input_rows, (cursor_row, cursor_col)) = input_rows(&self.input, self.cursor, input_w);
+        let input_h = input_rows.len().min(INPUT_ROWS);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
                 Constraint::Min(8),
-                Constraint::Length(3),
+                Constraint::Length(input_h as u16 + 2),
             ])
             .split(f.area());
 
@@ -718,85 +1142,28 @@ impl TuiApp {
             .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
             .split(chunks[1]);
 
-        let mut chat_lines: Vec<Line> = Vec::new();
-        for entry in &self.chat {
-            match entry {
-                ChatEntry::User(s) => {
-                    let style = Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD);
-                    for line in format!("you> {s}").lines() {
-                        chat_lines.push(Line::styled(line.to_string(), style));
-                    }
-                    chat_lines.push(Line::raw(""));
-                }
-                ChatEntry::Assistant(s) => {
-                    for line in s.lines() {
-                        chat_lines.push(Line::from(Span::styled(
-                            line.to_string(),
-                            Style::default().fg(Color::White),
-                        )));
-                    }
-                    chat_lines.push(Line::raw(""));
-                }
-                ChatEntry::Thinking(th) => {
-                    if self.show_thinking {
-                        for line in th.lines() {
-                            chat_lines.push(Line::from(Span::styled(
-                                format!("  [think] {line}"),
-                                Style::default()
-                                    .fg(Color::DarkGray)
-                                    .add_modifier(Modifier::ITALIC),
-                            )));
-                        }
-                        chat_lines.push(Line::raw(""));
-                    }
-                }
-                ChatEntry::System(s) => {
-                    let style = Style::default().fg(Color::Yellow);
-                    for line in format!("[sys] {s}").lines() {
-                        chat_lines.push(Line::styled(line.to_string(), style));
-                    }
-                    chat_lines.push(Line::raw(""));
-                }
-                ChatEntry::Error(s) => {
-                    let style = Style::default().fg(Color::Red);
-                    for line in format!("[err] {s}").lines() {
-                        chat_lines.push(Line::styled(line.to_string(), style));
-                    }
-                    chat_lines.push(Line::raw(""));
-                }
-            }
-        }
-        if self.show_thinking && !self.streaming_thinking.is_empty() {
-            for line in self.streaming_thinking.lines() {
-                chat_lines.push(Line::from(Span::styled(
-                    format!("  [think] {line}"),
-                    Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::ITALIC),
-                )));
-            }
-        }
-        if !self.streaming_text.is_empty() {
-            for line in self.streaming_text.lines() {
-                chat_lines.push(Line::from(Span::styled(
-                    line.to_string(),
-                    Style::default().fg(Color::Green),
-                )));
-            }
-        }
-
         let visible_h = main_cols[0].height.saturating_sub(2) as usize;
         let inner_w = main_cols[0].width.saturating_sub(2) as usize;
         // Wrapped here rather than by the widget: scrolling to the end needs the real row count.
-        let rows: Vec<Line> = chat_lines
+        let mut wrapped = self.wrapped.borrow_mut();
+        wrapped.update(&self.chat, inner_w, self.show_thinking);
+        let mut coming = Vec::new();
+        if self.show_thinking {
+            coming = thinking_lines(&self.streaming_thinking, false);
+        }
+        let style = Style::default().fg(Color::Green);
+        let text = self.streaming_text.lines();
+        coming.extend(text.map(|line| Line::styled(line.to_string(), style)));
+        let coming: Vec<Line> = coming
             .into_iter()
-            .flat_map(|l| wrap_line(l, inner_w))
+            .flat_map(|line| wrap_line(line, inner_w))
             .collect();
-        let max_scroll = rows.len().saturating_sub(visible_h);
+        let count = wrapped.rows().count() + coming.len();
+        let max_scroll = count.saturating_sub(visible_h);
+        self.max_scroll.set(max_scroll);
         let first = max_scroll.saturating_sub(self.scroll_from_bottom as usize);
-        let visible: Vec<Line> = rows.into_iter().skip(first).take(visible_h).collect();
+        let visible = wrapped.rows().chain(&coming).skip(first).take(visible_h);
+        let visible: Vec<Line> = visible.cloned().collect();
         let chat_widget = Paragraph::new(visible).block(
             Block::default()
                 .borders(Borders::ALL)
@@ -872,13 +1239,13 @@ impl TuiApp {
             ),
             None => format!(" {} ", self.status_message),
         };
-        // Scroll sideways so the cursor stays visible in long input.
-        let before_cursor = Line::raw(display_input(&self.input[..self.cursor])).width();
-        let input_w = chunks[2].width.saturating_sub(5) as usize;
-        let skip = before_cursor.saturating_sub(input_w);
-        let full_input = display_input(&self.input);
-        let shown = skip_columns(&full_input, skip);
-        let input_widget = Paragraph::new(format!("> {shown}")).block(
+        // Scrolls so that the cursor stays in sight in long input.
+        let first = (cursor_row + 1).saturating_sub(input_h);
+        let shown = input_rows.iter().enumerate().skip(first).take(input_h);
+        let shown: Vec<Line> = shown
+            .map(|(i, row)| Line::raw(format!("{}{row}", if i == 0 { "> " } else { "  " })))
+            .collect();
+        let input_widget = Paragraph::new(shown).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
@@ -888,12 +1255,13 @@ impl TuiApp {
         f.render_widget(input_widget, chunks[2]);
 
         if !self.show_model_picker {
-            let cx = chunks[2].x + 3 + (before_cursor - skip) as u16;
-            let cy = chunks[2].y + 1;
-            if cx < chunks[2].x + chunks[2].width.saturating_sub(1) {
+            let cx = chunks[2].x + 3 + cursor_col as u16;
+            let cy = chunks[2].y + 1 + (cursor_row - first) as u16;
+            if cx < chunks[2].right() && cy < chunks[2].bottom() {
                 f.set_cursor_position((cx, cy));
             }
         }
+        self.render_suggestions(f, chunks[2]);
 
         // 4. Optional Model Picker modal overlay
         if self.show_model_picker {
@@ -1127,25 +1495,42 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(vert[1])[1]
 }
 
-/// Pasted text may contain newlines; the input bar has a single row.
-fn display_input(s: &str) -> String {
-    s.replace('\n', "⏎").replace('\t', " ")
-}
-
-fn skip_columns(s: &str, columns: usize) -> &str {
-    let mut skipped = 0;
+/// The text as rows of at most `width` columns, with the row and column of the cursor.
+fn input_rows(text: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
+    let width = width.max(2);
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    let mut at = (0, 0);
     let mut buf = [0u8; 4];
-    for (i, c) in s.char_indices() {
-        if skipped >= columns {
-            return &s[i..];
+    for (i, c) in text.char_indices() {
+        let c = if c == '\t' { ' ' } else { c };
+        let wide = match c {
+            '\n' => 0,
+            _ => Span::raw(&*c.encode_utf8(&mut buf)).width(),
+        };
+        if used + wide > width {
+            rows.push(String::new());
+            used = 0;
         }
-        skipped += Span::raw(&*c.encode_utf8(&mut buf)).width();
+        if i == cursor {
+            at = (rows.len() - 1, used);
+        }
+        if c == '\n' {
+            rows.push(String::new());
+            used = 0;
+        } else {
+            rows.last_mut().expect("there is a row").push(c);
+            used += wide;
+        }
     }
-    if columns == 0 {
-        s
-    } else {
-        ""
+    if cursor >= text.len() {
+        if used == width {
+            rows.push(String::new());
+            used = 0;
+        }
+        at = (rows.len() - 1, used);
     }
+    (rows, at)
 }
 
 /// Splits a single-style line into rows of at most `width` columns, preferably at spaces.
@@ -1238,9 +1623,9 @@ fn run_tui_loop(
     let mut harness_slot: Option<AgentHarness> = Some(harness);
     let mut worker_rx: Option<Receiver<WorkerMsg>> = None;
 
+    let mut drawn = Instant::now();
+    let mut changed = true;
     loop {
-        app.tick = app.tick.wrapping_add(1);
-
         // Poll pending interactive approval requests from the worker thread without blocking.
         if app.pending_approval.is_none() {
             if let Ok(req) = approval_rx.try_recv() {
@@ -1248,6 +1633,8 @@ fn run_tui_loop(
                     "Approval required — press [y] allow, [a] always, [n] deny".into();
                 app.pending_approval = Some(req);
                 app.approval_scroll.set(0);
+                app.ring = true;
+                changed = true;
             }
         }
 
@@ -1255,6 +1642,7 @@ fn run_tui_loop(
         let mut finished = None;
         if let Some(ref rx) = worker_rx {
             while let Ok(msg) = rx.try_recv() {
+                changed = true;
                 match msg {
                     WorkerMsg::Event(ev) => app.ingest_event(ev),
                     WorkerMsg::Finished(h, res) => {
@@ -1267,6 +1655,9 @@ fn run_tui_loop(
         if let Some((h, res)) = finished {
             app.busy = false;
             app.stopping = false;
+            // The user may be doing something else by now.
+            let took = app.turn_started.take().map(|at| at.elapsed());
+            app.ring |= took.is_some_and(|took| took > Duration::from_secs(10));
             app.steering.clear();
             app.pending_approval = None;
             let unsent = h.control.take_unsent();
@@ -1307,14 +1698,34 @@ fn run_tui_loop(
             submit(&mut app, line, &mut harness_slot, &mut worker_rx, config);
         }
 
+        let is_checking = app
+            .key_prompt
+            .as_ref()
+            .is_some_and(|p| p.checking.is_some());
         poll_key_check(&mut app, &mut harness_slot);
-        terminal.draw(|f| app.render(f))?;
+        changed |= is_checking || app.poll_files();
+        // A running turn shows how long it takes. Otherwise the screen stays as it is.
+        if changed || app.busy && drawn.elapsed() > Duration::from_millis(200) {
+            if app.busy {
+                app.tick = app.tick.wrapping_add(1);
+            }
+            terminal.draw(|f| app.render(f))?;
+            drawn = Instant::now();
+            changed = false;
+        }
+        if std::mem::take(&mut app.ring) {
+            let _ = io::Write::write_all(&mut io::stdout(), b"\x07");
+            let _ = io::Write::flush(&mut io::stdout());
+        }
 
         if app.should_quit {
             break;
         }
 
-        if event::poll(Duration::from_millis(33))? {
+        let is_waiting = app.busy || is_checking || app.files.reading.is_some();
+        let wait = if is_waiting { 33 } else { 1000 };
+        if event::poll(Duration::from_millis(wait))? {
+            changed = true;
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(&mut app, key, &mut harness_slot, &mut worker_rx, config);
@@ -1488,13 +1899,12 @@ fn handle_key(
     worker_rx: &mut Option<Receiver<WorkerMsg>>,
     config: &mut HarnessConfig,
 ) {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        if let Some(req) = app.pending_approval.take() {
-            let _ = req.reply_tx.send(ApprovalDecision::Deny);
-        }
-        app.should_quit = true;
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    if control && key.code == KeyCode::Char('c') {
+        app.interrupt();
         return;
     }
+    app.quit_asked = None;
 
     let typed =
         matches!(key.code, KeyCode::Char(_)) && !key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1610,6 +2020,36 @@ fn handle_key(
         return;
     }
 
+    let suggestions = app.suggestions().len();
+    if suggestions > 0 {
+        let last = suggestions - 1;
+        match key.code {
+            KeyCode::Down => {
+                app.suggestion = Some(app.suggestion.map_or(0, |at| (at + 1).min(last)));
+                return;
+            }
+            KeyCode::Up => {
+                app.suggestion = Some(app.suggestion.map_or(last, |at| at.saturating_sub(1)));
+                return;
+            }
+            KeyCode::Tab => {
+                app.complete();
+                return;
+            }
+            KeyCode::Enter if app.suggestion.is_some() => {
+                app.complete();
+                return;
+            }
+            KeyCode::Esc if !app.busy => {
+                app.closed_for = Some(app.input.clone());
+                return;
+            }
+            _ => {}
+        }
+    }
+    app.suggestion = None;
+
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
         KeyCode::F(2) => {
             app.catalog = config.all_models();
@@ -1654,41 +2094,55 @@ fn handle_key(
             );
         }
         KeyCode::PageUp => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(8);
+            let most = app.max_scroll.get().min(u16::MAX.into()) as u16;
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(8).min(most);
         }
         KeyCode::PageDown => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(8);
         }
-        KeyCode::Up => {
-            if !app.history.is_empty() {
-                let idx = match app.history_idx {
-                    None => app.history.len() - 1,
-                    Some(i) => i.saturating_sub(1),
-                };
-                app.history_idx = Some(idx);
-                app.input = app.history[idx].clone();
-                app.cursor = app.input.len();
-            }
+        KeyCode::Up if app.history_idx.is_some() || !app.cursor_line(true) => {
+            app.show_history(true);
         }
-        KeyCode::Down => {
-            if let Some(i) = app.history_idx {
-                if i + 1 < app.history.len() {
-                    let next = i + 1;
-                    app.history_idx = Some(next);
-                    app.input = app.history[next].clone();
-                    app.cursor = app.input.len();
-                } else {
-                    app.history_idx = None;
-                    app.input.clear();
-                    app.cursor = 0;
-                }
-            }
+        KeyCode::Down if app.history_idx.is_some() || !app.cursor_line(false) => {
+            app.show_history(false);
+        }
+        KeyCode::Up | KeyCode::Down => {}
+        KeyCode::Home => app.cursor = app.current_line().0,
+        KeyCode::End => app.cursor = app.current_line().1,
+        KeyCode::Char('a') if control => app.cursor = app.current_line().0,
+        KeyCode::Char('e') if control => app.cursor = app.current_line().1,
+        KeyCode::Char('u') if control => {
+            let start = app.current_line().0;
+            app.remove(start, app.cursor);
+        }
+        KeyCode::Char('w') if control => {
+            let start = app.word_edge(false);
+            app.remove(start, app.cursor);
+        }
+        KeyCode::Char('d') if control && app.input.is_empty() => app.should_quit = true,
+        KeyCode::Backspace if control || alt => {
+            let start = app.word_edge(false);
+            app.remove(start, app.cursor);
+        }
+        KeyCode::Delete => {
+            let next = app.input[app.cursor..].chars().next();
+            app.remove(app.cursor, app.cursor + next.map_or(0, char::len_utf8));
+        }
+        KeyCode::Left if control || alt => app.cursor = app.word_edge(false),
+        KeyCode::Right if control || alt => app.cursor = app.word_edge(true),
+        // What many terminals send for Alt with an arrow key.
+        KeyCode::Char('b') if alt => app.cursor = app.word_edge(false),
+        KeyCode::Char('f') if alt => app.cursor = app.word_edge(true),
+        KeyCode::Char('j') if control => app.insert_text("\n"),
+        KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
+            app.insert_text("\n");
         }
         KeyCode::Left => app.cursor_left(),
         KeyCode::Right => app.cursor_right(),
         KeyCode::Backspace => app.backspace(),
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.insert_text(c.encode_utf8(&mut [0; 4]));
+            app.history_idx = None;
             app.last_typed = Some(Instant::now());
         }
         KeyCode::Esc if app.busy => app.stop_turn(),
@@ -1745,6 +2199,7 @@ fn submit(
         app.turn_start = app.chat.len();
         app.chat.push(ChatEntry::User(line.clone()));
         app.busy = true;
+        app.turn_started = Some(Instant::now());
         app.streaming_text.clear();
         app.streaming_thinking.clear();
         app.status_message = format!("Thinking with {}...", app.active_model);
@@ -1754,7 +2209,9 @@ fn submit(
         std::thread::spawn(move || {
             let sink = ChannelEventSink(tx.clone());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let result = if is_command {
+                let result = if line.trim() == "/compact" {
+                    compact(&mut h)
+                } else if is_command {
                     h.run_command_with(&line, images, &sink)
                 } else {
                     h.run_prompt(&line, images, &sink)
@@ -1764,6 +2221,22 @@ fn submit(
             .unwrap_or_else(|_| Err("internal error: the agent crashed".into()));
             let _ = tx.send(WorkerMsg::Finished(Box::new(h), res));
         });
+    }
+}
+
+/// Shortens the conversation as a turn of its own, so that it can be stopped.
+fn compact(harness: &mut AgentHarness) -> Result<String> {
+    let turn = harness.control.run();
+    let _turn = crate::turn::join(Some(turn.signal.clone()));
+    harness.was_stopped = false;
+    let result = harness.compact_now(0);
+    harness.was_stopped = result.is_err() && turn.signal.is_stopped();
+    match result {
+        _ if harness.was_stopped => Ok("[Stopped by the user.]".into()),
+        Ok((before, after)) => Ok(format!(
+            "The conversation takes {after} tokens now instead of {before}."
+        )),
+        Err(e) => Err(e),
     }
 }
 
@@ -1793,13 +2266,48 @@ fn handle_tui_slash(
                 app.total_in_tokens = 0;
                 app.total_out_tokens = 0;
                 app.total_cost_usd = 0.0;
+                app.session_id = h.session.id.clone();
             }
             app.status_message = "Conversation cleared".into();
         }
         "/help" => {
-            app.chat.push(ChatEntry::System(
-                "Commands: /model <spec>, /models, /login [provider], /skills, /plugins, /commands, /review, /fix, /test, /refactor, /mode <mode>, /image [file], /undo, /clear, /quit. Keys: Ctrl+V (image from the clipboard), F2/Ctrl+P (Models), F3/Ctrl+K (Skills & Commands), F4 (Thinking). While the model works: Enter (steer), Tab (queue), Esc (stop).".into(),
-            ));
+            let mut help = String::from(
+                "Commands (F3 lists the ones of the project, plugins and skills too):\n",
+            );
+            for (name, what) in COMMANDS {
+                help.push_str(&format!("  {name:<11} {what}\n"));
+            }
+            help.push_str(
+                "Keys: Ctrl+J or Alt+Enter (new line), Tab (complete a /command or @file), Up/Down (earlier messages), Ctrl+V (image from the clipboard), F2/Ctrl+P (models), F3/Ctrl+K (skills and commands), F4 (thinking), Ctrl+C (stop, clear, then quit).\nWhile the model works: Enter (steer), Tab (queue), Esc (stop).",
+            );
+            app.chat.push(ChatEntry::System(help));
+        }
+        "/compact" => return true,
+        "/diff" | "/tokens" | "/plan" | "/save" | "/sessions" | "/resume" => {
+            let Some(h) = harness_slot.as_mut() else {
+                return false;
+            };
+            let root = h.policy.workspace_root.clone();
+            let said = match cmd {
+                "/diff" => Ok(crate::repl::changes_report(h)),
+                "/tokens" => Ok(crate::repl::usage_report(h)),
+                "/plan" => Ok(crate::repl::plan_report(h)),
+                "/save" => h
+                    .session
+                    .save()
+                    .map(|path| format!("Saved in {}", path.display())),
+                "/sessions" => crate::session::session_list(&root).map(|list| match list {
+                    Some(list) => format!("\n{list}\nGo on with one: /resume <number>"),
+                    None => "There are no earlier sessions in this project.".into(),
+                }),
+                _ => app
+                    .change_session(h, arg)
+                    .map(|()| "The session before this one is saved.".into()),
+            };
+            app.chat.push(match said {
+                Ok(said) => ChatEntry::System(said),
+                Err(e) => ChatEntry::Error(format!("{e:#}")),
+            });
         }
         "/image" => {
             // Quotes or escapes are fine here too.
@@ -1936,7 +2444,15 @@ fn handle_tui_slash(
             if arg.is_empty() {
                 app.show_model_picker = true;
             } else {
-                switch_model(app, arg, harness_slot, config);
+                let (model, keep) = crate::repl::keeps_model(arg);
+                switch_model(app, model, harness_slot, config);
+                if let Some(h) = harness_slot.as_ref().filter(|_| keep) {
+                    app.chat
+                        .push(match crate::repl::keep_model(h, config, model) {
+                            Ok(said) => ChatEntry::System(said),
+                            Err(e) => ChatEntry::Error(format!("{e:#}")),
+                        });
+                }
             }
         }
         "/mode" => {
@@ -2086,14 +2602,35 @@ mod tests {
     }
 
     #[test]
-    fn input_scrolls_by_columns() {
-        assert_eq!(skip_columns("héllo", 0), "héllo");
-        assert_eq!(skip_columns("héllo", 2), "llo");
-        assert_eq!(skip_columns("狐狸x", 2), "狸x");
-        assert_eq!(skip_columns("ab", 5), "");
+    fn input_is_wrapped_and_knows_its_cursor() {
+        let rows = |text: &str, cursor| input_rows(text, cursor, 4);
+        assert_eq!(rows("héllo", 3), (vec!["héll".into(), "o".into()], (0, 2)));
+        assert_eq!(rows("狐狸x", 6), (vec!["狐狸".into(), "x".into()], (1, 0)));
+        assert_eq!(
+            rows("ab\n\nc", 3),
+            (vec!["ab".into(), "".into(), "c".into()], (1, 0))
+        );
+        assert_eq!(rows("abcd", 4), (vec!["abcd".into(), "".into()], (1, 0)));
+        assert_eq!(rows("", 0), (vec!["".into()], (0, 0)));
     }
 
     /// A screen whose turn is running: the harness is away, as it is on the worker thread.
+    #[test]
+    fn a_wait_for_the_provider_is_shown() {
+        let tmp = TempDir::new().unwrap();
+        let (mut app, _, _) = working_app(&tmp);
+        app.ingest_event(HarnessEvent::RetryScheduled {
+            attempt: 1,
+            wait_ms: 65_250,
+            reason: "rate limited: too many requests".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let screen = format!("{:?}", terminal.backend().buffer());
+        assert!(screen.contains(" Trying again in 1m 5s… · "), "{screen}");
+        assert!(screen.contains("rate limited: too many requests"));
+    }
+
     fn working_app(tmp: &TempDir) -> (TuiApp, AgentHarness, HarnessConfig) {
         let options = ClientOptions::default();
         let client = Arc::new(LlmClient::from_spec("mock://echo", options));
@@ -2218,5 +2755,139 @@ mod tests {
         app.last_typed = Instant::now().checked_sub(Duration::from_secs(2));
         press(&mut app, &mut config, &[KeyCode::Char('y')]);
         assert_eq!(reply.try_recv().unwrap(), ApprovalDecision::AllowOnce);
+    }
+
+    fn idle_app(tmp: &TempDir) -> (TuiApp, Option<AgentHarness>, HarnessConfig) {
+        let (_, harness, config) = working_app(tmp);
+        drop(harness.control.run());
+        let app = TuiApp::from_harness(&harness, &config, false);
+        (app, Some(harness), config)
+    }
+
+    fn screen(app: &TuiApp) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = buffer.content.chunks(120);
+        let rows = rows.map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>());
+        rows.collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_input_box_can_be_edited() {
+        let tmp = TempDir::new().unwrap();
+        let (mut app, mut slot, mut config) = idle_app(&tmp);
+        let mut key = |app: &mut TuiApp, code, modifiers| {
+            handle_key(
+                app,
+                KeyEvent::new(code, modifiers),
+                &mut slot,
+                &mut None,
+                &mut config,
+            );
+        };
+        let (none, ctrl) = (KeyModifiers::NONE, KeyModifiers::CONTROL);
+        app.insert_text("fix the parsér");
+        key(&mut app, KeyCode::Char('w'), ctrl);
+        assert_eq!(app.input, "fix the ");
+        key(&mut app, KeyCode::Char('j'), ctrl);
+        app.insert_text("and docs");
+        assert!(screen(&app).contains("> fix the") && screen(&app).contains("  and docs"));
+        key(&mut app, KeyCode::Home, none);
+        key(&mut app, KeyCode::Delete, none);
+        assert_eq!(app.input, "fix the \nnd docs");
+        key(&mut app, KeyCode::Up, none);
+        assert_eq!(app.cursor, 0);
+        key(&mut app, KeyCode::Right, ctrl);
+        assert_eq!(app.cursor, 3);
+
+        // An earlier message does not replace what is being written.
+        app.history.push("earlier".into());
+        key(&mut app, KeyCode::Up, none);
+        assert_eq!(app.input, "earlier");
+        key(&mut app, KeyCode::Down, none);
+        assert_eq!(app.input, "fix the \nnd docs");
+
+        key(&mut app, KeyCode::Char('c'), ctrl);
+        assert!(app.input.is_empty() && !app.should_quit);
+        key(&mut app, KeyCode::Char('c'), ctrl);
+        assert!(!app.should_quit);
+        key(&mut app, KeyCode::Char('c'), ctrl);
+        assert!(app.should_quit);
+        app.should_quit = false;
+        app.busy = true;
+        app.control.begin();
+        key(&mut app, KeyCode::Char('c'), ctrl);
+        assert!(app.stopping && !app.should_quit);
+    }
+
+    #[test]
+    fn commands_and_files_are_suggested() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("src")).unwrap();
+        for name in ["src/parser.rs", "src/main.rs", "README.md"] {
+            std::fs::write(tmp.path().join(name), "").unwrap();
+        }
+        let (mut app, mut slot, mut config) = idle_app(&tmp);
+        app.workspace = tmp.path().into();
+        let mut press = |app: &mut TuiApp, code| {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            handle_key(app, key, &mut slot, &mut None, &mut config);
+        };
+        app.insert_text("/di");
+        assert!(screen(&app).contains("Show what the last turn changed"));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.input, "/diff ");
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&app).contains("The last turn changed no files."));
+
+        app.insert_text("explain @pars");
+        let start = Instant::now();
+        while !app.poll_files() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(screen(&app).contains("@src/parser.rs"));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.input, "explain @src/parser.rs ");
+        assert!(app.suggestions().is_empty());
+    }
+
+    #[test]
+    fn the_wrapped_conversation_is_kept_up_to_date() {
+        let tmp = TempDir::new().unwrap();
+        let (mut app, _slot, _config) = idle_app(&tmp);
+        app.chat.push(ChatEntry::Assistant("first words".into()));
+        assert!(screen(&app).contains("first words"));
+        app.chat.push(ChatEntry::Thinking("deep thoughts".into()));
+        app.streaming_text = "still coming".into();
+        let shown = screen(&app);
+        assert!(shown.contains("first words") && shown.contains("still coming"));
+        assert!(!shown.contains("deep thoughts"));
+        app.show_thinking = true;
+        assert!(screen(&app).contains("deep thoughts"));
+        app.chat.clear();
+        app.chat.push(ChatEntry::User("new topic".into()));
+        let shown = screen(&app);
+        assert!(shown.contains("you> new topic") && !shown.contains("first words"));
+    }
+
+    #[test]
+    fn an_earlier_session_can_be_opened() {
+        let tmp = TempDir::new().unwrap();
+        let (mut app, mut slot, mut config) = idle_app(&tmp);
+        let mut earlier = Session::new("mock://echo", tmp.path().into());
+        earlier.id = "earlier".into();
+        let asked = crate::llm::types::Message::user("Fix the parser");
+        earlier.messages.push(asked);
+        earlier.save().unwrap();
+        for line in ["/sessions", "/resume 1"] {
+            assert!(!handle_tui_slash(&mut app, line, &mut slot, &mut config));
+            assert!(screen(&app).contains("Fix the parser"), "{line}");
+        }
+        assert_eq!((app.session_id.as_str(), app.history.len()), ("earlier", 1));
+        handle_tui_slash(&mut app, "/resume 7", &mut slot, &mut config);
+        assert!(screen(&app).contains("[err] there is no session"));
     }
 }

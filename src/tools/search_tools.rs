@@ -263,9 +263,17 @@ impl Tool for GrepSearchTool {
             .unwrap_or(0) as usize;
 
         let include = args.get("include").and_then(Value::as_str).unwrap_or("");
-        let search = |hidden: bool| {
+        let search = |hidden: bool, only_hidden: bool| {
             let mut results = Vec::new();
             for entry in walk_files(&root, hidden, include_ignored(&args)) {
+                let is_hidden = || {
+                    let below = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+                    let mut parts = below.components();
+                    parts.any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+                };
+                if only_hidden && !is_hidden() {
+                    continue;
+                }
                 let file_name = entry.file_name().to_string_lossy();
                 if let Some(ref pat) = include_pat {
                     let below = |dir: &Path| {
@@ -330,10 +338,10 @@ impl Tool for GrepSearchTool {
             results
         };
         let hidden = include_hidden(&args, include);
-        let results = search(hidden);
+        let results = search(hidden, false);
         if results.is_empty() {
             let mut none = format!("No matches for /{pattern_str}/.");
-            if !hidden && !search(true).is_empty() {
+            if !hidden && !search(true, true).is_empty() {
                 none.push_str(" There are some in dotfiles: set include_hidden to see them.");
             }
             ToolOutput::ok(none)

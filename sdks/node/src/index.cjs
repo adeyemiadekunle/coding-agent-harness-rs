@@ -398,6 +398,12 @@ class KestrelClient {
 
   async close() {
     if (this._closed) return;
+    try {
+      // Otherwise a turn that is running, and its commands, would go on.
+      this._writeJson({ jsonrpc: "2.0", id: 0, method: "session.stop", params: {} });
+    } catch {
+      // It has ended already
+    }
     this._closed = true;
     try {
       if (this._rl) this._rl.close();
@@ -410,16 +416,23 @@ class KestrelClient {
     if (this._proc && this._proc.exitCode === null && this._proc.signalCode === null) {
       const proc = this._proc;
       await new Promise((resolve) => {
-        const timer = setTimeout(() => {
+        const kill = (signal) => {
           try {
-            proc.kill("SIGKILL");
+            proc.kill(signal);
           } catch {
             // ignore
           }
-          resolve();
-        }, 1500);
+        };
+        // First a signal that lets it end its commands.
+        const timers = [
+          setTimeout(() => kill("SIGTERM"), 1500),
+          setTimeout(() => {
+            kill("SIGKILL");
+            resolve();
+          }, 3500),
+        ];
         proc.once("exit", () => {
-          clearTimeout(timer);
+          timers.forEach(clearTimeout);
           resolve();
         });
       });

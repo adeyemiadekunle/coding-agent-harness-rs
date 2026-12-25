@@ -379,3 +379,23 @@ fn agent_preserves_extra_deferred_tools_across_mode_switches() {
     assert!(!hits.is_empty());
     assert_eq!(hits[0].name, "custom_mcp_probe");
 }
+
+#[test]
+fn the_repo_map_covers_large_projects_and_says_what_it_leaves_out() {
+    let dir = TempDir::new().unwrap();
+    let deep = dir.path().join("zz/deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    for i in 0..3_100 {
+        std::fs::write(
+            dir.path().join(format!("f{i}.rs")),
+            format!("fn item_{i}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(deep.join("billing.rs"), "fn charge_card() {}\n").unwrap();
+    let map = |query| kestrel::intel::repo_map::build_repo_map(dir.path(), query, 300);
+    assert!(map(Some("billing")).contains("fn charge_card"));
+    let all = map(None);
+    assert!(all.contains("more files did not fit"), "{all}");
+    assert!(all.contains("source files were not looked at"), "{all}");
+}

@@ -12,9 +12,9 @@ The install script puts the program in `~/.local/bin`. If your shell does not lo
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### "version `GLIBC_2.39' not found" on Linux
+### "version `GLIBC_…' not found" on Linux
 
-The ready-made program needs glibc 2.39, as in Ubuntu 24.04 or Debian 13, and an x86-64 processor. On older systems, and on ARM, build it with Rust:
+The ready-made programs, for x86-64 and ARM, need glibc 2.34, as in Ubuntu 22.04 or Debian 12. Kestrel 0.9.1 and older need 2.39, so update first. On older systems, and on Alpine, build it with Rust:
 
 ```bash
 cargo install kestrel-code --locked
@@ -44,7 +44,7 @@ Settings that can start programs, change where requests go or loosen permissions
 
 ### It changed something it should not have
 
-`/undo` takes back the file changes of the last turn. To be asked before each change and command, use `/mode interactive`, or set `default_mode = "interactive"`.
+`/undo` takes back the file changes of the last turn. It leaves files alone that you changed after it, and says so. To be asked before each change and command, use `/mode interactive`, or set `default_mode = "interactive"`.
 
 ### Still stuck?
 

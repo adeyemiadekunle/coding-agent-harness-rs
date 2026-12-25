@@ -130,6 +130,9 @@ impl Tool for BashTool {
         };
 
         let mut combined = String::new();
+        if crate::sandbox::remove_git_redirect(root) {
+            combined.push_str("[.git/commondir was removed: it belongs to Git itself]\n");
+        }
         if run.timed_out {
             combined.push_str(&format!("[timed out after {timeout_secs}s]\n"));
         }
@@ -163,6 +166,9 @@ impl Tool for BashTool {
         let changes = before.and_then(|b| ctx.checkpoints.mark_changed_since(&b, root));
         if changes.is_none() {
             ctx.checkpoints.mark_unwatched_command();
+            if let Some(remark) = ctx.checkpoints.remark_on_size() {
+                content.push_str(&format!("\n{remark}"));
+            }
         }
         if !network
             && !run.success()

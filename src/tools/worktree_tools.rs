@@ -141,8 +141,9 @@ impl Tool for WorktreeMergeTool {
             .get("cleanup")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        match WorktreeManager::merge_recording(&ctx.policy.canonical_root, id, cleanup, &|path| {
-            ctx.checkpoints.record_before_write(path)
+        let root = &ctx.policy.canonical_root;
+        match ctx.checkpoints.recording(|before_write| {
+            WorktreeManager::merge_recording(root, id, cleanup, before_write)
         }) {
             Ok(outcome) => {
                 let text = serde_json::to_string_pretty(&outcome)

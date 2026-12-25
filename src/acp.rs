@@ -11,7 +11,7 @@ use crate::paths::PathExt;
 use crate::policy::{ApprovalDecision, ApprovalHandler, ChannelApprovalHandler, PermissionMode};
 use crate::session::{PlanStep, Said, Session};
 use crate::status;
-use crate::turn::TurnControl;
+use crate::turn::{self, TurnControl};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -290,6 +290,7 @@ impl Server {
         if let Some(earlier) = earlier {
             harness.resume(earlier);
         }
+        harness.control.set_project(view.root.clone());
         let id = harness.session.id.clone();
         *view.id.lock().unwrap() = id.clone();
         if replay {
@@ -369,25 +370,17 @@ impl Server {
         };
         let mut found = Vec::new();
         for root in roots {
-            for (id, _, _) in Session::list(&root).unwrap_or_default() {
-                let place = Session::path_of(&root, &id);
-                let time = place.and_then(|p| Ok(p.metadata()?.modified()?));
-                found.extend(time.ok().map(|time| (time, id, root.clone())));
-            }
+            let sessions = Session::overview(&root).unwrap_or_default();
+            found.extend(sessions.into_iter().map(|session| (session, root.clone())));
         }
-        found.sort();
-        let sessions = found.into_iter().rev().filter_map(|(time, id, root)| {
-            let session = Session::load(&root, &id).ok()?;
-            let title = session
-                .transcript()
-                .into_iter()
-                .find_map(|said| match said {
-                    Said::User(text) => Some(status::fit(text.trim(), 80)),
-                    _ => None,
-                })?;
-            let seconds = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        found.sort_by_key(|(session, _)| std::cmp::Reverse(session.modified));
+        let sessions = found.into_iter().filter_map(|(session, root)| {
+            let time = session.modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
             Some(json!({
-                "sessionId": id, "cwd": root, "title": title, "updatedAt": iso_time(seconds),
+                "sessionId": session.id,
+                "cwd": root,
+                "title": session.title,
+                "updatedAt": iso_time(time),
             }))
         });
         Ok(json!({ "sessions": sessions.take(LISTED).collect::<Vec<_>>() }))
@@ -403,6 +396,9 @@ impl Server {
         let session = self.session(params)?;
         let mut slot = session.harness.lock().unwrap();
         let harness = slot.as_mut().ok_or_else(busy)?;
+        let _project = turn::join(Some(turn::StopSignal::for_project(Some(
+            &session.view.root,
+        ))));
         match option {
             "mode" => {
                 let all = [
@@ -491,6 +487,7 @@ impl Server {
                         .compact_now(harness.compact_at() / 2)
                         .map(|(before, after)| format!("From {before} to {after} tokens.")),
                 };
+                harness.was_stopped = said.is_err() && turn.signal.is_stopped();
                 said.inspect(|said| self.wire.say(&id, "agent_message_chunk", said))
             }
             _ if command.starts_with('/') && is_command(harness, command) => {
@@ -718,12 +715,17 @@ impl ApprovalHandler for Approval {
         let shown = crate::policy::visible(summary);
         let title = status::fit(shown.lines().next().unwrap_or_default(), 160);
         let mut call = json!({ "title": title, "status": "pending" });
+        // What follows for a file is the change to it, which can name anything.
+        let subject = match summary.starts_with("write ") {
+            true => summary.lines().next().unwrap_or_default(),
+            false => summary,
+        };
         let known = {
             let state = view.state.lock().unwrap();
             let named = |call: &ToolCall| {
                 let args = ["command", "path"].map(|arg| call.arguments[arg].as_str());
                 let mut args = args.into_iter().flatten();
-                args.any(|arg| !arg.is_empty() && summary.contains(arg))
+                args.any(|arg| !arg.is_empty() && subject.contains(arg))
             };
             let mut running = state.running.iter().rev();
             let script = |call: &ToolCall| call.name == "code_execute";

@@ -156,7 +156,8 @@ fn a_wrong_field_of_a_tool_result_is_an_error() {
 #[test]
 fn images_read_by_a_script_reach_the_model() {
     let dir = TempDir::new().unwrap();
-    std::fs::write(dir.path().join("p.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0....\0\0\0\0IEND\xaeB`\x82";
+    std::fs::write(dir.path().join("p.png"), png).unwrap();
     for script in [
         "tools.read_file({path: 'p.png'});",
         "parallel([{tool: 'read_file', args: {path: 'p.png'}}]);",

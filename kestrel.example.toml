@@ -10,6 +10,10 @@ max_steps = 50
 # Let the model read web pages, and search if BRAVE_SEARCH_API_KEY is set (default false)
 # web = true
 stream = true
+# Let the model think before it answers, with at most this many tokens (default: the model decides)
+# thinking_budget_tokens = 4096
+# Variables that commands in the sandbox may see. Keys and passwords are hidden from them otherwise.
+# sandbox_passthrough_env = ["CI", "JAVA_HOME"]
 # Compact the conversation at this many tokens (default 200000, at most 80% of the model's window)
 # compact_at_tokens = 600000
 
@@ -89,6 +93,9 @@ api_key_env = "NVIDIA_API_KEY"
 # http_url = "https://jira.example.com/rest/api/3/issue/{{key}}"
 # http_method = "GET"
 # read_only = true
+
+# Lists of plugins that `kestrel plugins search` looks in: files or addresses
+# plugin_catalogs = ["https://example.com/kestrel-plugins.json"]
 
 # Optional reusable dynamic subagent presets (`subagent({ preset: "security-auditor", prompt: "..." })`)
 # [[subagents]]

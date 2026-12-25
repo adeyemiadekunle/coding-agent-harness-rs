@@ -1,8 +1,7 @@
-use crate::llm::types::{ContentPart, ToolDefinition};
+use crate::llm::types::ToolDefinition;
 use crate::policy::ActionKind;
 use crate::secrets::{check_overwrite, visible_text};
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
-use base64::Engine;
 use kestrel_core::vm::MAX_STRING_BYTES;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -78,16 +77,21 @@ fn read_file(args: &Value, ctx: &ToolContext, exact: bool) -> ToolOutput {
         Err(e) => return ToolOutput::err(format!("failed reading {}: {e}", path.display())),
     };
 
-    if let Some(mime) = detect_image_mime(&path) {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        return ToolOutput {
-            content: format!("Read image {} ({} bytes, {mime})", raw_path, bytes.len()),
-            is_error: false,
-            extra_parts: vec![ContentPart::Image {
-                media_type: mime.to_string(),
-                data_base64: b64,
-            }],
-        };
+    if is_named_like_an_image(&path) {
+        match crate::images::from_bytes(&bytes) {
+            Ok(image) => {
+                return ToolOutput {
+                    content: format!("Read image {raw_path} ({} bytes)", bytes.len()),
+                    is_error: false,
+                    extra_parts: vec![image],
+                }
+            }
+            // It may stand in for the image, as Git LFS does it.
+            Err(_) if std::str::from_utf8(&bytes).is_ok() => {}
+            Err(why) => {
+                return ToolOutput::err(format!("the image {raw_path} cannot be shown: {why}"))
+            }
+        }
     }
 
     ctx.checkpoints.mark_seen(&path, &bytes);
@@ -153,15 +157,10 @@ pub(crate) fn number_lines(lines: &[&str], first: usize) -> String {
         .collect()
 }
 
-fn detect_image_mime(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        _ => None,
-    }
+fn is_named_like_an_image(path: &Path) -> bool {
+    let kind = path.extension().and_then(|kind| kind.to_str());
+    let known = ["png", "jpg", "jpeg", "gif", "webp"];
+    kind.is_some_and(|kind| known.iter().any(|k| kind.eq_ignore_ascii_case(k)))
 }
 
 pub struct WriteFileTool;
@@ -193,10 +192,7 @@ impl Tool for WriteFileTool {
             Ok(p) => p,
             Err(e) => return ToolOutput::err(e.to_string()),
         };
-        if let Err(e) = ctx
-            .policy
-            .check_action(&ActionKind::WriteFile(path.clone()))
-        {
+        if let Err(e) = ctx.policy.may_write(&path) {
             return ToolOutput::err(e.to_string());
         }
         if ctx.checkpoints.changed_since_seen(&path) {
@@ -214,6 +210,9 @@ impl Tool for WriteFileTool {
             return ToolOutput::ok(format!(
                 "Nothing changed: {raw_path} already has exactly this content."
             ));
+        }
+        if let Err(e) = ctx.policy.ask_to_write(&path, Some(content)) {
+            return ToolOutput::err(e.to_string());
         }
         if let Err(e) = ctx.checkpoints.record_before_write(&path) {
             return ToolOutput::err(e.to_string());
@@ -280,10 +279,7 @@ impl Tool for EditFileTool {
             Ok(p) => p,
             Err(e) => return ToolOutput::err(e.to_string()),
         };
-        if let Err(e) = ctx
-            .policy
-            .check_action(&ActionKind::WriteFile(path.clone()))
-        {
+        if let Err(e) = ctx.policy.may_write(&path) {
             return ToolOutput::err(e.to_string());
         }
         let original = match std::fs::read_to_string(&path) {
@@ -340,15 +336,25 @@ impl Tool for EditFileTool {
         if let Err(e) = check_overwrite(&path, new_str) {
             return ToolOutput::err(e);
         }
-        if let Err(e) = ctx.checkpoints.record_before_write(&path) {
-            return ToolOutput::err(e.to_string());
-        }
-
         let updated = if replace_all {
             original.replace(old_str, new_str)
         } else {
             original.replacen(old_str, new_str, 1)
         };
+        if let Err(e) = ctx.policy.ask_to_write(&path, Some(&updated)) {
+            return ToolOutput::err(e.to_string());
+        }
+        // The answer may have taken a while.
+        if ctx.policy.mode == crate::policy::PermissionMode::Interactive
+            && std::fs::read_to_string(&path).ok().as_deref() != Some(original.as_str())
+        {
+            return ToolOutput::err(format!(
+                "{raw_path} changed while the user was asked. Read it again."
+            ));
+        }
+        if let Err(e) = ctx.checkpoints.record_before_write(&path) {
+            return ToolOutput::err(e.to_string());
+        }
 
         if let Err(e) = std::fs::write(&path, updated.as_bytes()) {
             return ToolOutput::err(format!("failed writing {}: {e}", path.display()));

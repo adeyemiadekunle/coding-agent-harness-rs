@@ -1,5 +1,4 @@
 use crate::llm::types::ToolDefinition;
-use crate::policy::ActionKind;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -271,8 +270,7 @@ fn apply_ops(ops: Vec<FileOp>, ctx: &ToolContext) -> Result<String> {
         };
         let path = ctx.policy.resolve_workspace_path(&raw)?;
         if !staged.contains_key(&path) {
-            ctx.policy
-                .check_action(&ActionKind::WriteFile(path.clone()))?;
+            ctx.policy.may_write(&path)?;
         }
         let exists = match staged.get(&path) {
             Some(state) => state.is_some(),
@@ -313,6 +311,9 @@ fn apply_ops(ops: Vec<FileOp>, ctx: &ToolContext) -> Result<String> {
         if let Some(text) = content {
             crate::secrets::check_overwrite(path, text).map_err(anyhow::Error::msg)?;
         }
+    }
+    for (path, content) in &staged {
+        ctx.policy.ask_to_write(path, content.as_deref())?;
     }
     for path in staged.keys() {
         ctx.checkpoints.record_before_write(path)?;

@@ -1,6 +1,6 @@
 //! Work that must not get lost, and results that must not be wrong.
 
-use kestrel::agent::{AgentConfig, AgentHarness};
+use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink as Quiet};
 use kestrel::config::{HarnessConfig, ModelProfile};
 use kestrel::llm::capabilities::{ModelCapabilities, ModelSpec};
 use kestrel::llm::normalize::PreparedRequest;
@@ -743,4 +743,397 @@ fn the_users_own_check_does_not_run_twice() {
     h.run_prompt("write it", Vec::new(), &sink).unwrap();
     let ran = std::fs::read_to_string(dir.path().join(".git/ran")).unwrap();
     assert_eq!(ran.lines().count(), 1);
+}
+
+// ---- Undo, when something is in the way ----
+
+fn write_file(h: &AgentHarness, path: &str, content: &str) {
+    let out = h.execute_tool("write_file", json!({ "path": path, "content": content }));
+    assert!(!out.is_error, "{}", out.content);
+}
+
+#[test]
+fn undo_does_not_overwrite_what_the_user_wrote_later() {
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let read = |name: &str| std::fs::read_to_string(at(name)).ok();
+    for name in ["a.txt", "b.txt", "gone.txt"] {
+        std::fs::write(at(name), "one\n").unwrap();
+    }
+    let h = idle(dir.path());
+    h.checkpoints.begin_turn();
+    write_file(&h, "b.txt", "earlier turn\n");
+    h.checkpoints.begin_turn();
+    for name in ["a.txt", "b.txt", "gone.txt", "new.txt"] {
+        write_file(&h, name, "two\n");
+    }
+    std::fs::write(at("a.txt"), "mine\n").unwrap();
+    std::fs::write(at("new.txt"), "mine too\n").unwrap();
+    std::fs::remove_file(at("gone.txt")).unwrap();
+    let err = h.checkpoints.undo_last_turn().unwrap_err().to_string();
+    assert!(err.contains("a.txt") && err.contains("new.txt"), "{err}");
+    assert!(!err.contains("b.txt"), "{err}");
+    assert_eq!(read("a.txt").unwrap(), "mine\n");
+    assert_eq!(read("new.txt").unwrap(), "mine too\n");
+    assert_eq!(read("gone.txt").unwrap(), "one\n");
+    assert_eq!(read("b.txt").unwrap(), "earlier turn\n");
+
+    // What changed again since the question is not overwritten either.
+    std::fs::write(at("a.txt"), "mine, more\n").unwrap();
+    let err = h.checkpoints.undo_last_turn().unwrap_err().to_string();
+    assert!(err.contains("a.txt") && !err.contains("new.txt"), "{err}");
+    assert_eq!(read("a.txt").unwrap(), "mine, more\n");
+    assert_eq!(read("new.txt"), None);
+    assert_eq!(h.checkpoints.undo_last_turn().unwrap().len(), 1);
+    assert_eq!(read("a.txt").unwrap(), "one\n");
+    // And then the turn before.
+    assert_eq!(h.checkpoints.undo_last_turn().unwrap().len(), 1);
+    assert_eq!(read("b.txt").unwrap(), "one\n");
+}
+
+#[test]
+fn a_failed_undo_can_be_tried_again() {
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("a.txt"), "precious\n").unwrap();
+    std::fs::write(at("b.txt"), "one\n").unwrap();
+    let h = idle(dir.path());
+    h.checkpoints.begin_turn();
+    write_file(&h, "a.txt", "two\n");
+    write_file(&h, "b.txt", "two\n");
+    std::fs::remove_file(at("a.txt")).unwrap();
+    std::fs::create_dir(at("a.txt")).unwrap();
+    assert!(h.checkpoints.undo_last_turn().is_err());
+    assert_eq!(std::fs::read_to_string(at("b.txt")).unwrap(), "one\n");
+    std::fs::remove_dir(at("a.txt")).unwrap();
+    assert_eq!(h.checkpoints.undo_last_turn().unwrap().len(), 1);
+    assert_eq!(std::fs::read_to_string(at("a.txt")).unwrap(), "precious\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn what_hooks_and_commands_do_to_files_is_not_taken_for_the_users_work() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let step = json!({ "path": "a.txt", "content": "two\n" });
+    let model = client(200_000, move |n, _| {
+        Ok(match n {
+            1 => call("write_file", step.clone()),
+            2 => call("bash", json!({ "command": "echo command >> a.txt" })),
+            _ => Message::assistant_text("done"),
+        })
+    });
+    let mut h = harness(dir.path(), model);
+    let hook = |event: &str| {
+        let text = format!("event = \"{event}\"\ncommand = \"echo {event} >> a.txt\"");
+        toml::from_str(&text).unwrap()
+    };
+    let hooks = vec![hook("PostToolUse"), hook("TurnFinished")];
+    h.hooks = Arc::new(kestrel::hooks::HookRunner::new(hooks, Vec::new()));
+    h.run_prompt("go", Vec::new(), &Quiet::default()).unwrap();
+    let read = || std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+    assert_eq!(
+        read(),
+        "two\nPostToolUse\ncommand\nPostToolUse\nTurnFinished\n"
+    );
+    assert_eq!(h.checkpoints.undo_last_turn().unwrap().len(), 1);
+    assert_eq!(read(), "one\n");
+}
+
+// ---- Conversations ----
+
+fn call(name: &str, arguments: Value) -> Message {
+    Message {
+        role: Role::Assistant,
+        parts: vec![ContentPart::ToolCall(ToolCall {
+            id: format!("call-{name}"),
+            name: name.into(),
+            arguments,
+            thought_signature: None,
+        })],
+    }
+}
+
+/// A program that is killed in the middle of a turn, as when its terminal is closed.
+#[cfg(unix)]
+#[test]
+fn a_turn_that_is_cut_short_is_not_lost() {
+    let (home, ws) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    for signal in ["HUP", "TERM", "KILL"] {
+        let mut child = kestrel(home.path(), ws.path())
+            .args([
+                "-m",
+                "cmd://touch asked; sleep 30",
+                "run",
+                &format!("task {signal}"),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let asked = ws.path().join("asked");
+        let start = std::time::Instant::now();
+        while !asked.exists() {
+            assert!(start.elapsed().as_secs() < 30, "the model was not asked");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::remove_file(&asked).unwrap();
+        let kill = std::process::Command::new("kill")
+            .args([format!("-{signal}"), child.id().to_string()])
+            .status();
+        assert!(kill.unwrap().success());
+        child.wait().unwrap();
+        let saved = kestrel::session::Session::latest(ws.path())
+            .unwrap()
+            .unwrap();
+        let text: String = saved.messages.iter().map(|m| m.text_content()).collect();
+        assert!(text.contains(&format!("task {signal}")), "{signal}: {text}");
+    }
+}
+
+#[test]
+fn each_step_is_saved_and_can_be_gone_on_from() {
+    let dir = TempDir::new().unwrap();
+    let place = dir.path().to_path_buf();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let notes = seen.clone();
+    let model = client(200_000, move |n, _| {
+        let saved = kestrel::session::Session::latest(&place).unwrap();
+        notes
+            .lock()
+            .unwrap()
+            .push(saved.map_or(0, |s| s.messages.len()));
+        Ok(match n {
+            1 | 2 => call("list_dir", json!({ "path": "." })),
+            _ => Message::assistant_text("done"),
+        })
+    });
+    let mut h = harness(dir.path(), model.clone());
+    h.run_prompt("go", Vec::new(), &Quiet::default()).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [0, 0, 0], "only if it is wanted");
+    seen.lock().unwrap().clear();
+    let model = {
+        let (place, notes) = (dir.path().to_path_buf(), seen.clone());
+        client(200_000, move |n, _| {
+            let saved = kestrel::session::Session::latest(&place).unwrap().unwrap();
+            notes.lock().unwrap().push(saved.messages.len());
+            Ok(match n {
+                1 | 2 => call("list_dir", json!({ "path": "." })),
+                _ => Message::assistant_text("done"),
+            })
+        })
+    };
+    let mut h = harness(dir.path(), model);
+    h.save_each_step = true;
+    h.run_prompt("go", Vec::new(), &Quiet::default()).unwrap();
+    // The instructions and the prompt, and then a call and its result more each time.
+    assert_eq!(*seen.lock().unwrap(), [2, 4, 6]);
+}
+
+#[test]
+fn a_session_that_ended_during_a_call_is_mended() {
+    let dir = TempDir::new().unwrap();
+    let mut two = call("bash", json!({ "command": "make" }));
+    two.parts.extend(call("list_dir", json!({})).parts);
+    let mut earlier = idle(dir.path()).session;
+    earlier.messages = vec![
+        Message::system("s"),
+        Message::user("go"),
+        two,
+        Message::tool_result("call-bash", "bash", "ok", false),
+        Message {
+            role: Role::User,
+            parts: vec![ContentPart::Image {
+                media_type: "image/png".into(),
+                data_base64: "aGVsbG8=".into(),
+            }],
+        },
+        call("bash", json!({ "command": "make install" })),
+    ];
+    let model = client(200_000, |_, request| {
+        let mut open = Vec::new();
+        for message in &request.messages {
+            if message.role != Role::Tool {
+                assert!(open.is_empty(), "no result for {open:?}");
+            }
+            for part in &message.parts {
+                match part {
+                    ContentPart::ToolCall(call) => open.push(call.id.clone()),
+                    ContentPart::ToolResult(result) => open.retain(|id| *id != result.tool_call_id),
+                    ContentPart::Image { .. } => panic!("the damaged image is still there"),
+                    _ => {}
+                }
+            }
+        }
+        Ok(Message::assistant_text("done"))
+    });
+    let mut h = harness(dir.path(), model);
+    h.resume(earlier);
+    h.run_prompt("go on", Vec::new(), &Quiet::default())
+        .unwrap();
+    let results = h.session.messages.iter().flat_map(|m| &m.parts);
+    let texts: Vec<_> = results
+        .filter_map(|p| match p {
+            ContentPart::ToolResult(result) => Some(result.content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 3);
+    assert_eq!(texts[0], "ok");
+    assert!(texts[2].contains("was closed before"), "{texts:?}");
+}
+
+#[test]
+fn a_damaged_image_does_not_get_into_the_conversation() {
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("cut.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0").unwrap();
+    std::fs::write(
+        at("lfs.png"),
+        "version https://git-lfs.github.com/spec/v1\n",
+    )
+    .unwrap();
+    let h = idle(dir.path());
+    let out = h.execute_tool("read_file", json!({ "path": "cut.png" }));
+    assert!(
+        out.is_error && out.extra_parts.is_empty(),
+        "{}",
+        out.content
+    );
+    assert!(out.content.contains("damaged"), "{}", out.content);
+    let out = h.execute_tool("read_file", json!({ "path": "lfs.png" }));
+    assert!(!out.is_error && out.extra_parts.is_empty());
+    assert!(out.content.contains("git-lfs"), "{}", out.content);
+}
+
+/// Enough to be worth a summary.
+fn fill(h: &mut AgentHarness, messages: usize, chars: usize) {
+    h.session.messages.push(Message::system("s"));
+    for n in 0..messages {
+        let text = format!("message {n} {}", "word ".repeat(chars / 5));
+        h.session.messages.push(match n % 2 {
+            0 => Message::user(text),
+            _ => Message::assistant_text(text),
+        });
+    }
+}
+
+fn overloaded() -> LlmError {
+    LlmError::HttpStatus {
+        status: 503,
+        body: "overloaded".into(),
+    }
+}
+
+fn is_summary_request(request: &CompletionRequest) -> bool {
+    request.messages[0]
+        .text_content()
+        .starts_with("Summarize the following")
+}
+
+#[test]
+fn a_conversation_is_only_replaced_by_a_real_summary() {
+    let dir = TempDir::new().unwrap();
+    let make = |retries: usize, answer: fn(usize) -> Result<Message, LlmError>| {
+        let mut h = harness(dir.path(), client(200_000, move |n, _| answer(n)));
+        h.config.max_retries = retries;
+        fill(&mut h, 20, 2_000);
+        h
+    };
+    let bad: [fn(usize) -> Result<Message, LlmError>; 2] =
+        [|_| Err(overloaded()), |_| Ok(Message::assistant_text(" "))];
+    for answer in bad {
+        let mut h = make(0, answer);
+        let before = h.session.messages.clone();
+        let err = format!("{:#}", h.compact_now(0).unwrap_err());
+        assert!(err.contains("could not be summarized"), "{err}");
+        assert_eq!(h.session.messages, before);
+    }
+    // One bad moment of the provider is waited out.
+    let mut h = make(1, |n| match n {
+        1 => Err(LlmError::HttpStatus {
+            status: 500,
+            body: "oops".into(),
+        }),
+        _ => Ok(Message::assistant_text("a real summary")),
+    });
+    let (before, after) = h.compact_now(0).unwrap();
+    assert!(after < before);
+    assert!(h.session.messages[1]
+        .text_content()
+        .contains("a real summary"));
+
+    // The main model steps in for the small one.
+    let mut h = make(0, |_| Ok(Message::assistant_text("from the main model")));
+    let spec = ModelSpec::parse("anthropic/claude-haiku-5-5");
+    let caps = ModelCapabilities::infer(&spec);
+    let broken = Arc::new(Answer(
+        |_: usize, _: &CompletionRequest| Err(overloaded()),
+        Mutex::new(0),
+    ));
+    h.router.fast = Some(Arc::new(LlmClient::with_custom_provider(
+        spec, caps, broken,
+    )));
+    h.compact_now(0).unwrap();
+    assert!(h.session.messages[1]
+        .text_content()
+        .contains("from the main model"));
+}
+
+#[test]
+fn stopping_a_summary_leaves_the_conversation_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    let control = Arc::new(Mutex::new(kestrel::turn::TurnControl::default()));
+    let stop = control.clone();
+    let model = client(40_000, move |_, request| {
+        assert!(is_summary_request(request));
+        stop.lock().unwrap().stop();
+        Ok(Message::assistant_text("half a summ"))
+    });
+    let mut h = harness(dir.path(), model);
+    *control.lock().unwrap() = h.control.clone();
+    fill(&mut h, 40, 4_000);
+    let before = h.session.messages[1..].to_vec();
+    h.run_prompt("go on", Vec::new(), &Quiet::default())
+        .unwrap();
+    assert!(h.was_stopped);
+    assert_eq!(h.session.messages[1..=before.len()], before);
+}
+
+#[test]
+fn a_turn_goes_on_when_no_summary_can_be_made() {
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Mutex::new(0));
+    let count = tries.clone();
+    let model = client(40_000, move |n, request| {
+        if is_summary_request(request) {
+            *count.lock().unwrap() += 1;
+            return Err(overloaded());
+        }
+        Ok(match n {
+            0..=6 => call(
+                "list_dir",
+                json!({ "path": format!("./{}", ".".repeat(n % 2)) }),
+            ),
+            _ => Message::assistant_text("done"),
+        })
+    });
+    // There is still room: it is put off, and not tried again at each step.
+    let mut h = harness(dir.path(), model.clone());
+    h.config.max_retries = 0;
+    h.config.compact_at_tokens = Some(10_000);
+    fill(&mut h, 20, 3_000);
+    let before = h.session.messages[1..].to_vec();
+    assert_eq!(
+        h.run_prompt("go", Vec::new(), &Quiet::default()).unwrap(),
+        "done"
+    );
+    assert_eq!(h.session.messages[1..=before.len()], before);
+    assert_eq!(*tries.lock().unwrap(), 1);
+    // There is none: a crude summary is better than a request that cannot be sent.
+    let mut h = harness(dir.path(), model);
+    h.config.max_retries = 0;
+    fill(&mut h, 60, 4_000);
+    h.run_prompt("go", Vec::new(), &Quiet::default()).unwrap();
+    assert!(h.session.messages.len() < 60);
 }

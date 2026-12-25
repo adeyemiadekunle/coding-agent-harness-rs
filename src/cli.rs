@@ -103,8 +103,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
-    /// Resume a saved session ID from .kestrel/sessions/
-    #[arg(long, global = true)]
+    /// Go on with a saved session, by its number or ID. Without one, shows the list to choose from
+    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "", value_name = "SESSION")]
     pub resume: Option<String>,
 
     /// Go on with the last session in this project
@@ -130,7 +130,7 @@ pub enum Commands {
 
     /// Run a single coding prompt headlessly
     Run {
-        /// Prompt instruction for the coding agent
+        /// What to do. Text that is piped in is added to it, and `-` takes all of it from there
         prompt: String,
 
         /// Attach one or more image files for vision-capable models
@@ -197,7 +197,7 @@ pub enum Commands {
         list: bool,
     },
 
-    /// List saved sessions in .kestrel/sessions/
+    /// List the saved sessions of this project
     Sessions,
 
     /// Run Code Mode vs Classic token & speed benchmarks

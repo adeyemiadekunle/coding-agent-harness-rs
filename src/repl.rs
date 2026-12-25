@@ -212,6 +212,57 @@ fn typed_during_turn(line: String, control: &TurnControl, queued: &mut VecDeque<
     eprintln!("\x1b[36m[queued]\x1b[0m runs after this turn");
 }
 
+pub(crate) fn plan_report(harness: &AgentHarness) -> String {
+    let plan = harness.plan.lock().unwrap();
+    if plan.is_empty() {
+        return "There is no plan at the moment.".into();
+    }
+    let steps = plan.iter().enumerate();
+    let steps = steps.map(|(i, step)| format!("  {}. [{}] {}", i + 1, step.status, step.title));
+    steps.collect::<Vec<_>>().join("\n")
+}
+
+pub(crate) fn changes_report(harness: &AgentHarness) -> String {
+    match harness.checkpoints.changes_of_last_turn() {
+        changes if changes.is_empty() => "The last turn changed no files.".into(),
+        changes => crate::policy::visible(&changes.join("\n\n")),
+    }
+}
+
+pub(crate) fn usage_report(harness: &AgentHarness) -> String {
+    let used = &harness.session.total_usage;
+    format!(
+        "Session usage: in={}, out={}, reasoning={}, cached={}, context={}/{} (compacts at {})",
+        used.input_tokens,
+        used.output_tokens,
+        used.reasoning_tokens,
+        used.cached_tokens,
+        harness.context_tokens(),
+        harness.client.capabilities.context_window,
+        harness.compact_at()
+    )
+}
+
+/// Whether the user wants the model of `/model` as the default too.
+pub(crate) fn keeps_model(arg: &str) -> (&str, bool) {
+    match arg.strip_suffix("--default") {
+        Some(model) if model.ends_with(char::is_whitespace) => (model.trim(), true),
+        _ => (arg, false),
+    }
+}
+
+/// Makes a model the default of the user, and says so.
+pub(crate) fn keep_model(
+    harness: &AgentHarness,
+    config: &mut HarnessConfig,
+    model: &str,
+) -> Result<String> {
+    let path = HarnessConfig::default_user_config_path(&harness.policy.workspace_root, false);
+    HarnessConfig::set_default_model(&path, model)?;
+    config.default_model = model.to_string();
+    Ok(format!("It is the default now, in {}.", path.display()))
+}
+
 enum SlashOutcome {
     Continue,
     Quit,
@@ -232,7 +283,7 @@ fn handle_slash_command(
             println!(
                 "Slash commands:\n\
                  /help                 Show this help\n\
-                 /model <spec>         Hot-swap active LLM model mid-session\n\
+                 /model <spec>         Switch to another model; add --default to keep it\n\
                  /login [provider]     Save an API key\n\
                  /models               Show built-in supported model families\n\
                  /mode <mode>          Switch permission mode (read-only|workspace-write|interactive)\n\
@@ -245,6 +296,7 @@ fn handle_slash_command(
                  /tokens               Show token usage & context estimate\n\
                  /save                 Save session to .kestrel/sessions/\n\
                  /sessions             List saved sessions\n\
+                 /resume <number>      Go on with a saved session\n\
                  /skills               List discovered SKILL.md skills\n\
                  /plugins              List discovered plugins & trust status\n\
                  /commands             List built-in & custom /commands (/review, /fix, /test, /refactor)\n\
@@ -262,6 +314,7 @@ fn handle_slash_command(
             if arg.is_empty() {
                 println!("Active model: {}", harness.client.spec.canonical_id());
             } else {
+                let (arg, keep) = keeps_model(arg);
                 let (resolved, opts) = config.resolve_model_and_options(arg, None, None, None);
                 if is_key_missing(&resolved, &opts)
                     && io::stdin().is_terminal()
@@ -278,6 +331,9 @@ fn handle_slash_command(
                     caps.system_role_mode,
                     caps.context_window
                 );
+                if keep {
+                    println!("{}", keep_model(harness, config, arg)?);
+                }
             }
         }
         "/login" => {
@@ -449,24 +505,10 @@ fn handle_slash_command(
             }
         }
         "/plan" => {
-            let plan = harness.plan.lock().unwrap();
-            if plan.is_empty() {
-                println!("No active plan steps.");
-            } else {
-                for (i, step) in plan.iter().enumerate() {
-                    println!("  {}. [{}] {}", i + 1, step.status, step.title);
-                }
-            }
+            println!("{}", plan_report(harness));
         }
         "/diff" => {
-            let diffs = harness.checkpoints.diff_current_vs_last_turn();
-            if diffs.is_empty() {
-                println!("No recorded file modifications in the last turn.");
-            } else {
-                for d in diffs {
-                    println!("{d}");
-                }
-            }
+            println!("{}", changes_report(harness));
         }
         "/undo" => {
             let restored = harness.checkpoints.undo_last_turn()?;
@@ -480,35 +522,24 @@ fn handle_slash_command(
             }
         }
         "/compact" => {
+            println!("Summarizing the conversation...");
             let (before, after) = harness.compact_now(0)?;
             println!("Compacted context: {before} -> {after} est. tokens");
         }
         "/tokens" => {
-            let u = &harness.session.total_usage;
-            println!(
-                "Session usage: in={}, out={}, reasoning={}, cached={}, context={}/{} (compacts at {})",
-                u.input_tokens,
-                u.output_tokens,
-                u.reasoning_tokens,
-                u.cached_tokens,
-                harness.context_tokens(),
-                harness.client.capabilities.context_window,
-                harness.compact_at()
-            );
+            println!("{}", usage_report(harness));
         }
         "/save" => {
             let path = harness.session.save()?;
             println!("Saved session {} to {}", harness.session.id, path.display());
         }
-        "/sessions" => {
-            let list = Session::list(&harness.policy.workspace_root)?;
-            if list.is_empty() {
-                println!("No saved sessions.");
-            } else {
-                for (id, model, turns) in list {
-                    println!("  {id}  model={model}  turns={turns}");
-                }
-            }
+        "/sessions" => match crate::session::session_list(&harness.policy.workspace_root)? {
+            Some(list) => println!("{list}\nGo on with one: /resume <number>"),
+            None => println!("No saved sessions."),
+        },
+        "/resume" => {
+            let title = harness.change_session(arg)?;
+            println!("Going on with: {}", crate::policy::visible(&title));
         }
         "/skills" => {
             if harness.skills.is_empty() {

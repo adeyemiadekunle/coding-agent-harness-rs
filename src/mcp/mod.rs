@@ -11,7 +11,7 @@ use crate::tools::{Tool, ToolContext, ToolOutput};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -166,7 +166,7 @@ impl OAuthRuntime {
 }
 
 enum McpTransport {
-    Stdio(Mutex<StdioSession>),
+    Stdio(StdioSession),
     Http {
         url: String,
         transport: Arc<dyn HttpTransport>,
@@ -176,18 +176,67 @@ enum McpTransport {
     },
 }
 
+/// Who waits for the answer to which request. `None` once the server has stopped.
+type Waiting = Arc<Mutex<Option<HashMap<u64, mpsc::Sender<Value>>>>>;
+
 struct StdioSession {
-    child: Child,
-    stdin: ChildStdin,
-    messages: mpsc::Receiver<Result<(Value, bool)>>,
-    use_content_length: bool,
+    child: Mutex<Child>,
+    stdin: Mutex<ChildStdin>,
+    waiting: Waiting,
+    use_content_length: Arc<AtomicBool>,
     _group: crate::process::GroupRegistration,
 }
 
 impl Drop for StdioSession {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let child = self.child.get_mut().unwrap_or_else(|e| e.into_inner());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl StdioSession {
+    fn write(&self, message: &Value) -> Result<()> {
+        let use_cl = self.use_content_length.load(Ordering::Relaxed);
+        write_jsonrpc_message(&mut *self.stdin.lock().unwrap(), message, use_cl)
+    }
+
+    /// Sends a request and waits for its answer. Others can do so at the same time. `None` if it
+    /// takes longer than the limit.
+    fn ask(&self, id: u64, request: &Value, limit: Option<Duration>) -> Result<Option<Value>> {
+        let (sender, answer) = mpsc::channel();
+        match self.waiting.lock().unwrap().as_mut() {
+            Some(waiting) => waiting.insert(id, sender),
+            None => bail!("the MCP server has stopped"),
+        };
+        let sent = self.write(request);
+        let answer = match sent {
+            Ok(()) => crate::turn::receive(&answer, limit),
+            Err(_) => None,
+        };
+        let is_there = match self.waiting.lock().unwrap().as_mut() {
+            Some(waiting) => {
+                waiting.remove(&id);
+                true
+            }
+            None => false,
+        };
+        sent?;
+        if answer.is_some() {
+            return Ok(answer);
+        }
+        if !is_there {
+            bail!("the MCP server has stopped");
+        }
+        let _ = self.write(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": id, "reason": "nobody waits for the answer any more" },
+        }));
+        if crate::turn::stopped() {
+            bail!("the user stopped the turn");
+        }
+        Ok(None)
     }
 }
 
@@ -235,24 +284,34 @@ impl McpClient {
         let stdin = child.stdin.take().context("missing MCP stdin")?;
         let mut stdout = BufReader::new(child.stdout.take().context("missing MCP stdout")?);
         // Read on a thread, so that waiting for an answer can have an end.
-        let (sender, messages) = mpsc::channel();
-        std::thread::spawn(move || loop {
-            let message = read_jsonrpc_message(&mut stdout);
-            let last = message.is_err();
-            if sender.send(message).is_err() || last {
-                return;
+        let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
+        let use_content_length = Arc::new(AtomicBool::new(false));
+        let (readers, saw_length) = (waiting.clone(), use_content_length.clone());
+        std::thread::spawn(move || {
+            while let Ok((message, length)) = read_jsonrpc_message(&mut stdout) {
+                if length {
+                    saw_length.store(true, Ordering::Relaxed);
+                }
+                // A request of the server can have the same number as one of ours.
+                let id = message.get("id").and_then(Value::as_u64);
+                let id = id.filter(|_| message.get("method").is_none());
+                let mut readers = readers.lock().unwrap();
+                if let Some(sender) = id.and_then(|id| readers.as_mut()?.remove(&id)) {
+                    let _ = sender.send(message);
+                }
             }
+            *readers.lock().unwrap() = None;
         });
 
         let client = Arc::new(Self {
             server_name: name.to_string(),
-            transport: McpTransport::Stdio(Mutex::new(StdioSession {
+            transport: McpTransport::Stdio(StdioSession {
                 _group: crate::process::register_group(child.id()),
-                child,
-                stdin,
-                messages,
-                use_content_length: false,
-            })),
+                child: Mutex::new(child),
+                stdin: Mutex::new(stdin),
+                waiting,
+                use_content_length,
+            }),
             next_id: AtomicU64::new(1),
             stateless: Default::default(),
             skills: Default::default(),
@@ -543,11 +602,7 @@ impl McpClient {
             "params": params,
         });
         match &self.transport {
-            McpTransport::Stdio(sess) => {
-                let mut g = sess.lock().unwrap();
-                let use_cl = g.use_content_length;
-                write_jsonrpc_message(&mut g.stdin, &msg, use_cl)
-            }
+            McpTransport::Stdio(session) => session.write(&msg),
             McpTransport::Http { .. } => {
                 let _ = self.post(&msg, 30);
                 Ok(())
@@ -577,33 +632,9 @@ impl McpClient {
         });
 
         let resp: Value = match &self.transport {
-            McpTransport::Stdio(sess) => {
-                let mut g = sess.lock().unwrap();
-                let use_cl = g.use_content_length;
-                write_jsonrpc_message(&mut g.stdin, &req, use_cl)?;
-                let end = limit.map(|limit| Instant::now() + limit);
-                loop {
-                    let message = match end {
-                        None => g.messages.recv().ok(),
-                        Some(end) => {
-                            let left = end.saturating_duration_since(Instant::now());
-                            match g.messages.recv_timeout(left) {
-                                Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    bail!("no answer to '{method}' from '{}'", self.server_name)
-                                }
-                                received => received.ok(),
-                            }
-                        }
-                    };
-                    let (v, saw_cl) = message.context("the MCP server has stopped")??;
-                    if saw_cl {
-                        g.use_content_length = true;
-                    }
-                    if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
-                        break v;
-                    }
-                }
-            }
+            McpTransport::Stdio(session) => session
+                .ask(id, &req, limit)?
+                .with_context(|| format!("no answer to '{method}' from '{}'", self.server_name))?,
             McpTransport::Http { .. } => {
                 let secs = limit.map_or(60, |limit| limit.as_secs());
                 let response = self.post(&req, secs)?;
@@ -1046,7 +1077,14 @@ impl Tool for McpBridgedTool {
             return ToolOutput::err(e.to_string());
         }
         let (client, name) = (self.client.clone(), self.remote_name.clone());
-        match crate::turn::run_or_leave(move || client.call_tool(&name, args)) {
+        let signal = crate::turn::current();
+        match crate::turn::run_or_leave(move || {
+            // Tells a server on this computer to stop too. A request over HTTP is left alone, as it
+            // may be renewing the sign-in.
+            let is_local = matches!(client.transport, McpTransport::Stdio(_));
+            let _turn = crate::turn::join(signal.filter(|_| is_local));
+            client.call_tool(&name, args)
+        }) {
             None => ToolOutput::err(
                 "[the user stopped the turn; the MCP server may still be working on this call]",
             ),

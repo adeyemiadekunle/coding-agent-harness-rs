@@ -441,3 +441,17 @@ fn tools_are_described_with_the_current_names() {
         assert!(!all.contains(old), "{old}");
     }
 }
+
+#[test]
+fn the_node_types_name_the_sandbox_settings_that_exist() {
+    use clap::ValueEnum;
+    let types = include_str!("../sdks/node/src/index.d.ts");
+    let line = types
+        .lines()
+        .find(|l| l.contains("type SandboxMode"))
+        .unwrap();
+    let named: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+    let real = kestrel::sandbox::SandboxMode::value_variants();
+    let real: Vec<&str> = real.iter().map(|mode| mode.as_str()).collect();
+    assert_eq!(named, real);
+}

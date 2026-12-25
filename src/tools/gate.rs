@@ -200,16 +200,22 @@ impl ToolGate {
             output.content = safe;
         }
 
-        let post = self.hooks.run_event(
-            HookEvent::PostToolUse,
-            root,
-            &self.session_id,
-            Some(name),
-            Some(args.clone()),
-            Some(&output.content.chars().take(500).collect::<String>()),
-            Some(output.is_error),
-            None,
-        );
+        let run_post = || {
+            self.hooks.run_event(
+                HookEvent::PostToolUse,
+                root,
+                &self.session_id,
+                Some(name),
+                Some(args.clone()),
+                Some(&output.content.chars().take(500).collect::<String>()),
+                Some(output.is_error),
+                None,
+            )
+        };
+        let post = match self.hooks.is_empty() {
+            true => run_post(),
+            false => ctx.checkpoints.along_with_turn(run_post),
+        };
         if let Some(extra) = post.additional_context {
             hook_context.push(format!("[post-hook context]\n{extra}"));
         }

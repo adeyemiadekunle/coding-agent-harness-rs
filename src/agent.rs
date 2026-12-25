@@ -618,6 +618,8 @@ pub struct AgentHarness {
     pub tools: ToolRegistry,
     pub catalog: Arc<ToolCatalog>,
     pub extra_deferred_tools: Vec<Arc<dyn Tool>>,
+    /// Tools to load at the next compaction.
+    waiting_tools: Vec<String>,
     pub session: Session,
     pub config: AgentConfig,
     pub plan: Arc<Mutex<Vec<PlanStep>>>,
@@ -646,6 +648,9 @@ pub struct AgentHarness {
     pub control: TurnControl,
     /// Whether the user stopped the last turn.
     pub was_stopped: bool,
+    /// Saves the session after each step, so that little is lost if the program is ended during a
+    /// turn. Off unless the program that embeds the agent wants it.
+    pub save_each_step: bool,
 }
 
 /// How far a turn came.
@@ -727,6 +732,7 @@ impl AgentHarness {
             tools,
             catalog,
             extra_deferred_tools: Vec::new(),
+            waiting_tools: Vec::new(),
             session,
             config,
             plan,
@@ -750,6 +756,16 @@ impl AgentHarness {
             compact_floor: 0,
             control: TurnControl::default(),
             was_stopped: false,
+            save_each_step: false,
+        }
+    }
+
+    /// Whoever runs the turn also saves the session after it, and reports it if that fails.
+    fn save_step(&mut self) {
+        if self.save_each_step {
+            self.session.plan = self.plan.lock().unwrap().clone();
+            self.session.vm_state = self.vm_state.lock().unwrap().clone();
+            let _ = self.session.save();
         }
     }
 
@@ -812,10 +828,27 @@ impl AgentHarness {
     }
 
     /// Goes on with a session that was saved.
-    pub fn resume(&mut self, earlier: Session) {
+    pub fn resume(&mut self, mut earlier: Session) {
+        earlier.repair();
+        earlier.model_spec = self.client.spec.canonical_id();
         *self.plan.lock().unwrap() = earlier.plan.clone();
         *self.vm_state.lock().unwrap() = earlier.vm_state.clone();
         self.session = earlier;
+    }
+
+    /// Saves this session and goes on with another one of the project, by its number or ID.
+    /// Returns what that one is about.
+    pub fn change_session(&mut self, choice: &str) -> Result<String> {
+        if choice.is_empty() {
+            anyhow::bail!("name the number of a session; /sessions lists them");
+        }
+        let other = Session::find(&self.policy.workspace_root, choice)?;
+        if self.session.has_messages() {
+            self.session.save()?;
+        }
+        let title = other.title().unwrap_or_default();
+        self.resume(other);
+        Ok(title)
     }
 
     /// Starts a new session. The conversation so far stays saved as the old one.
@@ -927,6 +960,29 @@ impl AgentHarness {
         }
     }
 
+    /// Loads tools during a turn. Providers cache the beginning of a conversation, and the list of
+    /// tools is part of that: with a new list, all of it has to be read again at the full price. In
+    /// a long conversation the tools therefore wait for the next compaction, and are called from
+    /// scripts until then. Returns whether all are loaded.
+    fn load_tools_if_cheap<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) -> bool {
+        const CHEAP: usize = 20_000;
+        let is_new =
+            |name: &&str| self.tools.get(name).is_none() && self.catalog.get(name).is_some();
+        let names: Vec<String> = names.into_iter().filter(is_new).map(Into::into).collect();
+        if names.is_empty() {
+            return true;
+        }
+        let is_cheap = self.context_tokens() < CHEAP;
+        for name in names {
+            match is_cheap {
+                true => self.load_tool(&name),
+                false if self.waiting_tools.contains(&name) => {}
+                false => self.waiting_tools.push(name),
+            }
+        }
+        is_cheap
+    }
+
     fn system_prompt(&self) -> String {
         let mut prompt = build_system_prompt(
             &self.policy.workspace_root,
@@ -1014,16 +1070,20 @@ impl AgentHarness {
             steps: progress.steps,
             usage: self.session.total_usage,
         });
-        let _ = self.hooks.run_event(
-            crate::hooks::HookEvent::TurnFinished,
-            &self.policy.canonical_root,
-            &self.session.id,
-            None,
-            None,
-            Some(&final_text.chars().take(500).collect::<String>()),
-            Some(false),
-            Some(&progress.prompt),
-        );
+        if !self.hooks.is_empty() {
+            self.checkpoints.along_with_turn(|| {
+                self.hooks.run_event(
+                    crate::hooks::HookEvent::TurnFinished,
+                    &self.policy.canonical_root,
+                    &self.session.id,
+                    None,
+                    None,
+                    Some(&final_text.chars().take(500).collect::<String>()),
+                    Some(false),
+                    Some(&progress.prompt),
+                )
+            });
+        }
         Ok(final_text)
     }
 
@@ -1101,7 +1161,10 @@ impl AgentHarness {
         progress: &mut Progress,
         signal: &StopSignal,
     ) -> Result<String> {
-        self.checkpoints.begin_turn();
+        // What a subagent changes is a part of the turn that started it.
+        if self.depth == 0 {
+            self.checkpoints.begin_turn();
+        }
 
         if !self.session_start_fired {
             self.session_start_fired = true;
@@ -1177,9 +1240,7 @@ impl AgentHarness {
         for sk in skills.select_auto_activated(user_prompt, &[], &self.activated_skills) {
             self.activated_skills
                 .insert(sk.meta.name.to_ascii_lowercase());
-            for tool in sk.tools() {
-                self.load_tool(tool);
-            }
+            self.load_tools_if_cheap(sk.tools());
             context_blocks.push_str(&format!(
                 "\n<auto_activated_skill name=\"{}\" source=\"{}\">\n{}{}\n</auto_activated_skill>\n",
                 sk.meta.name,
@@ -1258,6 +1319,7 @@ impl AgentHarness {
             parts: user_parts,
         });
         progress.prompt = user_prompt.to_string();
+        self.save_step();
         let unsaved_text = &progress.unsaved_text;
         let sink: &dyn EventSink = &RememberText(sink, unsaved_text);
 
@@ -1310,7 +1372,11 @@ impl AgentHarness {
                 let window = self.client.capabilities.context_window as f64;
                 let ratio = self.token_ratio.unwrap_or(1.0);
                 self.token_ratio = Some(ratio.max(window / estimate as f64));
-                let (before, after) = self.compact_now(0)?;
+                let (before, after) = match self.compact_now(0) {
+                    // Without room for the next request, a crude summary is better than none.
+                    Err(_) if !signal.is_stopped() => self.compact_with(0, None)?,
+                    result => result?,
+                };
                 if after < before {
                     sink.on_event(&HarnessEvent::ContextCompacted {
                         before_est_tokens: before,
@@ -1424,6 +1490,8 @@ impl AgentHarness {
                 break;
             }
 
+            // A command may run for long, and what it does should not come as a surprise later.
+            self.save_step();
             let edits_before = self.checkpoints.edit_count();
             let mut refused = self.pointless_calls(&tool_calls, &repeats);
             if confirm_edits {
@@ -1494,20 +1562,29 @@ impl AgentHarness {
                 if !out.is_error {
                     match tc.name.as_str() {
                         "tool_search" if !out.content.starts_with("No tools matched") => {
-                            self.load_found_tools(&tc.arguments);
-                            out.content.push_str(
-                                "\n[These tools are loaded: call them directly or in scripts.]",
-                            );
+                            out.content
+                                .push_str(if self.load_found_tools(&tc.arguments) {
+                                    "\n[These tools are loaded: call them directly or in scripts.]"
+                                } else {
+                                    "\n[Call these tools with `code_execute`, for example \
+                                 `return tools.task_list({})`.]"
+                                });
                         }
                         "skill_load" => {
                             let skills = self.skills.clone();
                             let name = tc.arguments["name"].as_str().unwrap_or_default();
-                            for tool in skills.get(name).map(|s| s.tools()).unwrap_or_default() {
-                                self.load_tool(tool);
+                            let tools = skills.get(name).map(|s| s.tools()).unwrap_or_default();
+                            if !self.load_tools_if_cheap(tools) {
+                                out.content.push_str(
+                                    "\n[Call the tools of this skill that you do not see in your \
+                                     list with `code_execute`: `return tools.name({ ... })`.]",
+                                );
                             }
                         }
                         // It worked without being loaded, and may well be used again.
-                        name => self.load_tool(name),
+                        name => {
+                            self.load_tools_if_cheap([name]);
+                        }
                     }
                 }
                 if out.is_error && matches!(tc.name.as_str(), "bash" | "code_execute") {
@@ -1558,6 +1635,7 @@ impl AgentHarness {
                     parts,
                 });
             }
+            self.save_step();
         }
 
         self.add_steering(sink, true); // for the report
@@ -1606,15 +1684,12 @@ impl AgentHarness {
         problems.map(|p| crate::secrets::redact(&p, root).unwrap_or(p))
     }
 
-    /// Classic mode: tools the model found can be called directly from now on.
-    fn load_found_tools(&mut self, args: &serde_json::Value) {
+    /// Loads the tools the model found. Returns whether they can be called directly now.
+    fn load_found_tools(&mut self, args: &serde_json::Value) -> bool {
         let query = args["query"].as_str().unwrap_or_default();
         let limit = args["limit"].as_u64().unwrap_or(5) as usize;
-        for hit in self.catalog.search(query, limit) {
-            if let Some(tool) = self.catalog.get(&hit.name).cloned() {
-                self.tools.register(tool);
-            }
-        }
+        let hits = self.catalog.search(query, limit);
+        self.load_tools_if_cheap(hits.iter().map(|hit| hit.name.as_str()))
     }
 
     /// Checks files edited since the last check, and returns what is wrong with them.
@@ -1625,7 +1700,9 @@ impl AgentHarness {
         }
         set_status(sink, Activity::CheckingEdits, "");
         let problems = match &self.config.verify_command {
-            Some(command) => crate::verify::configured_failure(&self.policy, command)?,
+            Some(command) => self
+                .checkpoints
+                .along_with_turn(|| crate::verify::configured_failure(&self.policy, command))?,
             None => {
                 let checks = crate::verify::checks_for(&self.policy.canonical_root, &files);
                 match crate::verify::first_failure(&self.policy, &checks) {
@@ -1699,7 +1776,24 @@ impl AgentHarness {
         }
         set_status(sink, Activity::Compacting, "");
         // Aim well below the threshold: each compaction also discards the provider's prompt cache.
-        let (before, after) = self.compact_now(threshold / 4 * 3)?;
+        let target = threshold / 4 * 3;
+        let (before, after) = match self.compact_now(target) {
+            Err(e) if !crate::turn::stopped() => {
+                let size = self.context_tokens();
+                if size < limit {
+                    // There is still room, so the conversation stays whole for now.
+                    self.compact_floor = size + (limit - size) / 2;
+                    sink.on_event(&HarnessEvent::RetryScheduled {
+                        attempt: 1,
+                        wait_ms: 0,
+                        reason: format!("{e:#}; going on without a summary for now"),
+                    });
+                    return Ok(());
+                }
+                self.compact_with(target, None)?
+            }
+            result => result?,
+        };
         self.compact_floor = after / 4 * 5;
         if after < before {
             sink.on_event(&HarnessEvent::ContextCompacted {
@@ -1711,8 +1805,49 @@ impl AgentHarness {
     }
 
     /// Shortens old tool output, then summarizes older messages if the context is still above
-    /// `target` tokens. Returns its size before and after.
+    /// `target` tokens. Returns its size before and after. If no summary can be made, or the user
+    /// stops it, the conversation stays as it is.
     pub fn compact_now(&mut self, target: usize) -> Result<(usize, usize)> {
+        /// In milliseconds. It is not worth a longer wait, as it can be tried again later.
+        const LONGEST_WAIT: u64 = 15_000;
+        let mut last = None;
+        let mut models = vec![self.router.fast_client().clone()];
+        if models[0].spec != self.client.spec {
+            models.push(self.client.clone());
+        }
+        let last_model = models.len() - 1;
+        for (i, model) in models.into_iter().enumerate() {
+            let is_command = model.spec.provider == ProviderKind::Command;
+            // Another model is quicker than waiting for this one.
+            let retries = if i == last_model {
+                self.config.max_retries
+            } else {
+                0
+            };
+            for attempt in 0..=retries {
+                let err = match self.compact_with(target, Some(&model)) {
+                    Ok(sizes) => return Ok(sizes),
+                    Err(e) => e,
+                };
+                if crate::turn::stopped() {
+                    anyhow::bail!("stopped, so the conversation stays as it was");
+                }
+                let wait = err
+                    .downcast_ref::<LlmError>()
+                    .and_then(|e| retry_wait(e, attempt, is_command));
+                last = Some(err);
+                match wait.filter(|wait| attempt < retries && *wait <= LONGEST_WAIT) {
+                    Some(wait) => crate::turn::sleep(Duration::from_millis(wait)),
+                    None => break,
+                }
+            }
+        }
+        let err = last.expect("at least one model was asked");
+        Err(err.context("the older messages could not be summarized"))
+    }
+
+    /// One attempt, with a summary by this model, or a crude one without a model.
+    fn compact_with(&mut self, target: usize, model: Option<&LlmClient>) -> Result<(usize, usize)> {
         let before = self.context_tokens();
         // The summary is written from the full output.
         let full = self.session.messages.clone();
@@ -1721,8 +1856,13 @@ impl AgentHarness {
             // What is kept word for word may take an eighth of the context, at 4 bytes per token.
             let budget =
                 (self.compact_at() as f64 / self.token_ratio.unwrap_or(1.0) / 2.0) as usize;
-            let compacted =
-                compact_conversation(Some(self.router.fast_client()), &full, 6, budget)?;
+            let compacted = match compact_conversation(model, &full, 6, budget) {
+                Ok(compacted) => compacted,
+                Err(e) => {
+                    self.session.messages = full;
+                    return Err(e);
+                }
+            };
             let tools = self.tools.definitions();
             let shorter = estimate_request_tokens(&compacted, &tools)
                 < estimate_request_tokens(&self.session.messages, &tools);
@@ -1735,6 +1875,10 @@ impl AgentHarness {
                 self.activated_skills.clear();
                 self.skill_index_sent = false;
             }
+        }
+        // Nothing of the old conversation is cached any more.
+        for name in std::mem::take(&mut self.waiting_tools) {
+            self.load_tool(&name);
         }
         let limit = compaction_threshold(self.client.capabilities.context_window, Some(usize::MAX));
         let excess = self.context_tokens().saturating_sub(limit);
@@ -2271,6 +2415,18 @@ struct HarnessSubagentSpawner {
 }
 
 impl HarnessSubagentSpawner {
+    /// Whether the calling model may ask for this one. A `cmd://` model is a command that runs
+    /// outside of the sandbox and sees the user's keys, so only the user chooses those.
+    fn may_choose(&self, model: &str) -> bool {
+        let named_by_user = self
+            .harness_config
+            .as_ref()
+            .is_some_and(|cfg| cfg.profiles.contains_key(model));
+        named_by_user
+            || model.trim() == self.client.spec.canonical_id()
+            || ModelSpec::parse(model).provider != ProviderKind::Command
+    }
+
     fn resolve_spec(&self, raw: &SubagentSpec) -> Result<SubagentSpec> {
         let mut spec = match raw.preset.as_deref() {
             Some(name) => self.with_preset(raw, name)?,
@@ -2339,6 +2495,12 @@ impl SubagentRunner for HarnessSubagentSpawner {
 
         let child_client = match spec.model.as_deref() {
             Some(m) => {
+                if raw_spec.model.is_some() && !self.may_choose(m) {
+                    anyhow::bail!(
+                        "a subagent cannot be given a command as its model, unless the user has set \
+                         it up as a profile or preset. Leave `model` out to use the usual one"
+                    );
+                }
                 let (resolved, opts) = match self.harness_config.as_ref() {
                     Some(cfg) => cfg.resolve_model_and_options(m, None, None, None),
                     None => (m.to_string(), ClientOptions::default()),
@@ -2348,8 +2510,8 @@ impl SubagentRunner for HarnessSubagentSpawner {
                     return Err(explain(crate::llm::auth_missing(provider).into()));
                 }
                 let client = LlmClient::from_spec(&resolved, opts);
-                // `cmd://` models run a local command, so an agent choosing one needs shell rights.
-                if client.spec.provider == crate::llm::capabilities::ProviderKind::Command {
+                // `cmd://` models run a local command, which the permission mode may forbid.
+                if client.spec.provider == ProviderKind::Command {
                     self.policy
                         .check_action(&crate::policy::ActionKind::ShellCommand(
                             client.spec.model.clone(),
@@ -2529,12 +2691,15 @@ impl SubagentRunner for HarnessSubagentSpawner {
                         wt.branch
                     ));
                 } else {
-                    match crate::worktree::WorktreeManager::merge_recording(
-                        &self.policy.canonical_root,
-                        &wt.id,
-                        true,
-                        &|path| self.checkpoints.record_before_write(path),
-                    ) {
+                    let merged = self.checkpoints.recording(|before_write| {
+                        crate::worktree::WorktreeManager::merge_recording(
+                            &self.policy.canonical_root,
+                            &wt.id,
+                            true,
+                            before_write,
+                        )
+                    });
+                    match merged {
                         Ok(outcome) => {
                             let json_out = serde_json::to_string_pretty(&outcome)
                                 .unwrap_or_else(|_| outcome.summary.clone());

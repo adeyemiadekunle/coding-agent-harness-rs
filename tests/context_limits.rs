@@ -339,3 +339,40 @@ fn compacting_a_short_conversation_does_not_make_it_longer() {
         assert!(after <= before, "{before} -> {after}");
     }
 }
+
+#[test]
+fn found_tools_do_not_make_a_long_conversation_expensive() {
+    let search = |tokens| {
+        let mut step = tool_step(tokens).unwrap();
+        step.0.parts = vec![kestrel::llm::types::ContentPart::ToolCall(ToolCall {
+            id: "find".into(),
+            name: "tool_search".into(),
+            arguments: serde_json::json!({ "query": "task_list" }),
+            thought_signature: None,
+        })];
+        Ok(step)
+    };
+    let has_tool = |harness: &AgentHarness| harness.tools.get("task_list").is_some();
+    let sink = CollectingEventSink::default();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut short) = scripted(dir.path(), vec![search(5_000), done(5_000)]);
+    short.run_prompt("go", Vec::new(), &sink).unwrap();
+    assert!(has_tool(&short));
+
+    // The list of tools comes before the conversation, so a new one would undo the caching.
+    let (_, mut long) = scripted(dir.path(), vec![search(30_000), done(30_000)]);
+    add_turns(&mut long, 15, 4_000);
+    long.run_prompt("go", Vec::new(), &sink).unwrap();
+    assert!(!has_tool(&long));
+    let results = long.session.messages.iter().flat_map(|m| &m.parts);
+    let mut said = results.filter_map(|part| match part {
+        kestrel::llm::types::ContentPart::ToolResult(result) => Some(result.content.as_str()),
+        _ => None,
+    });
+    assert!(said
+        .next_back()
+        .unwrap()
+        .contains("Call these tools with `code_execute`"));
+    long.compact_now(0).unwrap();
+    assert!(has_tool(&long));
+}

@@ -110,7 +110,56 @@ fn kill_tree(child: &mut Child) {
     unsafe {
         libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
     }
+    #[cfg(windows)]
+    kill_descendants(child.id());
     let _ = child.kill();
+}
+
+/// Ends a process with everything it started. Windows has no groups that a signal could reach.
+#[cfg(windows)]
+pub(crate) fn kill_descendants(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// The shell that runs commands. Windows has none that understands the same language, but Git
+/// brings one.
+pub fn shell() -> io::Result<Command> {
+    #[cfg(not(windows))]
+    return Ok(Command::new("sh"));
+    #[cfg(windows)]
+    {
+        use std::path::PathBuf;
+        static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        let found = FOUND.get_or_init(|| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let on_path = std::env::split_paths(&path).map(|dir| dir.join("sh.exe"));
+            let programs = ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"];
+            let with_git = programs
+                .iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from)
+                .flat_map(|dir| {
+                    [
+                        dir.join("Git/bin/sh.exe"),
+                        dir.join("Programs/Git/bin/sh.exe"),
+                    ]
+                });
+            on_path.chain(with_git).find(|file| file.is_file())
+        });
+        match found {
+            Some(program) => Ok(Command::new(program)),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "there is no shell to run commands with: install Git for Windows \
+                 (https://git-scm.com), which has one, and start Kestrel again",
+            )),
+        }
+    }
 }
 
 /// Runs `cmd` to completion or until `timeout`, capturing bounded stdout/stderr.
