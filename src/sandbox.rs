@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+use crate::git_dirs::{self, GitDirs, SETTINGS};
 use crate::paths::PathExt;
 use anyhow::{bail, Result};
 use clap::ValueEnum;
@@ -240,8 +242,8 @@ pub(crate) struct Access {
     /// Whether it may change the workspace. Temporary folders are always writable.
     pub writable: bool,
     pub also_writable: Vec<PathBuf>,
-    /// Keep the settings and hooks of the workspace's Git repository as they are. They can name
-    /// programs, which the user's next Git command would start outside of the sandbox.
+    /// Keep the settings and hooks of the workspace's Git repositories as they are, and let it write
+    /// to their data if the workspace is writable. See [`crate::git_dirs`].
     pub protect_git: bool,
     pub network: bool,
 }
@@ -256,27 +258,44 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
         .iter()
         .map(|p| format!("(deny file-read* (literal {}))\n", quoted(p)))
         .collect();
-    let writable: String = access
+    let git = if access.protect_git {
+        git_dirs::find(root)
+    } else {
+        GitDirs::default()
+    };
+    let may_write: Vec<&Path> = access
         .writable
-        .then_some(root)
+        .then(|| std::iter::once(root).chain(git.writable.iter().map(PathBuf::as_path)))
         .into_iter()
+        .flatten()
         .chain(access.also_writable.iter().map(PathBuf::as_path))
+        .collect();
+    let writable: String = may_write
+        .iter()
         .map(|p| format!("(subpath {}) ", quoted(p)))
         .collect();
-    let git = root.join(".git");
-    let protected = if access.protect_git && git.exists() {
-        // The folder itself too, or it could be moved away and replaced.
-        format!(
-            "\n(deny file-write* (literal {}) (literal {}) (literal {}) (literal {}) (subpath {}))",
-            quoted(&git),
-            quoted(&git.join("config")),
-            quoted(&git.join("config.worktree")),
-            // Names another folder to take the settings from.
-            quoted(&git.join("commondir")),
-            quoted(&git.join("hooks"))
-        )
-    } else {
+    let mut fixed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut fix = |path: &Path| {
+        fixed.insert(format!("(literal {})", quoted(path)));
+        // The folders around it too, or they could be moved away and replaced.
+        let around = path.ancestors().skip(1);
+        let inside = around.take_while(|dir| {
+            let within = |top: &&Path| dir.starts_with(top) && dir != top;
+            may_write.iter().any(within)
+        });
+        fixed.extend(inside.map(|dir| format!("(literal {})", quoted(dir))));
+    };
+    git.links.iter().for_each(|link| fix(link));
+    git.protected.iter().for_each(|dir| fix(dir));
+    for dir in &git.protected {
+        let settings = SETTINGS.map(|name| format!("(subpath {})", quoted(&dir.join(name))));
+        fixed.extend(settings);
+    }
+    let protected = if fixed.is_empty() {
         String::new()
+    } else {
+        let fixed: Vec<String> = fixed.into_iter().collect();
+        format!("\n(deny file-write* {})", fixed.join(" "))
     };
     // Only network addresses and looking up names, not the sockets of local programs such as Docker.
     let network = if access.network {
@@ -352,15 +371,6 @@ fn sockets_in(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Removes a file that only separate worktrees of Git have. A command could write one, so that the
-/// user's next Git command takes its settings from elsewhere. macOS prevents that by itself.
-pub(crate) fn remove_git_redirect(root: &Path) -> bool {
-    let git = root.join(".git");
-    let file = git.join("commondir");
-    let is_own = git.symlink_metadata().is_ok_and(|m| m.is_dir());
-    is_own && file.symlink_metadata().is_ok() && std::fs::remove_file(&file).is_ok()
-}
-
 /// The arguments of `bwrap`, up to the program to run.
 #[cfg(any(target_os = "linux", test))]
 fn bwrap_args(root: &Path, access: &Access, hidden: &[PathBuf]) -> Vec<std::ffi::OsString> {
@@ -390,18 +400,44 @@ fn bwrap_args(root: &Path, access: &Access, hidden: &[PathBuf]) -> Vec<std::ffi:
     for dir in &access.also_writable {
         add("--bind", &[dir, dir]);
     }
-    let git = root.join(".git");
-    if access.protect_git && git.is_file() {
-        add("--ro-bind", &[&git, &git]);
-    } else if access.protect_git && git.is_dir() {
-        // Mounted by itself, so that it cannot be moved away and replaced.
-        add("--bind", &[&git, &git]);
-        let hooks = git.join("hooks");
-        let _ = std::fs::create_dir(&hooks);
-        for path in [git.join("config"), git.join("config.worktree"), hooks] {
-            if path.exists() {
-                add("--ro-bind", &[&path, &path]);
-            }
+    let git = if access.protect_git {
+        git_dirs::find(root)
+    } else {
+        GitDirs::default()
+    };
+    if access.writable {
+        for dir in &git.writable {
+            add("--bind", &[dir, dir]);
+        }
+    }
+    for link in git.links.iter().filter(|link| link.is_file()) {
+        add("--ro-bind", &[link, link]);
+    }
+    // Each is mounted by itself, so that it cannot be moved away and replaced. So are the folders
+    // around it in the data of a repository, such as `modules`. Sorted, so that none covers one
+    // inside of it.
+    let mut pinned: std::collections::BTreeSet<&Path> = std::collections::BTreeSet::new();
+    for dir in &git.protected {
+        let in_data = |path: &&Path| git.protected.iter().any(|data| path.starts_with(data));
+        pinned.extend(dir.ancestors().take_while(in_data));
+        // Worktrees use the hooks of their repository.
+        if !dir.join("commondir").exists() {
+            let _ = std::fs::create_dir(dir.join("hooks"));
+        }
+    }
+    if access.writable {
+        for dir in pinned {
+            add("--bind", &[dir, dir]);
+        }
+    }
+    // After all of the folders, as one can be inside of another.
+    for path in git
+        .protected
+        .iter()
+        .flat_map(|dir| SETTINGS.map(|name| dir.join(name)))
+    {
+        if path.exists() {
+            add("--ro-bind", &[&path, &path]);
         }
     }
     for file in hidden {
@@ -528,11 +564,12 @@ mod tests {
         found.sort();
         assert_eq!(found, sockets);
 
-        let git = dir.path().join(".git");
+        let root = dir.path().canonicalize().unwrap();
+        let git = root.join(".git");
         std::fs::create_dir(&git).unwrap();
-        assert!(!remove_git_redirect(dir.path()));
+        assert!(!git_dirs::remove_redirects(&root));
         std::fs::write(git.join("commondir"), "/elsewhere").unwrap();
-        assert!(remove_git_redirect(dir.path()) && !git.join("commondir").exists());
+        assert!(git_dirs::remove_redirects(&root) && !git.join("commondir").exists());
     }
 
     #[test]
@@ -562,9 +599,15 @@ mod tests {
     #[test]
     fn linux_sandbox_hides_sessions_processes_and_git_settings() {
         let ws = tempfile::TempDir::new().unwrap();
-        let git = ws.path().join(".git");
+        let root = ws.path().canonical().unwrap();
+        let git = root.join(".git");
         std::fs::create_dir(&git).unwrap();
         std::fs::write(git.join("config"), "").unwrap();
+        let module = git.join("modules/libs/sub");
+        std::fs::create_dir_all(&module).unwrap();
+        for file in ["HEAD", "config"] {
+            std::fs::write(module.join(file), "").unwrap();
+        }
         let access = Access {
             writable: true,
             also_writable: Vec::new(),
@@ -572,7 +615,7 @@ mod tests {
             network: false,
         };
         let secret = PathBuf::from("/home/me/key");
-        let args = bwrap_args(ws.path(), &access, &[secret]);
+        let args = bwrap_args(&root, &access, &[secret]);
         let args: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().to_string())
@@ -582,14 +625,24 @@ mod tests {
                 .position(|w| w == wanted)
                 .unwrap_or_else(|| panic!("{wanted:?} is not in {args:?}"))
         };
-        let (root, git) = (ws.path().to_string_lossy(), git.to_string_lossy());
+        let (root, git) = (root.to_string_lossy(), git.to_string_lossy());
         let config = format!("{git}/config").replace("\\/", "\\");
         for flag in ["--unshare-net", "--unshare-pid", "--unshare-ipc"] {
             at(&[flag]);
         }
         at(&["--ro-bind", "/dev/null", "/home/me/key"]);
         if cfg!(unix) {
+            let modules = format!("{git}/modules");
+            let sub = format!("{git}/modules/libs/sub");
+            let sub_config = format!("{sub}/config");
             // Later mounts cover earlier ones.
+            let order = [
+                at(&["--bind", &git, &git]),
+                at(&["--bind", &modules, &modules]),
+                at(&["--bind", &sub, &sub]),
+                at(&["--ro-bind", &sub_config, &sub_config]),
+            ];
+            assert!(order.is_sorted(), "{order:?}");
             let order = [
                 at(&["--ro-bind", "/", "/"]),
                 at(&["--bind", &root, &root]),

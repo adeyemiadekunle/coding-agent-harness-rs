@@ -1,12 +1,15 @@
 use crate::llm::capabilities::{claude_version, ModelCapabilities};
 use crate::llm::normalize::PreparedRequest;
-use crate::llm::transport::{provider_error, HttpTransport, LlmError, SseReader};
+use crate::llm::transport::{
+    provider_error, stream_reply, HttpTransport, LlmError, ReplyEnd, SseReader,
+};
 use crate::llm::types::{
     parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
     TokenUsage, ToolCall, ToolChoice,
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -33,6 +36,7 @@ fn thinking_part(text: String, signature: String) -> Option<ContentPart> {
 
 /// Anthropic Messages API adapter (`/v1/messages`).
 /// Supports extended thinking (`thinking` + `signature`), vision, and tool_use/tool_result.
+#[non_exhaustive]
 pub struct AnthropicProvider {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -217,9 +221,6 @@ impl AnthropicProvider {
             }
             body.insert("tools".into(), Value::Array(tools_json));
             match &req.tool_choice {
-                ToolChoice::Auto => {
-                    body.insert("tool_choice".into(), json!({"type": "auto"}));
-                }
                 ToolChoice::Required => {
                     body.insert("tool_choice".into(), json!({"type": "any"}));
                 }
@@ -228,6 +229,9 @@ impl AnthropicProvider {
                 }
                 ToolChoice::None => {
                     body.insert("tool_choice".into(), json!({"type": "none"}));
+                }
+                _ => {
+                    body.insert("tool_choice".into(), json!({"type": "auto"}));
                 }
             }
         }
@@ -495,6 +499,7 @@ impl AnthropicProvider {
         let mut sse = SseReader::default();
         let mut blocks: BTreeMap<usize, AnthropicBlockAcc> = BTreeMap::new();
         let mut stop_reason_str: Option<String> = None;
+        let end = Cell::new(ReplyEnd::NotSeen);
         let mut usage = TokenUsage::default();
         let mut resp_model = prep.request.model.clone();
         let mut cb = on_event.as_deref_mut();
@@ -658,10 +663,12 @@ impl AnthropicProvider {
                         }
                     }
                 }
+                "message_stop" if end.get() == ReplyEnd::Whole => end.set(ReplyEnd::Last),
                 "message_delta" => {
                     if let Some(delta) = v.get("delta") {
                         if let Some(sr) = delta.get("stop_reason").and_then(|s| s.as_str()) {
                             stop_reason_str = Some(sr.to_string());
+                            end.set(ReplyEnd::Whole);
                         }
                     }
                     if let Some(u) = v.get("usage") {
@@ -678,28 +685,23 @@ impl AnthropicProvider {
             Ok(())
         };
 
-        self.transport.send_stream(
-            "POST",
+        stream_reply(
+            &*self.transport,
             &url,
             &header_refs,
-            Some(&body_bytes),
-            300,
-            &mut |chunk| {
-                for (ev, data) in sse.feed(chunk) {
+            &body_bytes,
+            &end,
+            &mut |piece| {
+                let events = match piece {
+                    Some(piece) => sse.feed(piece),
+                    None => sse.finish(),
+                };
+                for (ev, data) in events {
                     handle_event(ev, &data)?;
                 }
                 Ok(())
             },
         )?;
-        for (ev, data) in sse.finish() {
-            handle_event(ev, &data)?;
-        }
-
-        if stop_reason_str.is_none() {
-            return Err(LlmError::Transport(
-                "Anthropic stream ended before the message was complete".into(),
-            ));
-        }
 
         let mut parts = Vec::new();
         for (_, block) in blocks {

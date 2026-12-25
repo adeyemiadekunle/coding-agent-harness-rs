@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Role of a participant in a conversation.
+/// Role of a participant in a conversation. These four are all there are, so a `match` needs no
+/// `_ =>` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -154,6 +155,7 @@ pub struct ToolDefinition {
 /// Tool-selection policy for a completion request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ToolChoice {
     #[default]
     Auto,

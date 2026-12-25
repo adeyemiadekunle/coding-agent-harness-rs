@@ -16,15 +16,35 @@ const TIMEOUT_SECS: u64 = 30;
 const SEARCH_URL: &str = "https://api.search.brave.com/res/v1/web/search";
 pub const SEARCH_KEY_ENV: &str = "BRAVE_SEARCH_API_KEY";
 
+#[non_exhaustive]
 pub struct WebFetchTool {
     pub transport: Arc<dyn HttpTransport>,
     /// Lets tests use a server on this machine.
     pub allow_private: bool,
 }
 
+#[non_exhaustive]
 pub struct WebSearchTool {
     pub transport: Arc<dyn HttpTransport>,
     pub api_key: String,
+}
+
+impl WebFetchTool {
+    pub fn new(transport: Arc<dyn HttpTransport>, allow_private: bool) -> Self {
+        Self {
+            transport,
+            allow_private,
+        }
+    }
+}
+
+impl WebSearchTool {
+    pub fn new(transport: Arc<dyn HttpTransport>, api_key: impl Into<String>) -> Self {
+        Self {
+            transport,
+            api_key: api_key.into(),
+        }
+    }
 }
 
 impl Tool for WebFetchTool {

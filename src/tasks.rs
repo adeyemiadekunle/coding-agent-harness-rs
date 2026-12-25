@@ -3,7 +3,6 @@ use crate::sandbox::build_command;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
@@ -71,7 +70,7 @@ impl ManagedTask {
             if let Ok(Some(exit)) = child.try_wait() {
                 let code = exit.code();
                 let now = epoch_secs();
-                crate::sandbox::remove_git_redirect(&self.root);
+                crate::git_dirs::remove_redirects(&self.root);
                 // Its number cannot belong to another group as long as someone is in this one.
                 #[cfg(unix)]
                 self.left_running
@@ -121,7 +120,7 @@ impl ManagedTask {
                 }
                 self.signal_group(libc::SIGKILL);
             }
-            crate::sandbox::remove_git_redirect(&self.root);
+            crate::git_dirs::remove_redirects(&self.root);
             return;
         }
 
@@ -168,7 +167,7 @@ impl ManagedTask {
             }
         }
 
-        crate::sandbox::remove_git_redirect(&self.root);
+        crate::git_dirs::remove_redirects(&self.root);
         let mut st = self.state.lock().unwrap();
         if st.0 == BackgroundTaskState::Running {
             *st = (
@@ -249,14 +248,11 @@ impl BackgroundTaskManager {
         let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
         let id = format!("task-{now}-{seq}");
 
-        let dir = self.tasks_dir();
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("failed creating tasks log dir {}", dir.display()))?;
+        let dir = crate::own_files::dir(&self.workspace_root, "tasks")
+            .context("failed creating the folder for task logs")?;
         let log_path = dir.join(format!("{id}.log"));
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
+        // Not one that is there already, which could be a link that a command made.
+        let log_file = crate::own_files::new_file(&log_path)
             .with_context(|| format!("failed opening task log {}", log_path.display()))?;
 
         let mut child = cmd

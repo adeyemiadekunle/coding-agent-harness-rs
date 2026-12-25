@@ -619,6 +619,11 @@ impl HeadlessHarness {
         self.inner.checkpoints.undo_last_turn()
     }
 
+    /// Does again what [`Self::undo`] took back last, and returns the files.
+    pub fn redo(&self) -> Result<Vec<PathBuf>> {
+        self.inner.checkpoints.redo()
+    }
+
     /// Dispatches a single JSON-RPC 2.0 control plane request line.
     pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
         handle_jsonrpc_line(&mut self.inner, line)

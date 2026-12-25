@@ -60,7 +60,10 @@ pub enum HarnessEvent {
         id: String,
         name: String,
         is_error: bool,
+        /// The start of `output`.
         preview: String,
+        /// All that the model gets to see of the result. Not in the JSON form of this event.
+        output: String,
         duration_ms: u64,
     },
     #[non_exhaustive]
@@ -279,6 +282,7 @@ impl Serialize for HarnessEvent {
                 is_error,
                 preview,
                 duration_ms,
+                output: _,
             } => Wire::ToolCallCompleted {
                 id,
                 name,
@@ -724,7 +728,7 @@ impl AgentHarness {
     pub fn with_router(router: ModelRouter, policy: WorkspacePolicy, config: AgentConfig) -> Self {
         let client = router.executor.clone();
         let session = Session::new(client.spec.canonical_id(), policy.workspace_root.clone());
-        let checkpoints = Arc::new(CheckpointManager::new());
+        let checkpoints = Arc::new(CheckpointManager::for_project(&policy.canonical_root));
         let plan = Arc::new(Mutex::new(Vec::new()));
         let vm_state = Arc::new(Mutex::new(BTreeMap::new()));
         let memory = Arc::new(MemoryStore::new(&policy.canonical_root));
@@ -2306,6 +2310,7 @@ impl AgentHarness {
                     name: tc.name.clone(),
                     is_error: out.is_error,
                     preview: out.content.chars().take(180).collect(),
+                    output: out.content.clone(),
                     duration_ms: *dur,
                 });
             }
@@ -2338,6 +2343,7 @@ impl AgentHarness {
                 name: tc.name.clone(),
                 is_error: out.is_error,
                 preview: out.content.chars().take(180).collect(),
+                output: out.content.clone(),
                 duration_ms: dur,
             });
             outputs.push(out);
@@ -2391,6 +2397,7 @@ fn refuse_repeat(call: &ToolCall, sink: &dyn EventSink) -> ToolOutput {
         name: call.name.clone(),
         is_error: true,
         preview: out.content.chars().take(180).collect(),
+        output: out.content.clone(),
         duration_ms: 0,
     });
     out

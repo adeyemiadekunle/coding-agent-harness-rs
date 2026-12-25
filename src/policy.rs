@@ -131,12 +131,24 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+/// A question to the user, which waits for an answer in `reply_tx`.
+#[non_exhaustive]
 pub struct ApprovalRequest {
     pub action_summary: String,
     pub reply_tx: mpsc::Sender<ApprovalDecision>,
 }
 
 impl ApprovalRequest {
+    pub fn new(
+        action_summary: impl Into<String>,
+        reply_tx: mpsc::Sender<ApprovalDecision>,
+    ) -> Self {
+        Self {
+            action_summary: action_summary.into(),
+            reply_tx,
+        }
+    }
+
     /// Whether the user can answer that it is always allowed in this project.
     pub fn can_be_saved(&self) -> bool {
         self.action_summary.starts_with(COMMAND)

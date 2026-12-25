@@ -18,6 +18,7 @@ const CONFIG_FILES: [&str; 2] = ["harness.toml", "kestrel.toml"];
 
 /// How workspace-supplied settings are vetted while loading configuration.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum WorkspaceTrust {
     /// Consult the user's trust store.
     Store(TrustedPluginsStore),

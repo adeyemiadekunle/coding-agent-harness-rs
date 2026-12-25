@@ -154,6 +154,7 @@ pub enum SystemRoleMode {
 
 /// Parsed `provider/model` specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelSpec {
     pub provider: ProviderKind,
     pub model: String,

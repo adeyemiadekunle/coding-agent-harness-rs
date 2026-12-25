@@ -44,6 +44,7 @@ pub mod eval;
 #[doc(hidden)]
 pub mod eval_compare;
 mod git;
+mod git_dirs;
 pub mod hooks;
 #[doc(hidden)]
 pub mod images;
@@ -51,6 +52,7 @@ pub mod intel;
 pub mod llm;
 pub mod mcp;
 pub mod memory;
+mod own_files;
 #[doc(hidden)]
 pub mod paths;
 pub mod plugins;

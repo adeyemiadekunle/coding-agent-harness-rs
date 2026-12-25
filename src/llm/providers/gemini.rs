@@ -1,18 +1,22 @@
 use crate::llm::capabilities::ModelCapabilities;
 use crate::llm::normalize::PreparedRequest;
-use crate::llm::transport::{provider_error, HttpTransport, LlmError, SseReader};
+use crate::llm::transport::{
+    provider_error, stream_reply, HttpTransport, LlmError, ReplyEnd, SseReader,
+};
 use crate::llm::types::{
     CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
     ToolChoice,
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// Google Gemini API adapter (`generateContent` / `streamGenerateContent?alt=sse`).
 /// Handles schema sanitization, thought parts + `thoughtSignature` round-tripping,
 /// and grouped `functionResponse` user turns.
+#[non_exhaustive]
 pub struct GeminiProvider {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -216,10 +220,10 @@ impl GeminiProvider {
                 .collect();
             body.insert("tools".into(), json!([{"functionDeclarations": decls}]));
             let mode = match &req.tool_choice {
-                ToolChoice::Auto => "AUTO",
                 ToolChoice::None => "NONE",
                 ToolChoice::Required => "ANY",
                 ToolChoice::Specific(_) => "ANY",
+                _ => "AUTO",
             };
             let mut calling = json!({ "mode": mode });
             if let ToolChoice::Specific(name) = &req.tool_choice {
@@ -362,6 +366,7 @@ impl GeminiProvider {
         let mut parts: Vec<ContentPart> = Vec::new();
         let mut usage = TokenUsage::default();
         let mut finish_reason: Option<String> = None;
+        let end = Cell::new(ReplyEnd::NotSeen);
         let mut call_counter = 0usize;
         let mut cb = on_event.as_deref_mut();
 
@@ -384,6 +389,7 @@ impl GeminiProvider {
             if let Some(cand) = v.get("candidates").and_then(|c| c.get(0)) {
                 if let Some(fr) = cand.get("finishReason").and_then(|s| s.as_str()) {
                     finish_reason = Some(fr.to_string());
+                    end.set(ReplyEnd::Whole);
                 }
                 if let Some(cand_parts) = cand
                     .get("content")
@@ -472,14 +478,18 @@ impl GeminiProvider {
             process_chunk_json(&v)?;
         } else {
             let mut sse = SseReader::default();
-            self.transport.send_stream(
-                "POST",
+            stream_reply(
+                &*self.transport,
                 &endpoint,
                 &header_refs,
-                Some(&body_bytes),
-                300,
-                &mut |chunk| {
-                    for (_, data) in sse.feed(chunk) {
+                &body_bytes,
+                &end,
+                &mut |piece| {
+                    let events = match piece {
+                        Some(piece) => sse.feed(piece),
+                        None => sse.finish(),
+                    };
+                    for (_, data) in events {
                         if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
                             process_chunk_json(&v)?;
                         }
@@ -487,11 +497,6 @@ impl GeminiProvider {
                     Ok(())
                 },
             )?;
-            for (_, data) in sse.finish() {
-                if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
-                    process_chunk_json(&v)?;
-                }
-            }
         }
 
         // Without content, any other finish reason (SAFETY, MALFORMED_FUNCTION_CALL...) is a failure.

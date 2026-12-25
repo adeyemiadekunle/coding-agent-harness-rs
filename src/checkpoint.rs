@@ -1,3 +1,4 @@
+use crate::own_files::Copies;
 use crate::paths::PathExt;
 use crate::project_changes::{Change, ProjectState, ProjectWatch};
 use anyhow::{bail, Context, Result};
@@ -50,6 +51,52 @@ pub struct TurnCheckpoint {
     /// Files that were not undone because someone else changed them, by the hash of what they held.
     /// Undoing again puts them back too, unless they were changed once more.
     pub kept_once: BTreeMap<PathBuf, u64>,
+    /// Files that changed while a command ran. Usually the command did it, but it may have been the
+    /// user, so undoing keeps a copy of what it replaces.
+    pub during_commands: BTreeSet<PathBuf>,
+}
+
+/// What an undo or a redo did.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Undone {
+    pub restored: Vec<PathBuf>,
+    /// Those of them that had changed while a command ran, so what was there may be the user's work.
+    pub during_commands: Vec<PathBuf>,
+    /// The folder with copies of what was replaced, where it may be the user's work.
+    pub copies: Option<PathBuf>,
+}
+
+impl Undone {
+    /// What the user should know about files that may have held their own work.
+    pub fn note(&self) -> Option<String> {
+        let copies = self.copies.as_ref()?.display();
+        Some(if self.during_commands.is_empty() {
+            format!("Copies of what was replaced are in {copies}")
+        } else {
+            format!(
+                "These files changed while a command ran, so some of that may be your own work: {}. \
+                 /redo brings it back, and copies are in {copies}",
+                name_some(self.during_commands.iter())
+            )
+        })
+    }
+}
+
+/// What a file held before it was undone.
+#[derive(Debug)]
+enum Held {
+    Nothing,
+    Bytes(Vec<u8>),
+    /// The same, in a copy on disk.
+    Copy(PathBuf),
+}
+
+/// A turn that was undone, with what it takes to do it again.
+#[derive(Debug)]
+struct UndoneTurn {
+    turn: TurnCheckpoint,
+    held: BTreeMap<PathBuf, (Held, Option<std::fs::Permissions>)>,
 }
 
 impl TurnCheckpoint {
@@ -71,6 +118,9 @@ impl TurnCheckpoint {
 pub struct CheckpointManager {
     turns: Mutex<Vec<TurnCheckpoint>>,
     savepoints: Mutex<Vec<BTreeMap<PathBuf, FileSnapshot>>>,
+    undone: Mutex<Vec<UndoneTurn>>,
+    /// The project, once it is known.
+    root: Mutex<Option<PathBuf>>,
     /// Files edited since the project was last checked.
     unchecked: Mutex<BTreeSet<PathBuf>>,
     edits: AtomicUsize,
@@ -92,6 +142,14 @@ fn content_hash(bytes: &[u8]) -> u64 {
 impl CheckpointManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The same, for a project in whose data folder copies can be kept.
+    pub(crate) fn for_project(root: &Path) -> Self {
+        Self {
+            root: Mutex::new(Some(root.to_path_buf())),
+            ..Self::default()
+        }
     }
 
     /// Notes the content of a file that the model now knows.
@@ -197,6 +255,10 @@ impl CheckpointManager {
         before: &ProjectState,
         root: &Path,
     ) -> Option<Vec<(PathBuf, Change)>> {
+        self.root
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| root.to_path_buf());
         let now = self.project_state(root)?;
         let changes = now.changes_since(before);
         let ignored = now.ignored_changes_since(before);
@@ -228,11 +290,11 @@ impl CheckpointManager {
                 });
             }
             self.mark_edited(path, None);
+            self.with_turn(|turn| turn.during_commands.insert(path.clone()));
         }
         Some(changes)
     }
 
-    /// Notes that a command ran whose changes are not known.
     /// Notes that a command ran whose changes are not known.
     pub(crate) fn mark_unwatched_command(&self) {
         self.with_turn(|turn| turn.unwatched_command = true);
@@ -268,6 +330,8 @@ impl CheckpointManager {
 
     /// Keeps the first snapshot of each file, in the active savepoint or turn.
     fn record(&self, snapshot: FileSnapshot) {
+        // As in an editor, new work ends the chance to redo older work.
+        self.undone.lock().unwrap().clear();
         let mut savepoints = self.savepoints.lock().unwrap();
         if let Some(top) = savepoints.last_mut() {
             top.entry(snapshot.path.clone()).or_insert(snapshot);
@@ -336,16 +400,22 @@ impl CheckpointManager {
 
     /// Rolls back all file modifications recorded in the top savepoint.
     pub fn rollback_savepoint(&self) -> Result<Vec<PathBuf>> {
+        self.roll_back().map(|undone| undone.restored)
+    }
+
+    pub(crate) fn roll_back(&self) -> Result<Undone> {
         let popped = {
             let mut sp_guard = self.savepoints.lock().unwrap();
             sp_guard.pop()
         };
         let Some(entries) = popped else {
-            return Ok(Vec::new());
+            return Ok(Undone::default());
         };
-        let (restored, failed) = restore_snapshots(entries);
+        let maybe_users = self.with_turn(|turn| turn.during_commands.clone());
+        let (undone, _, failed) = self.restore_keeping(entries, &maybe_users);
+        let restored = &undone.restored;
         // The model saw these before the script it just rolled back.
-        for path in &restored {
+        for path in restored {
             let known = self.seen.lock().unwrap().contains_key(path);
             match std::fs::read(path) {
                 Ok(bytes) if known => self.mark_seen(path, &bytes),
@@ -364,7 +434,68 @@ impl CheckpointManager {
             failed.into_iter().for_each(|(snap, _)| self.record(snap));
             bail!("restored {} file(s), but {why}", restored.len());
         }
-        Ok(restored)
+        Ok(undone)
+    }
+
+    /// Puts files back, after noting what they held. Where that may be the user's work, a copy goes
+    /// to the data folder first, and a file is left alone if that fails.
+    fn restore_keeping(
+        &self,
+        snapshots: BTreeMap<PathBuf, FileSnapshot>,
+        maybe_users: &BTreeSet<PathBuf>,
+    ) -> (Undone, UndoneTurn, Failed) {
+        let root = self.root.lock().unwrap().clone();
+        let mut copies: Option<Copies> = None;
+        let mut undone = Undone::default();
+        let mut turn = TurnCheckpoint::default();
+        let mut held = BTreeMap::new();
+        let mut failed = Vec::new();
+        for (path, snap) in snapshots {
+            let now = path.symlink_metadata().ok();
+            // A link is not followed, so what it names is safe, and it cannot be redone.
+            let bytes = match &now {
+                Some(meta) if meta.is_file() => std::fs::read(&path).ok(),
+                _ => None,
+            };
+            let replaced = bytes.filter(|bytes| snap.previous_bytes.as_ref() != Some(bytes));
+            let had_content = replaced.is_some();
+            let before = match (replaced, &root) {
+                (Some(bytes), Some(root)) if maybe_users.contains(&path) => {
+                    let copy = match &copies {
+                        Some(copies) => copies.add(&path, &bytes),
+                        None => {
+                            Copies::new(root).and_then(|new| copies.insert(new).add(&path, &bytes))
+                        }
+                    };
+                    match copy {
+                        Ok(copy) => Some(Held::Copy(copy)),
+                        Err(e) => {
+                            let why = format!("what it holds now could not be kept: {e}");
+                            failed.push((snap, std::io::Error::other(why)));
+                            continue;
+                        }
+                    }
+                }
+                (Some(bytes), _) => Some(Held::Bytes(bytes)),
+                (None, _) => {
+                    (now.is_none() && snap.previous_bytes.is_some()).then_some(Held::Nothing)
+                }
+            };
+            if let Err(e) = restore(&snap) {
+                failed.push((snap, e));
+                continue;
+            }
+            undone.restored.push(path.clone());
+            if let Some(before) = before {
+                if had_content && maybe_users.contains(&path) {
+                    undone.during_commands.push(path.clone());
+                }
+                held.insert(path.clone(), (before, now.map(|m| m.permissions())));
+                turn.snapshots.insert(path, snap);
+            }
+        }
+        undone.copies = copies.map(|copies| copies.dir);
+        (undone, UndoneTurn { turn, held }, failed)
     }
 
     /// Shows the lines that the active savepoint changed.
@@ -506,6 +637,11 @@ impl CheckpointManager {
     /// restoring what it can, if a command in that turn changed more than what was kept, or if
     /// someone else has changed a file since. What could not be restored can be tried again.
     pub fn undo_last_turn(&self) -> Result<Vec<PathBuf>> {
+        self.undo().map(|undone| undone.restored)
+    }
+
+    /// The same, and says which files may have held work of the user, and where copies of it are.
+    pub fn undo(&self) -> Result<Undone> {
         let mut guard = self.turns.lock().unwrap();
         let changed = |t: &TurnCheckpoint| {
             !t.snapshots.is_empty()
@@ -514,7 +650,7 @@ impl CheckpointManager {
                 || t.unwatched_ignored
         };
         let Some(idx) = guard.iter().rposition(changed) else {
-            return Ok(Vec::new());
+            return Ok(Undone::default());
         };
         let mut turn = guard.remove(idx);
         let mut to_restore = std::mem::take(&mut turn.snapshots);
@@ -533,7 +669,19 @@ impl CheckpointManager {
                 }
             }
         }
-        let (restored, failed) = restore_snapshots(to_restore);
+        let asked_twice = turn.kept_once.keys().cloned();
+        let maybe_users = turn.during_commands.iter().cloned().chain(asked_twice);
+        let (mut undone, mut redo, failed) =
+            self.restore_keeping(to_restore, &maybe_users.collect());
+        undone
+            .during_commands
+            .retain(|path| turn.during_commands.contains(path));
+        let restored = &undone.restored;
+        if !redo.held.is_empty() {
+            redo.turn.turn_index = turn.turn_index;
+            redo.turn.during_commands = turn.during_commands.clone();
+            self.undone.lock().unwrap().push(redo);
+        }
         let mut left = Vec::new();
         if !failed.is_empty() {
             left.push(describe_failures(&failed));
@@ -541,7 +689,7 @@ impl CheckpointManager {
         if !again.snapshots.is_empty() {
             left.push(format!(
                 "these files were changed after this turn, so they were left as they are (undo \
-                 again to put them back anyway, which loses those changes): {}",
+                 again to put them back anyway, which keeps a copy of those changes): {}",
                 name_some(again.snapshots.keys())
             ));
         }
@@ -550,6 +698,7 @@ impl CheckpointManager {
         }
         if !again.snapshots.is_empty() {
             again.left_as = std::mem::take(&mut turn.left_as);
+            again.during_commands = std::mem::take(&mut turn.during_commands);
             guard.insert(idx, again);
         }
         drop(guard);
@@ -589,13 +738,82 @@ impl CheckpointManager {
             left.push("a command ran, and this project is too large to see what it changed".into());
         }
         if !left.is_empty() {
+            let note = undone.note().map(|note| format!(". {note}"));
             bail!(
-                "restored {} file(s), but not everything in this turn can be undone: {}",
+                "restored {} file(s), but not everything in this turn can be undone: {}{}",
                 restored.len(),
+                left.join("; "),
+                note.unwrap_or_default()
+            );
+        }
+        Ok(undone)
+    }
+
+    /// Does again what was undone last, and returns the files. Leaves files alone that have changed
+    /// since, and says so.
+    pub fn redo(&self) -> Result<Vec<PathBuf>> {
+        let Some(UndoneTurn { mut turn, held }) = self.undone.lock().unwrap().pop() else {
+            return Ok(Vec::new());
+        };
+        let mut done = TurnCheckpoint {
+            turn_index: turn.turn_index,
+            during_commands: turn.during_commands.clone(),
+            ..Default::default()
+        };
+        let mut rest = BTreeMap::new();
+        let mut left = Vec::new();
+        for (path, (before, permissions)) in held {
+            let Some(snap) = turn.snapshots.remove(&path) else {
+                continue;
+            };
+            let result = if std::fs::read(&path).ok() != snap.previous_bytes {
+                Err("it has changed since".to_string())
+            } else {
+                let bytes = match &before {
+                    Held::Nothing => Ok(None),
+                    Held::Bytes(bytes) => Ok(Some(bytes.clone())),
+                    Held::Copy(copy) => std::fs::read(copy).map(Some),
+                };
+                bytes
+                    .and_then(|previous_bytes| {
+                        restore(&FileSnapshot {
+                            path: path.clone(),
+                            previous_bytes,
+                            permissions: permissions.clone(),
+                            real_place: snap.real_place.clone(),
+                        })
+                    })
+                    .map_err(|e| e.to_string())
+            };
+            match result {
+                Ok(()) => {
+                    done.snapshots.insert(path, snap);
+                }
+                Err(why) => {
+                    left.push(format!("{}: {why}", path.display()));
+                    turn.snapshots.insert(path.clone(), snap);
+                    rest.insert(path, (before, permissions));
+                }
+            }
+        }
+        let files: Vec<PathBuf> = done.snapshots.keys().cloned().collect();
+        if !files.is_empty() {
+            self.turns.lock().unwrap().push(done);
+            files.iter().for_each(|path| self.note_left_as(path));
+            self.unchecked.lock().unwrap().extend(files.iter().cloned());
+        }
+        if !rest.is_empty() {
+            self.undone
+                .lock()
+                .unwrap()
+                .push(UndoneTurn { turn, held: rest });
+            bail!(
+                "brought back {} file(s), but left these as they are: {}",
+                files.len(),
                 left.join("; ")
             );
         }
-        Ok(restored)
+        Ok(files)
     }
 }
 
@@ -673,19 +891,6 @@ fn restore(snap: &FileSnapshot) -> std::io::Result<()> {
 }
 
 type Failed = Vec<(FileSnapshot, std::io::Error)>;
-
-/// Restores every file it can, and gives back the snapshots of the others.
-fn restore_snapshots(snapshots: BTreeMap<PathBuf, FileSnapshot>) -> (Vec<PathBuf>, Failed) {
-    let mut restored = Vec::new();
-    let mut failed = Vec::new();
-    for (path, snap) in snapshots {
-        match restore(&snap) {
-            Ok(()) => restored.push(path),
-            Err(e) => failed.push((snap, e)),
-        }
-    }
-    (restored, failed)
-}
 
 fn describe_failures(failed: &Failed) -> String {
     let each = failed

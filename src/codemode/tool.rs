@@ -1,3 +1,4 @@
+use crate::checkpoint::Undone;
 use crate::codemode::vm::{describe_failed_calls, CodeModeVm, VmLimits};
 use crate::llm::types::ToolDefinition;
 use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
@@ -56,19 +57,20 @@ impl Tool for CodeExecuteTool {
                         *ctx.vm_state.lock().unwrap() = prev_state;
                     }
                     let diffs = ctx.checkpoints.savepoint_diff_preview();
-                    let rolled = match ctx.checkpoints.rollback_savepoint() {
+                    let rolled = match ctx.checkpoints.roll_back() {
                         Ok(rolled) => rolled,
                         Err(e) => return ToolOutput::err(format!("dry_run rollback failed: {e}")),
                     };
                     sections.push(format!(
                         "[dry_run: rolled back {} file change(s)]\n{}",
-                        rolled.len(),
+                        rolled.restored.len(),
                         if diffs.is_empty() {
                             "(no file changes)".into()
                         } else {
                             diffs.join("\n")
                         }
                     ));
+                    sections.extend(copies_of(&rolled));
                 } else if atomic {
                     changes = ctx.checkpoints.savepoint_changes();
                     if let Err(e) = ctx.checkpoints.commit_savepoint() {
@@ -112,9 +114,14 @@ impl Tool for CodeExecuteTool {
             }
             Err(err) => {
                 let rollback_note = if use_savepoint {
-                    match ctx.checkpoints.rollback_savepoint() {
+                    match ctx.checkpoints.roll_back() {
                         Ok(rolled) => {
-                            format!("\n[atomic rollback: reverted {} file(s)]", rolled.len())
+                            let copies = copies_of(&rolled).map(|note| format!("\n{note}"));
+                            format!(
+                                "\n[atomic rollback: reverted {} file(s)]{}",
+                                rolled.restored.len(),
+                                copies.unwrap_or_default()
+                            )
                         }
                         Err(e) => format!("\n[atomic rollback FAILED: {e}]"),
                     }
@@ -137,6 +144,19 @@ impl Tool for CodeExecuteTool {
             }
         }
     }
+}
+
+/// Says where the files are that changed while a command of the script ran, as the user may have
+/// written them.
+fn copies_of(rolled: &Undone) -> Option<String> {
+    let copies = rolled.copies.as_ref()?.display();
+    let files = rolled.during_commands.iter();
+    let files: Vec<_> = files.take(5).map(|p| p.display().to_string()).collect();
+    Some(format!(
+        "[these changed while a command ran and were put back too: {}. If the user changed them, \
+         copies are in {copies}]",
+        files.join(", ")
+    ))
 }
 
 fn looks_like_python(code: &str) -> bool {

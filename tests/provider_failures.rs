@@ -234,3 +234,65 @@ fn a_reply_that_breaks_off_is_not_taken_for_a_whole_one() {
     let cut = go("openai/gpt-4o", format!("data: {part}\n\n{CUT}"));
     assert!(cut.unwrap_err().to_string().contains("hung up"));
 }
+
+#[test]
+fn no_provider_takes_a_broken_off_reply_for_a_whole_one() {
+    let go = |model: &str, body: String| run(model, hello(), true, None, vec![(200, body)]).0;
+    let lines = |items: &[Value]| items.iter().map(|v| format!("{v}\n")).collect::<String>();
+    // For each provider: the start of a reply, the event that says it is whole, and what the
+    // provider sends last.
+    let claude = [
+        json!({"type": "message_start", "message": {"usage": {}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "part"}}),
+    ];
+    let responses = json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "part"}]}], "usage": {}});
+    let gemini = |end: Value| {
+        let mut candidate = json!({"content": {"parts": [{"text": "part"}]}});
+        if end.is_string() {
+            candidate["finishReason"] = end;
+        }
+        sse(&[json!({ "candidates": [candidate] })])
+    };
+    let cases = [
+        (
+            "anthropic/claude-opus-5-6",
+            sse(&claude),
+            sse(&[
+                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}),
+            ]),
+            sse(&[json!({"type": "message_stop"})]),
+        ),
+        (
+            "openai-responses/gpt-6.3-astra",
+            sse(&[json!({"type": "response.output_text.delta", "delta": "part"})]),
+            sse(&[json!({"type": "response.completed", "response": responses})]),
+            String::new(),
+        ),
+        (
+            "gemini/gemini-3-pro",
+            gemini(Value::Null),
+            gemini("STOP".into()),
+            String::new(),
+        ),
+        (
+            "ollama/qwen3",
+            lines(&[json!({"message": {"content": "part"}, "done": false})]),
+            lines(&[json!({"message": {"content": ""}, "done": true, "done_reason": "stop"})]),
+            String::new(),
+        ),
+    ];
+    for (model, start, end, last) in cases {
+        let err = go(model, start.clone()).expect_err(model);
+        assert!(err.to_string().contains("broke off"), "{model}: {err}");
+        assert!(err.is_unavailable(), "{model}");
+        let err = go(model, format!("{start}{CUT}")).expect_err(model);
+        assert!(err.to_string().contains("hung up"), "{model}: {err}");
+        let reply = go(model, format!("{start}{end}{last}")).expect(model);
+        assert_eq!(reply.stop_reason, StopReason::EndTurn, "{model}");
+        // After the last event, a server may hang up. Gemini has none, and may still send usage.
+        if !model.starts_with("gemini") {
+            go(model, format!("{start}{end}{last}{CUT}")).expect(model);
+        }
+    }
+}
