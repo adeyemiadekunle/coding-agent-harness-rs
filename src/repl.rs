@@ -213,7 +213,7 @@ fn typed_during_turn(
             control.stop();
             return;
         }
-        "/plan" | "/diff" | "/tokens" | "/tasks" | "/mode" => {
+        "/plan" | "/diff" | "/tokens" | "/tasks" | "/memory" | "/mode" => {
             let _hold = crate::status::hold();
             match watch.run(command, rest.trim()) {
                 Some(Err(e)) => say_err!("\x1b[31m[error]\x1b[0m {e:#}"),
@@ -278,7 +278,7 @@ fn handle_slash_command(
                  /queue <text>         Sent when the turn ends\n\
                  /model <spec>         Switches when the turn ends\n\
                  /mode <mode>          Applies from the next step on\n\
-                 /plan /diff /tokens /tasks   Show how it goes\n\
+                 /plan /diff /tokens /tasks /memory   Show how it goes\n\
                  /stop | Ctrl-C        Stop the turn\n"
             } else {
                 ""
@@ -293,8 +293,10 @@ fn handle_slash_command(
                  /tool-mode <mode>     Switch tool mode (auto|native|xml|none)\n\
                  /bench                Run speed & token-efficiency benchmark suite\n\
                  /tasks                List background tasks; /tasks stop <number> ends one\n\
+                 /memory               Show what is remembered; /memory delete <number>\n\
                  /plan                 Show current task plan\n\
                  /diff                 Show file changes from last turn\n\
+                 /copy                 Copy the last reply; /copy code copies its last code\n\
                  /undo                 Revert file edits from last turn\n\
                  /redo                 Bring back what was undone last\n\
                  /compact              Compact conversation history\n\
@@ -311,6 +313,16 @@ fn handle_slash_command(
             );
         }
         "/quit" | "/exit" => return Ok(SlashOutcome::Quit),
+        "/copy" => {
+            let said = harness.session.transcript().into_iter().rev();
+            let last = said.filter_map(|said| match said {
+                crate::session::Said::Assistant(text) => Some(text),
+                _ => None,
+            });
+            let last = last.take(1).next();
+            let copied = crate::clipboard::copy_reply(last.as_deref(), arg, crate::clipboard::copy);
+            println!("{}", copied.map_err(anyhow::Error::msg)?);
+        }
         "/model" => {
             if arg.is_empty() {
                 println!("Active model: {}", harness.client.spec.canonical_id());

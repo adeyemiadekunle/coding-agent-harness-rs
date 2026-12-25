@@ -47,6 +47,7 @@ pub mod bench;
 pub mod checkpoint;
 #[doc(hidden)]
 pub mod cli;
+pub(crate) mod clipboard;
 pub mod codemode;
 pub mod commands;
 pub mod config;
@@ -64,6 +65,7 @@ pub mod hooks;
 pub mod images;
 pub mod intel;
 pub mod llm;
+pub(crate) mod markdown;
 pub mod mcp;
 pub mod memory;
 mod own_files;

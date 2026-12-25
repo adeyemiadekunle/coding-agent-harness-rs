@@ -907,7 +907,13 @@ fn other_tools_are_loaded_by_name_or_on_first_use() {
     assert!(provider.last_message(1).contains("These tools are loaded"));
     assert!(!provider.last_message(3).contains("These tools are loaded"));
     let mut expected = FIRST_TOOLS.to_vec();
-    expected.extend(["subagent", "task_start", "list_dir", "skill_load"]);
+    expected.extend([
+        "subagent",
+        "task_start",
+        "list_dir",
+        "skill_load",
+        "memory_save",
+    ]);
     expected.sort_unstable();
     assert_eq!(tool_names(&h), expected);
     // They stay loaded where they are allowed.

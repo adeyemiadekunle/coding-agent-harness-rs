@@ -61,11 +61,13 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `Ctrl+C` | Stop, then clear the input, then quit |
 | `Ctrl+O` | Show the commands that ran, and their output, in full |
 | `Ctrl+V` | Attach the image in the clipboard. You can also drop an image file on the terminal, or use `/image <file>` |
+| `/copy` | Copy the last reply to the clipboard, or only its last block of code with `/copy code` |
 | `/diff`, `/undo`, `/redo` | Show the file changes of the last turn, take them back, or bring them back again |
 | `/sessions`, `/resume <number>` | List earlier sessions, and go on with one |
 | `/model <model> --default` | Change the model, and keep it for the next start |
 | `/mode <mode>` | Change what Kestrel may do |
 | `/plan`, `/diff`, `/tokens` | Show the plan, the changes, or the use of tokens, also while it works |
+| `/memory`, `/memory delete <number>` | Show what Kestrel remembers between sessions, and delete some of it |
 | `/tasks`, `/tasks stop <number>` | List what runs in the background, such as a server, and stop it |
 | `/review`, `/fix`, `/test`, `/refactor` | Common tasks |
 | `/help` | Everything else |
@@ -213,7 +215,9 @@ This writes them to your settings for all projects, or with `--local` to the pro
 
 **Plugins** bundle skills, commands, tools, hooks and MCP servers. Install one from a folder or a Git address with `kestrel plugin install <source>`, and allow it to run programs with `kestrel plugin trust <name>`.
 
-Kestrel can also remember things between sessions (`kestrel memory`), split work between subagents, and work in separate Git worktrees (`kestrel worktree`). Just ask it to.
+**Memory:** When you correct how Kestrel works, or tell it a rule that also holds next time, it can remember that for this project or for all of them. It tells you each time. `/memory` shows what it remembers, and `/memory delete <number>` removes some of it.
+
+Kestrel can also split work between subagents, and work in separate Git worktrees (`kestrel worktree`). Just ask it to.
 
 ## Use it from your own programs
 

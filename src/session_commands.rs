@@ -5,9 +5,11 @@ use crate::checkpoint::CheckpointManager;
 use crate::config::{HarnessConfig, ModelProfile};
 use crate::llm::capabilities::ModelSpec;
 use crate::llm::types::TokenUsage;
+use crate::memory::MemoryStore;
 use crate::policy::{visible, PermissionMode};
 use crate::session::PlanStep;
 use crate::tasks::BackgroundTaskManager;
+use crate::tools::memory_tools::{place, shown};
 use crate::turn::TurnControl;
 use anyhow::Result;
 use std::sync::{Arc, Mutex};
@@ -51,6 +53,7 @@ pub(crate) struct Watch {
     pub tasks: Arc<BackgroundTaskManager>,
     usage: Arc<Mutex<Usage>>,
     control: TurnControl,
+    memory: Arc<MemoryStore>,
 }
 
 impl Watch {
@@ -61,6 +64,7 @@ impl Watch {
             tasks: harness.tasks.clone(),
             usage: harness.usage_now.clone(),
             control: harness.control.clone(),
+            memory: harness.memory.clone(),
         }
     }
 
@@ -75,6 +79,7 @@ impl Watch {
             "/diff" => Ok(changes(&self.checkpoints)),
             "/tokens" => Ok(self.usage().text()),
             "/tasks" => tasks(&self.tasks, arg),
+            "/memory" => memory(&self.memory, arg),
             "/mode" => Ok(match mode_named(arg) {
                 Some(mode) => {
                     self.control.set_mode(mode);
@@ -126,6 +131,38 @@ fn tasks(tasks: &BackgroundTaskManager, arg: &str) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+/// Lists what is remembered between sessions, or deletes some of it.
+pub(crate) fn memory(store: &MemoryStore, arg: &str) -> Result<String> {
+    let all = store.list(None);
+    let mut words = arg.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (None, ..) => {}
+        (Some("delete"), Some(which), None) => {
+            let number = which.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            let entry = number.and_then(|number| all.get(number));
+            let entry =
+                entry.ok_or_else(|| anyhow::anyhow!("there is no memory with number {which}"))?;
+            store.delete(&entry.id, Some(entry.scope))?;
+            return Ok(format!(
+                "No longer remembered for {}: {}",
+                place(entry.scope),
+                shown(&entry.content)
+            ));
+        }
+        _ => return Ok("Usage: /memory, or /memory delete <number>".into()),
+    }
+    if all.is_empty() {
+        return Ok("Nothing is remembered yet. Tell Kestrel what to remember.".into());
+    }
+    let lines = all.iter().enumerate().map(|(n, entry)| {
+        let (place, text) = (place(entry.scope), shown(&entry.content));
+        format!("  {}. [{place}] {text}", n + 1)
+    });
+    let mut lines: Vec<String> = lines.collect();
+    lines.push("Delete one with /memory delete <number>.".into());
+    Ok(lines.join("\n"))
+}
+
 /// Runs a command and returns what to tell the user. `None` if the command is not one of these.
 pub(crate) fn run(
     command: &str,
@@ -135,7 +172,7 @@ pub(crate) fn run(
 ) -> Option<Result<String>> {
     let sub = arg.split_whitespace().next();
     Some(match command {
-        "/plan" | "/diff" | "/tokens" | "/tasks" => {
+        "/plan" | "/diff" | "/tokens" | "/tasks" | "/memory" => {
             harness.note_usage();
             return Watch::new(harness).run(command, arg);
         }
@@ -305,4 +342,42 @@ fn remove_model(
     config.profiles.remove(alias);
     harness.set_profiles(config);
     Ok(format!("Removed custom model `{alias}`."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryScope;
+
+    #[test]
+    fn memories_can_be_listed_and_deleted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let store = MemoryStore::with_paths(path("a.json"), Some(path("b.json")));
+        assert!(memory(&store, "").unwrap().starts_with("Nothing"));
+        let save = |text: &str, scope, importance| {
+            store
+                .save(text, None, Vec::new(), scope, importance)
+                .unwrap();
+        };
+        save("Tests need\nDocker", MemoryScope::Workspace, 2);
+        save("Be brief", MemoryScope::Global, 5);
+        assert_eq!(
+            memory(&store, "").unwrap(),
+            "  1. [all projects] Be brief\n  2. [this project] Tests need Docker\n\
+             Delete one with /memory delete <number>."
+        );
+        for wrong in ["delete 0", "delete 3", "delete x"] {
+            assert!(memory(&store, wrong).is_err(), "{wrong}");
+        }
+        for wrong in ["delete", "delete 1 2", "clear"] {
+            assert!(memory(&store, wrong).unwrap().starts_with("Usage"));
+        }
+        assert_eq!(
+            memory(&store, "delete 1").unwrap(),
+            "No longer remembered for all projects: Be brief"
+        );
+        let left = store.list(None);
+        assert!(left.len() == 1 && left[0].scope == MemoryScope::Workspace);
+    }
 }

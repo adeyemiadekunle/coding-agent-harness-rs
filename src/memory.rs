@@ -81,6 +81,8 @@ pub struct MemoryStore {
     /// The project that its memories must stay inside of.
     workspace: Option<PathBuf>,
     io_lock: Mutex<()>,
+    /// What the model saved or deleted, for the user, who has not been told yet.
+    news: Mutex<Vec<String>>,
 }
 
 impl MemoryStore {
@@ -110,6 +112,7 @@ impl MemoryStore {
             global_path,
             workspace: Some(workspace_root.to_path_buf()),
             io_lock: Mutex::new(()),
+            news: Mutex::default(),
         }
     }
 
@@ -120,6 +123,7 @@ impl MemoryStore {
             global_path,
             workspace: None,
             io_lock: Mutex::new(()),
+            news: Mutex::default(),
         }
     }
 
@@ -430,12 +434,52 @@ impl MemoryStore {
         scored
     }
 
+    /// Notes something for the user to be told.
+    pub(crate) fn tell(&self, text: String) {
+        self.news.lock().unwrap().push(text);
+    }
+
+    pub(crate) fn take_news(&self) -> Vec<String> {
+        std::mem::take(&mut *self.news.lock().unwrap())
+    }
+
+    /// What was saved for all projects, whatever the user asks now, with the ids of these entries.
+    /// Those that take too much room are left out, and are found like the others.
+    pub(crate) fn preferences(&self) -> (Option<String>, Vec<String>) {
+        const MOST_BYTES: usize = 4000;
+        let mut text = String::new();
+        let mut ids = Vec::new();
+        for entry in self.list(Some(MemoryScope::Global)) {
+            let words: Vec<&str> = entry.content.split_whitespace().collect();
+            let name = entry.key.as_ref().unwrap_or(&entry.id);
+            let line = format!("- [{name}] {}\n", words.join(" "));
+            if text.len() + line.len() <= MOST_BYTES {
+                text.push_str(&line);
+                ids.push(entry.id);
+            }
+        }
+        ((!text.is_empty()).then_some(text), ids)
+    }
+
     /// Formats the most relevant durable memories for automatic system prompt injection.
     pub fn render_recall_prompt(&self, query_hint: &str, max_entries: usize) -> Option<String> {
-        let mut chosen = self.search(query_hint, None, &[], max_entries);
+        self.recall(query_hint, max_entries, &[])
+    }
+
+    /// The same, without the entries that the model has already.
+    pub(crate) fn recall(
+        &self,
+        query_hint: &str,
+        max_entries: usize,
+        known: &[String],
+    ) -> Option<String> {
+        let mut chosen = self.search(query_hint, None, &[], max_entries + known.len());
+        chosen.retain(|(entry, _)| !known.contains(&entry.id));
+        chosen.truncate(max_entries);
         if chosen.len() < max_entries {
             for e in self.list(None) {
-                if e.importance >= 4 && !chosen.iter().any(|(c, _)| c.id == e.id) {
+                let is_there = known.contains(&e.id) || chosen.iter().any(|(c, _)| c.id == e.id);
+                if e.importance >= 4 && !is_there {
                     chosen.push((e, 0.5));
                     if chosen.len() >= max_entries {
                         break;

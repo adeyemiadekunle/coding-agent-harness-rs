@@ -217,6 +217,36 @@ pub fn redact(text: &str, workspace_root: &Path) -> Option<String> {
     Some(out)
 }
 
+/// Whether a text holds a credential: a known one, or something that looks like one.
+pub(crate) fn holds_secret(text: &str, workspace_root: &Path) -> bool {
+    const STARTS: [&str; 14] = [
+        "sk-",
+        "sk_live_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "AIza",
+        "nvapi-",
+        "npm_",
+        "eyJ",
+    ];
+    let mut words = text.split(|c: char| c.is_whitespace() || "\"'`=:,;()<>".contains(c));
+    let looks_like_one = words.any(|word| {
+        let has_digit = word.chars().any(|c| c.is_ascii_digit());
+        word.len() >= 20 && has_digit && STARTS.iter().any(|start| word.starts_with(start))
+    });
+    looks_like_one
+        || text.contains(HIDDEN)
+        || text.contains("PRIVATE KEY-----")
+        || !credentials_in(text).is_empty()
+        || redact(text, workspace_root).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

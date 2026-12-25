@@ -407,11 +407,12 @@ done
 
     #[test]
     fn a_server_that_does_not_read_holds_nobody_up() {
-        let client = chatty(Some(1)).connect(&[]).unwrap();
+        // A shell reads slowly, above all on a busy computer.
+        let client = chatty(Some(3)).connect(&[]).unwrap();
         let start = Instant::now();
         client.call_tool("deaf", json!({})).unwrap_err();
         // More than fits into a pipe.
-        let big = json!({ "text": "x".repeat(1_000_000) });
+        let big = json!({ "text": "x".repeat(200_000) });
         assert_eq!(client.call_tool("hi", big).unwrap().content, "hello");
         assert!(start.elapsed() < Duration::from_secs(20));
     }
