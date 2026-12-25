@@ -21,9 +21,42 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Before anything is public.
+  check:
+    name: Check the Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check That Every Package Has the Version of the Tag
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            scripts/check-versions.sh "$GITHUB_REF_NAME"
+          else
+            scripts/check-versions.sh
+          fi
+      # The macOS tests may have run elsewhere, so this does not stop the release.
+      - name: Say Whether the Tests on All Systems Passed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/cross-platform.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq .total_count)
+          if [ "$passed" = 0 ]; then
+            echo "::warning::The cross-platform tests have not passed for this commit."
+          fi
+
   build-binaries:
     name: Build Binary (${{ matrix.target }})
+    needs: check
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -85,6 +118,21 @@ jobs:
         shell: bash
         run: cargo build --release --locked --bin kestrel --target "${TARGET}"
 
+      # The program for Macs with Intel is built on a Mac that may not run it.
+      - name: Try the Program
+        if: matrix.target != 'x86_64-apple-darwin'
+        env:
+          PROGRAM: ${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.bin }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/try" && cd "$RUNNER_TEMP/try"
+          "$PROGRAM" --version
+          "$PROGRAM" run "It works" --model mock/echo | tee said.txt
+          grep -q "It works" said.txt
+          "$PROGRAM" exec-code "return 6 * 7" | tee result.txt
+          grep -q 42 result.txt
+
       - name: Package Release Archive (Unix)
         if: matrix.archive == 'tar.gz'
         env:
@@ -129,7 +177,9 @@ jobs:
 
   build-wasm:
     name: Build WebAssembly Bundle (@kestrel-code/wasm)
+    needs: check
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -185,9 +235,12 @@ jobs:
   publish-github-release:
     name: Checksums & GitHub Release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [build-binaries, build-wasm]
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -211,6 +264,13 @@ jobs:
           name: release-checksums
           path: release-assets/SHA256SUMS.txt
 
+      # Shows that a download was built here: `gh attestation verify <file> --repo <this one>`
+      - name: Sign Where the Files Come From
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/kestrel-*
+
       - name: Publish GitHub Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
@@ -224,6 +284,7 @@ jobs:
   update-homebrew-formula:
     name: Update Homebrew Formula Checksums
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [publish-github-release]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:

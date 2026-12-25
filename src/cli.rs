@@ -345,6 +345,38 @@ pub enum AuthAction {
 pub enum McpAction {
     /// Show each MCP server in kestrel.toml, where its key comes from, and what it offers
     List,
+    /// Add an MCP server to kestrel.toml, for all projects unless `--local` is given, and try it
+    ///
+    /// On this computer: `kestrel mcp add files -- npx -y @modelcontextprotocol/server-filesystem .`
+    /// On the web: `kestrel mcp add github --url https://api.githubcopilot.com/mcp/`
+    #[command(verbatim_doc_comment)]
+    Add {
+        /// A short name, which starts the names of its tools
+        name: String,
+        /// The address of a server on the web
+        #[arg(long, conflicts_with = "command", required_unless_present = "command")]
+        url: Option<String>,
+        /// The variable that holds the key for `--url`. Without it, use `kestrel mcp login`
+        #[arg(long, requires = "url")]
+        api_key_env: Option<String>,
+        /// A variable for the command, as NAME=VALUE. Can be given more than once
+        #[arg(long, requires = "command")]
+        env: Vec<String>,
+        /// Write to this project's kestrel.toml instead
+        #[arg(long)]
+        local: bool,
+        /// The command that starts a server on this computer, after `--`
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Remove an MCP server from kestrel.toml
+    Remove {
+        /// Server name in kestrel.toml
+        name: String,
+        /// Remove it from this project's kestrel.toml instead
+        #[arg(long)]
+        local: bool,
+    },
     /// Authenticate with an HTTP MCP server (auto-detects OAuth 2.1 browser sign-in or static key)
     Login {
         /// Server name in kestrel.toml

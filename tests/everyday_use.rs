@@ -398,16 +398,46 @@ fn unknown_settings_are_reported_with_a_hint() {
     // Neither the example nor old names are mistakes.
     let example = include_str!("../kestrel.example.toml");
     assert_eq!(unknown(example), Vec::<String>::new());
-    let all: String = example
+    // With everything that is commented out, too.
+    let is_setting = |text: &str| {
+        let name = text.split(" = ").next().unwrap_or_default();
+        let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        text.starts_with('[') || text.contains(" = ") && name.chars().all(is_name)
+    };
+    let lines = example
         .lines()
-        .map(|line| match line.strip_prefix("# ") {
-            Some(rest) if rest.contains(" = ") || rest.starts_with('[') => format!("{rest}\n"),
-            _ => String::new(),
-        })
-        .collect();
-    if toml::from_str::<toml::Table>(&all).is_ok() {
-        assert_eq!(unknown(&all), Vec::<String>::new());
-    }
+        .map(|line| line.trim_start_matches(['#', ' ']));
+    let lines: Vec<&str> = lines.filter(|line| is_setting(line)).collect();
+    let all = lines.join("\n");
+    let settings: toml::Table = all.parse().unwrap_or_else(|e| panic!("{e}\n{all}"));
+    assert_eq!(unknown(&all), Vec::<String>::new());
+    // Each section shows all that it can have.
+    let shown = |name: &str, more: &[&str]| {
+        let section = &settings[name];
+        let entries = section.as_array().into_iter().flatten();
+        let entries = entries.filter_map(toml::Value::as_table);
+        let shown: std::collections::BTreeSet<_> = entries
+            .flat_map(|entry| entry.keys().map(String::as_str))
+            .collect();
+        for field in more {
+            assert!(shown.contains(field), "{name}.{field}");
+        }
+    };
+    let mcp = "command args env url api_key_env headers oauth copies timeout_secs";
+    shown("mcp_servers", &mcp.split(' ').collect::<Vec<_>>());
+    let tools =
+        "command http_url http_method headers parameters read_only expose_directly timeout_secs";
+    shown("custom_tools", &tools.split(' ').collect::<Vec<_>>());
+    let presets = "role system_prompt mode model allowed_tools max_steps isolation auto_merge";
+    shown("subagents", &presets.split(' ').collect::<Vec<_>>());
+    shown(
+        "hooks",
+        &["event", "matcher", "command", "timeout_secs", "required"],
+    );
+    shown(
+        "command_rules",
+        &["command", "network", "project", "action"],
+    );
     assert!(unknown("default_mode = \"yolo\"").is_empty());
 }
 

@@ -6,6 +6,7 @@ use crate::llm::types::{
 use crate::llm::LlmClient;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -34,7 +35,18 @@ pub struct ModelRouter {
     pub fallbacks: Vec<Arc<LlmClient>>,
 }
 
-pub type RoutedCompletion = (CompletionResponse, bool, Option<(String, String)>);
+/// The answer, whether tools were written as XML, and the switch to another model, if there was one.
+pub type RoutedCompletion = (CompletionResponse, bool, Option<Failover>);
+
+/// A switch to another model because the first one failed.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Failover {
+    pub from: String,
+    pub to: String,
+    /// Why the first one failed.
+    pub reason: String,
+}
 
 impl ModelRouter {
     pub fn new(executor: Arc<LlmClient>) -> Self {
@@ -91,7 +103,18 @@ impl ModelRouter {
         };
         let has_cb = stream && cb_present;
 
-        match primary.complete(req, if has_cb { Some(&mut forward) } else { None }) {
+        let mut result = primary.complete(req, if has_cb { Some(&mut forward) } else { None });
+        // After a short wait, the first model still has the conversation in its cache. For another
+        // one, all of it is new.
+        if let (Err(err), false) = (&result, self.fallbacks.is_empty()) {
+            if let Some(wait) = short_wait(err) {
+                crate::turn::sleep(wait);
+                if !crate::turn::stopped() {
+                    result = primary.complete(req, if has_cb { Some(&mut forward) } else { None });
+                }
+            }
+        }
+        match result {
             Ok((resp, used_xml)) => Ok((resp, used_xml, None)),
             Err(primary_err) => {
                 if role != ModelRole::Executor
@@ -126,7 +149,14 @@ impl ModelRouter {
                     forward(StreamEvent::Restarted);
                     match fb.complete(&fb_req, if fb_has_cb { Some(&mut forward) } else { None }) {
                         Ok((resp, used_xml)) => {
-                            return Ok((resp, used_xml, Some((from_id, fb.spec.canonical_id()))));
+                            let reason = primary_err.to_string().chars().take(300).collect();
+                            let to = fb.spec.canonical_id();
+                            let failover = Failover {
+                                from: from_id,
+                                to,
+                                reason,
+                            };
+                            return Ok((resp, used_xml, Some(failover)));
                         }
                         Err(e) => {
                             let e: String = e.to_string().chars().take(300).collect();
@@ -138,6 +168,18 @@ impl ModelRouter {
             }
         }
     }
+}
+
+/// How long the provider asks to wait, if that is worth it before trying another model.
+fn short_wait(err: &LlmError) -> Option<Duration> {
+    let LlmError::RateLimited {
+        retry_after_ms: Some(ms),
+        ..
+    } = err
+    else {
+        return None;
+    };
+    (*ms <= 10_000).then(|| Duration::from_millis(*ms))
 }
 
 /// The same error, which also says what became of the fallbacks.

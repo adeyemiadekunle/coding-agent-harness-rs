@@ -1,10 +1,130 @@
 //! The `/commands` that work the same in the terminal app and in `kestrel repl`.
 
 use crate::agent::AgentHarness;
+use crate::checkpoint::CheckpointManager;
 use crate::config::{HarnessConfig, ModelProfile};
 use crate::llm::capabilities::ModelSpec;
+use crate::llm::types::TokenUsage;
 use crate::policy::{visible, PermissionMode};
+use crate::session::PlanStep;
+use crate::tasks::BackgroundTaskManager;
+use crate::turn::TurnControl;
 use anyhow::Result;
+use std::sync::{Arc, Mutex};
+
+/// The numbers that a turn changes, as of its last step.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Usage {
+    pub tokens: TokenUsage,
+    pub cost_usd: f64,
+    pub context: usize,
+    pub window: usize,
+    pub compact_at: usize,
+}
+
+impl Usage {
+    fn text(&self) -> String {
+        let used = &self.tokens;
+        let cached = match used.input_tokens {
+            0 => String::new(),
+            all => format!(" ({}% of in)", 100 * used.cached_tokens / all),
+        };
+        format!(
+            "Session usage: in={}, out={}, reasoning={}, cached={}{cached}, cost=${:.4}, context={}/{} (compacts at {})",
+            used.input_tokens,
+            used.output_tokens,
+            used.reasoning_tokens,
+            used.cached_tokens,
+            self.cost_usd,
+            self.context,
+            self.window,
+            self.compact_at
+        )
+    }
+}
+
+/// What can be looked at while a turn runs on another thread, which has the agent itself.
+#[derive(Clone)]
+pub(crate) struct Watch {
+    plan: Arc<Mutex<Vec<PlanStep>>>,
+    checkpoints: Arc<CheckpointManager>,
+    pub tasks: Arc<BackgroundTaskManager>,
+    usage: Arc<Mutex<Usage>>,
+    control: TurnControl,
+}
+
+impl Watch {
+    pub fn new(harness: &AgentHarness) -> Self {
+        Self {
+            plan: harness.plan.clone(),
+            checkpoints: harness.checkpoints.clone(),
+            tasks: harness.tasks.clone(),
+            usage: harness.usage_now.clone(),
+            control: harness.control.clone(),
+        }
+    }
+
+    pub fn usage(&self) -> Usage {
+        *self.usage.lock().unwrap()
+    }
+
+    /// Runs a command that needs no more than this. `None` if it is another one.
+    pub fn run(&self, command: &str, arg: &str) -> Option<Result<String>> {
+        Some(match command {
+            "/plan" => Ok(plan(&self.plan.lock().unwrap())),
+            "/diff" => Ok(changes(&self.checkpoints)),
+            "/tokens" => Ok(self.usage().text()),
+            "/tasks" => tasks(&self.tasks, arg),
+            "/mode" => Ok(match mode_named(arg) {
+                Some(mode) => {
+                    self.control.set_mode(mode);
+                    format!(
+                        "Permission mode is {} from the next step on. What runs now is not changed; /stop ends it.",
+                        mode.as_str()
+                    )
+                }
+                None => MODE_USAGE.into(),
+            }),
+            _ => return None,
+        })
+    }
+}
+
+/// Lists the background tasks with their last lines, or stops one.
+fn tasks(tasks: &BackgroundTaskManager, arg: &str) -> Result<String> {
+    let mut all = tasks.list();
+    all.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+    let mut words = arg.split_whitespace();
+    match (words.next(), words.next()) {
+        (None, _) => {}
+        (Some("stop"), Some(which)) => {
+            let number = which.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            let id = match number {
+                Some(number) => all.get(number).map(|task| task.id.clone()),
+                None => Some(which.to_string()),
+            };
+            let id = id.ok_or_else(|| anyhow::anyhow!("there is no task with number {which}"))?;
+            let stopped = tasks.stop(&id)?;
+            return Ok(format!("Stopped: {}", visible(&stopped.command)));
+        }
+        _ => return Ok("Usage: /tasks, or /tasks stop <number>".into()),
+    }
+    if all.is_empty() {
+        return Ok("There are no background tasks.".into());
+    }
+    let mut lines = Vec::new();
+    for (n, task) in all.iter().enumerate() {
+        let state = match task.exit_code {
+            Some(code) => format!("{}, exit code {code}", task.state.as_str()),
+            None => task.state.as_str().to_string(),
+        };
+        lines.push(format!("  {}. [{state}] {}", n + 1, visible(&task.command)));
+        let last = tasks.glance(&task.id, 3);
+        lines.extend(last.lines().map(|line| format!("       {}", visible(line))));
+    }
+    lines.push("Stop one with /tasks stop <number>.".into());
+    Ok(lines.join("\n"))
+}
 
 /// Runs a command and returns what to tell the user. `None` if the command is not one of these.
 pub(crate) fn run(
@@ -15,9 +135,10 @@ pub(crate) fn run(
 ) -> Option<Result<String>> {
     let sub = arg.split_whitespace().next();
     Some(match command {
-        "/plan" => Ok(plan(harness)),
-        "/diff" => Ok(changes(harness)),
-        "/tokens" => Ok(usage(harness)),
+        "/plan" | "/diff" | "/tokens" | "/tasks" => {
+            harness.note_usage();
+            return Watch::new(harness).run(command, arg);
+        }
         "/skills" => Ok(skills(harness)),
         "/plugins" => Ok(plugins(harness)),
         "/save" => harness.session.save().map(|path| {
@@ -34,8 +155,7 @@ pub(crate) fn run(
     })
 }
 
-fn plan(harness: &AgentHarness) -> String {
-    let plan = harness.plan.lock().unwrap();
+fn plan(plan: &[PlanStep]) -> String {
     if plan.is_empty() {
         return "There is no plan at the moment.".into();
     }
@@ -44,25 +164,11 @@ fn plan(harness: &AgentHarness) -> String {
     steps.collect::<Vec<_>>().join("\n")
 }
 
-fn changes(harness: &AgentHarness) -> String {
-    match harness.checkpoints.changes_of_last_turn() {
+fn changes(checkpoints: &CheckpointManager) -> String {
+    match checkpoints.changes_of_last_turn() {
         changes if changes.is_empty() => "The last turn changed no files.".into(),
         changes => visible(&changes.join("\n\n")),
     }
-}
-
-fn usage(harness: &AgentHarness) -> String {
-    let used = &harness.session.total_usage;
-    format!(
-        "Session usage: in={}, out={}, reasoning={}, cached={}, context={}/{} (compacts at {})",
-        used.input_tokens,
-        used.output_tokens,
-        used.reasoning_tokens,
-        used.cached_tokens,
-        harness.context_tokens(),
-        harness.client.capabilities.context_window,
-        harness.compact_at()
-    )
 }
 
 fn skills(harness: &AgentHarness) -> String {
@@ -108,8 +214,8 @@ fn sessions(harness: &AgentHarness) -> Result<String> {
     })
 }
 
-fn undo(harness: &AgentHarness) -> Result<String> {
-    let undone = harness.checkpoints.undo()?;
+fn undo(harness: &mut AgentHarness) -> Result<String> {
+    let undone = harness.undo()?;
     if undone.restored.is_empty() {
         return Ok("Nothing to undo.".into());
     }
@@ -121,8 +227,8 @@ fn undo(harness: &AgentHarness) -> Result<String> {
     ))
 }
 
-fn redo(harness: &AgentHarness) -> Result<String> {
-    let files = harness.checkpoints.redo()?;
+fn redo(harness: &mut AgentHarness) -> Result<String> {
+    let files = harness.redo()?;
     Ok(if files.is_empty() {
         "Nothing to redo.".into()
     } else {
@@ -135,18 +241,26 @@ fn list_files(files: &[std::path::PathBuf]) -> String {
     format!("{} file(s):{}", files.len(), names.collect::<String>())
 }
 
+const MODE_USAGE: &str = "Usage: /mode <read-only|workspace-write|interactive>";
+
+fn mode_named(name: &str) -> Option<PermissionMode> {
+    match name {
+        "read-only" => Some(PermissionMode::ReadOnly),
+        "workspace-write" | "workspace" => Some(PermissionMode::WorkspaceWrite),
+        "interactive" => Some(PermissionMode::Interactive),
+        _ => None,
+    }
+}
+
 fn set_mode(harness: &mut AgentHarness, arg: &str) -> String {
-    let mode = match arg {
-        "read-only" => PermissionMode::ReadOnly,
-        "workspace-write" | "workspace" => PermissionMode::WorkspaceWrite,
-        "interactive" => PermissionMode::Interactive,
-        _ => return "Usage: /mode <read-only|workspace-write|interactive>".into(),
+    let Some(mode) = mode_named(arg) else {
+        return MODE_USAGE.into();
     };
     harness.set_permission_mode(mode);
     format!("Permission mode set to {}", mode.as_str())
 }
 
-fn add_model(harness: &AgentHarness, config: &mut HarnessConfig, arg: &str) -> Result<String> {
+fn add_model(harness: &mut AgentHarness, config: &mut HarnessConfig, arg: &str) -> Result<String> {
     let mut words = arg.split_whitespace().skip(1);
     let (Some(alias), Some(spec)) = (words.next(), words.next()) else {
         return Ok("Usage: /models add <alias> <provider/model> [base_url]".into());
@@ -161,13 +275,18 @@ fn add_model(harness: &AgentHarness, config: &mut HarnessConfig, arg: &str) -> R
     let path = HarnessConfig::default_user_config_path(&harness.policy.canonical_root, false);
     HarnessConfig::add_custom_model(&path, alias, profile.clone())?;
     config.profiles.insert(alias.to_string(), profile);
+    harness.set_profiles(config);
     let (spec, path) = (spec.canonical_id(), path.display());
     Ok(format!(
         "Added custom model `{alias}` -> `{spec}` (saved to {path})"
     ))
 }
 
-fn remove_model(harness: &AgentHarness, config: &mut HarnessConfig, arg: &str) -> Result<String> {
+fn remove_model(
+    harness: &mut AgentHarness,
+    config: &mut HarnessConfig,
+    arg: &str,
+) -> Result<String> {
     let Some(alias) = arg.split_whitespace().nth(1) else {
         return Ok("Usage: /models remove <alias>".into());
     };
@@ -184,5 +303,6 @@ fn remove_model(harness: &AgentHarness, config: &mut HarnessConfig, arg: &str) -
         return Ok(format!("Custom model `{alias}` not found."));
     }
     config.profiles.remove(alias);
+    harness.set_profiles(config);
     Ok(format!("Removed custom model `{alias}`."))
 }

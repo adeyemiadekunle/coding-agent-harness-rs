@@ -26,6 +26,10 @@ export interface TokenUsage {
   output_tokens: number;
   reasoning_tokens: number;
   cached_tokens: number;
+  /** The part of the input that was put into the cache. Some providers charge more for it. */
+  cache_write_tokens: number;
+  /** What the provider says this cost, if it does. */
+  cost_usd?: number;
 }
 
 export interface PromptResult {
@@ -34,9 +38,9 @@ export interface PromptResult {
   estimated_cost_usd: number;
   turns_completed: number;
   session_id: string;
-  /** Whether `stop()` ended the turn early. Not set over HTTP. */
-  stopped?: boolean;
-  /** Messages given to `steer()` that the model never saw, because the turn was stopped. */
+  /** Whether `stop()` ended the turn early. */
+  stopped: boolean;
+  /** Messages given to `steer()` that the model never saw. Not set over HTTP. */
   unsent?: string[];
 }
 
@@ -187,10 +191,12 @@ export class KestrelClient {
     handler: ToolHandler
   ): Promise<{ registered: string; read_only: boolean }>;
   /** With `queue`, waits for the running turn to end instead of failing. */
-  switchModel(model: string, opts?: { queue?: boolean }): Promise<{ model: string; context_window: number }>;
+  switchModel(model: string, opts?: { queue?: boolean }): Promise<{ model: string; context_window: number; base_url: string | null }>;
   repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;
   diagnostics(command?: string): Promise<Record<string, unknown>>;
   undo(): Promise<string[]>;
+  /** Does again what `undo` took back last. */
+  redo(): Promise<string[]>;
   diff(): Promise<string[]>;
   close(): Promise<void>;
 }

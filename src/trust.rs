@@ -6,7 +6,7 @@
 //! change to them drops the workspace back to untrusted.
 
 use crate::plugins::{sha256_hex, TrustedPluginsStore};
-use crate::sandbox::is_secret_env_var;
+use crate::sandbox::names_a_credential;
 use anyhow::Result;
 use std::path::Path;
 
@@ -52,7 +52,7 @@ impl WorkspaceTrust {
 /// `.env` entries that hold credentials are safe to read from an untrusted workspace; anything
 /// else (base URLs, model selection) could redirect traffic or launch a `cmd://` model.
 pub fn dotenv_key_is_credential(key: &str) -> bool {
-    is_secret_env_var(key)
+    names_a_credential(key)
 }
 
 /// Digest over every workspace setting that trust covers. Credential values are excluded so that

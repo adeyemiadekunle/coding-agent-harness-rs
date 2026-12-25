@@ -345,8 +345,9 @@ fn parse_single_www_authenticate(header: &str) -> Option<WwwAuthenticateBearer> 
                 while i < bytes.len() {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
                         i += 1;
-                        s.push(bytes[i] as char);
-                        i += 1;
+                        let ch = header[i..].chars().next().unwrap();
+                        s.push(ch);
+                        i += ch.len_utf8();
                     } else if bytes[i] == b'"' {
                         i += 1;
                         break;
@@ -598,14 +599,14 @@ fn find_oauth(
 
 /// Generates cryptographic random bytes from the OS CSPRNG without external crate dependencies.
 #[cfg(unix)]
-fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
+pub(crate) fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
     let mut f = std::fs::File::open("/dev/urandom").context("failed opening /dev/urandom")?;
     f.read_exact(buf).context("failed reading random bytes")?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
+pub(crate) fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
     #[link(name = "bcrypt")]
     extern "system" {
         fn BCryptGenRandom(

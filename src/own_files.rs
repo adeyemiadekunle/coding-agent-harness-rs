@@ -26,24 +26,48 @@ pub(crate) fn new_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// What Kestrel puts into the data folder by itself. The rest, such as skills, may be shared.
+const IGNORED: &str = "# Written by Kestrel, so that conversations and logs do not get into Git.
+/.gitignore
+/audit.jsonl
+/memory.json*
+/open/
+/output/
+/sessions/
+/tasks/
+/undone/
+/worktrees/
+";
+
+fn real_dir(path: &Path) -> io::Result<()> {
+    match path.symlink_metadata() {
+        Ok(there) if there.is_dir() => Ok(()),
+        Ok(_) => {
+            let why = format!("{} is not a real folder", path.display());
+            Err(io::Error::other(why))
+        }
+        Err(_) => match new_dir(path) {
+            // Another Kestrel may have been faster.
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// The data folder of the project, where Git is told what to ignore.
+pub(crate) fn base(root: &Path) -> io::Result<PathBuf> {
+    let base = crate::config::workspace_data_dir(root);
+    real_dir(&base)?;
+    if let Ok(mut rules) = new_file(&base.join(".gitignore")) {
+        rules.write_all(IGNORED.as_bytes())?;
+    }
+    Ok(base)
+}
+
 /// The folder `name` in the data folder of the project, which Git is told to ignore.
 pub(crate) fn dir(root: &Path, name: &str) -> io::Result<PathBuf> {
-    let base = crate::config::workspace_data_dir(root);
-    let dir = base.join(name);
-    for path in [&base, &dir] {
-        match path.symlink_metadata() {
-            Ok(there) if there.is_dir() => {}
-            Ok(_) => {
-                let why = format!("{} is not a real folder", path.display());
-                return Err(io::Error::other(why));
-            }
-            Err(_) => match new_dir(path) {
-                // Another Kestrel may have been faster.
-                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-                _ => {}
-            },
-        }
-    }
+    let dir = base(root)?.join(name);
+    real_dir(&dir)?;
     if let Ok(mut rules) = new_file(&dir.join(".gitignore")) {
         rules.write_all(b"*\n")?;
     }

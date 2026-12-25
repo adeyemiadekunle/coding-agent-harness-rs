@@ -1,5 +1,4 @@
 use crate::policy::WorkspacePolicy;
-use crate::sandbox::build_command;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -20,6 +19,16 @@ pub enum BackgroundTaskState {
     Running,
     Completed,
     Stopped,
+}
+
+impl BackgroundTaskState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "ended",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,10 +54,13 @@ struct ManagedTask {
     log_path: PathBuf,
     started_at: u64,
     child: Mutex<Child>,
-    _group: crate::process::GroupRegistration,
+    /// Until it has ended. Its number may belong to another program later.
+    group: Mutex<Option<crate::process::GroupRegistration>>,
     root: PathBuf,
     state: Mutex<(BackgroundTaskState, Option<i32>, Option<u64>)>,
     ring: Arc<Mutex<VecDeque<String>>>,
+    /// The model knows that it has ended.
+    is_end_known: std::sync::atomic::AtomicBool,
     /// The command has ended, but not everything it started.
     #[cfg(unix)]
     left_running: std::sync::atomic::AtomicBool,
@@ -75,6 +87,13 @@ impl ManagedTask {
                 #[cfg(unix)]
                 self.left_running
                     .store(self.signal_group(0), Ordering::Relaxed);
+                #[cfg(unix)]
+                let is_over = !self.left_running.load(Ordering::Relaxed);
+                #[cfg(not(unix))]
+                let is_over = true;
+                if is_over {
+                    self.group.lock().unwrap().take();
+                }
                 *st = (BackgroundTaskState::Completed, code, Some(now));
             }
         }
@@ -228,14 +247,7 @@ impl BackgroundTaskManager {
             None => policy.canonical_root.clone(),
         };
 
-        let mut cmd = build_command(
-            trimmed,
-            &cwd,
-            &policy.canonical_root,
-            policy.sandbox_mode,
-            &policy.sandbox_passthrough_env,
-            network,
-        )?;
+        let mut cmd = policy.shell(trimmed, &cwd, network)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -278,9 +290,10 @@ impl BackgroundTaskManager {
             log_path,
             started_at: now,
             child: Mutex::new(child),
-            _group: crate::process::register_group(pid),
+            group: Mutex::new(Some(crate::process::register_group(pid))),
             state: Mutex::new((BackgroundTaskState::Running, None, None)),
             ring,
+            is_end_known: Default::default(),
             #[cfg(unix)]
             left_running: Default::default(),
         });
@@ -292,6 +305,45 @@ impl BackgroundTaskManager {
     pub fn list(&self) -> Vec<TaskSummary> {
         let tasks: Vec<Arc<ManagedTask>> = self.tasks.lock().unwrap().values().cloned().collect();
         tasks.iter().map(|t| t.summary()).collect()
+    }
+
+    /// Notes that whoever got this knows how the task is.
+    fn told(&self, summary: &TaskSummary) {
+        if summary.state != BackgroundTaskState::Running {
+            if let Some(task) = self.tasks.lock().unwrap().get(&summary.id) {
+                task.is_end_known.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The tasks that have ended by themselves, each only once, and none that `status` or `output`
+    /// has shown as ended.
+    pub(crate) fn take_ended(&self) -> Vec<TaskSummary> {
+        let mut tasks = self.list();
+        tasks.retain(|task| {
+            task.state == BackgroundTaskState::Completed
+                && self
+                    .tasks
+                    .lock()
+                    .unwrap()
+                    .get(&task.id)
+                    .is_some_and(|t| !t.is_end_known.swap(true, Ordering::Relaxed))
+        });
+        tasks
+    }
+
+    /// Waits until the task has ended, or the time is over, or the user stops the turn.
+    pub(crate) fn wait(&self, id: &str, limit: Duration) {
+        let start = Instant::now();
+        let is_running = || {
+            let state = self.status(id).map(|task| task.state);
+            state.is_ok_and(|state| state == BackgroundTaskState::Running)
+        };
+        while start.elapsed() < limit && !crate::turn::stopped() && is_running() {
+            crate::turn::sleep(Duration::from_millis(100));
+        }
+        // What it wrote last may still be on its way.
+        std::thread::sleep(Duration::from_millis(50));
     }
 
     pub fn running_count(&self) -> usize {
@@ -309,7 +361,9 @@ impl BackgroundTaskManager {
             .get(id.trim())
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("background task '{id}' not found"))?;
-        Ok(task.summary())
+        let summary = task.summary();
+        self.told(&summary);
+        Ok(summary)
     }
 
     pub fn output(&self, id: &str, tail_lines: usize) -> Result<(TaskSummary, String)> {
@@ -321,8 +375,15 @@ impl BackgroundTaskManager {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("background task '{id}' not found"))?;
         let summary = task.summary();
+        self.told(&summary);
         let text = task.tail(tail_lines);
         Ok((summary, text))
+    }
+
+    /// The last lines for the user. The model still does not know of them.
+    pub(crate) fn glance(&self, id: &str, lines: usize) -> String {
+        let task = self.tasks.lock().unwrap().get(id).cloned();
+        task.map(|task| task.tail(lines)).unwrap_or_default()
     }
 
     pub fn stop(&self, id: &str) -> Result<TaskSummary> {
@@ -360,16 +421,26 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     std::thread::spawn(move || {
         let mut reader = BufReader::new(pipe);
         let mut bytes = Vec::new();
+        // What the last `\r` ended. The next line replaces it, as on a screen.
+        let mut progress: Option<String> = None;
         // By bytes, as programs may write something else than UTF-8.
-        while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
-            let line = String::from_utf8_lossy(&bytes);
-            let clean = line.trim_end_matches(&['\r', '\n'][..]);
+        while let Some(ended_by) = read_line(&mut reader, &mut bytes) {
+            let replaced = progress.take();
+            if bytes.is_empty() && (ended_by == b'\r' || replaced.is_some()) {
+                // The other half of `\r\n`, or nothing new.
+                progress = replaced.filter(|_| ended_by == b'\r');
+                continue;
+            }
+            let clean = String::from_utf8_lossy(&bytes);
             let formatted = match prefix {
                 Some(p) => format!("{p}{clean}"),
                 None => clean.to_string(),
             };
             {
                 let mut r = ring.lock().unwrap();
+                if replaced.is_some() && r.back() == replaced.as_ref() {
+                    r.pop_back();
+                }
                 if r.len() >= RING_CAP {
                     r.pop_front();
                 }
@@ -378,9 +449,31 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
             if let Ok(mut f) = log_file.lock() {
                 let _ = writeln!(f, "{formatted}");
             }
-            bytes.clear();
+            progress = (ended_by == b'\r').then_some(formatted);
         }
     });
+}
+
+/// Reads up to the end of a line, which is also a `\r` as progress bars write it. Returns what ended
+/// it, or `None` after the last one. A line without an end is cut into parts, so that it does not
+/// grow without limit.
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Option<u8> {
+    const LONGEST: usize = 8 * 1024;
+    line.clear();
+    loop {
+        let new = reader.fill_buf().unwrap_or_default();
+        if new.is_empty() {
+            return (!line.is_empty()).then_some(b'\n');
+        }
+        let end = new.iter().position(|b| matches!(b, b'\n' | b'\r'));
+        line.extend_from_slice(&new[..end.unwrap_or(new.len())]);
+        let ended_by = end.map(|at| new[at]);
+        let count = end.map_or(new.len(), |at| at + 1);
+        reader.consume(count);
+        if ended_by.is_some() || line.len() >= LONGEST {
+            return ended_by.or(Some(b'\n'));
+        }
+    }
 }
 
 fn epoch_secs() -> u64 {

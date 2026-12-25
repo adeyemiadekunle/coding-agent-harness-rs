@@ -566,6 +566,18 @@ mod tests {
         assert!(clean_key("sk abc").is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_a_key_and_forgets_it() {
+        let entry = format!("test-{}", std::process::id());
+        let key = "k".repeat(3000);
+        os_store::set(&entry, &key).unwrap();
+        let kept = os_store::get(&entry);
+        os_store::delete(&entry).unwrap();
+        assert_eq!(kept.unwrap(), key);
+        assert!(os_store::get(&entry).is_err());
+    }
+
     #[test]
     fn long_keys_are_kept_in_parts() {
         #[derive(Default)]

@@ -1,7 +1,7 @@
 use crate::llm::types::ToolDefinition;
 use crate::process::run_captured;
 use crate::project_changes::Change;
-use crate::sandbox::{build_command, is_enforced};
+use crate::sandbox::is_enforced;
 use crate::tools::{truncate_keeping_all, Tool, ToolContext, ToolOutput};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -131,14 +131,7 @@ impl Tool for BashTool {
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .clamp(1, MAX_TIMEOUT_SECS);
 
-        let command = match build_command(
-            cmd,
-            &cwd,
-            &ctx.policy.canonical_root,
-            ctx.policy.sandbox_mode,
-            &ctx.policy.sandbox_passthrough_env,
-            network,
-        ) {
+        let command = match ctx.policy.shell(cmd, &cwd, network) {
             Ok(c) => c,
             Err(e) => return ToolOutput::err(e.to_string()),
         };
@@ -211,13 +204,25 @@ impl Tool for BashTool {
                  `network: true`; the user may be asked.]",
             );
         }
-        if !run.success()
+        let is_refused = !run.success()
             && is_enforced(ctx.policy.sandbox_mode)
             && ["Operation not permitted", "Read-only file system"]
                 .iter()
-                .any(|refusal| combined.contains(refusal))
-            && crate::git_dirs::is_part(root)
-        {
+                .any(|refusal| combined.contains(refusal));
+        let lacked_keys = !run.success()
+            && is_enforced(ctx.policy.sandbox_mode)
+            && crate::sandbox::lacked_keys(&combined);
+        if lacked_keys {
+            content.push_str(
+                "\n[Commands cannot read the keys in places such as ~/.ssh or ~/.aws. If this one has to, tell the \
+                 user, who can allow a place with `sandbox_readable` in the settings.]",
+            );
+        } else if is_refused && !lacked_network(&combined) && !crate::git_dirs::is_part(root) {
+            content.push_str(
+                "\n[Commands can only write in the project and in temporary folders. If this one has to write \
+                 elsewhere, tell the user, who can allow a folder with `sandbox_writable` in the settings.]",
+            );
+        } else if is_refused && crate::git_dirs::is_part(root) {
             content.push_str(&format!(
                 "\n[Commands can only change files in {}, which is a part of its Git repository. So Git can \
                  commit, but not change files elsewhere in the repository, as when switching branches.]",

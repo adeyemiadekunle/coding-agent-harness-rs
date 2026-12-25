@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { KestrelClient, KestrelHttpClient } from "../src/index.mjs";
 
@@ -13,7 +14,7 @@ const cjs = require("../src/index.cjs");
 
 function resolveKestrelBinary() {
   if (process.env.KESTREL_BIN) return process.env.KESTREL_BIN;
-  const repoRoot = path.resolve(import.meta.dirname, "../../..");
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
   const candidates = [
     path.join(repoRoot, "target", "debug", process.platform === "win32" ? "kestrel.exe" : "kestrel"),
     path.join(repoRoot, "target", "release", process.platform === "win32" ? "kestrel.exe" : "kestrel"),
@@ -123,6 +124,30 @@ test("Node/TS SDK end-to-end: stdio RPC, streaming, bidirectional JS tool callba
     const hits = await client.memory.search("strict TypeScript");
     assert.ok(hits.length >= 1);
     assert.equal(await client.memory.delete("ts_pref", "workspace"), true);
+  } finally {
+    await client.close();
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("changes can be shown, undone and done again, and the project explored", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "kestrel-node-undo-"));
+  const file = path.join(ws, "notes.py");
+  fs.writeFileSync(file, "def before(): pass\n");
+  const client = await KestrelClient.connect({ workspace: ws, model: "mock://echo", binaryPath: resolveKestrelBinary() });
+  try {
+    const out = await client.execCode(`tools.write_file({ path: "notes.py", content: "def after(): pass\\n" })`);
+    assert.equal(out.is_error, false, out.content);
+    assert.ok((await client.diff()).join("").includes("notes.py"));
+    assert.equal((await client.undo()).length, 1);
+    assert.match(fs.readFileSync(file, "utf8"), /before/);
+    assert.equal((await client.redo()).length, 1);
+    assert.match(fs.readFileSync(file, "utf8"), /after/);
+
+    assert.match(await client.repoMap(), /notes\.py/);
+    assert.equal(typeof (await client.diagnostics("true")), "object");
+    assert.deepEqual(await client.plugins.list(), []);
+    assert.deepEqual(await client.worktrees.list(), []);
   } finally {
     await client.close();
     fs.rmSync(ws, { recursive: true, force: true });

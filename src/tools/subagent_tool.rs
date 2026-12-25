@@ -179,7 +179,7 @@ impl Tool for SubagentTool {
                     "mode": { "type": "string", "enum": ["explore", "worker"], "description": "Child permission scope (default 'explore')" },
                     "model": { "type": "string", "description": "Optional model spec or alias override" },
                     "allowed_tools": { "type": "array", "items": { "type": "string" }, "description": "Optional tool name allowlist restricting the child agent's tools" },
-                    "max_steps": { "type": "integer", "description": "Optional max step budget for this child (1..20)" },
+                    "max_steps": { "type": "integer", "description": "Most steps this child may take (default 20 to explore, otherwise as many as you may)" },
                     "isolation": { "type": "string", "enum": ["none", "worktree"], "description": "Set 'worktree' to run the child inside an isolated ephemeral git worktree (.kestrel/worktrees/<id>), which starts with the uncommitted work of this one" },
                     "auto_merge": { "type": "boolean", "description": "When isolation='worktree', automatically merge back if conflict-free (preserves branch on conflict; default false)" }
                 },

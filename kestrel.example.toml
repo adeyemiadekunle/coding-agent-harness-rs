@@ -1,6 +1,18 @@
 # Example settings for Kestrel. `kestrel doctor` shows where your `kestrel.toml` files belong.
+# Settings without a [section] have to be above the first one, as they are here.
+#
+# Some things can also be set with a variable:
+#   KESTREL_MODEL                    the model, instead of default_model
+#   ANTHROPIC_API_KEY and others     a key for a provider, instead of `kestrel auth login`
+#   ANTHROPIC_BASE_URL and others    another address for a provider, such as a proxy of your company
+#   KESTREL_CREDENTIAL_STORE=file    save keys in a file that only you can read, not in the keychain
+#   KESTREL_TRUST_WORKSPACE=1        use the settings of this project without `kestrel trust`. Only
+#                                    for a job in CI whose settings nobody else can change
+#   KESTREL_HTTP_TOKEN               the token for `kestrel serve --http`
 default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "workspace-write"
+# "auto" uses the sandbox if this computer has one. "os-enforced" runs no commands without it.
+# "env-scrub" only hides keys from commands, and "none" does not even do that.
 sandbox_mode = "auto"
 max_steps = 50
 # Check that edited code compiles before finishing (default true). verify_command replaces the
@@ -12,20 +24,33 @@ max_steps = 50
 stream = true
 # Let the model think before it answers, with at most this many tokens (default: the model decides)
 # thinking_budget_tokens = 4096
+# Folders outside of the project that commands may also write to. When you let a command use the
+# network, it can write to the downloads of common package managers without this.
+# sandbox_writable = ["~/.gradle"]
+# Commands cannot read keys in ~/.ssh, ~/.aws, ~/.azure, ~/.config/gcloud, ~/.kube and ~/.gnupg.
+# Name a place here to allow it, for example to sign commits with an SSH key.
+# sandbox_readable = ["~/.ssh"]
+# On macOS, let commands use this computer's own network addresses without asking, as for tests that
+# start a server. They can then also reach other programs here, such as a database (default false).
+# sandbox_localhost = true
+# Keep the conversation in Claude's cache for an hour instead of 5 minutes. Writing to it costs more,
+# so this only pays off if you often pause for longer (default false)
+# long_cache = true
 # Variables that commands in the sandbox may see. Keys and passwords are hidden from them otherwise.
 # sandbox_passthrough_env = ["CI", "JAVA_HOME"]
 # Compact the conversation at this many tokens (default 200000, at most 80% of the model's window)
 # compact_at_tokens = 600000
+# Turn off skills by name, or all that come with Kestrel
+# disabled_skills = ["testing"]
+# builtin_skills = false
+# Lists of plugins that `kestrel plugin search` looks in: files or addresses
+# plugin_catalogs = ["https://example.com/kestrel-plugins.json"]
 
 # Optional Role-Based Multi-Model Router + Failover
 [router]
 planner_model = "openai/gpt-6.3-astra"
 fast_model = "anthropic/claude-haiku-5-5"
 fallback_models = ["openai/gpt-6.2-sol", "ollama/qwen4:35b-a3b"]
-
-# Turn off skills by name, or all that come with Kestrel
-# disabled_skills = ["testing"]
-# builtin_skills = false
 
 # What to do with individual commands. `kestrel rules` manages these. A command is the whole one, or
 # its start and a star. `action` is "allow", "ask" or "deny"; "deny" wins over "ask", and "ask" over
@@ -44,9 +69,14 @@ fallback_models = ["openai/gpt-6.2-sol", "ollama/qwen4:35b-a3b"]
 # name = "filesystem"
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# # More variables for the server. It does not get your own ones that look like keys, unless you name
+# # them in sandbox_passthrough_env.
+# # env = { LOG_LEVEL = "info" }
 # # For a server that can only do one thing at a time: run up to 4 copies of it (1 to 8). Leave it
 # # out for a server that remembers something between calls, such as an open browser.
 # # copies = 4
+# # Give up on a tool after this many seconds (default: no limit here, 10 minutes of silence on the web)
+# # timeout_secs = 120
 #
 # On the web. Run `kestrel mcp login github` (auto-detects OAuth 2.1 browser sign-in or API key),
 # or name a variable with `api_key_env`. For OAuth servers without Dynamic Client Registration,
@@ -55,6 +85,8 @@ fallback_models = ["openai/gpt-6.2-sol", "ollama/qwen4:35b-a3b"]
 # name = "github"
 # url = "https://api.githubcopilot.com/mcp/"
 # api_key_env = "GITHUB_TOKEN"
+# # More headers. ${NAME} stands for the value of a variable.
+# # headers = { X-Team = "platform", X-Key = "${OTHER_KEY}" }
 # # [mcp_servers.oauth]
 # # client_id = "your-client-id"
 # # client_secret_env = "GITHUB_OAUTH_CLIENT_SECRET"
@@ -89,16 +121,20 @@ api_key_env = "NVIDIA_API_KEY"
 # description = "Deploy a preview branch and return its preview URL"
 # command = "./scripts/deploy-preview.sh {{branch}}"
 # read_only = false
+# # What the model has to give, as a JSON Schema. Without it, the model goes by the description.
+# # parameters = { type = "object", properties = { branch = { type = "string" } }, required = ["branch"] }
+# # Stop it after this many seconds (default 120, at most 600)
+# # timeout_secs = 300
+# # Give the model this tool from the start, instead of when it looks for one (default false)
+# # expose_directly = true
 #
 # [[custom_tools]]
 # name = "jira_lookup"
 # description = "Fetch issue details from Jira via HTTP webhook"
 # http_url = "https://jira.example.com/rest/api/3/issue/{{key}}"
 # http_method = "GET"
+# headers = { Accept = "application/json" }
 # read_only = true
-
-# Lists of plugins that `kestrel plugins search` looks in: files or addresses
-# plugin_catalogs = ["https://example.com/kestrel-plugins.json"]
 
 # Optional reusable dynamic subagent presets (`subagent({ preset: "security-auditor", prompt: "..." })`)
 # [[subagents]]
@@ -107,7 +143,13 @@ api_key_env = "NVIDIA_API_KEY"
 # system_prompt = "Audit diffs strictly for auth bypasses, injection flaws, and secret leaks."
 # mode = "explore"
 # allowed_tools = ["read_file", "grep_search", "glob_files", "repo_map"]
+# # Without it, a subagent that explores gets 20 steps, and others as many as you allow above.
 # max_steps = 8
+# # Another model for it (default: yours, or fast_model for "explore")
+# # model = "anthropic/claude-haiku-5-5"
+# # Let one that writes work in a Git worktree of its own, and merge what it did
+# # isolation = "worktree"
+# # auto_merge = true
 
 # Optional custom stdio LSP server overrides (built-ins auto-detect rust-analyzer, ts, pyright, gopls, clangd)
 # [[lsp_servers]]
@@ -117,9 +159,11 @@ api_key_env = "NVIDIA_API_KEY"
 # extensions = ["rs"]
 
 # Optional lifecycle hooks (`PreToolUse`, `PostToolUse`, `PrePrompt`, `TurnFinished`, `SessionStart`)
-# Exit 0 = allow (optional JSON stdout `{ "updatedInput": ..., "additionalContext": "..." }`); Exit 2 = block
+# A hook that ends with code 0 allows the call, and may print `{"updatedInput": …, "additionalContext": "…"}`.
+# Code 2 blocks it. A hook that fails in another way is reported and blocks nothing, unless it is `required`.
 # [[hooks]]
 # event = "PreToolUse"
 # matcher = "bash"
 # command = "./scripts/check-safe-command.sh"
 # timeout_secs = 10
+# required = true

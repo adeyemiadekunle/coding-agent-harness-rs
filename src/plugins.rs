@@ -582,7 +582,7 @@ impl PluginStateStore {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&self.path, serde_json::to_string_pretty(file)?)
+        crate::session::write_atomically(&self.path, &serde_json::to_string_pretty(file)?)
             .with_context(|| format!("failed writing plugin state {}", self.path.display()))?;
         Ok(())
     }
@@ -642,7 +642,7 @@ impl PluginLockfile {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)
+        crate::session::write_atomically(path, &serde_json::to_string_pretty(self)?)
             .with_context(|| format!("failed writing plugin lockfile {}", path.display()))?;
         Ok(())
     }
@@ -852,70 +852,6 @@ impl PluginManager {
                     .map(|dir| (dir.clone(), p.manifest.name.clone()))
             })
             .collect()
-    }
-
-    /// Resolves and expands an enabled plugin's Markdown slash command (`/<plugin>:<cmd>` or
-    /// `/<cmd>`) from `enabled_command_dirs()`. Returns `(canonical_name, expanded_prompt)`.
-    pub fn expand_plugin_command(&self, slash_input: &str) -> Option<(String, String)> {
-        let trimmed = slash_input.trim();
-        let rest = trimmed.strip_prefix('/')?;
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let raw_name = parts.next()?.trim().to_ascii_lowercase();
-        if raw_name.is_empty() {
-            return None;
-        }
-        let args = parts.next().unwrap_or("").trim();
-
-        let mut stem_matches: Vec<(String, PathBuf, String)> = Vec::new();
-        for (dir, plugin_name) in self.enabled_command_dirs() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                })
-                .collect();
-            files.sort();
-            for path in files {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                if stem.is_empty() {
-                    continue;
-                }
-                let namespaced = format!("{}:{}", plugin_name.to_ascii_lowercase(), stem);
-                if raw_name == namespaced {
-                    let Ok(raw) = std::fs::read_to_string(&path) else {
-                        continue;
-                    };
-                    let parsed = kestrel_core::skills::parse_skill_markdown(&raw, &stem);
-                    let expanded = expand_command_placeholders(&parsed.body, args);
-                    return Some((namespaced, expanded));
-                }
-                if raw_name == stem {
-                    stem_matches.push((namespaced, path, stem));
-                }
-            }
-        }
-        // Only resolve unqualified `/<cmd>` when unique across enabled plugins; ambiguous
-        // commands require explicit `/<plugin>:<cmd>`.
-        if stem_matches.len() == 1 {
-            let (namespaced, path, stem) = &stem_matches[0];
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                let parsed = kestrel_core::skills::parse_skill_markdown(&raw, stem);
-                let expanded = expand_command_placeholders(&parsed.body, args);
-                return Some((namespaced.clone(), expanded));
-            }
-        }
-        None
     }
 
     /// Merges enabled plugins into `HarnessConfig` with strict `<plugin>:<name>` namespacing.
@@ -1668,54 +1604,6 @@ fn resolve_path_for_overlap(path: &Path) -> PathBuf {
         base.push(seg);
     }
     base
-}
-
-fn expand_command_placeholders(template: &str, args: &str) -> String {
-    let positional: Vec<&str> = args.split_whitespace().collect();
-    let bytes = template.as_bytes();
-    let mut out = String::with_capacity(template.len() + args.len());
-    let mut used_placeholder = false;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            let rest = &template[i + 1..];
-            if rest.starts_with("ARGUMENTS") {
-                let after = i + 1 + "ARGUMENTS".len();
-                let boundary = after >= bytes.len()
-                    || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
-                if boundary {
-                    out.push_str(args);
-                    used_placeholder = true;
-                    i = after;
-                    continue;
-                }
-            }
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1 {
-                if let Ok(n) = template[i + 1..j].parse::<usize>() {
-                    if n >= 1 && n <= positional.len() {
-                        out.push_str(positional[n - 1]);
-                        used_placeholder = true;
-                        i = j;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = template[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    if !used_placeholder && !args.trim().is_empty() {
-        out.push_str("\n\nUser request: ");
-        out.push_str(args.trim());
-    }
-    out
 }
 
 fn copy_dir_safely(root_canon: &Path, src: &Path, dst: &Path) -> Result<()> {

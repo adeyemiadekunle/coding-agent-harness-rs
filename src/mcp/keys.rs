@@ -110,6 +110,14 @@ impl McpServerConfig {
 
     /// Starts the server, or connects to it.
     pub fn connect(&self, passthrough_env: &[String]) -> Result<Arc<McpClient>> {
+        let client = self.connect_unlimited(passthrough_env)?;
+        if let Some(secs) = self.timeout_secs {
+            client.limit_calls(std::time::Duration::from_secs(secs.max(1)));
+        }
+        Ok(client)
+    }
+
+    fn connect_unlimited(&self, passthrough_env: &[String]) -> Result<Arc<McpClient>> {
         match (&self.command, &self.url) {
             (Some(cmd), _) => {
                 let copies = self.copies.unwrap_or(1);
@@ -346,11 +354,19 @@ pub fn logout(config: &HarnessConfig, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// What [`list`] says of a server that is new.
+pub fn try_out(config: &HarnessConfig, server: McpServerConfig) -> Vec<String> {
+    let mut config = config.clone();
+    config.ignored_workspace_settings.clear();
+    config.mcp_servers = vec![server];
+    list(&config)
+}
+
 /// `kestrel mcp list`, by line. Servers wrote some of the text: clean it before printing.
 pub fn list(config: &HarnessConfig) -> Vec<String> {
     let mut lines = Vec::new();
     if config.mcp_servers.is_empty() && switched_off(config).next().is_none() {
-        lines.push("No MCP servers. Add one with [[mcp_servers]] in kestrel.toml.".into());
+        lines.push("No MCP servers. Add one: kestrel mcp add <name> --url <address>, or kestrel mcp add <name> -- <command>".into());
     }
     for (name, target) in switched_off(config) {
         lines.push(name.into());

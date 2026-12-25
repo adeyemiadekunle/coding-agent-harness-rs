@@ -44,6 +44,8 @@ pub struct AnthropicProvider {
     pub strip_thinking: AtomicBool,
     /// Thinking blocks in this many leading messages are left out, because the API refused them.
     pub drop_reasoning_before: AtomicUsize,
+    /// Keeps the conversation in the provider's cache for an hour instead of 5 minutes.
+    pub long_cache: bool,
 }
 
 impl AnthropicProvider {
@@ -58,6 +60,15 @@ impl AnthropicProvider {
             transport,
             strip_thinking: AtomicBool::new(false),
             drop_reasoning_before: AtomicUsize::new(0),
+            long_cache: false,
+        }
+    }
+
+    fn cache_mark(&self) -> Value {
+        if self.long_cache {
+            json!({ "type": "ephemeral", "ttl": "1h" })
+        } else {
+            json!({ "type": "ephemeral" })
         }
     }
 
@@ -160,7 +171,7 @@ impl AnthropicProvider {
             }
         }
 
-        mark_for_cache(&mut messages_json);
+        mark_for_cache(&mut messages_json, &self.cache_mark());
         let mut max_tokens = req.max_tokens.unwrap_or(caps.default_max_tokens);
         let mut body = serde_json::Map::new();
         body.insert("model".into(), json!(req.model));
@@ -173,7 +184,7 @@ impl AnthropicProvider {
                 json!([{
                     "type": "text",
                     "text": sys,
-                    "cache_control": { "type": "ephemeral" }
+                    "cache_control": self.cache_mark()
                 }]),
             );
         }
@@ -217,7 +228,7 @@ impl AnthropicProvider {
                 })
                 .collect();
             if let Some(Value::Object(last_tool)) = tools_json.last_mut() {
-                last_tool.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+                last_tool.insert("cache_control".into(), self.cache_mark());
             }
             body.insert("tools".into(), Value::Array(tools_json));
             match &req.tool_choice {
@@ -343,12 +354,12 @@ impl AnthropicProvider {
 /// Each step sends the whole conversation again. Marking its end lets the next step read it from the
 /// cache. The message before that is marked too, as the cache is only looked for a limited number of
 /// blocks back. With the instructions and tools, that makes the four marks that are allowed.
-fn mark_for_cache(messages: &mut [Value]) {
+fn mark_for_cache(messages: &mut [Value], mark: &Value) {
     let from_user = messages.iter_mut().rev().filter(|m| m["role"] == "user");
     for message in from_user.take(2) {
         let blocks = message["content"].as_array_mut();
         if let Some(block) = blocks.and_then(|b| b.last_mut()?.as_object_mut()) {
-            block.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+            block.insert("cache_control".into(), mark.clone());
         }
     }
 }

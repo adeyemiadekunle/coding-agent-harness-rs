@@ -6,7 +6,7 @@ use crate::intel::repo_map::build_repo_map;
 use crate::llm::capabilities::{builtin_model_catalog, ProviderKind};
 use crate::llm::types::{ContentPart, ToolDefinition};
 use crate::llm::{list_provider_models, live_providers, ClientOptions};
-use crate::mcp::{read_jsonrpc_message, write_jsonrpc_message};
+use crate::mcp::{read_jsonrpc_message, write_jsonrpc_message, NotJson};
 use crate::memory::{MemoryScope, MemoryStore};
 use crate::plugins::PluginManager;
 use crate::policy::{ActionKind, WorkspacePolicy};
@@ -141,6 +141,12 @@ impl Tool for RpcCallbackTool {
     }
 }
 
+/// The answer to a message that cannot be read.
+fn not_json() -> Value {
+    let error = json!({ "code": -32700, "message": "this is not valid JSON" });
+    json!({ "jsonrpc": "2.0", "id": null, "error": error })
+}
+
 /// Runs the MCP 2024-11-05 tool server over stdio (supporting both NDJSON and Content-Length framing).
 pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
     let stdin = io::stdin();
@@ -150,6 +156,10 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
     loop {
         let (msg, use_cl) = match read_jsonrpc_message(&mut reader) {
             Ok(v) => v,
+            Err(e) if e.is::<NotJson>() => {
+                write_jsonrpc_message(&mut stdout, &not_json(), false)?;
+                continue;
+            }
             Err(_) => break,
         };
         let id = msg.get("id").cloned();
@@ -681,14 +691,14 @@ fn answer_session_rpc(
         // There are no execution modes any more. Older clients may still set one.
         "session.set_execution_mode" => json!({}),
         "session.undo" => {
-            let undone = harness.checkpoints.undo()?;
+            let undone = harness.undo()?;
             json!({
                 "restored": undone.restored,
                 "changed_during_commands": undone.during_commands,
                 "copies": undone.copies,
             })
         }
-        "session.redo" => json!({ "restored": harness.checkpoints.redo()? }),
+        "session.redo" => json!({ "restored": harness.redo()? }),
         "codemode.exec" => {
             let _guard = InFlightGuard::new(in_flight);
             let out = harness.execute_code(params);
@@ -763,7 +773,16 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut reader = BufReader::new(stdin.lock());
-        while let Ok((msg, use_cl)) = read_jsonrpc_message(&mut reader) {
+        loop {
+            let (msg, use_cl) = match read_jsonrpc_message(&mut reader) {
+                Ok(message) => message,
+                Err(e) if e.is::<NotJson>() => {
+                    let mut out = stdout_reader.lock().unwrap();
+                    let _ = write_jsonrpc_message(&mut *out, &not_json(), false);
+                    continue;
+                }
+                Err(_) => break,
+            };
             if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
                 let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
                 let may_wait = params["queue"] == true
@@ -1052,30 +1071,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Generates an unguessable token from OS randomness.
 fn generate_http_token() -> Result<String> {
-    let mut seed = Vec::new();
-    #[cfg(unix)]
-    {
-        let mut buf = [0u8; 32];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut buf))
-            .context("failed reading /dev/urandom")?;
-        seed.extend_from_slice(&buf);
-    }
-    #[cfg(not(unix))]
-    {
-        // `RandomState` is seeded by the OS once per thread, so sample several threads.
-        use std::hash::{BuildHasher, Hasher};
-        for _ in 0..4 {
-            let n = std::thread::spawn(|| {
-                std::collections::hash_map::RandomState::new()
-                    .build_hasher()
-                    .finish()
-            })
-            .join()
-            .map_err(|_| anyhow::anyhow!("token generation failed"))?;
-            seed.extend_from_slice(&n.to_be_bytes());
-        }
-    }
+    let mut seed = [0u8; 32];
+    crate::mcp::oauth::fill_random_bytes(&mut seed)?;
     Ok(crate::plugins::sha256_hex(&seed))
 }
 

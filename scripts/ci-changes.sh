@@ -16,11 +16,15 @@ else
       evals/*) integration=true ;;
       # The website is made from these.
       README.md | CHANGELOG.md | sdks/*.md) wasm=true ;;
+      # Read by tests/everyday_use.rs.
+      sdks/node/src/index.d.ts) sdk=true integration=true ;;
       sdks/*) sdk=true ;;
       src/*) lint=true unit=true integration=true bench=true sdk=true ;;
       tests/*) lint=true integration=true ;;
       crates/kestrel-sdk/*) lint=true unit=true integration=true ;;
-      examples/wasm-vite/*.md) ;;
+      # Compared with src/server.rs by tests/interfaces.rs.
+      examples/wasm-vite/site/api.md) wasm=true integration=true ;;
+      examples/wasm-vite/README.md) ;;
       examples/wasm-vite/*) wasm=true ;;
       crates/kestrel-wasm/*) lint=true unit=true integration=true wasm=true ;;
       # No CI job reads these.

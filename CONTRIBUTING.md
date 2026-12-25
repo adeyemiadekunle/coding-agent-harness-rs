@@ -11,7 +11,7 @@ node --test sdks/node/test/sdk.test.mjs
 PYTHONPATH=sdks/python/src python3 -m unittest discover -s sdks/python/tests
 ```
 
-The SDK tests use the program in `target`, so build it first. `kestrel demo` shows a whole turn without a model.
+Kestrel compiles with Rust 1.91 or newer. The SDK tests use the program in `target`, so build it first. `kestrel demo` shows a whole turn without a model.
 
 ## Where things are
 
@@ -51,6 +51,8 @@ It says `better`, `worse` or `no clear difference`, and how often chance alone w
 ## Release
 
 1. Set the new version in every `Cargo.toml` and `package.json`, in `pyproject.toml` and in `kestrel_sdk/__init__.py`, and give the unreleased notes in [CHANGELOG.md](CHANGELOG.md) that version.
-2. After the merge, push the tag `vX.Y.Z`. [release.yml](.github/workflows/release.yml) builds the programs, publishes the GitHub release and updates the Homebrew formula.
-3. Start **Publish Packages** ([publish.yml](.github/workflows/publish.yml)) on GitHub's Actions page with that tag. It does a trial run for crates.io, npm and PyPI unless you tick `publish`. A published version can never be replaced.
-4. Measure the new program for the browser demo, as [its guide](examples/wasm-vite/README.md#version-size-and-speed) says.
+   `scripts/check-versions.sh` finds one that you missed.
+2. After the merge, start **Cross-Platform Nightly** on `main`. It needs to pass on Windows and Linux.
+3. Push the tag `vX.Y.Z`. [release.yml](.github/workflows/release.yml) builds the programs, publishes the GitHub release and updates the Homebrew formula.
+4. Start **Publish Packages** ([publish.yml](.github/workflows/publish.yml)) on GitHub's Actions page with that tag. It does a trial run for crates.io, npm and PyPI unless you tick `publish`. A published version can never be replaced.
+5. Measure the new program for the browser demo, as [its guide](examples/wasm-vite/README.md#version-size-and-speed) says.

@@ -878,7 +878,7 @@ fn restore(snap: &FileSnapshot) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     if now.is_some() && !is_link {
-        return std::fs::write(path, bytes);
+        return crate::writes::replace(path, bytes);
     }
     // Fails if something, such as a link, has appeared there meanwhile.
     use std::io::Write;

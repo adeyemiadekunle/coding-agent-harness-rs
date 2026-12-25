@@ -392,6 +392,10 @@ class KestrelClient {
     return this.rpc("session.undo", {}).then((r) => r.restored || []);
   }
 
+  async redo() {
+    return this.rpc("session.redo", {}).then((r) => r.restored || []);
+  }
+
   async diff() {
     return this.rpc("session.diff", {}).then((r) => r.diffs || []);
   }

@@ -130,17 +130,7 @@ impl<'a> VmHost for NativeVmHost<'a> {
         let Some(ref catalog) = self.ctx.catalog else {
             return Vec::new();
         };
-        catalog
-            .search(query, limit)
-            .into_iter()
-            .map(|h| VmToolSearchHit {
-                name: h.name,
-                score: h.score,
-                signature: h.signature,
-                description: h.description,
-                parameters: h.parameters,
-            })
-            .collect()
+        catalog.search(query, limit)
     }
 
     fn load_state(&self) -> BTreeMap<String, Value> {

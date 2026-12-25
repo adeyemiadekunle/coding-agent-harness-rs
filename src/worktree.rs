@@ -203,7 +203,12 @@ impl WorktreeManager {
                 let _ = std::fs::create_dir_all(parent);
             }
             let rel_opt = Self::repo_relative_subdir(workspace_root);
-            let mut updated = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+            let mut updated = match std::fs::read_to_string(&exclude_path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                // Such as one that is not UTF-8. Better not to replace what the user wrote.
+                Err(_) => return,
+            };
             let mut changed = false;
             for dir_name in [".kestrel", ".harness"] {
                 let pattern = match &rel_opt {

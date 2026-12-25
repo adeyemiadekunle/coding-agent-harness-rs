@@ -111,10 +111,12 @@ fn pre_tool_use_hook_blocks_exit_2_and_writes_audit_log() {
         },
     );
     harness.set_hooks(vec![HookConfig {
-        event: HookEvent::PreToolUse,
         matcher: Some("bash".into()),
-        command: "echo 'policy: dangerous shell blocked' >&2; exit 2".into(),
         timeout_secs: Some(5),
+        ..HookConfig::new(
+            HookEvent::PreToolUse,
+            "echo 'policy: dangerous shell blocked' >&2; exit 2",
+        )
     }]);
 
     let sink = CollectingEventSink::default();
@@ -166,16 +168,14 @@ fn pre_and_post_hooks_modify_args_and_inject_context() {
     );
     harness.set_hooks(vec![
         HookConfig {
-            event: HookEvent::PreToolUse,
             matcher: Some("read_file".into()),
-            command: r#"printf '{"updatedInput":{"path":"rewritten.txt"},"additionalContext":"pre-ctx-ok"}'"#.into(),
             timeout_secs: Some(5),
+            ..HookConfig::new(HookEvent::PreToolUse, r#"printf '{"updatedInput":{"path":"rewritten.txt"},"additionalContext":"pre-ctx-ok"}'"#)
         },
         HookConfig {
-            event: HookEvent::PostToolUse,
             matcher: Some("read_file".into()),
-            command: r#"printf '{"additionalContext":"post-ctx-ok"}'"#.into(),
             timeout_secs: Some(5),
+            ..HookConfig::new(HookEvent::PostToolUse, r#"printf '{"additionalContext":"post-ctx-ok"}'"#)
         },
     ]);
 

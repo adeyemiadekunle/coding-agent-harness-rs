@@ -14,9 +14,16 @@ The [demo on this site](../) runs in your browser and does not connect to MCP se
 
 ## Add a server
 
-Add it to `kestrel.toml`, in the project or for all projects. `kestrel doctor` shows both places.
+With version 0.10.0 or newer, one command adds a server and tries it:
 
-A server on the web has an address:
+```bash
+kestrel mcp add notion --url https://mcp.notion.com/mcp
+kestrel mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+```
+
+The first is on the web and has an address. The second is a program on your computer, which Kestrel starts. Both are now in your settings for all projects; `--local` writes to the project's instead. `kestrel mcp remove files` takes one out again.
+
+You can also write it into `kestrel.toml` yourself. `kestrel doctor` shows where the files are. A server on the web:
 
 ```toml
 [[mcp_servers]]
@@ -24,7 +31,7 @@ name = "notion"
 url = "https://mcp.notion.com/mcp"
 ```
 
-A server on your computer is a program that Kestrel starts:
+A server on your computer:
 
 ```toml
 [[mcp_servers]]
@@ -32,6 +39,8 @@ name = "filesystem"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 ```
+
+A few servers need more. `headers = { X-Key = "${MY_KEY}" }` sends headers to one on the web, with the value of a variable. `env = { LOG_LEVEL = "info" }` sets variables for one on your computer. It does not see your own variables that look like keys: name those it needs in `sandbox_passthrough_env`, above the first section of the file.
 
 Servers in a project's `kestrel.toml` stay off until you allow them, also in your own projects, because a server is a program that can do anything you can. Read the file, then run this in the project, and again whenever you change these settings:
 
@@ -57,6 +66,8 @@ name = "search"
 command = "search-mcp"
 copies = 4
 ```
+
+`timeout_secs = 120` gives up on a tool after two minutes. Without it, a server on your computer may take as long as it wants, and one on the web may be silent for 10 minutes.
 
 Each copy has a memory of its own. Leave this out for a server that remembers something between calls, such as an open browser.
 

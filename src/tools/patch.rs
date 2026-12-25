@@ -217,9 +217,18 @@ fn parse_unified(patch: &str) -> Result<Vec<FileOp>> {
 
 /// Applies hunks by whole-line comparison, preserving line endings and the final newline.
 fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
-    let crlf = original.contains("\r\n");
     let ends_with_newline = original.is_empty() || original.ends_with('\n');
-    let mut lines: Vec<String> = original.lines().map(ToString::to_string).collect();
+    // Each line with its own ending, as a file can have both kinds.
+    let mut lines: Vec<(String, &str)> = original
+        .split_inclusive('\n')
+        .map(|line| {
+            let text = line.strip_suffix('\n').unwrap_or(line);
+            match text.strip_suffix('\r') {
+                Some(text) if line.ends_with('\n') => (text.to_string(), "\r\n"),
+                _ => (text.to_string(), "\n"),
+            }
+        })
+        .collect();
     let mut cursor = 0usize;
     let mut shift = 0isize;
 
@@ -233,7 +242,7 @@ fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
             let matches: Vec<usize> = lines
                 .windows(hunk.old.len())
                 .enumerate()
-                .filter(|(_, w)| *w == hunk.old.as_slice())
+                .filter(|(_, w)| w.iter().map(|(text, _)| text).eq(&hunk.old))
                 .map(|(idx, _)| idx)
                 .collect();
             match hint {
@@ -243,15 +252,37 @@ fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
             .copied()
             .ok_or_else(|| anyhow!("patch hunk did not match:\n{}", hunk.old.join("\n")))?
         };
-        lines.splice(at..at + hunk.old.len(), hunk.new.iter().cloned());
+        // A line that stays keeps its ending, and a new one gets that of the line before it.
+        let mut old = lines[at..at + hunk.old.len()].iter();
+        let mut ending = match at.checked_sub(1).or(Some(at)).and_then(|n| lines.get(n)) {
+            Some((_, ending)) => *ending,
+            None => "\n",
+        };
+        if let Some((_, first)) = old.as_slice().first() {
+            ending = first;
+        }
+        let new: Vec<(String, &str)> = hunk
+            .new
+            .iter()
+            .map(|text| {
+                if let Some(n) = old.as_slice().iter().position(|(known, _)| known == text) {
+                    ending = old.nth(n).map_or(ending, |(_, own)| own);
+                }
+                (text.clone(), ending)
+            })
+            .collect();
+        lines.splice(at..at + hunk.old.len(), new);
         cursor = at + hunk.new.len();
         shift += hunk.new.len() as isize - hunk.old.len() as isize;
     }
 
-    let eol = if crlf { "\r\n" } else { "\n" };
-    let mut out = lines.join(eol);
-    if ends_with_newline && !lines.is_empty() {
-        out.push_str(eol);
+    let last = lines.len().saturating_sub(1);
+    let mut out = String::new();
+    for (n, (text, ending)) in lines.iter().enumerate() {
+        out.push_str(text);
+        if n < last || ends_with_newline {
+            out.push_str(ending);
+        }
     }
     Ok(out)
 }
@@ -322,10 +353,7 @@ fn apply_ops(ops: Vec<FileOp>, ctx: &ToolContext) -> Result<String> {
         let was_current = !ctx.checkpoints.changed_since_seen(path);
         match content {
             Some(text) => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(path, text)
+                crate::writes::write_checked(path, text.as_bytes())
                     .with_context(|| format!("failed writing {}", path.display()))?;
             }
             None => {
@@ -376,6 +404,17 @@ mod tests {
         let diff = "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n";
         assert_eq!(update("a\r\nb\r\n", diff).unwrap(), "a\r\nB\r\n");
         assert_eq!(update("a\nb", diff).unwrap(), "a\nB");
+    }
+
+    #[test]
+    fn lines_keep_their_own_endings() {
+        let diff = "--- a/f\n+++ b/f\n@@ -1,3 +1,4 @@\n a\n-b\n+B\n+B2\n c\n";
+        let out = update("a\nb\nc\r\nd\n", diff).unwrap();
+        assert_eq!(out, "a\nB\nB2\nc\r\nd\n");
+        let out = update("a\r\nb\r\nc", diff).unwrap();
+        assert_eq!(out, "a\r\nB\r\nB2\r\nc");
+        let add = "--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n a\n+b\n";
+        assert_eq!(update("a", add).unwrap(), "a\nb");
     }
 
     #[test]

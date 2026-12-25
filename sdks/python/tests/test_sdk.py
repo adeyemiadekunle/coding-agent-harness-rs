@@ -152,6 +152,24 @@ class TestPythonKestrelSdk(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_changes_can_be_shown_undone_and_done_again(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kestrel-py-undo-") as tmp:
+            file = pathlib.Path(tmp) / "notes.py"
+            file.write_text("def before(): pass\n", encoding="utf-8")
+            with KestrelClient(
+                workspace=tmp, model="mock://echo", binary_path=resolve_kestrel_binary()
+            ) as client:
+                code = 'tools.write_file({ path: "notes.py", content: "def after(): pass\\n" })'
+                self.assertFalse(client.exec_code(code).is_error)
+                self.assertIn("notes.py", "".join(client.diff()))
+                self.assertEqual(len(client.undo()), 1)
+                self.assertIn("before", file.read_text(encoding="utf-8"))
+                self.assertEqual(len(client.redo()), 1)
+                self.assertIn("after", file.read_text(encoding="utf-8"))
+                self.assertIn("notes.py", client.repo_map())
+                self.assertEqual(client.plugins.list(), [])
+                self.assertEqual(client.worktrees.list(), [])
+
     def test_http_client_authenticates_with_token(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kestrel-py-http-") as tmp:
             daemon = subprocess.Popen(

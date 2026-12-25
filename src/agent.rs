@@ -2,7 +2,7 @@ use crate::checkpoint::CheckpointManager;
 use crate::codemode::render_tool_guide;
 use crate::codemode::tool_search::ToolCatalog;
 use crate::context::{
-    build_system_prompt, compact_conversation, estimate_request_tokens, prune_old_tool_outputs,
+    build_system_prompt, compact_counting, estimate_request_tokens, prune_old_tool_outputs,
     shorten_unread, workspace_state,
 };
 use crate::llm::capabilities::{compaction_threshold, ModelCapabilities, ModelSpec, ProviderKind};
@@ -21,7 +21,7 @@ use crate::status::{self, Activity};
 use crate::tools::subagent_tool::{SubagentPreset, SubagentRunner, SubagentSpec};
 use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
 use crate::turn::{StopSignal, TurnControl};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
@@ -101,6 +101,11 @@ pub enum HarnessEvent {
     Steered {
         text: String,
     },
+    /// Something that the user should know, such as a hook that does not work.
+    #[non_exhaustive]
+    Notice {
+        text: String,
+    },
     /// A hook refused a message that the user sent during the turn.
     #[non_exhaustive]
     SteeringBlocked {
@@ -111,7 +116,12 @@ pub enum HarnessEvent {
     #[non_exhaustive]
     TurnFinished {
         steps: usize,
+        /// Of the whole session so far, like `cost_usd`.
         usage: TokenUsage,
+        cost_usd: f64,
+        outcome: TurnOutcome,
+        /// What `kestrel --resume` takes.
+        session_id: String,
     },
     /// Something a subagent did while a tool call of the main agent was running.
     #[non_exhaustive]
@@ -162,7 +172,7 @@ impl HarnessEvent {
             } => format!("{name} failed: {}", short(preview)),
             Self::RetryScheduled { reason, .. } => format!("trying again: {}", short(reason)),
             Self::ModelFailover { from, to, .. } => format!("switched from {from} to {to}"),
-            Self::TurnFinished { steps, usage } => format!(
+            Self::TurnFinished { steps, usage, .. } => format!(
                 "done: {steps} step(s), tokens in={} out={}",
                 usage.input_tokens, usage.output_tokens
             ),
@@ -196,6 +206,9 @@ impl Serialize for HarnessEvent {
             },
             FallbackActivated {
                 reason: &'a str,
+            },
+            Notice {
+                text: &'a str,
             },
             ToolCallRequested {
                 id: &'a str,
@@ -242,6 +255,9 @@ impl Serialize for HarnessEvent {
             TurnFinished {
                 steps: usize,
                 usage: &'a TokenUsage,
+                cost_usd: f64,
+                outcome: TurnOutcome,
+                session_id: &'a str,
             },
             Subagent {
                 id: u64,
@@ -267,6 +283,7 @@ impl Serialize for HarnessEvent {
             Self::ThinkingDelta(text) => Wire::ThinkingDelta { text },
             Self::TextDelta(text) => Wire::TextDelta { text },
             Self::FallbackActivated { reason } => Wire::FallbackActivated { reason },
+            Self::Notice { text } => Wire::Notice { text },
             Self::ToolCallRequested {
                 id,
                 name,
@@ -322,9 +339,18 @@ impl Serialize for HarnessEvent {
             Self::Steered { text } => Wire::Steered { text },
             Self::SteeringBlocked { reason } => Wire::SteeringBlocked { reason },
             Self::TurnStopped => Wire::TurnStopped,
-            Self::TurnFinished { steps, usage } => Wire::TurnFinished {
+            Self::TurnFinished {
+                steps,
+                usage,
+                cost_usd,
+                outcome,
+                session_id,
+            } => Wire::TurnFinished {
                 steps: *steps,
                 usage,
+                cost_usd: *cost_usd,
+                outcome: *outcome,
+                session_id,
             },
             Self::Subagent { id, role, event } => Wire::Subagent {
                 id: *id,
@@ -425,7 +451,7 @@ impl EventSink for TerminalEventSink {
                 let label = activity.label(detail).filter(|_| !on_screen);
                 if label.is_some() {
                     if st.in_thinking {
-                        eprintln!("\x1b[0m");
+                        say_err!("\x1b[0m");
                         st.in_thinking = false;
                     }
                     if st.in_text {
@@ -438,7 +464,7 @@ impl EventSink for TerminalEventSink {
             HarnessEvent::ThinkingDelta(d) => {
                 if self.show_thinking {
                     if !st.in_thinking {
-                        eprint!("\x1b[2m[thinking] ");
+                        write_err!("\x1b[2m[thinking] ");
                         st.in_thinking = true;
                     }
                     eprint!("{}", terminal_safe(d));
@@ -447,7 +473,7 @@ impl EventSink for TerminalEventSink {
             }
             HarnessEvent::TextDelta(d) => {
                 if st.in_thinking {
-                    eprintln!("\x1b[0m");
+                    say_err!("\x1b[0m");
                     st.in_thinking = false;
                 }
                 if !st.in_text {
@@ -456,19 +482,27 @@ impl EventSink for TerminalEventSink {
                 print!("{}", terminal_safe(d));
                 let _ = std::io::stdout().flush();
             }
+            HarnessEvent::Notice { text } => {
+                if st.in_thinking || st.in_text {
+                    println!();
+                    st.in_thinking = false;
+                    st.in_text = false;
+                }
+                say_err!("\x1b[33mnote:\x1b[0m {}", terminal_safe(text));
+            }
             HarnessEvent::FallbackActivated { reason } => {
                 if st.in_thinking || st.in_text {
                     println!();
                     st.in_thinking = false;
                     st.in_text = false;
                 }
-                eprintln!("\x1b[33m[fallback]\x1b[0m {reason}");
+                say_err!("\x1b[33m[fallback]\x1b[0m {reason}");
             }
             HarnessEvent::ToolCallRequested {
                 name, arguments, ..
             } => {
                 if st.in_thinking {
-                    eprintln!("\x1b[0m");
+                    say_err!("\x1b[0m");
                     st.in_thinking = false;
                 }
                 if st.in_text {
@@ -477,7 +511,7 @@ impl EventSink for TerminalEventSink {
                 }
                 let args_str = arguments.to_string();
                 let preview: String = args_str.chars().take(100).collect();
-                eprintln!(
+                say_err!(
                     "\x1b[36m[tool]\x1b[0m {}({})",
                     terminal_safe(name),
                     terminal_safe(&preview)
@@ -499,7 +533,7 @@ impl EventSink for TerminalEventSink {
                     .chars()
                     .take(120)
                     .collect::<String>();
-                eprintln!(
+                say_err!(
                     "  {color}[{status} {duration_ms}ms]\x1b[0m {}: {}",
                     terminal_safe(name),
                     terminal_safe(&first_line)
@@ -509,16 +543,16 @@ impl EventSink for TerminalEventSink {
                 before_est_tokens,
                 after_est_tokens,
             } => {
-                eprintln!(
+                say_err!(
                     "\x1b[35m[compact]\x1b[0m {before_est_tokens} -> {after_est_tokens} est. tokens"
                 );
             }
             HarnessEvent::EditsChecked { passed, report } => {
                 if *passed {
-                    eprintln!("\x1b[32m[check]\x1b[0m edited code passes its checks");
+                    say_err!("\x1b[32m[check]\x1b[0m edited code passes its checks");
                 } else {
                     let command = report.lines().next().unwrap_or("");
-                    eprintln!(
+                    say_err!(
                         "\x1b[33m[check]\x1b[0m {} found problems in the edited code",
                         terminal_safe(command)
                     );
@@ -529,48 +563,50 @@ impl EventSink for TerminalEventSink {
                 wait_ms,
                 reason,
             } => {
-                eprintln!("\x1b[33m[retry #{attempt}]\x1b[0m waiting {wait_ms}ms ({reason})");
+                say_err!("\x1b[33m[retry #{attempt}]\x1b[0m waiting {wait_ms}ms ({reason})");
             }
             HarnessEvent::ReplyDiscarded => {
-                eprintln!("\n\x1b[33m[the reply broke off and starts again]\x1b[0m");
+                say_err!("\n\x1b[33m[the reply broke off and starts again]\x1b[0m");
             }
             HarnessEvent::ModelFailover { from, to, reason } => {
-                eprintln!("\x1b[33m[failover]\x1b[0m {from} -> {to} ({reason})");
+                say_err!("\x1b[33m[failover]\x1b[0m {from} -> {to} ({reason})");
             }
             HarnessEvent::ArchitectPlanGenerated {
                 model,
                 plan_preview,
             } => {
-                eprintln!("\x1b[34m[planner:{model}]\x1b[0m {plan_preview}");
+                say_err!("\x1b[34m[planner:{model}]\x1b[0m {plan_preview}");
             }
             HarnessEvent::Steered { .. } => {
-                eprintln!("\x1b[36m[you]\x1b[0m the model has your message")
+                say_err!("\x1b[36m[you]\x1b[0m the model has your message")
             }
             HarnessEvent::SteeringBlocked { reason } => {
-                eprintln!("\x1b[33m[you]\x1b[0m your message was blocked: {reason}")
+                say_err!("\x1b[33m[you]\x1b[0m your message was blocked: {reason}")
             }
             HarnessEvent::TurnStopped => {
                 status::show(None, self.style);
-                eprintln!("\n\x1b[33m[stopped]\x1b[0m")
+                say_err!("\n\x1b[33m[stopped]\x1b[0m")
             }
-            HarnessEvent::TurnFinished { steps, usage } => {
+            HarnessEvent::TurnFinished { steps, usage, .. } => {
                 status::show(None, self.style);
                 if st.in_thinking {
-                    eprintln!("\x1b[0m");
+                    say_err!("\x1b[0m");
                     st.in_thinking = false;
                 }
                 if st.in_text {
                     println!();
                     st.in_text = false;
                 }
-                eprintln!(
+                say_err!(
                     "\x1b[2m[done: {steps} step(s), tokens in={} out={} reasoning={}]\x1b[0m",
-                    usage.input_tokens, usage.output_tokens, usage.reasoning_tokens
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.reasoning_tokens
                 );
             }
             HarnessEvent::Subagent { role, event, .. } => {
                 if let Some(line) = event.summary() {
-                    eprintln!(
+                    say_err!(
                         "  \x1b[2m[{}] {}\x1b[0m",
                         terminal_safe(role),
                         terminal_safe(&line)
@@ -688,9 +724,33 @@ pub struct AgentHarness {
     pub control: TurnControl,
     /// Whether the user stopped the last turn.
     pub was_stopped: bool,
+    /// How the last turn ended.
+    pub outcome: TurnOutcome,
+    /// Files that the user has undone or redone since the model last heard of it.
+    undone: Vec<(&'static str, Vec<std::path::PathBuf>)>,
+    /// What the user should know about how this agent was set up.
+    pub notes: Vec<String>,
     /// Saves the session after each step, so that little is lost if the program is ended during a
     /// turn. Off unless the program that embeds the agent wants it.
     pub save_each_step: bool,
+    /// Keeps other Kestrels from saving this session too.
+    open_session: Option<Arc<crate::session::OpenSession>>,
+    pub(crate) usage_now: Arc<Mutex<crate::session_commands::Usage>>,
+}
+
+/// How a turn ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TurnOutcome {
+    /// The model gave its final answer.
+    #[default]
+    Finished,
+    /// The steps ran out, so the work may be half done.
+    StepLimit,
+    /// The model gave its final answer, but its last edits failed the check again and again.
+    ChecksFailed,
+    Stopped,
 }
 
 /// How far a turn came.
@@ -720,6 +780,8 @@ impl EventSink for RememberText<'_> {
     }
 }
 
+const COPY_NOTE: &str = "this session is open in another Kestrel, so you go on in a copy of it";
+
 impl AgentHarness {
     pub fn new(client: Arc<LlmClient>, policy: WorkspacePolicy, config: AgentConfig) -> Self {
         Self::with_router(ModelRouter::new(client), policy, config)
@@ -727,6 +789,9 @@ impl AgentHarness {
 
     pub fn with_router(router: ModelRouter, policy: WorkspacePolicy, config: AgentConfig) -> Self {
         let client = router.executor.clone();
+        let control = TurnControl::default();
+        // Several agents of one program must not use the keys of each other's projects.
+        control.set_project(policy.canonical_root.clone());
         let session = Session::new(client.spec.canonical_id(), policy.workspace_root.clone());
         let checkpoints = Arc::new(CheckpointManager::for_project(&policy.canonical_root));
         let plan = Arc::new(Mutex::new(Vec::new()));
@@ -794,19 +859,68 @@ impl AgentHarness {
             skill_index_sent: false,
             token_ratio: None,
             compact_floor: 0,
-            control: TurnControl::default(),
+            control,
             was_stopped: false,
+            outcome: TurnOutcome::default(),
+            undone: Vec::new(),
+            notes: Vec::new(),
             save_each_step: false,
+            open_session: None,
+            usage_now: Default::default(),
+        }
+    }
+
+    fn report_failed_hooks(&self, sink: &dyn EventSink) {
+        for text in self.hooks.take_failures() {
+            self.audit.log(
+                &self.session.id,
+                "hook_failed",
+                None,
+                None,
+                true,
+                true,
+                None,
+                Some(text.clone()),
+            );
+            sink.on_event(&HarnessEvent::Notice { text });
         }
     }
 
     /// Whoever runs the turn also saves the session after it, and reports it if that fails.
     fn save_step(&mut self) {
         if self.save_each_step {
-            self.session.plan = self.plan.lock().unwrap().clone();
-            self.session.vm_state = self.vm_state.lock().unwrap().clone();
+            self.note_state();
+            self.claim_session();
             let _ = self.session.save();
         }
+    }
+
+    /// Brings the numbers up to date that others see while a turn runs.
+    pub(crate) fn note_usage(&self) {
+        *self.usage_now.lock().unwrap() = crate::session_commands::Usage {
+            tokens: self.session.total_usage,
+            cost_usd: self.session.total_cost_usd,
+            context: self.context_tokens(),
+            window: self.client.capabilities.context_window,
+            compact_at: self.compact_at(),
+        };
+    }
+
+    /// Puts what is kept elsewhere into the session.
+    fn note_state(&mut self) {
+        self.session.plan = self.plan.lock().unwrap().clone();
+        self.session.vm_state = self.vm_state.lock().unwrap().clone();
+        self.session.mode = Some(self.policy.mode);
+    }
+
+    /// Marks the session as open here. Returns whether it is, as another Kestrel may have it open.
+    fn claim_session(&mut self) -> bool {
+        let id = &self.session.id;
+        if self.open_session.as_ref().is_none_or(|open| open.id != *id) {
+            self.open_session =
+                crate::session::OpenSession::claim(&self.session.workspace_root, id);
+        }
+        self.open_session.is_some()
     }
 
     pub fn set_skills(&mut self, skills: Arc<crate::skills::SkillManager>) {
@@ -867,13 +981,58 @@ impl AgentHarness {
         self.skills = Arc::new(all);
     }
 
+    /// For a conversation that does not hold the skills, or that is another one.
+    fn forget_what_was_sent(&mut self) {
+        self.activated_skills.clear();
+        self.skill_index_sent = false;
+        self.undone.clear();
+    }
+
+    /// Takes back what the last turn did to files. The model hears of it with the next message.
+    pub fn undo(&mut self) -> Result<crate::checkpoint::Undone> {
+        let undone = self.checkpoints.undo()?;
+        self.undone
+            .push(("undid your changes to", undone.restored.clone()));
+        Ok(undone)
+    }
+
+    /// Does again what [`Self::undo`] took back last, and returns the files.
+    pub fn redo(&mut self) -> Result<Vec<std::path::PathBuf>> {
+        let files = self.checkpoints.redo()?;
+        self.undone
+            .push(("brought back your changes to", files.clone()));
+        Ok(files)
+    }
+
+    /// Uses these profiles for subagents too, after one was added or removed.
+    pub fn set_profiles(&mut self, config: &crate::config::HarnessConfig) {
+        let mut own = match &self.harness_config {
+            Some(own) => (**own).clone(),
+            None => config.clone(),
+        };
+        own.profiles = config.profiles.clone();
+        self.harness_config = Some(Arc::new(own));
+    }
+
     /// Goes on with a session that was saved.
     pub fn resume(&mut self, mut earlier: Session) {
         earlier.repair();
+        let provider = |spec: &str| ModelSpec::parse(spec).provider;
+        if provider(&earlier.model_spec) != self.client.spec.provider {
+            strip_signed_reasoning(&mut earlier.messages);
+        }
+        self.forget_what_was_sent();
         earlier.model_spec = self.client.spec.canonical_id();
         *self.plan.lock().unwrap() = earlier.plan.clone();
         *self.vm_state.lock().unwrap() = earlier.vm_state.clone();
         self.session = earlier;
+        if !self.claim_session() {
+            // Whoever saves last would undo what the other one did.
+            let root = self.session.workspace_root.clone();
+            self.session.id = Session::new("", root).id;
+            self.claim_session();
+            self.notes.push(COPY_NOTE.into());
+        }
     }
 
     /// Saves this session and goes on with another one of the project, by its number or ID.
@@ -887,7 +1046,12 @@ impl AgentHarness {
             self.session.save()?;
         }
         let title = other.title().unwrap_or_default();
+        let id = other.id.clone();
         self.resume(other);
+        if self.session.id != id {
+            self.notes.pop();
+            return Ok(format!("{title}. Note: {COPY_NOTE}"));
+        }
         Ok(title)
     }
 
@@ -903,6 +1067,7 @@ impl AgentHarness {
         );
         new.after_clear = true;
         let old = std::mem::replace(&mut self.session, new);
+        self.forget_what_was_sent();
         self.plan.lock().unwrap().clear();
         self.vm_state.lock().unwrap().clear();
         // Saved after the old one, so that `--continue` finds it.
@@ -1092,11 +1257,13 @@ impl AgentHarness {
     ) -> Result<String> {
         let turn = self.control.run();
         self.was_stopped = false;
+        self.outcome = TurnOutcome::default();
         let mut progress = Progress::default();
         let result = self.run_turn(user_prompt, images, sink, &mut progress, &turn.signal);
         let final_text = if turn.signal.is_stopped() && !progress.prompt.is_empty() {
             // Whatever failed did so because it was stopped.
             self.was_stopped = true;
+            self.outcome = TurnOutcome::Stopped;
             sink.on_event(&HarnessEvent::TurnStopped);
             self.close_stopped_turn(&progress)
         } else {
@@ -1104,11 +1271,13 @@ impl AgentHarness {
         };
 
         self.session.turns_completed += 1;
-        self.session.plan = self.plan.lock().unwrap().clone();
-        self.session.vm_state = self.vm_state.lock().unwrap().clone();
+        self.note_state();
         sink.on_event(&HarnessEvent::TurnFinished {
             steps: progress.steps,
             usage: self.session.total_usage,
+            cost_usd: self.session.total_cost_usd,
+            outcome: self.outcome,
+            session_id: self.session.id.clone(),
         });
         if !self.hooks.is_empty() {
             self.checkpoints.along_with_turn(|| {
@@ -1123,6 +1292,7 @@ impl AgentHarness {
                     Some(&progress.prompt),
                 )
             });
+            self.report_failed_hooks(sink);
         }
         Ok(final_text)
     }
@@ -1141,12 +1311,38 @@ impl AgentHarness {
         text
     }
 
+    /// Tells the model which background tasks have ended by themselves since it last heard of them.
+    fn report_ended_tasks(&mut self) {
+        if self.depth > 0 {
+            return; // The main agent has started most of them, and hears of all.
+        }
+        let ended = self.tasks.take_ended();
+        if ended.is_empty() {
+            return;
+        }
+        let lines = ended.iter().map(|task| {
+            let how = match task.exit_code {
+                Some(code) => format!("ended with exit code {code}"),
+                None => "was ended by a signal".to_string(),
+            };
+            format!("\n- {} {how}: {}", task.id, task.command)
+        });
+        self.session.messages.push(Message::user(format!(
+            "[harness] Background tasks that have ended:{}\nSee their output with task_output, if it \
+             matters for your work.",
+            lines.collect::<String>()
+        )));
+    }
+
     /// Adds messages the user sent during the turn. Returns whether there were any. If not, and
     /// the turn is `ending`, it takes no more.
     fn add_steering(&mut self, sink: &dyn EventSink, ending: bool) -> bool {
         let mut added = false;
         if crate::turn::stopped() {
             return false; // the user gets the messages back
+        }
+        if let Some(mode) = self.control.take_mode() {
+            self.set_permission_mode(mode);
         }
         for text in self.control.take_messages(ending) {
             let hook = self.hooks.run_event(
@@ -1230,6 +1426,7 @@ impl AgentHarness {
             None,
             Some(user_prompt),
         );
+        self.report_failed_hooks(sink);
         if !pre_prompt.allow {
             let reason = pre_prompt
                 .block_reason
@@ -1264,6 +1461,28 @@ impl AgentHarness {
             &self.session.messages,
         ) {
             context_blocks.push_str(&format!("\n{state}\n"));
+        }
+        for (what, files) in std::mem::take(&mut self.undone) {
+            if files.is_empty() {
+                continue;
+            }
+            let root = &self.policy.canonical_root;
+            let names = files.iter().take(20);
+            let names: Vec<String> = names
+                .map(|path| {
+                    path.strip_prefix(root)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            let more = files.len() - names.len();
+            context_blocks.push_str(&format!(
+                "\n[harness] The user {what} these files: {}{}. Read them again before you count on \
+                 what they hold.\n",
+                names.join(", "),
+                if more > 0 { format!(" and {more} more") } else { String::new() }
+            ));
         }
         // Not every subagent may use skills.
         let may_load_skills = self.catalog.get("skill_load").is_some();
@@ -1367,6 +1586,7 @@ impl AgentHarness {
         let mut repeats = Repeats::default();
         let mut failed_commands = 0usize;
         let mut check_rounds = 0usize;
+        let mut edits_at_check = 0usize;
         // Models like to fix what they were only asked about, so the first edit is held back once.
         let mut confirm_edits = self.depth == 0 && asks_something;
         let mut broken_replies = 0usize;
@@ -1380,6 +1600,7 @@ impl AgentHarness {
             }
             progress.steps = step;
             self.add_steering(sink, false);
+            self.report_ended_tasks();
             sink.on_event(&HarnessEvent::StepStarted {
                 step,
                 max_steps: self.config.max_steps,
@@ -1474,6 +1695,7 @@ impl AgentHarness {
 
             self.session.total_usage.accumulate(&resp.usage);
             self.session.total_cost_usd += step_cost_usd;
+            self.note_usage();
             let tool_calls: Vec<ToolCall> =
                 resp.message.tool_calls().into_iter().cloned().collect();
             let text = resp.message.text_content();
@@ -1510,10 +1732,18 @@ impl AgentHarness {
                     let note = "\n[response cut off: the model reached its token limit]";
                     sink.on_event(&HarnessEvent::TextDelta(note.into()));
                     final_text.push_str(note);
-                } else if step < self.config.max_steps && check_rounds < MAX_CHECK_ROUNDS {
+                } else if check_rounds == MAX_CHECK_ROUNDS {
+                    // The model has changed something since the last check, or has given up.
+                    if self.check_edits(sink).is_some()
+                        || self.checkpoints.edit_count() == edits_at_check
+                    {
+                        self.outcome = TurnOutcome::ChecksFailed;
+                    }
+                } else if step < self.config.max_steps {
                     if let Some(problems) = self.check_edits(sink).filter(|_| !signal.is_stopped())
                     {
                         check_rounds += 1;
+                        edits_at_check = self.checkpoints.edit_count();
                         self.session.messages.push(Message::user(format!(
                             "[harness] Your edits were checked before finishing, and the check failed:\n\n\
                              {problems}\n\nFix what your edits broke. If a problem was there before or \
@@ -1644,6 +1874,13 @@ impl AgentHarness {
                 }
 
                 extra_image_parts.extend(out.extra_parts);
+                // Kestrel's own tools stay below this. Others, such as those of MCP servers, may not.
+                // A script gets all of it.
+                if out.content.len() > 40_000 {
+                    let root = &self.policy.canonical_root;
+                    out.content =
+                        crate::tools::truncate_keeping_all(&out.content, 32_000, 800, root);
+                }
                 self.session.messages.push(Message::tool_result(
                     tc.id,
                     tc.name,
@@ -1764,8 +2001,13 @@ impl AgentHarness {
 
     /// Out of steps: asks for a report, so the user and the next turn know where things stand.
     fn summarize_unfinished(&mut self, sink: &dyn EventSink) -> String {
+        self.outcome = TurnOutcome::StepLimit;
         let limit = self.config.max_steps;
-        let notice = format!("[Stopped at the limit of {limit} steps. Send another message to continue, or raise --max-steps.]");
+        let notice = if self.depth == 0 {
+            format!("[Stopped at the limit of {limit} steps. Send another message to continue, or raise --max-steps.]")
+        } else {
+            format!("[This subagent used all of its {limit} steps, so its work is not finished.]")
+        };
         let _ = self.maybe_compact_context(sink);
         let mut messages = self.session.messages.clone();
         messages.push(Message::user(
@@ -1896,7 +2138,13 @@ impl AgentHarness {
             // What is kept word for word may take an eighth of the context, at 4 bytes per token.
             let budget =
                 (self.compact_at() as f64 / self.token_ratio.unwrap_or(1.0) / 2.0) as usize;
-            let compacted = match compact_conversation(model, &full, 6, budget) {
+            let mut used = TokenUsage::default();
+            let compacted = compact_counting(model, &full, 6, budget, &mut used);
+            if let Some(model) = model {
+                self.session.total_usage.accumulate(&used);
+                self.session.total_cost_usd += model.estimate_cost_usd(&used);
+            }
+            let compacted = match compacted {
                 Ok(compacted) => compacted,
                 Err(e) => {
                     self.session.messages = full;
@@ -1914,6 +2162,7 @@ impl AgentHarness {
                 // attached again.
                 self.activated_skills.clear();
                 self.skill_index_sent = false;
+                self.add_open_work();
             }
         }
         // Nothing of the old conversation is cached any more.
@@ -1927,6 +2176,36 @@ impl AgentHarness {
             shorten_unread(&mut self.session.messages, bytes as usize);
         }
         Ok((before, self.context_tokens()))
+    }
+
+    /// Adds the plan and the running tasks to a new summary, which may not name all of them.
+    fn add_open_work(&mut self) {
+        let mut notes = Vec::new();
+        let plan = self.plan.lock().unwrap().clone();
+        let is_done = |status: &str| matches!(status, "completed" | "done");
+        if plan.iter().any(|step| !is_done(&step.status)) {
+            let steps = plan
+                .iter()
+                .map(|s| format!("\n- [{}] {}", s.status, s.title));
+            notes.push(format!(
+                "Your plan as it is now:{}",
+                steps.collect::<String>()
+            ));
+        }
+        let tasks = self.tasks.list().into_iter();
+        let tasks = tasks.filter(|t| t.state == crate::tasks::BackgroundTaskState::Running);
+        let tasks: String = tasks
+            .map(|t| format!("\n- {}: {}", t.id, t.command))
+            .collect();
+        if !tasks.is_empty() {
+            notes.push(format!("Background tasks that are running now:{tasks}"));
+        }
+        let messages = &mut self.session.messages;
+        if let Some(summary) = messages.iter_mut().find(|m| m.role == Role::User) {
+            summary
+                .parts
+                .extend(notes.into_iter().map(ContentPart::text));
+        }
     }
 
     /// Adds the files the model used last to a new summary, as they are now, so that it need not
@@ -2062,21 +2341,21 @@ impl AgentHarness {
             match res {
                 // The model has to hear about it before it tries again.
                 Err(err) if err.is_unreadable_tool_call() => {
-                    return Err(err).context("LLM completion failed");
+                    return Err(self.explained(err));
                 }
                 Ok((resp, used_xml, failover)) => {
-                    let step_cost_usd = if let Some((ref from, ref to)) = failover {
+                    let step_cost_usd = if let Some(ref switch) = failover {
                         let cost = self
                             .router
                             .fallbacks
                             .iter()
-                            .find(|c| c.spec.canonical_id() == *to)
+                            .find(|c| c.spec.canonical_id() == switch.to)
                             .unwrap_or(&self.client)
                             .estimate_cost_usd(&resp.usage);
                         sink.on_event(&HarnessEvent::ModelFailover {
-                            from: from.clone(),
-                            to: to.clone(),
-                            reason: "primary executor failed; switched to fallback".into(),
+                            from: switch.from.clone(),
+                            to: switch.to.clone(),
+                            reason: switch.reason.clone(),
                         });
                         cost
                     } else {
@@ -2112,10 +2391,16 @@ impl AgentHarness {
                             continue;
                         }
                     }
-                    return Err(err).context("LLM completion failed");
+                    return Err(self.explained(err));
                 }
             }
         }
+    }
+
+    /// The error with what the user can do about it.
+    fn explained(&self, err: LlmError) -> anyhow::Error {
+        let advice = crate::llm::advice(&err, &self.client);
+        anyhow::Error::from(err).context(advice)
     }
 
     pub fn make_tool_context(&self) -> ToolContext {
@@ -2314,6 +2599,7 @@ impl AgentHarness {
                     duration_ms: *dur,
                 });
             }
+            self.report_failed_hooks(sink);
             return results.into_iter().map(|(o, _)| o).collect();
         }
 
@@ -2346,6 +2632,7 @@ impl AgentHarness {
                 output: out.content.clone(),
                 duration_ms: dur,
             });
+            self.report_failed_hooks(sink);
             outputs.push(out);
         }
         outputs
@@ -2595,6 +2882,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
             let mut p = WorkspacePolicy::new(child_root, self.policy.mode)?;
             p.sandbox_mode = self.policy.sandbox_mode;
             p.sandbox_passthrough_env = self.policy.sandbox_passthrough_env.clone();
+            p.sandbox_extra = self.policy.sandbox_extra.clone();
             p.approval = self.policy.approval.clone();
             p.rules = self.policy.rules.clone();
             p.rules_file = self.policy.rules_file.clone();
@@ -2607,7 +2895,14 @@ impl SubagentRunner for HarnessSubagentSpawner {
         }
         let mut child_cfg = self.config.clone();
         child_cfg.stream = false;
-        child_cfg.max_steps = spec.max_steps.unwrap_or(12).clamp(1, 20);
+        let own_limit = self.config.max_steps;
+        child_cfg.max_steps = match (spec.max_steps, raw_spec.max_steps) {
+            // The user has set it, in a preset.
+            (Some(steps), None) => steps.max(1),
+            (Some(steps), Some(_)) => steps.clamp(1, own_limit.max(1)),
+            (None, _) if is_explore => own_limit.min(20),
+            (None, _) => own_limit,
+        };
 
         let mut custom_instr = Vec::new();
         if let Some(ref base) = self.config.extra_instructions {
@@ -2723,7 +3018,17 @@ impl SubagentRunner for HarnessSubagentSpawner {
                     .unwrap_or(&wt.id)
             );
             let _ = crate::worktree::WorktreeManager::commit_all_if_dirty(&wt.path, &commit_msg);
-            if spec.auto_merge {
+            let unfinished = match child.outcome {
+                TurnOutcome::StepLimit => Some("the subagent ran out of steps"),
+                TurnOutcome::ChecksFailed => Some("its edits fail the check"),
+                _ => None,
+            };
+            if let Some(why) = unfinished.filter(|_| spec.auto_merge) {
+                report.push_str(&format!(
+                    "\n\n<worktree_result>\nNot merged, because {why}. The work is kept in worktree {} on branch '{}'. Look at it with worktree_diff before you use worktree_merge.\n</worktree_result>",
+                    wt.id, wt.branch
+                ));
+            } else if spec.auto_merge {
                 if let Err(e) = self
                     .policy
                     .check_action(&crate::policy::ActionKind::WriteFile(wt.path.clone()))

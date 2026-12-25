@@ -198,6 +198,14 @@ impl ToolGate {
                 _ => {}
             }
         }
+        // Not after a tool that only looks, as the search takes a while in a large project.
+        let wrote_env = |key: &str| {
+            let path = args.get(key).and_then(Value::as_str);
+            path.is_some_and(|path| crate::secrets::is_env_file(std::path::Path::new(path)))
+        };
+        if matches!(name, "bash" | "code_execute" | "apply_patch") || wrote_env("path") {
+            crate::secrets::look_again();
+        }
         if let Some(safe) = crate::secrets::redact(&output.content, root) {
             output.content = safe;
         }

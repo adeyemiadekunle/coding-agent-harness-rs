@@ -163,6 +163,7 @@ struct State {
     accepts: bool,
     messages: Vec<String>,
     project: Option<PathBuf>,
+    mode: Option<crate::policy::PermissionMode>,
 }
 
 /// Handle to the turn of one agent, usable from any thread.
@@ -210,6 +211,15 @@ impl TurnControl {
     /// Messages that the model never saw, because the turn was stopped or failed.
     pub fn take_unsent(&self) -> Vec<String> {
         std::mem::take(&mut self.0.lock().unwrap().messages)
+    }
+
+    /// Changes what the running turn may do, from its next step on.
+    pub fn set_mode(&self, mode: crate::policy::PermissionMode) {
+        self.0.lock().unwrap().mode = Some(mode);
+    }
+
+    pub(crate) fn take_mode(&self) -> Option<crate::policy::PermissionMode> {
+        self.0.lock().unwrap().mode.take()
     }
 
     /// Messages for the next step. If there are none and the turn is `ending`, it takes no more.

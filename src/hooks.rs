@@ -3,10 +3,11 @@ use crate::sandbox::{build_sandboxed_command, SandboxMode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Lifecycle hook event points supported under `[[hooks]]` in `harness.toml`.
@@ -55,6 +56,10 @@ pub struct HookConfig {
     pub command: String,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Blocks the tool call or the prompt if the hook itself fails, such as when its script is
+    /// missing or takes too long. Otherwise that is only reported.
+    #[serde(default)]
+    pub required: bool,
 }
 
 impl HookConfig {
@@ -65,6 +70,7 @@ impl HookConfig {
             matcher: None,
             command: command.into(),
             timeout_secs: None,
+            required: false,
         }
     }
 
@@ -113,6 +119,8 @@ impl HookDecision {
 pub struct HookRunner {
     hooks: Vec<HookConfig>,
     passthrough_env: Vec<String>,
+    /// Hooks that failed, and those of them that nobody was told of yet.
+    failed: Arc<Mutex<(BTreeSet<String>, Vec<String>)>>,
 }
 
 impl HookRunner {
@@ -120,7 +128,25 @@ impl HookRunner {
         Self {
             hooks,
             passthrough_env,
+            failed: Default::default(),
         }
+    }
+
+    /// Notes a hook that failed. Each is reported once.
+    fn note_failure(&self, hook: &HookConfig, why: &str) {
+        let mut failed = self.failed.lock().unwrap();
+        if failed.0.insert(hook.command.clone()) {
+            let event = hook.event.as_str();
+            failed.1.push(format!(
+                "the {event} hook `{}` {why}, so it did not do its work",
+                hook.command
+            ));
+        }
+    }
+
+    /// The failures since the last call.
+    pub fn take_failures(&self) -> Vec<String> {
+        std::mem::take(&mut self.failed.lock().unwrap().1)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -174,6 +200,25 @@ impl HookRunner {
                 timeout,
             );
 
+            if !matches!(code, 0 | 2) {
+                let said = stderr.lines().find(|line| !line.trim().is_empty());
+                let said = said.map_or(String::new(), |line| {
+                    format!(": {}", line.trim().chars().take(200).collect::<String>())
+                });
+                let why = match code {
+                    TIMED_OUT => format!("took longer than {} seconds", timeout.as_secs()),
+                    code => format!("failed with exit code {code}{said}"),
+                };
+                self.note_failure(hook, &why);
+                if hook.required {
+                    decision.allow = false;
+                    decision.block_reason = Some(format!(
+                        "the hook `{}` {why}, and nothing may run without it",
+                        hook.command
+                    ));
+                    return decision;
+                }
+            }
             if code == 2 {
                 let reason = if !stderr.trim().is_empty() {
                     stderr.trim().to_string()
@@ -219,6 +264,8 @@ impl HookRunner {
     }
 }
 
+const TIMED_OUT: i32 = 124;
+
 fn run_hook_command(
     command: &str,
     workspace_root: &Path,
@@ -237,7 +284,7 @@ fn run_hook_command(
     };
     let payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
     match run_captured(cmd, Some(payload_bytes), timeout) {
-        Ok(run) if run.timed_out => (124, run.stdout, run.stderr),
+        Ok(run) if run.timed_out => (TIMED_OUT, run.stdout, run.stderr),
         Ok(run) => (
             run.status.and_then(|s| s.code()).unwrap_or(1),
             run.stdout,
@@ -325,6 +372,9 @@ impl AuditLogger {
         }
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
+        }
+        if let Some(root) = &self.workspace {
+            let _ = crate::own_files::base(root);
         }
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)

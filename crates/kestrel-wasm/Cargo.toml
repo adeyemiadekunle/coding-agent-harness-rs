@@ -2,6 +2,7 @@
 name = "kestrel-wasm"
 version = "0.9.2"
 edition = "2021"
+rust-version = "1.91"
 license = "MIT"
 repository = "https://github.com/adeyemiadekunle/kestrel"
 description = "WebAssembly (JS/TS) bindings for Kestrel browser and Edge integration"

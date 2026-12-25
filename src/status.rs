@@ -116,6 +116,42 @@ fn note_after(notes: u64) -> Duration {
     })
 }
 
+/// Whether text for this place may have colors: a terminal, unless the user wants none.
+fn has_colors(is_terminal: bool) -> bool {
+    is_terminal && !no_color()
+}
+
+/// See <https://no-color.org>.
+pub(crate) fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
+
+/// The text without its colors, if the place it goes to should have none.
+pub(crate) fn styled(text: String, to_stdout: bool) -> String {
+    let is_terminal = match to_stdout {
+        true => std::io::stdout().is_terminal(),
+        false => std::io::stderr().is_terminal(),
+    };
+    match has_colors(is_terminal) {
+        true => text,
+        false => without_styles(&text),
+    }
+}
+
+fn without_styles(text: &str) -> String {
+    let mut parts = text.split("\x1b[");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let end = part.find(|c: char| c.is_ascii_alphabetic());
+        match end {
+            Some(end) if part[end..].starts_with('m') => out.push_str(&part[end + 1..]),
+            // Something else, such as clearing the line.
+            _ => out.extend(["\x1b[", part]),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Style {
     /// One line that changes in place.
@@ -168,7 +204,7 @@ impl Line {
         if doing.style == Style::Notes {
             let due = note_after(doing.notes);
             if time >= due {
-                eprintln!(
+                say_err!(
                     "\x1b[2m[{}…{}]\x1b[0m",
                     fit(&doing.label, 100),
                     seconds(time)
@@ -187,7 +223,7 @@ impl Line {
         let label = fit(&doing.label, columns.saturating_sub(5 + seconds.len()));
         self.frame += 1;
         let frame = FRAMES[self.frame % FRAMES.len()];
-        eprint!("\r\x1b[2K\x1b[36m{frame}\x1b[0m \x1b[2m{label}…{seconds}\x1b[0m");
+        write_err!("\r\x1b[2K\x1b[36m{frame}\x1b[0m \x1b[2m{label}…{seconds}\x1b[0m");
         let _ = std::io::stderr().flush();
         self.drawn = true;
         Some(Duration::from_millis(120))
@@ -296,5 +332,11 @@ mod tests {
         assert_eq!([at(0), at(9), at(125)], ["", " 9s", " 2m 5s"]);
         let due: Vec<u64> = (0..5).map(|n| note_after(n).as_secs()).collect();
         assert_eq!(due, [10, 30, 60, 120, 180]);
+    }
+
+    #[test]
+    fn styles_can_be_left_out() {
+        let text = "\x1b[1;31m[error]\x1b[0m no\r\x1b[2K end";
+        assert_eq!(without_styles(text), "[error] no\r\x1b[2K end");
     }
 }

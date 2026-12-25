@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -20,7 +23,9 @@ jobs:
   changes:
     name: Find Affected Jobs
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
+      versions: ${{ steps.versions.outputs.changed }}
       lint: ${{ steps.jobs.outputs.lint }}
       unit: ${{ steps.jobs.outputs.unit }}
       integration: ${{ steps.jobs.outputs.integration }}
@@ -30,6 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           # A pull request is checked out as a merge commit, whose first parent is the base branch.
           fetch-depth: 2
       - id: jobs
@@ -42,14 +48,24 @@ jobs:
           else
             scripts/ci-changes.sh all | tee -a "$GITHUB_OUTPUT"
           fi
+      - id: versions
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          if git diff HEAD^1 HEAD -- Cargo.toml | grep -q '^+version = '; then
+            echo changed=true >> "$GITHUB_OUTPUT"
+          fi
 
   lint-and-docs:
     name: Lint, Format & Docs
     needs: changes
     if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
@@ -66,14 +82,63 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps
+      - name: Check That Every Package Has the Same Version
+        run: scripts/check-versions.sh
+      # A change that can break Rust programs needs a new second number, such as 0.10 after 0.9.
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        if: needs.changes.outputs.versions == 'true'
+        with:
+          tool: cargo-semver-checks
+      - name: Compare the Rust API with the Version on crates.io
+        if: needs.changes.outputs.versions == 'true'
+        run: cargo semver-checks -p kestrel-code-core -p kestrel-code -p kestrel-sdk
+
+  # The tests run there every night; see cross-platform.yml.
+  windows:
+    name: Compile on Windows
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: windows-check
+      - run: cargo check --workspace --all-targets
+
+  oldest-rust:
+    name: Compile with the Oldest Supported Rust
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: oldest-rust
+      - name: Check with the Version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" check --workspace --lib --bins
 
   unit-and-doctests:
     name: Unit Tests & Doc-Tests
     needs: changes
     if: needs.changes.outputs.unit == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -88,8 +153,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.integration == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -121,8 +189,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
@@ -159,8 +230,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.bench == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -180,9 +254,13 @@ jobs:
     name: Node/TS & Python SDK E2E Tests
     needs: changes
     if: needs.changes.outputs.sdk == 'true'
-    runs-on: ubuntu-latest
+    # Newer ones have no Python 3.9.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -204,13 +282,32 @@ jobs:
           KESTREL_BIN: ${{ github.workspace }}/target/debug/kestrel
           PYTHONPATH: ${{ github.workspace }}/sdks/python/src
         run: python -m unittest discover -s sdks/python/tests -v
+      - name: Check the Types of the Node SDK
+        run: npx --yes --package typescript@5.9.3 tsc --project sdks/node/type-check
+      # The oldest versions that the packages say they support.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '18'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.9'
+      - name: Run Both on the Oldest Supported Versions
+        env:
+          KESTREL_BIN: ${{ github.workspace }}/target/debug/kestrel
+          PYTHONPATH: ${{ github.workspace }}/sdks/python/src
+        run: |
+          node --test sdks/node/test/sdk.test.mjs
+          python -m unittest discover -s sdks/python/tests
 
   ci-gate:
     name: CI / All Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs:
       - changes
       - lint-and-docs
+      - windows
+      - oldest-rust
       - unit-and-doctests
       - integration-tests
       - wasm-target
@@ -235,6 +332,8 @@ jobs:
           }
           check changes "${{ needs.changes.result }}" true
           check lint-and-docs "${{ needs.lint-and-docs.result }}" "${{ needs.changes.outputs.lint }}"
+          check windows "${{ needs.windows.result }}" "${{ needs.changes.outputs.lint }}"
+          check oldest-rust "${{ needs.oldest-rust.result }}" "${{ needs.changes.outputs.lint }}"
           check unit-and-doctests "${{ needs.unit-and-doctests.result }}" "${{ needs.changes.outputs.unit }}"
           check integration-tests "${{ needs.integration-tests.result }}" "${{ needs.changes.outputs.integration }}"
           check wasm-target "${{ needs.wasm-target.result }}" "${{ needs.changes.outputs.wasm }}"

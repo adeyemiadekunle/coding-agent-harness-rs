@@ -1,16 +1,27 @@
+#[doc(hidden)]
 pub mod bash_tool;
 pub mod custom_tools;
+#[doc(hidden)]
 pub mod fs_tools;
 pub mod gate;
+#[doc(hidden)]
 pub mod mcp_tools;
+#[doc(hidden)]
 pub mod memory_tools;
+#[doc(hidden)]
 pub mod patch;
+#[doc(hidden)]
 pub mod plan_tool;
+#[doc(hidden)]
 pub mod search_tools;
+#[doc(hidden)]
 pub mod skill_tools;
 pub mod subagent_tool;
+#[doc(hidden)]
 pub mod task_tools;
+#[doc(hidden)]
 pub mod web_tools;
+#[doc(hidden)]
 pub mod worktree_tools;
 
 use crate::checkpoint::CheckpointManager;

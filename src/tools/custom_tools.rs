@@ -3,7 +3,6 @@ use crate::llm::types::ToolDefinition;
 use crate::paths::PathExt;
 use crate::policy::ActionKind;
 use crate::process::run_captured;
-use crate::sandbox::build_sandboxed_command;
 use crate::tools::{truncate_keeping_all, Tool, ToolContext, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -264,13 +263,10 @@ impl Tool for DeclarativeUserTool {
                     return ToolOutput::err(e.to_string());
                 }
             }
-            let mut cmd = match build_sandboxed_command(
-                &cmd_str,
-                &ctx.policy.canonical_root,
-                &ctx.policy.canonical_root,
-                ctx.policy.sandbox_mode,
-                &ctx.policy.sandbox_passthrough_env,
-            ) {
+            let mut cmd = match ctx
+                .policy
+                .shell(&cmd_str, &ctx.policy.canonical_root, false)
+            {
                 Ok(c) => c,
                 Err(e) => return ToolOutput::err(format!("sandbox setup failed: {e}")),
             };

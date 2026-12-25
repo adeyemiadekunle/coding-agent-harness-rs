@@ -31,6 +31,11 @@ export const PAGES: Record<string, Page> = {
     description: "Use the Kestrel coding agent from Node.js, Python, Rust, the browser, or any other language.",
     markdown: () => read("code.md"),
   },
+  api: {
+    title: "For any language",
+    description: "The methods, events and addresses of kestrel serve, for using Kestrel from any programming language.",
+    markdown: () => read("api.md"),
+  },
   changelog: {
     title: "Changelog",
     description: "What is new, changed and fixed in each version of Kestrel.",

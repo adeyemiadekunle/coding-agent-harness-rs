@@ -1,0 +1,141 @@
+`kestrel serve` lets a program in any language use Kestrel. For Node.js, Python and Rust there are [ready-made packages](../code/), and other apps can use its tools [over MCP](../mcp/#use-kestrel-from-another-app).
+
+| Command | For |
+|---|---|
+| `kestrel serve --stdio` | A program that starts Kestrel itself. It can do everything described here |
+| `kestrel serve --http 127.0.0.1:7788` | Requests over HTTP. [A part of it](#over-http) works there |
+| `kestrel run "…" --json-events` | One task. It prints an [event](#events) per line |
+
+`--workspace`, `--model` and `--mode` choose the project, the model and what Kestrel may do. This page describes version 0.10.0.
+
+## Send a request
+
+With `--stdio`, write a [JSON-RPC 2.0](https://www.jsonrpc.org/specification) message on one line, and read the answers line by line. Messages with a `Content-Length` header, as language servers use them, work too.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"session.prompt","params":{"prompt":"Fix the failing tests"}}
+```
+
+While Kestrel works, it sends notifications with the method `harness/event`. Their `params` are the [events](#events). The answer has the `id` of your request:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"reply":"The tests pass now.","stopped":false,"unsent":[]}}
+```
+
+## The conversation
+
+A `?` marks what you can leave out.
+
+| Method | Parameters | Result |
+|---|---|---|
+| `session.prompt` | `prompt`, `expand_commands?` (default true: a `/command` stands for its text), `queue?` (wait for the running turn instead of failing) | `reply`, `stopped`, `usage`, `estimated_cost_usd`, `turns_completed`, `session_id`, `unsent` (messages that the model never saw) |
+| `session.steer` | `message`, for the running turn | `accepted` |
+| `session.stop` | | `stopped`: whether a turn was running |
+| `session.switch_model` | `model`, `base_url?`, `api_key?`, `queue?` | `model`, `context_window`, `base_url` |
+| `session.diff` | | `diffs`: a line for each file that the last turn changed |
+| `session.undo` | | `restored`, `changed_during_commands`, `copies` |
+| `session.redo` | | `restored` |
+| `codemode.exec` | `code`, `dry_run?`, `atomic?` | `content`, `is_error` |
+
+`usage` and `estimated_cost_usd` count the whole session. `session.set_execution_mode` does nothing any more, and is only there for old programs.
+
+## The project
+
+| Method | Parameters | Result |
+|---|---|---|
+| `harness.info` | | `version`, `session_id`, `model`, `permission_mode`, `workspace` |
+| `models.list` | `provider?` | `models` |
+| `skills.list` | `query?` | `skills` |
+| `skills.load` | `name` | `name`, `description`, `source`, `body`, `resources` |
+| `skills.read_resource` | `name`, `path` | `content` |
+| `plugins.list` | | `plugins` |
+| `commands.list` | | `commands` |
+| `commands.expand` | `input`, such as `/review src` | `name`, `prompt`, `images?` |
+| `memory.save` | `content`, `key?`, `tags?`, `scope?` (`workspace` or `global`), `importance?` (default 3) | The entry |
+| `memory.search` | `query`, `scope?`, `limit?` | `hits` |
+| `memory.list` | `scope?` | `entries` |
+| `memory.delete` | `id_or_key`, `scope?` | `deleted` |
+| `worktree.list` | | `worktrees` |
+| `worktree.create` | `label?`, `base?` | The worktree |
+| `worktree.diff` | `id` | `diff` |
+| `worktree.merge` | `id`, `cleanup?` (default true) | What was merged |
+| `worktree.remove` | `id`, `force?` (default true) | `removed` |
+| `intel.repo_map` | `query?`, `max_tokens?` (default 1024) | `repo_map` |
+| `intel.diagnostics` | `command?` | What a compile check of the project found |
+| `bench.run` | `iterations?` | How fast Kestrel is on this computer |
+
+These also work while a turn runs.
+
+## Your own tools
+
+`tools.register` gives the model a tool that runs in your program: `name`, `description`, `parameters?` (a JSON Schema) and `read_only?`. A tool that is `read_only` runs without approval.
+
+When the model calls it, Kestrel sends you a request, `tool.invoke`. Answer it within 60 seconds:
+
+```json
+{"jsonrpc":"2.0","id":"cb-1","method":"tool.invoke","params":{"name":"ticket_lookup","arguments":{"id":"42"}}}
+{"jsonrpc":"2.0","id":"cb-1","result":{"content":"Ticket 42 is open","is_error":false}}
+```
+
+## Events
+
+Each has a `type`. New versions can add types and fields, so skip what you do not know.
+
+| `type` | Fields | |
+|---|---|---|
+| `step_started` | `step`, `max_steps`, `model` | The model is asked |
+| `status` | `activity`, `detail` | What Kestrel is doing, such as `thinking` or `running_tool` |
+| `text_delta`, `thinking_delta` | `text` | The next part of the reply, or of the model's thoughts |
+| `reply_discarded` | | The text of this step so far is void, as it starts again |
+| `tool_call_requested` | `id`, `name`, `arguments` | |
+| `tool_call_completed` | `id`, `name`, `is_error`, `preview`, `duration_ms` | |
+| `edits_checked` | `passed`, `report` | Whether the edited code compiles |
+| `context_compacted` | `before_est_tokens`, `after_est_tokens` | Earlier messages were replaced by a summary |
+| `retry_scheduled` | `attempt`, `wait_ms`, `reason` | A request failed and is sent again |
+| `model_failover` | `from`, `to`, `reason` | Another model took over |
+| `fallback_activated` | `reason` | |
+| `architect_plan_generated` | `model`, `plan_preview` | The plan of the planner model |
+| `steered`, `steering_blocked` | `text`, or `reason` | The model got your message, or a hook refused it |
+| `notice` | `text` | Something you should know, such as a hook that failed |
+| `subagent` | `id`, `role`, `event` | An event of a subagent |
+| `turn_stopped` | | |
+| `turn_finished` | `steps`, `usage`, `cost_usd`, `outcome`, `session_id` | `outcome` is `finished`, `step_limit`, `checks_failed` or `stopped` |
+
+`kestrel run` ends with code 0 when the task is done, 3 when it ran out of steps, and 1 when it failed.
+
+## Errors
+
+| Code | |
+|---|---|
+| -32700 | Not JSON |
+| -32601 | There is no such method |
+| -32602 | A parameter is missing or wrong |
+| -32000 | It failed; the message says why |
+| -32004 | There is no such skill or command |
+| -32009 | A turn is running |
+| -32010 | Not run, because the turn it waited for was stopped |
+
+## Over HTTP
+
+Every request needs the header `Authorization: Bearer <token>`, except `/health`. Kestrel prints the token when it starts, or you set it in `KESTREL_HTTP_TOKEN`. Parameters go into a JSON body and are the same as above. An error has a status of 400 or more, and the body `{"error":"…"}`.
+
+| Address | Like |
+|---|---|
+| `GET /health` | Whether it runs |
+| `POST /v1/prompt` | `session.prompt`. With the header `Accept: text/event-stream`, it answers with the events, followed by one named `done` that has the result. They all come at the end |
+| `POST /v1/codemode` | `codemode.exec` |
+| `GET /v1/models` | `models.list`. With `?live=true`, it asks the providers that you have keys for |
+| `GET /v1/skills` | `skills.list` |
+| `GET /v1/plugins` | `plugins.list` |
+| `GET /v1/commands` | `commands.list` |
+| `POST /v1/commands/expand` | `commands.expand` |
+| `GET /v1/memory` | `memory.list` |
+| `POST /v1/memory` | `memory.save` |
+| `GET /v1/worktrees` | `worktree.list` |
+| `POST /v1/repo-map` | `intel.repo_map` |
+
+```bash
+curl http://127.0.0.1:7788/v1/prompt \
+  -H "Authorization: Bearer $KESTREL_HTTP_TOKEN" \
+  -d '{"prompt":"What does this project do?"}'
+```

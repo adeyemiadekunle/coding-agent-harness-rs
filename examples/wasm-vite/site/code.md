@@ -80,12 +80,4 @@ The [demo on this site](../) is a whole coding agent made with it. [Its source](
 
 ## Any other language
 
-Start `kestrel serve` and connect to it:
-
-| Command | For |
-|---|---|
-| `kestrel serve --stdio` | A program that starts Kestrel itself, and speaks JSON-RPC |
-| `kestrel serve --http 127.0.0.1:7788` | Requests over HTTP. Each needs the token that Kestrel prints when it starts, or that you set in `KESTREL_HTTP_TOKEN` |
-| `kestrel serve --mcp` | [Programs that use MCP servers](../mcp/#use-kestrel-from-another-app) |
-
-For a single task, `kestrel run "…" --json-events` prints one line of JSON for each thing that happens.
+`kestrel serve` answers requests of other programs, over its input and output or over HTTP, and `kestrel run "…" --json-events` prints one line of JSON for each thing that happens. [All methods, events and addresses](../api/)

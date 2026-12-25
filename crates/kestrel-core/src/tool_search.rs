@@ -55,6 +55,18 @@ struct PortableEntry {
     doc_len: f64,
 }
 
+impl PortableEntry {
+    fn hit(&self, score: f64) -> VmToolSearchHit {
+        VmToolSearchHit {
+            name: self.definition.name.clone(),
+            score,
+            signature: self.ts_signature.clone(),
+            description: self.definition.description.clone(),
+            parameters: self.definition.parameters.clone(),
+        }
+    }
+}
+
 /// WASM-portable Okapi BM25 + Regex inverted-index catalog over `ToolDefinition`s.
 #[derive(Default)]
 pub struct PortableToolCatalog {
@@ -167,6 +179,27 @@ impl PortableToolCatalog {
         self.by_name.contains_key(name)
     }
 
+    /// The place of a tool in the list that the catalog was built from.
+    pub fn position(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+
+    /// The tools a query lists by name, and nothing else.
+    fn named(&self, query: &str) -> Option<Vec<VmToolSearchHit>> {
+        let names = query.strip_prefix("select:").unwrap_or(query);
+        names
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|name| name.trim_matches(['`', '"', '\'']))
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                let name = name.strip_prefix("tools.").unwrap_or(name);
+                Some(self.entries[*self.by_name.get(name)?].hit(100.0))
+            })
+            .collect()
+    }
+
+    /// Finds tools by exact names, or with a regular expression (`regex:<pat>` or `/<pat>/`), or by
+    /// keywords (Okapi BM25 with `k1=1.5, b=0.75`).
     pub fn search(&self, query: &str, limit: usize) -> Vec<VmToolSearchHit> {
         let trimmed = query.trim();
         let limit = limit.clamp(1, 50);
@@ -176,14 +209,12 @@ impl PortableToolCatalog {
                 .entries
                 .iter()
                 .take(limit)
-                .map(|e| VmToolSearchHit {
-                    name: e.definition.name.clone(),
-                    score: 1.0,
-                    signature: e.ts_signature.clone(),
-                    description: e.definition.description.clone(),
-                    parameters: e.definition.parameters.clone(),
-                })
+                .map(|e| e.hit(1.0))
                 .collect();
+        }
+
+        if let Some(hits) = self.named(trimmed) {
+            return hits;
         }
 
         let regex_pat = trimmed
@@ -216,16 +247,7 @@ impl PortableToolCatalog {
                 hits.truncate(limit);
                 return hits
                     .into_iter()
-                    .map(|(idx, score)| {
-                        let e = &self.entries[idx];
-                        VmToolSearchHit {
-                            name: e.definition.name.clone(),
-                            score,
-                            signature: e.ts_signature.clone(),
-                            description: e.definition.description.clone(),
-                            parameters: e.definition.parameters.clone(),
-                        }
-                    })
+                    .map(|(idx, score)| self.entries[idx].hit(score))
                     .collect();
             }
         }
@@ -266,16 +288,38 @@ impl PortableToolCatalog {
 
         touched
             .into_iter()
-            .map(|idx| {
-                let e = &self.entries[idx];
-                VmToolSearchHit {
-                    name: e.definition.name.clone(),
-                    score: scores[idx],
-                    signature: e.ts_signature.clone(),
-                    description: e.definition.description.clone(),
-                    parameters: e.definition.parameters.clone(),
-                }
-            })
+            .map(|idx| self.entries[idx].hit(scores[idx]))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tools_are_found_by_name_and_in_any_script() {
+        let tool = |name: &str, description: &str| ToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            parameters: json!({ "type": "object" }),
+        };
+        let catalog = PortableToolCatalog::build(vec![
+            tool("read_file", "Read a file"),
+            tool("write_file", "Write a file"),
+            tool("погода", "Показывает прогноз погоды"),
+        ]);
+        let names = |query: &str| -> Vec<String> {
+            let hits = catalog.search(query, 1).into_iter();
+            hits.map(|hit| hit.name).collect()
+        };
+        assert_eq!(
+            names("write_file, `tools.read_file`"),
+            ["write_file", "read_file"]
+        );
+        assert_eq!(names("select:read_file"), ["read_file"]);
+        assert_eq!(names("прогноз"), ["погода"]);
+        assert_eq!(catalog.position("write_file"), Some(1));
     }
 }

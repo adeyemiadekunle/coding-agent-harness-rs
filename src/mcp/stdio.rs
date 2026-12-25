@@ -1,14 +1,14 @@
 //! MCP servers that run on this computer: starting them, talking to them, and replacing one that
 //! has stopped or is stuck.
 
-use super::{read_jsonrpc_message, write_jsonrpc_message};
+use super::{read_jsonrpc_message, write_in_background, write_jsonrpc_message, NotJson};
 use crate::sandbox::is_secret_env_var;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufReader;
 use std::ops::Deref;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -70,9 +70,23 @@ impl Launch {
         // Read on a thread, so that waiting for an answer can have an end.
         let requests = Arc::new(Mutex::new(Some(HashMap::new())));
         let use_content_length = Arc::new(AtomicBool::new(false));
+        let stray = Arc::new(Mutex::new(None));
+        let closed = requests.clone();
+        let stdin = write_in_background(stdin, move || *closed.lock().unwrap() = None);
         let (open, saw_length) = (requests.clone(), use_content_length.clone());
+        let first_stray = stray.clone();
         std::thread::spawn(move || {
-            while let Ok((message, length)) = read_jsonrpc_message(&mut stdout) {
+            loop {
+                let (message, length) = match read_jsonrpc_message(&mut stdout) {
+                    Ok(message) => message,
+                    // Such as a banner, which should not be there but does no harm.
+                    Err(e) if e.is::<NotJson>() => {
+                        let text = e.downcast::<NotJson>().map(|e| e.0).unwrap_or_default();
+                        first_stray.lock().unwrap().get_or_insert(text);
+                        continue;
+                    }
+                    Err(_) => break,
+                };
                 if length {
                     saw_length.store(true, Ordering::Relaxed);
                 }
@@ -90,7 +104,8 @@ impl Launch {
         Ok(StdioSession {
             _group: crate::process::register_group(child.id()),
             child: Mutex::new(child),
-            stdin: Mutex::new(stdin),
+            stdin,
+            stray,
             requests,
             use_content_length,
         })
@@ -107,7 +122,9 @@ enum Request {
 /// One running copy of a server.
 pub(super) struct StdioSession {
     child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
+    stdin: mpsc::Sender<Vec<u8>>,
+    /// The first line it wrote that is not a message. It may say why the server stopped.
+    stray: Arc<Mutex<Option<String>>>,
     /// `None` once the server has stopped.
     requests: Arc<Mutex<Option<HashMap<u64, Request>>>>,
     use_content_length: Arc<AtomicBool>,
@@ -126,7 +143,16 @@ impl Drop for StdioSession {
 impl StdioSession {
     pub fn write(&self, message: &Value) -> Result<()> {
         let use_cl = self.use_content_length.load(Ordering::Relaxed);
-        write_jsonrpc_message(&mut *self.stdin.lock().unwrap(), message, use_cl)
+        let mut bytes = Vec::new();
+        write_jsonrpc_message(&mut bytes, message, use_cl)?;
+        self.stdin.send(bytes).map_err(|_| self.stopped())
+    }
+
+    fn stopped(&self) -> anyhow::Error {
+        match self.stray.lock().unwrap().as_ref() {
+            Some(said) => anyhow::anyhow!("the MCP server has stopped. It wrote: {said}"),
+            None => anyhow::anyhow!("the MCP server has stopped"),
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -169,7 +195,7 @@ impl StdioSession {
         let (sender, answer) = mpsc::channel();
         match self.requests.lock().unwrap().as_mut() {
             Some(requests) => requests.insert(id, Request::Waiting(sender)),
-            None => bail!("the MCP server has stopped"),
+            None => return Err(self.stopped()),
         };
         let sent = self.write(request);
         let answer = match sent {
@@ -191,7 +217,7 @@ impl StdioSession {
         };
         sent?;
         if !is_there {
-            bail!("the MCP server has stopped");
+            return Err(self.stopped());
         }
         let _ = self.write(&json!({
             "jsonrpc": "2.0",
