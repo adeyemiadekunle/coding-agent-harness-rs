@@ -49,6 +49,7 @@ fn harness(dir: &Path, mode: PermissionMode, approval: Arc<dyn ApprovalHandler>)
 }
 
 fn sandboxed() -> bool {
+    kestrel::sandbox::use_helper(Path::new(env!("CARGO_BIN_EXE_kestrel")));
     kestrel::sandbox::os_sandbox_available()
 }
 
@@ -117,7 +118,6 @@ fn a_command_gets_the_network_only_if_the_user_allows_it() {
     assert!(h.policy.check_command(&command, true).is_err());
 }
 
-#[cfg(unix)]
 #[test]
 fn the_network_does_not_open_the_rest_of_the_sandbox() {
     if !sandboxed() {

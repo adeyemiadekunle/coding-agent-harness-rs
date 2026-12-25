@@ -2,6 +2,7 @@ use kestrel_sdk::{HeadlessHarness, PermissionMode, ToolOutput};
 use serde_json::json;
 
 fn main() -> anyhow::Result<()> {
+    kestrel_sdk::confine_if_asked(); // for the sandbox on Windows
     let cwd = std::env::current_dir()?;
     let mut sdk = HeadlessHarness::builder(&cwd)
         .model("mock://echo")

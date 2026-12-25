@@ -174,7 +174,7 @@ Keys are saved in the macOS Keychain, Windows Credential Manager or Linux Secret
 | `workspace-write` | Changes files in the project and runs commands, without asking (default). Asks before a command uses the network |
 | `interactive` | Asks before each change and command |
 
-On macOS, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network unless you allow it. If you start Kestrel in a subfolder or a linked worktree of a Git repository, they can also commit to it, but not change its settings and hooks. They can read most of your files, but not the keys in `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.gnupg` and the macOS Keychain, except for programs such as `git` and `aws` that you allow to use the network. Windows has no sandbox yet, so consider `interactive` there. `kestrel doctor` shows whether yours works. Kestrel's API keys are kept from commands on every system. So are `GH_TOKEN` and `GITHUB_TOKEN`, except for `gh` when you allow it to use the network. Without a sandbox, sign in with `gh auth login` instead. Every tool call is logged in `.kestrel/audit.jsonl`.
+On macOS, on Windows, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network unless you allow it. [Windows cannot fully keep the last part](#the-sandbox-on-windows). If you start Kestrel in a subfolder or a linked worktree of a Git repository, they can also commit to it, but not change its settings and hooks. They can read most of your files, but not the keys in `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.gnupg` and the macOS Keychain, except for programs such as `git` and `aws` that you allow to use the network. `kestrel doctor` shows whether yours works. Commands do not get Kestrel's API keys, and neither do they get `GH_TOKEN` and `GITHUB_TOKEN`, except for `gh` when you allow it to use the network. Without a sandbox, sign in with `gh auth login` instead. Every tool call is logged in `.kestrel/audit.jsonl`.
 
 When a command needs the network, such as `npm install`, Kestrel asks you. Without anyone to ask, as with `kestrel run` in a script, it is refused. You can decide in advance about individual commands:
 
@@ -191,6 +191,18 @@ Rules catch accidents. They cannot stop a command that is written in another way
 If a command needs more, name it in your own settings: `sandbox_writable = ["~/.gradle"]` for a folder outside of the project, `sandbox_readable = ["~/.ssh"]` to sign commits with an SSH key, and `sandbox_localhost = true` for tests that start a server on macOS.
 
 A command with network access can also save packages in the cache of the package manager, where other projects use them. It can send away what it can read, and reach other programs on your computer, so allow only those you know.
+
+#### The sandbox on Windows
+
+It needs no administrator, only [Git for Windows](https://git-scm.com/download/win) and a project on a disk with NTFS. There are differences to the other systems:
+
+- **The network is not closed to every program.** Most programs, such as `npm`, `pip`, `git` and `curl`, have none until you allow it. But a program can get around that, and some do without meaning to, such as scripts for Node.js and PowerShell that open a website. If that matters, use `interactive`.
+- **Passwords in Windows Credential Manager can be read** by every program that you run, and by commands too. Kestrel's own keys are there.
+- A command that may read its keys, such as `git push` when you allow it, can read those of the other programs too.
+- Kestrel marks the files of your project, so that commands may change them, which takes a moment in a large project. The marks change nothing for your other programs. To take them away, run `icacls . /setintegritylevel "(OI)(CI)M" /t` in the project.
+- Commands use a copy of Git's shell, about 120 MB in `%LOCALAPPDATA%\kestrel\sandbox`.
+- What a command leaves running ends with it. For a server, the model starts a background task.
+- Commands do not run if you start Kestrel in your home folder, as they could then change everything in it.
 
 A project's own `kestrel.toml` can start programs, so those settings stay off until you have read the file and run `kestrel trust` there.
 

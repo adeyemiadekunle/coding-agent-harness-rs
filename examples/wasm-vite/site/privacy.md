@@ -19,7 +19,7 @@ Kestrel talks straight to the services that you set up:
 - **Web pages and web search** are only used if you set `web = true`. A search goes to the company of your model (Anthropic, OpenAI or Google), or to Brave if you give Kestrel a key for it. Google keeps what it needs for a search for 30 days. An address can carry text from your project, so Kestrel asks before it opens a website that you have not allowed. It does not ask before a search.
 - **The browser** that Kestrel tries web apps with has an empty profile, and is not signed in to anything. It only loads your project's files, `localhost` if you allow it, and the websites you allow. What the pages show, screenshots included, goes to the model.
 - **MCP servers, plugins, hooks and your own tools** get what they are called with. You choose which ones to add.
-- **Commands** that Kestrel runs for you, such as `npm install`, can use the network only if you allow it, on macOS and on Linux with `bubblewrap`. Elsewhere, on Windows for example, there is no sandbox, so they always can.
+- **Commands** that Kestrel runs for you, such as `npm install`, can use the network only if you allow it, on macOS and on Linux with `bubblewrap`. On Windows this holds for most programs, but some get around it. Without a sandbox, they always can.
 
 Kestrel replaces the API keys it knows, and the values in `.env` files, before the model sees the output of a tool. This stops accidents, but it cannot find every secret.
 

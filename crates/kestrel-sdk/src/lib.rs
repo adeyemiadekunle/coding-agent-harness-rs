@@ -1,5 +1,8 @@
 //! Headless Rust SDK for embedding `kestrel` into services,
 //! CI pipelines, IDE extensions, and custom developer tools.
+//!
+//! Call [`confine_if_asked`] first in your `main`. On Windows there is no sandbox for commands
+//! without it.
 
 use anyhow::Result;
 pub use kestrel::agent::{
@@ -25,7 +28,7 @@ pub use kestrel::policy::{
     AnswerHandler, ApprovalHandler, PermissionMode, Question, WorkspacePolicy,
 };
 pub use kestrel::router::ModelRouter;
-pub use kestrel::sandbox::SandboxMode;
+pub use kestrel::sandbox::{confine_if_asked, SandboxMode};
 use kestrel::server::{handle_http_daemon_request, handle_jsonrpc_line};
 pub use kestrel::skills::{SkillManager, SkillRecord, SkillSource};
 pub use kestrel::tasks::{BackgroundTaskManager, BackgroundTaskState, TaskSummary};

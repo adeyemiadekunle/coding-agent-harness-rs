@@ -12,7 +12,8 @@
 default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "workspace-write"
 # "auto" uses the sandbox if this computer has one. "os-enforced" runs no commands without it.
-# "env-scrub" only hides keys from commands, and "none" does not even do that.
+# "env-scrub" only hides keys from commands, and "none" does not even do that. On Windows, the sandbox
+# cannot take the network away from every program.
 sandbox_mode = "auto"
 max_steps = 50
 # Stop when a session, with its subagents, has cost this many US dollars. Kestrel estimates that from

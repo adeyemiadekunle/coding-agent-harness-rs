@@ -18,7 +18,8 @@ pub enum SandboxMode {
     Auto,
     /// Scrub secret API keys/tokens from child environment without OS kernel wrapper.
     EnvScrub,
-    /// Require OS kernel sandbox (`sandbox-exec` on macOS, `bwrap` on Linux); fail closed if unavailable.
+    /// Require OS kernel sandbox (`sandbox-exec` on macOS, `bwrap` on Linux, integrity levels on Windows, which
+    /// cannot take the network away from every program); fail closed if unavailable.
     OsEnforced,
     /// Disable sandboxing and environment scrubbing.
     None,
@@ -118,8 +119,33 @@ fn is_secret_env(key: &str, value: &str) -> bool {
     is_secret_env_var(key) || !is_proxy && has_login().unwrap_or(false)
 }
 
-/// Probes once whether the OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) works here. It
-/// may not, for instance inside another sandbox or a container.
+/// Has to come first in `main` of a program that runs commands in the sandbox on Windows, where the
+/// program starts itself again to confine one: if this is such a start, it does that and never
+/// returns. Without this call, there is no sandbox there. Does nothing on other systems.
+pub fn confine_if_asked() {
+    #[cfg(windows)]
+    crate::windows_sandbox::confine_if_asked();
+}
+
+/// Names another program that calls [`confine_if_asked`], such as `kestrel.exe`, to confine commands
+/// on Windows. Has to be the same version.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn use_helper(program: &Path) {
+    #[cfg(windows)]
+    crate::windows_sandbox::use_helper(program);
+}
+
+/// Where commands in the sandbox can keep temporary files.
+pub(crate) fn temp_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(dir) = crate::windows_sandbox::temp_dir() {
+        return dir;
+    }
+    std::env::temp_dir()
+}
+
+/// Probes once whether the OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux, integrity levels
+/// on Windows) works here. It may not, for instance inside another sandbox or a container.
 pub fn os_sandbox_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -139,6 +165,7 @@ pub fn os_sandbox_available() -> bool {
                 protect_git: false,
                 network: false,
                 localhost: false,
+                caches: Vec::new(),
                 private: Private::default(),
             };
             Command::new("bwrap")
@@ -147,11 +174,24 @@ pub fn os_sandbox_available() -> bool {
                 .output()
                 .is_ok_and(|o| o.status.success())
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            crate::windows_sandbox::problem().is_none()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             false
         }
     })
+}
+
+/// Why there is no sandbox here, if that is known.
+#[doc(hidden)]
+pub fn problem() -> Option<&'static str> {
+    #[cfg(windows)]
+    return crate::windows_sandbox::problem();
+    #[cfg(not(windows))]
+    None
 }
 
 /// Whether commands run in the OS sandbox with this setting, or not at all.
@@ -356,10 +396,35 @@ const NO_RETRIES: &[(&str, &str)] = &[
 /// programs it names, such as Git, which needs `~/.ssh` to push.
 #[derive(Debug, Default)]
 pub(crate) struct Private {
-    #[cfg_attr(windows, allow(dead_code))]
-    folders: Vec<PathBuf>,
-    #[cfg_attr(windows, allow(dead_code))]
-    readable: Vec<PathBuf>,
+    pub folders: Vec<PathBuf>,
+    pub readable: Vec<PathBuf>,
+    /// Those that the user's settings open for all commands.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub open: Vec<PathBuf>,
+    /// Whether the command may read those of a program that it names.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub is_used: bool,
+}
+
+/// Where keys are, in the home folder. Two of them are only on Windows.
+const KEY_FOLDERS: [&str; 9] = [
+    ".ssh",
+    ".gnupg",
+    "AppData/Roaming/gnupg",
+    ".aws",
+    ".azure",
+    ".config/gcloud",
+    "AppData/Roaming/gcloud",
+    ".kube",
+    KEYCHAINS,
+];
+
+/// Those that there are.
+#[cfg(windows)]
+pub(crate) fn key_folders() -> Vec<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let dirs = KEY_FOLDERS.iter().map(|name| home.join(name).canonical());
+    dirs.flatten().filter(|dir| dir.is_dir()).collect()
 }
 
 impl Private {
@@ -399,19 +464,26 @@ impl Private {
             "fastlane",
         ]);
         let mut found = Self::default();
-        for (name, is_used) in [
-            (".ssh", ssh),
-            (".gnupg", uses(&["gpg"])),
-            (".aws", cloud),
-            (".azure", cloud),
-            (".config/gcloud", cloud),
-            (".kube", cloud),
-            (KEYCHAINS, keychain),
-        ] {
+        let gpg = uses(&["gpg"]);
+        for name in KEY_FOLDERS {
+            let is_used = match name {
+                ".ssh" => ssh,
+                ".gnupg" | "AppData/Roaming/gnupg" => gpg,
+                KEYCHAINS => keychain,
+                _ => cloud,
+            };
             let Ok(dir) = home.join(name).canonical() else {
                 continue;
             };
-            if is_used || !dir.is_dir() || allowed.iter().any(|a| dir.starts_with(a)) {
+            if !dir.is_dir() {
+                continue;
+            }
+            if allowed.iter().any(|a| dir.starts_with(a)) {
+                found.open.push(dir);
+                continue;
+            }
+            if is_used {
+                found.is_used = true;
                 continue;
             }
             found
@@ -481,11 +553,19 @@ fn package_caches(command: &str) -> Vec<PathBuf> {
     let mentions = |names: &[&str]| mentions(command, names);
     let mut found = Vec::new();
     if mentions(&["npm", "npx"]) {
-        found.push(own("npm_config_cache", home.join(".npm")));
+        let usual = if cfg!(windows) {
+            cache.join("npm-cache")
+        } else {
+            home.join(".npm")
+        };
+        found.push(own("npm_config_cache", usual));
     }
     if mentions(&["pnpm"]) {
         found.extend([home.join("Library/pnpm/store"), cache.join("pnpm")]);
         found.push(home.join(".local/share/pnpm/store"));
+        if cfg!(windows) {
+            found.extend(["pnpm/store", "pnpm-cache"].map(|dir| cache.join(dir)));
+        }
     }
     if mentions(&["yarn"]) {
         found.extend([
@@ -506,7 +586,11 @@ fn package_caches(command: &str) -> Vec<PathBuf> {
         found.push(cache.join("pip"));
     }
     if mentions(&["uv", "uvx"]) {
-        found.extend([cache.join("uv"), home.join(".cache/uv")]);
+        if cfg!(windows) {
+            found.push(cache.join("uv/cache"));
+        } else {
+            found.extend([cache.join("uv"), home.join(".cache/uv")]);
+        }
     }
     if mentions(&["go"]) {
         found.push(own("GOPATH", home.join("go")).join("pkg"));
@@ -560,6 +644,9 @@ pub fn describe(mode: SandboxMode) -> &'static str {
         SandboxMode::EnvScrub => {
             "keys only (commands can change any of your files and use the network)"
         }
+        _ if os_sandbox_available() && cfg!(windows) => {
+            "on (commands can only change files in the project; most have a network only if you allow it, but some programs get around that)"
+        }
         _ if os_sandbox_available() => {
             "on (commands can only change files in the project, and have a network only if you allow it)"
         }
@@ -577,14 +664,16 @@ pub fn missing_note(mode: SandboxMode) -> Option<&'static str> {
     }
     Some(if cfg!(target_os = "linux") {
         "No sandbox here: commands can change any of your files and use the network. Install `bubblewrap`, or use `--mode interactive` to be asked first."
+    } else if cfg!(windows) {
+        "No sandbox here: commands can change any of your files and use the network. It needs Git for Windows (https://git-scm.com). Until then, use `--mode interactive` to be asked first."
     } else {
         "No sandbox here: commands can change any of your files and use the network. Use `--mode interactive` to be asked first."
     })
 }
 
 /// Kestrel's own files that may hold API keys. Sandboxed commands have no reason to read them.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn key_files() -> Vec<PathBuf> {
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(crate) fn key_files() -> Vec<PathBuf> {
     let Some(dir) = dirs::config_dir() else {
         return Vec::new();
     };
@@ -599,11 +688,16 @@ fn key_files() -> Vec<PathBuf> {
 }
 
 /// What a confined program may write to and reach. It can read almost everything.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 pub(crate) struct Access {
     /// Whether it may change the workspace. Temporary folders are always writable.
     pub writable: bool,
     pub also_writable: Vec<PathBuf>,
+    /// The downloads of package managers, which only commands with a network may change.
+    pub caches: Vec<PathBuf>,
     /// Keep the settings and hooks of the workspace's Git repositories as they are, and let it write
     /// to their data if the workspace is writable. See [`crate::git_dirs`].
     pub protect_git: bool,
@@ -658,6 +752,7 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
         .into_iter()
         .flatten()
         .chain(access.also_writable.iter().map(PathBuf::as_path))
+        .chain(access.caches.iter().map(PathBuf::as_path))
         .collect();
     let writable: String = may_write
         .iter()
@@ -870,7 +965,7 @@ fn bwrap_args(root: &Path, access: &Access, hidden: &[PathBuf]) -> Vec<std::ffi:
     if access.writable {
         add("--bind", &[root, root]);
     }
-    for dir in &access.also_writable {
+    for dir in access.also_writable.iter().chain(&access.caches) {
         add("--bind", &[dir, dir]);
     }
     let git = if access.protect_git {
@@ -956,7 +1051,9 @@ pub(crate) fn confined(
         cmd.arg(program).args(args);
         Ok(cmd)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    return crate::windows_sandbox::confined(program, args, &root, access);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (program, args, root, access);
         unreachable!("no sandbox is ever available here")
@@ -999,12 +1096,11 @@ pub(crate) fn build_command(
     let mut cmd = if enforced {
         let access = Access {
             writable: true,
-            also_writable: {
-                let mut also = folders(&extra.writable);
-                if network {
-                    also.extend(package_caches(shell_cmd));
-                }
-                also
+            also_writable: folders(&extra.writable),
+            caches: if network {
+                package_caches(shell_cmd)
+            } else {
+                Vec::new()
             },
             protect_git: true,
             network,
@@ -1228,6 +1324,7 @@ mod tests {
         let access = Access {
             writable: true,
             also_writable: Vec::new(),
+            caches: Vec::new(),
             protect_git: true,
             network: false,
             localhost: false,
