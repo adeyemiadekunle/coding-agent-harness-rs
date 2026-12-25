@@ -37,8 +37,15 @@ max_steps = 50
 # The browser to use, if not the first that is found (Chrome, Chromium, Edge, Brave)
 # browser_path = "/opt/chromium/chrome"
 stream = true
-# Let the model think before it answers, with at most this many tokens (default: the model decides)
+# How much the model thinks before it answers: "low", "medium", "high", "xhigh" or "max". More takes
+# longer and costs more (default: the company behind the model decides). Also --thinking, /thinking,
+# and in a profile below
+# thinking_level = "high"
+# The same as a number of tokens, for older models that take one. A level counts instead of it
 # thinking_budget_tokens = 4096
+# How you learn that Kestrel is done or needs an answer while you do something else: "desktop" is a
+# notification and the sound of the terminal, "bell" only the sound, "off" nothing (default "desktop")
+# notify = "bell"
 # Folders outside of the project that commands may also write to. When you let a command use the
 # network, it can write to the downloads of common package managers without this.
 # sandbox_writable = ["~/.gradle"]
@@ -128,7 +135,7 @@ context_window = 32768
 provider = "anthropic"
 model = "claude-opus-5-6"
 api_key_env = "ANTHROPIC_API_KEY"
-thinking_budget_tokens = 4096
+thinking_level = "xhigh"
 
 # Custom profile for NVIDIA NIM
 [profiles.nvidia-nemotron]

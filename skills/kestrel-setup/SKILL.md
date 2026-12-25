@@ -11,6 +11,12 @@ tags: [kestrel, config, mcp, plugin, tools, hooks]
 
 **Models:** `kestrel models` lists them. Set `default_model = "provider/model"`.
 
+**How much the model thinks:** `thinking_level = "high"`, or `low`, `medium`, `xhigh` or `max`, also in a profile. `/thinking <level>` changes it for one session.
+
+**Rules of a project** go into `AGENTS.md`, and those for one folder into an `AGENTS.md` there. `@docs/style.md` in it adds another file of the project.
+
+**When Kestrel is done or needs an answer**, it shows a notification. `notify = "bell"` leaves only the sound, and `"off"` nothing.
+
 **An MCP server** gives tools, and skills if it has them. `kestrel mcp add docs -- npx -y some-mcp-server` or `kestrel mcp add docs --url https://example.com/mcp` adds one for all projects and tries it, `--local` for this project, and `kestrel mcp remove docs` removes it. In the file:
 
 ```toml

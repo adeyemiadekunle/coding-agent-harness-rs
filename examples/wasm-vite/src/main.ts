@@ -3,7 +3,7 @@ import wasmUrl from "@kestrel-code/wasm/kestrel_wasm_bg.wasm?url";
 import release from "../release.json";
 import { Agent, type Listener } from "./agent.ts";
 import { demoModel } from "./demo-model.ts";
-import { providerModel, readyProviders, type Model } from "./models.ts";
+import { providerModel, readyProviders, THINKING_LEVELS, type Model } from "./models.ts";
 import * as openRouter from "./openrouter.ts";
 import { PROJECT } from "./project.ts";
 import { compare, Workspace, type Change, type ToolResult } from "./workspace.ts";
@@ -21,6 +21,7 @@ const COMMANDS: Record<string, [usage: string, help: string, run: (rest: string)
   "/diff": ["/diff", "show what the last turn changed", showDiff],
   "/undo": ["/undo", "take back the last turn's changes", async () => note((await agent.undo()) ? "Taken back." : "Nothing to undo.")],
   "/limit": ["/limit <dollars>", "stop when the replies have cost that much, or off", setLimit],
+  "/thinking": ["/thinking <level>", `how much the model thinks: ${THINKING_LEVELS.join(", ")} or default`, setThinking],
   "/script": ["/script <code>", "run a script yourself, e.g. /script return tools.list_files({}).lines()", runScript],
   "/clear": ["/clear", "start a new conversation, and keep the files", clear],
   "/reset": ["/reset", "start again, with the first files", reset],
@@ -44,6 +45,7 @@ let model: Model = demoModel;
 let running: AbortController | undefined;
 /** Takes the next message as the answer to the model's question. */
 let answer: ((text: string) => void) | undefined;
+const TITLE = document.title;
 /** How long to wait for a model before saying that it is slow. */
 const SLOW_MS = 10_000;
 const history: string[] = [];
@@ -53,8 +55,8 @@ let following = true;
 // ---- Commands ----
 
 function help() {
-  const rows = Object.values(COMMANDS).map(([usage, text]) => `${usage.padEnd(16)}${text}`);
-  note([...rows, `${"!<command>".padEnd(16)}run a shell command yourself, such as !./test.sh`, `${"Esc".padEnd(16)}stop`].join("\n"));
+  const rows = Object.values(COMMANDS).map(([usage, text]) => `${usage.padEnd(18)}${text}`);
+  note([...rows, `${"!<command>".padEnd(18)}run a shell command yourself, such as !./test.sh`, `${"Esc".padEnd(18)}stop`].join("\n"));
 }
 
 function chooseModel(name: string) {
@@ -103,6 +105,15 @@ function setLimit(amount: string) {
   if (!spec.startsWith("openrouter/")) note("Only OpenRouter says what a reply costs, so other models do not count.");
 }
 
+function setThinking(level: string) {
+  const chosen = THINKING_LEVELS.find((known) => known === level);
+  if (level && !chosen && level !== "default") {
+    return problem(`Give one of these: ${THINKING_LEVELS.join(", ")} or default.`);
+  }
+  if (level) agent.thinking = chosen;
+  note(agent.thinking ? `The model thinks at the level ${agent.thinking}, if it has that.` : "The model decides how much it thinks.");
+}
+
 async function showDiff() {
   const before = agent.previousFiles;
   const changes = before ? compare(before, await workspace.files()) : [];
@@ -123,9 +134,9 @@ function clear() {
 
 function reset() {
   workspace = new Workspace(PROJECT);
-  const { cost, maxCost } = agent ?? {};
+  const { cost, maxCost, thinking } = agent ?? {};
   agent = new Agent(kestrel, workspace);
-  Object.assign(agent, { cost: cost ?? 0, maxCost });
+  Object.assign(agent, { cost: cost ?? 0, maxCost, thinking });
   log.replaceChildren();
   note("A small project with a failing test is ready. Type /help for commands.");
   if (spec === "demo") {
@@ -184,6 +195,7 @@ async function submit(line: string) {
   } finally {
     for (const card of log.querySelectorAll(".running")) card.classList.replace("running", "failed");
     running = undefined;
+    tell("Done");
     showStatus();
     scroll();
   }
@@ -219,12 +231,20 @@ function listener(onOutput: () => void): Listener {
   };
 }
 
+/** Marks the tab until the visitor comes back to it. */
+function tell(what: string) {
+  if (!document.hidden) return;
+  document.title = `${what} · Kestrel`;
+  document.addEventListener("visibilitychange", () => (document.title = TITLE), { once: true });
+}
+
 /** The options become buttons. Their numbers work too, and so do other words. */
 async function askUser(question: string, options: string[], signal: AbortSignal): Promise<string> {
   add("div", "reply", [question, ...options.map((option, i) => `${i + 1}. ${option}`)].join("\n"));
   suggest(...options);
   const said = await new Promise<string>((resolve) => {
     answer = resolve;
+    tell("Question for you");
     signal.addEventListener("abort", () => resolve(""), { once: true });
     showStatus();
   });

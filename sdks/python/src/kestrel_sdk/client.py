@@ -219,6 +219,7 @@ class KestrelClient:
         env: Optional[Dict[str, str]] = None,
         timeout: Optional[float] = 120.0,
         max_cost_usd: Optional[float] = None,
+        thinking: Optional[str] = None,
         on_question: Optional[Callable[[Question], Optional[str]]] = None,
     ) -> None:
         """`timeout` limits each RPC in seconds, except prompts and Code Mode runs, which take
@@ -226,6 +227,10 @@ class KestrelClient:
 
         `max_cost_usd` stops the session, with its subagents, when it has cost that much. The
         cost is estimated from list prices.
+
+        `thinking` is how much the model thinks before it answers: "low", "medium", "high",
+        "xhigh" or "max". More takes longer and costs more. Without it, the settings of the user
+        count, or else the company behind the model decides.
 
         `on_question` lets the model ask the user something. It returns one of the options, other
         words, or None for no answer. The turn waits for it as long as it takes. It runs in a
@@ -241,6 +246,7 @@ class KestrelClient:
         self._extra_env = dict(env or {})
         self._timeout = timeout
         self._max_cost_usd = max_cost_usd
+        self._thinking = thinking
         self._on_question = on_question
 
         self._proc: Optional[subprocess.Popen[str]] = None
@@ -285,6 +291,8 @@ class KestrelClient:
             args.extend(["--config", str(self._config_path)])
         if self._max_cost_usd is not None:
             args.extend(["--max-cost", str(self._max_cost_usd)])
+        if self._thinking:
+            args.extend(["--thinking", str(self._thinking)])
         args.extend(["serve", "--stdio"])
 
         proc_env = os.environ.copy()
@@ -649,6 +657,12 @@ class KestrelClient:
         how to go on after `spending_limit`. It fails while a turn runs."""
         self.rpc("session.set_max_cost", {"max_cost_usd": usd})
 
+    def set_thinking(self, level: Optional[str]) -> Optional[str]:
+        """Changes how much the model thinks, from the next prompt on: "low", "medium", "high",
+        "xhigh", "max", or None for what the settings say. Returns the level that the model
+        really gets, as not every model has all of them. It fails while a turn runs."""
+        return self.rpc("session.set_thinking", {"level": level})["level"]
+
     def repo_map(
         self, *, query: Optional[str] = None, max_tokens: int = 1024
     ) -> str:
@@ -767,6 +781,9 @@ class AsyncKestrelClient:
 
     async def set_max_cost(self, usd: Optional[float]) -> None:
         await asyncio.to_thread(self._sync.set_max_cost, usd)
+
+    async def set_thinking(self, level: Optional[str]) -> Optional[str]:
+        return await asyncio.to_thread(self._sync.set_thinking, level)
 
     async def stream_prompt(
         self, prompt_text: str, *, expand_commands: bool = True

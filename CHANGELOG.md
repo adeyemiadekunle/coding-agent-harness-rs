@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **You choose how much the model thinks**: `low`, `medium`, `high`, `xhigh` or `max`, with `thinking_level` in the settings or in a profile, `--thinking`, or `/thinking` in a session. More takes longer and costs more. A model that does not have a level gets the nearest one below it, and Kestrel tells you.
+  - It works with Claude, GPT, Gemini, Grok, OpenRouter, Ollama and others, in the terminal, editors (as a menu, or `/thinking`), the GitHub Action (`thinking`), and in `kestrel serve` as `session.set_thinking`.
+  - Python: `thinking` and `set_thinking`. Node.js: `thinking` and `setThinking`. Rust: `thinking_level` and `set_thinking_level`.
+  - WebAssembly: `inspect_model` lists the levels of a model as `thinking_levels`, and `normalize_request` takes `thinking_level`. The demo on the website has `/thinking`.
+- **Folders can have rules of their own.** The model gets the `AGENTS.md`, `CLAUDE.md` or `KESTREL.md` of a folder in your project when it first opens or changes a file there.
+- **`@path` in these files adds another file**, as in Claude Code, also over up to four files in a row. Files outside of your repository are not read, and Kestrel tells you so.
+  - Both work wherever Kestrel reads your project: the terminal, editors, `kestrel serve`, the GitHub Action, and the Rust, Python and Node.js SDKs. WebAssembly reads no files, so your page gives the model its instructions.
+- **A notification on the desktop** when Kestrel is done or needs an answer while you do something else. It works in the terminal app, `kestrel repl` and `kestrel run`, on macOS, on Linux, and in several terminals also over SSH. On Windows there is only the sound of the terminal, which `kestrel repl` and `kestrel run` make now too. `notify = "bell"` or `"off"` changes that. [How it works](README.md#settings).
+  - Editors show their own. Your programs get the event `turn_finished` and the questions. The demo on the website marks its tab.
 - **A sandbox on Windows.** Commands and language servers can change files only in your project and in temporary folders, not the settings and hooks of its Git repositories, and cannot read your keys in places such as `~/.ssh`. It needs no administrator, only Git for Windows. [What is different there](README.md#the-sandbox-on-windows).
   - **Commands now ask before they use the network on Windows too**, as on macOS and Linux. Scripts that nobody watches need a rule, such as `kestrel rules add "npm install *" --network`. Most programs have no network until then, but Windows lets some get around that.
   - `sandbox_mode = "env-scrub"` runs commands as before.
@@ -63,6 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `handle_jsonrpc_line` of the Rust SDK answers the same requests as `kestrel serve`, except `tools.register`, `session.stop` and `session.steer`. It knew only four of them, and did not expand `/commands`.
 
 ### Changed
+- `thinking_budget_tokens` now changes how much Claude 4.6 and later think, which it did not before: up to 2,048 is `low`, up to 8,192 `medium`, and more `high`.
+- In Rust, `ToolContext` has the new field `folders`, which `ToolContext::new` fills in, `CompletionRequest` the new field `thinking_level`, and `ClientOptions` and `AgentConfig` have both ways to say how much a model thinks.
 - The list of suggested models is up to date: new are Gemini 4 Hydrogen, Nemotron 3.5 Lightning, and, with OpenRouter, GLM 5.4, a free GLM 5.3, Kimi K3.1 Pro, Qwen4 Max, MiniMax M4 and Mistral Large 4.
 - When a long conversation has to be summarized, Kestrel asks for the summary inside of it if that is cheaper, as most providers charge much less for what they have in their cache. The model then also sees all of the conversation, not a shortened text. `cached_summaries = false` turns it off.
 - **Instructions for the model count from the whole repository**: if you start in a subfolder, `AGENTS.md` and the like in the folders above are read too. Up to 32,000 bytes are used, not 8,000, and Kestrel tells you if there is more. The same text in two files is sent once.
@@ -96,6 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GitHub can confirm that a downloaded program was built from this repository: `gh attestation verify <file> --repo adeyemiadekunle/kestrel`.
 
 ### Fixed
+- `thinking_budget_tokens` in a profile had no effect.
 - `ANTHROPIC_BASE_URL=https://api.anthropic.com`, the way Anthropic's own tools write it, now works. Kestrel left out the `/v1` and got an error.
 - **When the sandbox is why a command failed, the model is told so**, and what to do. That was missing or wrong for programs that open a port, for Swift packages, and for failures that `| tail` hides.
 - If a command needs a variable that Kestrel hides, such as `DATABASE_URL`, the model is told that it exists, and how you can allow it.

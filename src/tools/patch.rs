@@ -381,6 +381,7 @@ fn apply_ops(ops: Vec<FileOp>, ctx: &ToolContext) -> Result<String> {
             }
         }
         let known = content.as_ref().filter(|_| was_current);
+        ctx.opened(path);
         ctx.checkpoints
             .mark_edited(path, known.map(|text| text.as_bytes()));
     }

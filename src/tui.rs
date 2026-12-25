@@ -13,8 +13,8 @@ use crate::status::{self, Activity};
 use crate::turn::TurnControl;
 use anyhow::Result;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -329,6 +329,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "/limit",
         "Stop when this session has cost that much: /limit <dollars>",
     ),
+    (
+        "/thinking",
+        "How much the model thinks: low to max, or default",
+    ),
     ("/plan", "Show the plan of the agent"),
     (
         "/tasks",
@@ -488,6 +492,8 @@ pub struct TuiApp {
     turn_started: Option<Instant>,
     /// Whether the terminal should ring at the next chance.
     ring: bool,
+    /// What a notification says at the next chance.
+    tell: Option<&'static str>,
     wrapped: std::cell::RefCell<WrappedChat>,
     /// How far the conversation can be scrolled up.
     max_scroll: std::cell::Cell<usize>,
@@ -943,6 +949,7 @@ impl TuiApp {
             quit_asked: None,
             turn_started: None,
             ring: false,
+            tell: None,
             wrapped: Default::default(),
             max_scroll: Default::default(),
         };
@@ -1993,6 +2000,7 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(
         io::stdout(),
+        DisableFocusChange,
         DisableBracketedPaste,
         LeaveAlternateScreen,
         crossterm::cursor::Show
@@ -2028,7 +2036,12 @@ pub fn run_tui(
     let _guard = TerminalGuard;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableFocusChange
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -2061,6 +2074,7 @@ fn run_tui_loop(
                 app.status_message = "The model asks you something".into();
                 app.pending_question = Some(OpenQuestion::new(request));
                 app.ring = true;
+                app.tell = Some("has a question for you");
                 changed = true;
             } else if let Ok(req) = approval_rx.try_recv() {
                 let save = if req.can_be_saved() { " [s] save," } else { "" };
@@ -2070,6 +2084,7 @@ fn run_tui_loop(
                 app.pending_approval = Some(req);
                 app.approval_scroll.set(0);
                 app.ring = true;
+                app.tell = Some("needs your approval");
                 changed = true;
             }
         }
@@ -2093,7 +2108,13 @@ fn run_tui_loop(
             app.stopping = false;
             // The user may be doing something else by now.
             let took = app.turn_started.take().map(|at| at.elapsed());
-            app.ring |= took.is_some_and(|took| took > Duration::from_secs(10));
+            if took.is_some_and(|took| took > Duration::from_secs(10)) {
+                app.ring = true;
+                app.tell = Some(match res {
+                    Ok(_) => "is done",
+                    Err(_) => "could not finish",
+                });
+            }
             app.steering.clear();
             app.pending_approval = None;
             app.pending_question = None;
@@ -2163,8 +2184,12 @@ fn run_tui_loop(
             changed = false;
         }
         if std::mem::take(&mut app.ring) {
-            let _ = io::Write::write_all(&mut io::stdout(), b"\x07");
-            let _ = io::Write::flush(&mut io::stdout());
+            crate::notify::ring();
+        }
+        if let Some(what) = app.tell.take() {
+            // Several projects can be open at once.
+            let project = app.workspace.file_name().unwrap_or_default();
+            crate::notify::show(&format!("Kestrel {what} ({})", project.to_string_lossy()));
         }
 
         if app.should_quit {
@@ -2175,7 +2200,13 @@ fn run_tui_loop(
         let wait = if is_waiting { 33 } else { 1000 };
         if event::poll(Duration::from_millis(wait))? {
             changed = true;
-            match event::read()? {
+            let event = event::read()?;
+            match &event {
+                Event::FocusGained => crate::notify::focus(true),
+                Event::FocusLost => crate::notify::focus(false),
+                _ => crate::notify::seen(),
+            }
+            match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(&mut app, key, &mut harness_slot, &mut worker_rx, config);
                 }

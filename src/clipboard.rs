@@ -66,8 +66,8 @@ fn for_terminal(text: &str) -> String {
     format!("\x1b]52;c;{}\x07", STANDARD.encode(text))
 }
 
-fn tell_terminal(text: &str) -> std::io::Result<()> {
-    let sequence = for_terminal(text);
+/// Sends a sequence of control characters to the terminal, wherever the output goes.
+pub(crate) fn tell_terminal(sequence: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     let mut terminal = std::fs::OpenOptions::new().write(true).open("/dev/tty")?;
     #[cfg(not(unix))]
@@ -82,7 +82,7 @@ pub(crate) fn copy(text: &str) -> Result<Option<&'static str>, String> {
     if programs.iter().any(|(name, args)| run(name, args, text)) {
         return Ok(None);
     }
-    match tell_terminal(text) {
+    match tell_terminal(&for_terminal(text)) {
         Ok(()) => Ok(Some(
             "Your terminal was asked to do it. If it is not in the clipboard, your terminal does not \
              allow that; on Linux, `wl-copy` or `xclip` helps.",

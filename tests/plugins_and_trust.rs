@@ -409,6 +409,7 @@ read_only = true
         depth: 0,
         max_depth: 1,
         line_numbers: Default::default(),
+        folders: Default::default(),
         gate: Default::default(),
     };
 

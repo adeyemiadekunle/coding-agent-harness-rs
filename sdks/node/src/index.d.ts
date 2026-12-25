@@ -17,6 +17,11 @@ export interface KestrelConnectOptions {
    */
   maxCostUsd?: number;
   /**
+   * How much the model thinks before it answers. More takes longer and costs more. Without it, the
+   * settings of the user count, or else the company behind the model decides.
+   */
+  thinking?: ThinkingLevel;
+  /**
    * Lets the model ask the user something. Return one of the options, other words, or nothing for
    * no answer. The turn waits for it as long as it takes. Without it, the model decides by itself.
    */
@@ -24,6 +29,8 @@ export interface KestrelConnectOptions {
     question: Question
   ) => string | null | undefined | Promise<string | null | undefined>;
 }
+
+export type ThinkingLevel = "low" | "medium" | "high" | "xhigh" | "max";
 
 /** Something that the model wants the user to decide. */
 export interface Question {
@@ -225,6 +232,12 @@ export class KestrelClient {
    * on after `spending_limit`. It fails while a turn runs.
    */
   setMaxCost(usd: number | null): Promise<void>;
+  /**
+   * Changes how much the model thinks, from the next prompt on, or goes back to the settings with
+   * `null`. Returns the level that the model really gets, as not every model has all of them. It
+   * fails while a turn runs.
+   */
+  setThinking(level: ThinkingLevel | null): Promise<ThinkingLevel | null>;
   repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;
   diagnostics(command?: string): Promise<Record<string, unknown>>;
   undo(): Promise<string[]>;

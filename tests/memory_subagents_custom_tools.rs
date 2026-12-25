@@ -134,6 +134,7 @@ fn durable_memory_auto_recalls_across_separate_agent_sessions() {
         depth: 0,
         max_depth: 1,
         line_numbers: Default::default(),
+        folders: Default::default(),
         gate: Default::default(),
     };
     let out = CodeExecuteTool.execute(
@@ -500,6 +501,7 @@ fn declarative_user_custom_tools_shell_http_and_toml_persistence() {
         depth: 0,
         max_depth: 1,
         line_numbers: Default::default(),
+        folders: Default::default(),
         gate: Default::default(),
     };
 
@@ -648,6 +650,7 @@ fn codex_review_regressions_readonly_refresh_and_alias() {
         depth: 0,
         max_depth: 1,
         line_numbers: Default::default(),
+        folders: Default::default(),
         gate: Default::default(),
     };
     let blocked = rw_tool.execute(json!({}), &ro_ctx);

@@ -1,5 +1,5 @@
 import type { WasmHarness } from "@kestrel-code/wasm";
-import type { ChatMessage, Model, ModelRequest } from "./models.ts";
+import type { ChatMessage, Model, ModelRequest, ThinkingLevel } from "./models.ts";
 import { FILE_TOOLS, TOOLS, runFileTool } from "./tools.ts";
 import { shorten, type Files, type ToolResult, type Workspace } from "./workspace.ts";
 
@@ -47,6 +47,8 @@ export class Agent {
   cost = 0;
   /** Asks the model nothing more once the replies have cost this much. */
   maxCost?: number;
+  /** How much the model thinks. Without it, the company behind it decides. */
+  thinking?: ThinkingLevel;
   private messages: Message[] = [];
   private beforeTurn?: Files;
 
@@ -141,7 +143,7 @@ export class Agent {
     // The last turn may have been stopped in the middle of a reply.
     this.kestrel.stream_filter_finish();
     try {
-      for await (const delta of model(this.prepare(spec), signal)) {
+      for await (const delta of model({ ...this.prepare(spec), thinking: this.thinking }, signal)) {
         if (delta.thinking) on.thinking(delta.thinking);
         if (delta.text) {
           reply += delta.text;

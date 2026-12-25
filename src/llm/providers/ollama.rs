@@ -1,5 +1,7 @@
 use crate::llm::capabilities::ModelCapabilities;
+use crate::llm::level_cap::LevelCap;
 use crate::llm::normalize::PreparedRequest;
+use crate::llm::thinking::ThinkingLevel;
 use crate::llm::transport::{stream_reply, HttpTransport, LlmError, NdjsonReader, ReplyEnd};
 use crate::llm::types::{
     parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
@@ -16,6 +18,7 @@ use std::sync::Arc;
 pub struct OllamaProvider {
     pub base_url: String,
     pub transport: Arc<dyn HttpTransport>,
+    levels: LevelCap,
 }
 
 impl OllamaProvider {
@@ -23,6 +26,7 @@ impl OllamaProvider {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             transport,
+            levels: LevelCap::default(),
         }
     }
 
@@ -104,6 +108,9 @@ impl OllamaProvider {
         body.insert("messages".into(), Value::Array(messages_json));
         body.insert("stream".into(), json!(req.stream));
         body.insert("options".into(), Value::Object(options));
+        if let Some(level) = self.levels.for_request(req) {
+            body.insert("think".into(), json!(level));
+        }
 
         if !req.tools.is_empty() {
             let tools_json: Vec<Value> = req
@@ -132,7 +139,33 @@ impl LlmProvider for OllamaProvider {
         &self,
         prep: &PreparedRequest,
         caps: &ModelCapabilities,
-        on_event: Option<&mut dyn FnMut(StreamEvent)>,
+        mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<CompletionResponse, LlmError> {
+        loop {
+            let level = self.levels.for_request(&prep.request);
+            match (self.execute_once(prep, caps, &mut on_event), level) {
+                // Many models only think or do not, and say so.
+                (Err(LlmError::HttpStatus { status: 400, body }), Some(level))
+                    if body.contains("think") =>
+                {
+                    self.levels.refuse(level);
+                }
+                (result, _) => return result,
+            }
+        }
+    }
+
+    fn thinking_level(&self, level: ThinkingLevel) -> Option<ThinkingLevel> {
+        self.levels.apply(level)
+    }
+}
+
+impl OllamaProvider {
+    fn execute_once(
+        &self,
+        prep: &PreparedRequest,
+        caps: &ModelCapabilities,
+        on_event: &mut Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let url = format!("{}/api/chat", self.base_url);
         let payload = self.build_payload(prep, caps);
@@ -154,7 +187,7 @@ impl LlmProvider for OllamaProvider {
         let mut usage = TokenUsage::default();
         let mut hit_length_limit = false;
         let end = Cell::new(ReplyEnd::NotSeen);
-        let mut cb = on_event;
+        let mut cb = on_event.as_deref_mut();
 
         let mut process_line = |line: &str| -> Result<(), LlmError> {
             let v: Value = serde_json::from_str(line)

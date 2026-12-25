@@ -138,6 +138,7 @@ fn the_action_passes_the_answer_on() {
     let inputs = [
         ("INPUT_FILE", diff.to_str().unwrap()),
         ("INPUT_PROMPT", prompt),
+        ("INPUT_THINKING", "high"),
     ];
     let run = action(dir.path(), &url, &inputs);
     assert!(run.ok, "{}", run.log);
@@ -153,6 +154,7 @@ fn the_action_passes_the_answer_on() {
 
     let sent = sent.lock().unwrap();
     let asked: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(asked["reasoning_effort"], "high");
     let asked = asked["messages"].to_string();
     assert!(
         asked.contains("$(touch injected)") && asked.contains("let a ="),

@@ -708,6 +708,24 @@ fn answer_session_rpc(
             harness.config.max_cost_usd = usd;
             json!({ "max_cost_usd": usd })
         }
+        "session.set_thinking" => {
+            let level = &params["level"];
+            let chosen = match level.as_str() {
+                Some(name) => Some(name.parse().map_err(|why| {
+                    RpcError::new(BAD_PARAMS, format!("no thinking level `{name}`: {why}"))
+                })?),
+                None if params.get("level") == Some(&Value::Null) => None,
+                None => {
+                    let why = "level has to be low, medium, high, xhigh or max, or null";
+                    return Err(RpcError::new(BAD_PARAMS, why.to_string()));
+                }
+            };
+            harness.set_thinking_level(chosen);
+            json!({
+                "level": harness.thinking_level().and_then(|(_, got)| got),
+                "levels": harness.client.thinking_levels(),
+            })
+        }
         // There are no execution modes any more. Older clients may still set one.
         "session.set_execution_mode" => json!({}),
         "session.undo" => {
@@ -760,6 +778,7 @@ fn refused_now(method: &str) -> RpcError {
         "session.undo"
         | "session.redo"
         | "session.set_max_cost"
+        | "session.set_thinking"
         | "tools.register"
         | "codemode.exec" => "",
         _ => return RpcError::unknown(method),

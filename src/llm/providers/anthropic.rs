@@ -1,5 +1,7 @@
 use crate::llm::capabilities::{claude_version, ModelCapabilities};
+use crate::llm::level_cap::LevelCap;
 use crate::llm::normalize::PreparedRequest;
+use crate::llm::thinking::ThinkingLevel;
 use crate::llm::transport::{
     provider_error, stream_reply, HttpTransport, LlmError, ReplyEnd, SseReader,
 };
@@ -23,6 +25,11 @@ fn uses_adaptive_thinking(model: &str) -> bool {
     claude_version(model).is_some_and(|(_, major, minor)| (major, minor) >= (4, 6))
 }
 
+/// Whether an error says that the model does not take the thinking level.
+fn is_about_effort(error: &str) -> bool {
+    error.contains("effort") || error.contains("output_config")
+}
+
 /// The thinking block to keep for later requests, which must return it unchanged. Its text may be
 /// empty: the signature carries the reasoning.
 fn thinking_part(text: String, signature: String) -> Option<ContentPart> {
@@ -43,6 +50,7 @@ pub struct AnthropicProvider {
     pub api_key: Option<String>,
     pub transport: Arc<dyn HttpTransport>,
     pub strip_thinking: AtomicBool,
+    levels: LevelCap,
     /// Thinking blocks in this many leading messages are left out, because the API refused them.
     pub drop_reasoning_before: AtomicUsize,
     /// Keeps the conversation in the provider's cache for an hour instead of 5 minutes.
@@ -64,6 +72,7 @@ impl AnthropicProvider {
             api_key,
             transport,
             strip_thinking: AtomicBool::new(false),
+            levels: LevelCap::default(),
             drop_reasoning_before: AtomicUsize::new(0),
             long_cache: false,
             deployment: None,
@@ -213,22 +222,27 @@ impl AnthropicProvider {
             );
         }
 
-        if let Some(budget) = req.thinking_budget_tokens {
-            if !strip_thinking && budget >= 1024 {
-                if max_tokens <= budget {
-                    max_tokens = budget + 4096;
-                }
-                body.insert(
-                    "thinking".into(),
-                    if uses_adaptive_thinking(&req.model) {
-                        json!({"type": "adaptive", "display": "summarized"})
-                    } else {
-                        json!({"type": "enabled", "budget_tokens": budget})
-                    },
-                );
-            } else if let Some(temp) = req.temperature {
-                body.insert("temperature".into(), json!(temp));
+        let budget = req.thinking_budget_tokens.filter(|budget| *budget >= 1024);
+        let budget = budget.filter(|_| !strip_thinking);
+        let level = req.thinking_level.filter(|_| !strip_thinking);
+        if uses_adaptive_thinking(&req.model) && (level.is_some() || budget.is_some()) {
+            body.insert(
+                "thinking".into(),
+                json!({"type": "adaptive", "display": "summarized"}),
+            );
+            let level = level.or(budget.map(ThinkingLevel::from_budget));
+            if let Some(level) = level.and_then(|level| self.levels.apply(level)) {
+                body.insert("output_config".into(), json!({ "effort": level }));
             }
+            max_tokens = max_tokens.max(budget.map_or(0, |budget| budget + 4096));
+        } else if let Some(budget) = level.map(ThinkingLevel::budget_tokens).or(budget) {
+            if max_tokens <= budget {
+                max_tokens = budget + 4096;
+            }
+            body.insert(
+                "thinking".into(),
+                json!({"type": "enabled", "budget_tokens": budget}),
+            );
         } else if let Some(temp) = req.temperature {
             body.insert("temperature".into(), json!(temp));
         }
@@ -448,8 +462,8 @@ impl LlmProvider for AnthropicProvider {
         caps: &ModelCapabilities,
         mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
-        // At most one retry for each of the two adjustments below.
-        for _ in 0..2 {
+        // At most one retry for each of the adjustments below, and two for the level.
+        for _ in 0..4 {
             let stripped = self.strip_thinking.load(Ordering::Relaxed);
             let body = match self.execute_once(prep, caps, stripped, &mut on_event) {
                 Err(LlmError::HttpStatus { status: 400, body }) => body,
@@ -478,8 +492,15 @@ impl LlmProvider for AnthropicProvider {
                 // Signed reasoning is tied to the exact history before it. Continue without it.
                 self.drop_reasoning_before
                     .store(messages.len(), Ordering::Relaxed);
+            } else if let Some(level) = self
+                .levels
+                .for_request(&prep.request)
+                .filter(|_| !stripped && is_about_effort(&lower))
+            {
+                self.levels.refuse(level);
             } else if !stripped
-                && prep.request.thinking_budget_tokens.is_some()
+                && (prep.request.thinking_budget_tokens.is_some()
+                    || prep.request.thinking_level.is_some())
                 && lower.contains("thinking")
             {
                 self.strip_thinking.store(true, Ordering::Relaxed);
@@ -489,6 +510,11 @@ impl LlmProvider for AnthropicProvider {
         }
         let stripped = self.strip_thinking.load(Ordering::Relaxed);
         self.execute_once(prep, caps, stripped, &mut on_event)
+    }
+
+    fn thinking_level(&self, level: ThinkingLevel) -> Option<ThinkingLevel> {
+        let stripped = self.strip_thinking.load(Ordering::Relaxed);
+        self.levels.apply(level).filter(|_| !stripped)
     }
 
     fn has_web_search(&self) -> bool {

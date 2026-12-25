@@ -6,7 +6,7 @@
 | `kestrel serve --http 127.0.0.1:7788` | Requests over HTTP. [A part of it](#over-http) works there |
 | `kestrel run "…" --json-events` | One task. It prints an [event](#events) per line |
 
-`--workspace`, `--model` and `--mode` choose the project, the model and what Kestrel may do, and `--max-cost 2` stops a session when it has cost $2. This page describes version 0.10.0.
+`--workspace`, `--model` and `--mode` choose the project, the model and what Kestrel may do, and `--max-cost 2` stops a session when it has cost $2, and `--thinking high` lets the model think more. This page describes version 0.10.0.
 
 ## Send a request
 
@@ -33,6 +33,7 @@ A `?` marks what you can leave out.
 | `session.stop` | | `stopped`: whether a turn was running |
 | `session.switch_model` | `model`, `base_url?`, `api_key?`, `queue?` | `model`, `context_window`, `base_url` |
 | `session.set_max_cost` | `max_cost_usd`: what the whole session may cost, or null for no limit | `max_cost_usd` |
+| `session.set_thinking` | `level`: `low`, `medium`, `high`, `xhigh`, `max`, or null for what the settings say | `level`: what the model really gets, `levels`: those it has |
 | `session.diff` | | `diffs`: a line for each file that the last turn changed |
 | `session.undo` | | `restored`, `changed_during_commands`, `copies` |
 | `session.redo` | | `restored` |

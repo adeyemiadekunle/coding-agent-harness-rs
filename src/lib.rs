@@ -65,12 +65,15 @@ mod git_dirs;
 pub mod hooks;
 #[doc(hidden)]
 pub mod images;
+mod instructions;
 pub mod intel;
 pub mod llm;
 pub(crate) mod markdown;
 pub mod mcp;
 pub mod memory;
 mod notebooks;
+#[doc(hidden)]
+pub mod notify;
 mod own_files;
 #[doc(hidden)]
 pub mod paths;

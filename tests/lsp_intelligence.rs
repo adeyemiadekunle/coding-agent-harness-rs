@@ -134,6 +134,7 @@ fn lazy_lsp_bridge_handles_definition_references_hover_symbols_and_diagnostics()
         depth: 0,
         max_depth: 1,
         line_numbers: Default::default(),
+        folders: Default::default(),
         gate: Default::default(),
     };
 
@@ -193,6 +194,7 @@ fn missing_lsp_binary_degrades_gracefully_with_fallback() {
         depth: 0,
         max_depth: 1,
         line_numbers: Default::default(),
+        folders: Default::default(),
         gate: Default::default(),
     };
 

@@ -197,6 +197,7 @@ impl StdinApprovalHandler {
         }
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line).ok()?;
+        crate::notify::seen();
         Some(line)
     }
 }
@@ -215,6 +216,7 @@ impl ApprovalHandler for StdinApprovalHandler {
             eprintln!("    {}. {option}", n + 1);
         }
         eprint!("Type a number or your own answer, or only Enter for no answer: ");
+        crate::notify::tell("Kestrel has a question for you");
         question.answer(&Self::read_line()?)
     }
 
@@ -243,6 +245,7 @@ impl ApprovalHandler for StdinApprovalHandler {
             false => "",
         };
         eprint!("[approval] Allow {shown}? ([y]es, [a]llow {what} for this session{save}, [N]o): ");
+        crate::notify::tell("Kestrel needs your approval");
         if let Some(line) = Self::read_line() {
             let decision = Self::meaning(&line, can_save);
             if decision == ApprovalDecision::AlwaysAllowCategory {

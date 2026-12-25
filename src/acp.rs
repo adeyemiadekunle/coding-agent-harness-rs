@@ -359,6 +359,11 @@ impl Server {
                 "description": "Stop when this session has cost that much",
                 "input": { "hint": "<dollars>, or off" },
             }),
+            json!({
+                "name": "thinking",
+                "description": "How much the model thinks before it answers",
+                "input": { "hint": "low, medium, high, xhigh, max or default" },
+            }),
         ];
         let known = harness.commands.list();
         let known = known.iter().map(|c| (&c.name, &c.description));
@@ -370,6 +375,7 @@ impl Server {
             "compact".to_string(),
             "memory".to_string(),
             "limit".to_string(),
+            "thinking".to_string(),
         ]);
         for (name, description) in known.chain(skills) {
             if seen.insert(name.to_ascii_lowercase()) {
@@ -448,6 +454,13 @@ impl Server {
                     .switch_model(&spec, options)
                     .map_err(|e| (INVALID_PARAMS, format!("{e:#}")))?;
             }
+            "thinking" => {
+                let level = match value {
+                    "default" => None,
+                    name => Some(name.parse().map_err(|why| (INVALID_PARAMS, why))?),
+                };
+                harness.set_thinking_level(level);
+            }
             _ => {
                 return Err((
                     INVALID_PARAMS,
@@ -501,8 +514,10 @@ impl Server {
             (arg.is_empty() || arg.starts_with(char::is_whitespace)).then_some(arg)
         };
         let (memory, limit) = (argument("/memory"), argument("/limit"));
+        let thinking = argument("/thinking");
         let own = memory.is_some()
             || limit.is_some()
+            || thinking.is_some()
             || matches!(command, "/undo" | "/redo" | "/compact");
         let result = match command {
             _ if own => {
@@ -515,6 +530,13 @@ impl Server {
                     }
                     _ if limit.is_some() => {
                         crate::session_commands::limit(harness, limit.unwrap_or_default().trim())
+                    }
+                    _ if thinking.is_some() => {
+                        let level = thinking.unwrap_or_default().trim();
+                        let said = crate::session_commands::thinking(harness, level);
+                        let options = config_options(harness, &session.config);
+                        self.wire.update(&id, json!({ "sessionUpdate": "config_option_update", "configOptions": options }));
+                        said
                     }
                     "/undo" => harness.undo().map(|undone| {
                         let note = undone.note().map(|note| format!(" {note}"));
@@ -945,16 +967,34 @@ fn config_options(harness: &AgentHarness, config: &HarnessConfig) -> Value {
     let modes = modes().map(|(value, name, description)| {
         json!({ "value": value, "name": name, "description": description })
     });
-    json!([
-        {
+    let mut options = vec![
+        json!({
             "id": "mode", "name": "Mode", "category": "mode", "type": "select",
             "currentValue": harness.policy.mode.as_str(), "options": modes,
-        },
-        {
+        }),
+        json!({
             "id": "model", "name": "Model", "category": "model", "type": "select",
             "currentValue": current, "options": models,
-        },
-    ])
+        }),
+    ];
+    let levels = harness.client.thinking_levels();
+    if !levels.is_empty() {
+        let chosen = harness.config.thinking_level;
+        let chosen = chosen.and_then(|level| harness.client.thinking_level(level));
+        let mut all = vec![json!({
+            "value": "default", "name": "Default", "description": "What your settings say",
+        })];
+        all.extend(
+            levels
+                .iter()
+                .map(|level| json!({ "value": level, "name": level })),
+        );
+        options.push(json!({
+            "id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select",
+            "currentValue": chosen.map_or("default", |level| level.as_str()), "options": all,
+        }));
+    }
+    json!(options)
 }
 
 fn is_command(harness: &AgentHarness, line: &str) -> bool {

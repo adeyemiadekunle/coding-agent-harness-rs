@@ -1,6 +1,8 @@
 use crate::llm::capabilities::{ModelCapabilities, ProviderKind, SystemRoleMode};
+use crate::llm::level_cap::LevelCap;
 use crate::llm::normalize::PreparedRequest;
 use crate::llm::openrouter::add_reasoning_details;
+use crate::llm::thinking::ThinkingLevel;
 use crate::llm::transport::{
     provider_error, stream_reply, HttpTransport, LlmError, ReplyEnd, SseReader,
 };
@@ -43,13 +45,21 @@ fn detect_openai_param_adaptation(body: &str) -> u8 {
     if lower.contains("stream_options") {
         bits |= ADAPT_STRIP_STREAM_OPTIONS;
     }
-    if lower.contains("reasoning_effort") {
+    if is_about_effort(body) {
         bits |= ADAPT_STRIP_REASONING_EFFORT;
     }
     if lower.contains("developer") && lower.contains("role") {
         bits |= ADAPT_DEMOTE_DEVELOPER_ROLE;
     }
     bits
+}
+
+/// Whether an error says that the model does not take this thinking level, or none.
+pub(super) fn is_about_effort(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    ["reasoning_effort", "reasoning.effort", "reasoning effort"]
+        .iter()
+        .any(|name| lower.contains(name))
 }
 
 /// OpenAI Chat Completions adapter covering OpenAI, NVIDIA NIM, OpenRouter, DeepSeek, Groq,
@@ -61,6 +71,7 @@ pub struct OpenAiChatProvider {
     pub api_key: Option<String>,
     pub transport: Arc<dyn HttpTransport>,
     pub adaptations: AtomicU8,
+    levels: LevelCap,
     /// The name to send, if the user's cloud has another one for the model.
     pub deployment: Option<String>,
 }
@@ -91,6 +102,7 @@ impl OpenAiChatProvider {
             api_key,
             transport,
             adaptations: AtomicU8::new(0),
+            levels: LevelCap::default(),
             deployment: None,
         }
     }
@@ -263,14 +275,7 @@ impl OpenAiChatProvider {
             body.insert("stream_options".into(), json!({"include_usage": true}));
         }
         if (flags & ADAPT_STRIP_REASONING_EFFORT) == 0 {
-            if let Some(budget) = req.thinking_budget_tokens {
-                let effort = if budget <= 2048 {
-                    "low"
-                } else if budget <= 8192 {
-                    "medium"
-                } else {
-                    "high"
-                };
+            if let Some(effort) = self.levels.for_request(req) {
                 if self.provider_kind == ProviderKind::OpenRouter {
                     body.insert("reasoning".into(), json!({ "effort": effort }));
                 } else {
@@ -477,11 +482,20 @@ impl LlmProvider for OpenAiChatProvider {
         caps: &ModelCapabilities,
         mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
-        for _attempt in 0..4 {
+        for _attempt in 0..5 {
             let flags = self.adaptations.load(Ordering::Relaxed);
             match self.execute_once(prep, caps, flags, &mut on_event) {
                 Ok(resp) => return Ok(resp),
                 Err(LlmError::HttpStatus { status, body }) if matches!(status, 400 | 422) => {
+                    if let Some(level) = self.levels.for_request(&prep.request) {
+                        if (flags & ADAPT_STRIP_REASONING_EFFORT) == 0
+                            && level > ThinkingLevel::High
+                            && is_about_effort(&body)
+                        {
+                            self.levels.refuse(level);
+                            continue;
+                        }
+                    }
                     let new_bits = detect_openai_param_adaptation(&body);
                     if (new_bits & !flags) != 0 {
                         self.adaptations.fetch_or(new_bits, Ordering::Relaxed);
@@ -494,6 +508,12 @@ impl LlmProvider for OpenAiChatProvider {
         }
         let flags = self.adaptations.load(Ordering::Relaxed);
         self.execute_once(prep, caps, flags, &mut on_event)
+    }
+
+    fn thinking_level(&self, level: ThinkingLevel) -> Option<ThinkingLevel> {
+        let flags = self.adaptations.load(Ordering::Relaxed);
+        let level = self.levels.apply(level);
+        level.filter(|_| (flags & ADAPT_STRIP_REASONING_EFFORT) == 0)
     }
 
     fn has_web_search(&self) -> bool {

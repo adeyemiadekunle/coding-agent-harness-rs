@@ -6,6 +6,7 @@ pub mod pdf;
 pub mod react_xml;
 pub mod shown;
 pub mod skills;
+pub mod thinking;
 pub mod tool_search;
 pub mod types;
 pub mod vm;

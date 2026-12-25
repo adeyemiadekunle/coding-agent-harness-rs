@@ -471,6 +471,9 @@ fn main() -> Result<()> {
                 let sink = TerminalEventSink::new(cli.show_thinking);
                 harness.run_prompt(&prompt, img_parts, &sink)
             };
+            if !json_events {
+                kestrel::notify::run_ended();
+            }
             // Also after a failure, so that a long task can go on from where it was.
             let saved = harness.session.save();
             if let Err(e) = &saved {
@@ -1703,7 +1706,8 @@ fn build_harness(
         verify: config.verify,
         verify_command: config.verify_command.clone(),
         stream: !cli.no_stream && config.stream,
-        thinking_budget_tokens: cli.thinking_budget.or(config.thinking_budget_tokens),
+        thinking_level: cli.thinking,
+        thinking_budget_tokens: cli.thinking_budget,
         ..Default::default()
     };
 
@@ -1714,7 +1718,11 @@ fn build_harness(
     }
     let mut extra_tools = config.build_custom_tools();
     let mcp = config.connect_mcp();
+    kestrel::notify::start(config.notify);
     harness.notes = kestrel::context::instruction_notes(workspace);
+    if cli.thinking.is_some() || config.thinking_level.is_some() {
+        harness.notes.extend(harness.thinking_note());
+    }
     let problems = mcp.problems.iter();
     let problems = problems.map(|problem| sanitize_terminal_inline(problem));
     harness.notes.extend(problems);

@@ -67,6 +67,7 @@ export function openRouterModel(name: string, key: string): Model {
     url: `${API}/chat/completions`,
     headers: { authorization: `Bearer ${key}`, "x-title": "Kestrel in the browser" },
     body: { model: name.replace(/^openrouter\/(?=.*\/)/, ""), max_tokens: 16_000 },
+    thinking: (effort) => ({ reasoning: { effort } }),
   });
 }
 

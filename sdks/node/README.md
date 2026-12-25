@@ -82,6 +82,10 @@ if (outcome === "spending_limit") {
 
 `outcome` is `finished`, `step_limit`, `spending_limit`, `checks_failed` or `stopped`. Costs are estimated from list prices.
 
+## How much the model thinks
+
+This needs Kestrel 0.10.0. The option `thinking` takes `"low"`, `"medium"`, `"high"`, `"xhigh"` or `"max"`. `await client.setThinking("low")` changes it between prompts and returns the level that the model really gets, as not every model has all of them. `null` goes back to the settings of the user.
+
 ## HTTP daemon
 
 `kestrel serve --http` requires a bearer token. It prints one at startup unless `KESTREL_HTTP_TOKEN` is set, which this client also reads:

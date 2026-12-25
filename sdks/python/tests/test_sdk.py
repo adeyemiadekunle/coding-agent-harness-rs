@@ -133,6 +133,29 @@ class TestPythonKestrelSdk(unittest.TestCase):
                 client.set_max_cost(None)
                 self.assertEqual(client.prompt("go on").outcome, "finished")
 
+    def test_thinking_level(self) -> None:
+        def answer(n: int) -> dict:
+            return {"content": "Done."}
+
+        with tempfile.TemporaryDirectory() as ws, scripted_model(answer) as (url, asked):
+            with KestrelClient(
+                workspace=ws,
+                model="openai/gpt-6.2-sol",
+                base_url=url,
+                api_key="test-key",
+                binary_path=resolve_kestrel_binary(),
+                thinking="low",
+            ) as client:
+                client.prompt("go")
+                self.assertEqual(client.set_thinking("max"), "max")
+                client.prompt("go")
+                self.assertIsNone(client.set_thinking(None))
+                client.prompt("go")
+                with self.assertRaisesRegex(KestrelRpcError, "much"):
+                    client.set_thinking("much")
+            efforts = [json.loads(request).get("reasoning_effort") for request in asked]
+            self.assertEqual(efforts, ["low", "max", None])
+
     def test_sync_client_streaming_callbacks_skills_commands_and_memory(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kestrel-py-sdk-") as tmp:
             ws = pathlib.Path(tmp)

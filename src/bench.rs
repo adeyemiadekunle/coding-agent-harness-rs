@@ -637,6 +637,7 @@ fn run_micro_benchmarks(iterations: usize) -> Vec<LatencyStats> {
         depth: 0,
         max_depth: 1,
         line_numbers: Default::default(),
+        folders: Default::default(),
         gate: Default::default(),
     };
     let vm_script = r#"
@@ -753,6 +754,7 @@ return `sum=${sum}`;
         depth: 0,
         max_depth: 1,
         line_numbers: Default::default(),
+        folders: Default::default(),
         gate: Default::default(),
     };
     let par_script = r#"

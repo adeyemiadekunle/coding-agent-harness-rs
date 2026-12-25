@@ -386,3 +386,21 @@ test("a session stops at its spending limit", async () => {
     model.close();
   }
 });
+
+test("a session has a thinking level", async () => {
+  const model = await scriptedModel(() => ({ content: "Done." }));
+  const client = await KestrelClient.connect({ ...model.options, thinking: "low" });
+  try {
+    await client.prompt("go");
+    assert.equal(await client.setThinking("max"), "max");
+    await client.prompt("go");
+    assert.equal(await client.setThinking(null), null);
+    await client.prompt("go");
+    await assert.rejects(client.setThinking("much"), /much/);
+    const efforts = model.asked.map((request) => JSON.parse(request).reasoning_effort);
+    assert.deepEqual(efforts, ["low", "max", undefined]);
+  } finally {
+    await client.close();
+    model.close();
+  }
+});
