@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/skills`, `/plugins`, `/undo`, `/save` and `/sessions` say the same in the terminal app and in `kestrel repl`.
 
 ### Fixed
+- **When the sandbox is why a command failed, the model is told so**, and what to do. That was missing or wrong for programs that open a port, for Swift packages, and for failures that `| tail` hides.
+- If a command needs a variable that Kestrel hides, such as `DATABASE_URL`, the model is told that it exists, and how you can allow it.
+- On macOS, Python's `multiprocessing` and programs with OpenMP, such as NumPy, work in the sandbox.
+- Without a network, `npm install` fails at once. It used to try again until its time limit.
 - **`gh`, GitHub's own program, works better in the sandbox.** If it has no network, the model is told to ask you for it. If you sign in with `GH_TOKEN` or `GITHUB_TOKEN`, a command that only runs `gh` gets that token once you allow it to use the network. Other commands still do not see it.
 - `kestrel eval` no longer reads or changes what Kestrel remembers about you, and uses your settings for thinking and compaction.
 - Costs of Meta models count cached text at its lower price, and those of older OpenAI models use their own prices.
