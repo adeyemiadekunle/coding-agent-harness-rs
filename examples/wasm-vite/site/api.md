@@ -99,9 +99,9 @@ Each has a `type`. New versions can add types and fields, so skip what you do no
 | `notice` | `text` | Something you should know, such as a hook that failed |
 | `subagent` | `id`, `role`, `event` | An event of a subagent |
 | `turn_stopped` | | |
-| `turn_finished` | `steps`, `usage`, `cost_usd`, `outcome`, `session_id` | `outcome` is `finished`, `step_limit`, `checks_failed` or `stopped` |
+| `turn_finished` | `steps`, `usage`, `cost_usd`, `outcome`, `session_id` | `outcome` is `finished`, `step_limit`, `spending_limit`, `checks_failed` or `stopped` |
 
-`kestrel run` ends with code 0 when the task is done, 3 when it ran out of steps, and 1 when it failed.
+`kestrel run` ends with code 0 when the task is done, 3 when it ran out of steps or reached the spending limit, and 1 when it failed.
 
 ## Errors
 

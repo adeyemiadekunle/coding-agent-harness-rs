@@ -1,6 +1,7 @@
 use crate::checkpoint::CheckpointManager;
 use crate::codemode::render_tool_guide;
 use crate::codemode::tool_search::ToolCatalog;
+use crate::config::usd;
 use crate::context::{
     build_system_prompt, compact_with, deterministic_summary, estimate_request_tokens,
     prune_old_tool_outputs, shorten_unread, summarize_with_llm, transcript, workspace_state,
@@ -642,6 +643,9 @@ impl EventSink for CollectingEventSink {
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub max_steps: usize,
+    /// What the session may cost, in US dollars. Subagents count too. As the cost of a request is
+    /// known only afterwards, the last one can go over it.
+    pub max_cost_usd: Option<f64>,
     pub max_retries: usize,
     pub stream: bool,
     pub thinking_budget_tokens: Option<u32>,
@@ -676,6 +680,8 @@ const MAX_CHECK_ROUNDS: usize = 3;
 const MAX_BROKEN_REPLIES: usize = 3;
 /// Steps left when the model is told to wrap up.
 const WRAP_UP_STEPS: usize = 5;
+/// The share of the spending limit that is left when the model is told to wrap up.
+const WRAP_UP_BUDGET: f64 = 0.15;
 /// Recent failures to look through for a repeated call.
 const FAILURE_MEMORY: usize = 12;
 
@@ -683,6 +689,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             max_steps: 50,
+            max_cost_usd: None,
             max_retries: 3,
             stream: true,
             thinking_budget_tokens: None,
@@ -728,6 +735,9 @@ pub struct AgentHarness {
     pub subagent_presets: Vec<SubagentPreset>,
     /// Tokens and cost of subagents that are not in the session's totals yet.
     subagent_usage: Arc<Mutex<(TokenUsage, f64)>>,
+    /// What is left of the spending limit, in dollars. The agent shares it with its subagents, so
+    /// that several at once cannot each spend all of it.
+    budget: Option<Arc<Mutex<f64>>>,
     pub harness_config: Option<Arc<crate::config::HarnessConfig>>,
     pub depth: usize,
     session_start_fired: bool,
@@ -770,6 +780,8 @@ pub enum TurnOutcome {
     Finished,
     /// The steps ran out, so the work may be half done.
     StepLimit,
+    /// The session cost as much as it may, so the work may be half done.
+    SpendingLimit,
     /// The model gave its final answer, but its last edits failed the check again and again.
     ChecksFailed,
     Stopped,
@@ -884,6 +896,7 @@ impl AgentHarness {
             audit,
             subagent_presets: Vec::new(),
             subagent_usage: Default::default(),
+            budget: None,
             harness_config: None,
             depth: 0,
             session_start_fired: false,
@@ -954,6 +967,7 @@ impl AgentHarness {
         *self.usage_now.lock().unwrap() = crate::session_commands::Usage {
             tokens: self.session.total_usage,
             cost_usd: self.session.total_cost_usd,
+            max_cost_usd: self.config.max_cost_usd,
             context: self.context_tokens(),
             window: self.client.capabilities.context_window,
             compact_at: self.compact_at(),
@@ -1224,6 +1238,18 @@ impl AgentHarness {
         for tool in before {
             self.load_tool(&tool.name);
         }
+        self.offer_questions();
+    }
+
+    /// Lets the model ask the user something, if somebody can answer. Subagents cannot: their
+    /// question would come without what led to it. It is not for scripts either.
+    fn offer_questions(&mut self) {
+        use crate::tools::ask_tool::{AskUserTool, ASK_USER};
+        if self.depth == 0 && self.policy.approval.can_answer() {
+            self.tools.register(Arc::new(AskUserTool));
+        } else {
+            self.tools.remove(ASK_USER);
+        }
     }
 
     fn load_tool(&mut self, name: &str) {
@@ -1330,6 +1356,12 @@ impl AgentHarness {
         let turn = self.control.run();
         self.was_stopped = false;
         self.outcome = TurnOutcome::default();
+        if self.depth == 0 {
+            let spent = self.session.total_cost_usd;
+            let limit = self.config.max_cost_usd;
+            self.budget = limit.map(|limit| Arc::new(Mutex::new(limit - spent)));
+            self.offer_questions();
+        }
         let mut progress = Progress::default();
         let result = self.run_turn(user_prompt, images, sink, &mut progress, &turn.signal);
         self.save_undo();
@@ -1615,7 +1647,8 @@ impl AgentHarness {
 
         // The user's own words stay in a part of their own, which compaction keeps.
         let plan = {
-            if let Some(ref planner) = self.router.planner {
+            let planner = self.router.planner.clone();
+            if let Some(planner) = planner.filter(|_| !self.is_budget_spent()) {
                 let mut plan_req = CompletionRequest::new(
                     planner.spec.model.clone(),
                     vec![
@@ -1626,10 +1659,10 @@ impl AgentHarness {
                 plan_req.stream = false;
                 // Leaves room for models that think before they answer.
                 plan_req.max_tokens = Some(4096);
-                set_status(sink, Activity::Planning, short_name(planner));
+                set_status(sink, Activity::Planning, short_name(&planner));
                 if let Ok((plan_resp, _)) = planner.complete(&plan_req, None) {
                     self.session.total_usage.accumulate(&plan_resp.usage);
-                    self.session.total_cost_usd += planner.estimate_cost_usd(&plan_resp.usage);
+                    self.charge(planner.estimate_cost_usd(&plan_resp.usage));
                     let plan_txt = plan_resp.message.text_content();
                     if !plan_txt.trim().is_empty() {
                         let preview: String = plan_txt
@@ -1679,6 +1712,7 @@ impl AgentHarness {
         // Models like to fix what they were only asked about, so the first edit is held back once.
         let mut confirm_edits = self.depth == 0 && asks_something;
         let mut broken_replies = 0usize;
+        let mut warned_of_cost = false;
         // The start of an answer that was cut off by the output limit.
         let mut answer_so_far = String::new();
         let mut final_text = String::new();
@@ -1686,6 +1720,9 @@ impl AgentHarness {
         for step in 1..=self.config.max_steps {
             if signal.is_stopped() {
                 anyhow::bail!("the user stopped the turn");
+            }
+            if self.is_budget_spent() {
+                return Ok(self.stop_spending(sink));
             }
             progress.steps = step;
             self.add_steering(sink, false);
@@ -1786,7 +1823,7 @@ impl AgentHarness {
             }
 
             self.session.total_usage.accumulate(&resp.usage);
-            self.session.total_cost_usd += step_cost_usd;
+            self.charge(step_cost_usd);
             self.note_usage();
             let tool_calls: Vec<ToolCall> =
                 resp.message.tool_calls().into_iter().cloned().collect();
@@ -1883,7 +1920,7 @@ impl AgentHarness {
             }
             let (usage, cost) = std::mem::take(&mut *self.subagent_usage.lock().unwrap());
             self.session.total_usage.accumulate(&usage);
-            self.session.total_cost_usd += cost;
+            self.session.total_cost_usd += cost; // it is off the budget already
             let mut extra_image_parts = Vec::new();
 
             for ((tc, mut out), refused) in tool_calls.into_iter().zip(outputs).zip(refused) {
@@ -1982,7 +2019,19 @@ impl AgentHarness {
             }
 
             let left = self.config.max_steps - step;
-            if left == WRAP_UP_STEPS && self.config.max_steps >= 2 * WRAP_UP_STEPS {
+            let mut wrap_up = (left == WRAP_UP_STEPS && self.config.max_steps >= 2 * WRAP_UP_STEPS)
+                .then(|| format!("{left} steps left in this turn"));
+            if let (Some(limit), Some(budget), false) =
+                (self.config.max_cost_usd, &self.budget, warned_of_cost)
+            {
+                let left = *budget.lock().unwrap();
+                if left < limit * WRAP_UP_BUDGET {
+                    warned_of_cost = true;
+                    let (left, limit) = (usd(left.max(0.0)), usd(limit));
+                    wrap_up = Some(format!("{left} left of the user's limit of {limit}"));
+                }
+            }
+            if let Some(left) = wrap_up {
                 if let Some(ContentPart::ToolResult(res)) = self
                     .session
                     .messages
@@ -1990,8 +2039,8 @@ impl AgentHarness {
                     .and_then(|m| m.parts.last_mut())
                 {
                     res.content.push_str(&format!(
-                        "\n\n[harness: {left} steps left in this turn. Leave the code in a working \
-                         state, then report what is done and what is left.]"
+                        "\n\n[harness: {left}. Leave the code in a working state, then report what \
+                         is done and what is left.]"
                     ));
                 }
             }
@@ -2007,6 +2056,9 @@ impl AgentHarness {
             self.save_step();
         }
 
+        if self.is_budget_spent() {
+            return Ok(self.stop_spending(sink));
+        }
         self.add_steering(sink, true); // for the report
         if self
             .session
@@ -2091,6 +2143,40 @@ impl AgentHarness {
         problems
     }
 
+    /// Adds what a request cost.
+    fn charge(&mut self, cost: f64) {
+        self.session.total_cost_usd += cost;
+        if let Some(budget) = &self.budget {
+            *budget.lock().unwrap() -= cost;
+        }
+    }
+
+    fn is_budget_spent(&self) -> bool {
+        let left = self.budget.as_ref().map(|budget| *budget.lock().unwrap());
+        // A limit that is not a number allows nothing.
+        left.is_some_and(|left| left.is_nan() || left <= 0.0)
+    }
+
+    /// Ends the turn at the spending limit. The model is not asked for a report, as that costs too.
+    fn stop_spending(&mut self, sink: &dyn EventSink) -> String {
+        self.outcome = TurnOutcome::SpendingLimit;
+        let limit = usd(self.config.max_cost_usd.unwrap_or_default());
+        let text = if self.depth == 0 {
+            format!(
+                "[Stopped at the spending limit of {limit}: this session has cost {}. The work \
+                 may be half done. To go on, raise the limit with /limit, --max-cost or max_cost_usd.]",
+                usd(self.session.total_cost_usd)
+            )
+        } else {
+            "[This subagent stopped at the user's spending limit, so its work is not finished.]"
+                .into()
+        };
+        sink.on_event(&HarnessEvent::TextDelta(format!("\n{text}")));
+        self.session.messages.push(Message::assistant_text(&text));
+        self.save_step();
+        text
+    }
+
     /// Out of steps: asks for a report, so the user and the next turn know where things stand.
     fn summarize_unfinished(&mut self, sink: &dyn EventSink) -> String {
         self.outcome = TurnOutcome::StepLimit;
@@ -2113,7 +2199,7 @@ impl AgentHarness {
         let report = match self.call_with_retries(&req, sink) {
             Ok((resp, _, cost, _)) => {
                 self.session.total_usage.accumulate(&resp.usage);
-                self.session.total_cost_usd += cost;
+                self.charge(cost);
                 resp.message.text_content()
             }
             Err(_) => String::new(),
@@ -2314,7 +2400,7 @@ impl AgentHarness {
             };
             let cost = model.estimate_cost_usd(&used);
             self.session.total_usage.accumulate(&used);
-            self.session.total_cost_usd += cost;
+            self.charge(cost);
             let compacted = match compacted {
                 Ok(compacted) => compacted,
                 Err(e) => {
@@ -2601,6 +2687,7 @@ impl AgentHarness {
                 config: self.config.clone(),
                 report,
                 usage: self.subagent_usage.clone(),
+                budget: self.budget.clone(),
             }))
         } else {
             None
@@ -2916,6 +3003,7 @@ struct HarnessSubagentSpawner {
     config: AgentConfig,
     report: Option<SubagentReporter>,
     usage: Arc<Mutex<(TokenUsage, f64)>>,
+    budget: Option<Arc<Mutex<f64>>>,
 }
 
 impl HarnessSubagentSpawner {
@@ -3132,6 +3220,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
         child.subagent_presets = self.presets.clone();
         child.harness_config = self.harness_config.clone();
         child.depth = next_depth;
+        child.budget = self.budget.clone();
         child.extra_deferred_tools = self.extra_deferred_tools.clone();
 
         let allow_opt = if spec.allowed_tools.is_empty() {
@@ -3196,6 +3285,7 @@ impl SubagentRunner for HarnessSubagentSpawner {
             let _ = crate::worktree::WorktreeManager::commit_all_if_dirty(&wt.path, &commit_msg);
             let unfinished = match child.outcome {
                 TurnOutcome::StepLimit => Some("the subagent ran out of steps"),
+                TurnOutcome::SpendingLimit => Some("the spending limit was reached"),
                 TurnOutcome::ChecksFailed => Some("its edits fail the check"),
                 _ => None,
             };

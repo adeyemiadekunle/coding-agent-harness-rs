@@ -2,7 +2,7 @@
 
 use crate::agent::AgentHarness;
 use crate::checkpoint::CheckpointManager;
-use crate::config::{HarnessConfig, ModelProfile};
+use crate::config::{usd, HarnessConfig, ModelProfile};
 use crate::llm::capabilities::ModelSpec;
 use crate::llm::types::TokenUsage;
 use crate::memory::MemoryStore;
@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct Usage {
     pub tokens: TokenUsage,
     pub cost_usd: f64,
+    pub max_cost_usd: Option<f64>,
     pub context: usize,
     pub window: usize,
     pub compact_at: usize,
@@ -31,8 +32,10 @@ impl Usage {
             0 => String::new(),
             all => format!(" ({}% of in)", 100 * used.cached_tokens / all),
         };
+        let limit = self.max_cost_usd.map(|limit| format!(" of {}", usd(limit)));
+        let limit = limit.unwrap_or_default();
         format!(
-            "Session usage: in={}, out={}, reasoning={}, cached={}{cached}, cost=${:.4}, context={}/{} (compacts at {})",
+            "Session usage: in={}, out={}, reasoning={}, cached={}{cached}, cost=${:.4}{limit}, context={}/{} (compacts at {})",
             used.input_tokens,
             used.output_tokens,
             used.reasoning_tokens,
@@ -186,6 +189,7 @@ pub(crate) fn run(
         "/undo" => undo(harness),
         "/redo" => redo(harness),
         "/mode" => Ok(set_mode(harness, arg)),
+        "/limit" => limit(harness, arg),
         "/models" if sub == Some("add") => add_model(harness, config, arg),
         "/models" if sub == Some("remove") => remove_model(harness, config, arg),
         _ => return None,
@@ -295,6 +299,28 @@ fn set_mode(harness: &mut AgentHarness, arg: &str) -> String {
     };
     harness.set_permission_mode(mode);
     format!("Permission mode set to {}", mode.as_str())
+}
+
+/// Shows or changes what this session may cost.
+pub(crate) fn limit(harness: &mut AgentHarness, arg: &str) -> Result<String> {
+    match arg {
+        "" => {}
+        "off" => harness.config.max_cost_usd = None,
+        amount => {
+            let amount = crate::config::parse_usd(amount).map_err(anyhow::Error::msg)?;
+            harness.config.max_cost_usd = Some(amount);
+        }
+    }
+    let spent = harness.session.total_cost_usd;
+    Ok(match harness.config.max_cost_usd {
+        Some(limit) => format!(
+            "This session has cost ${spent:.4} and stops at {}. Change that with /limit <dollars> or /limit off.",
+            usd(limit)
+        ),
+        None => format!(
+            "This session has cost ${spent:.4} and has no spending limit. Set one with /limit <dollars>."
+        ),
+    })
 }
 
 fn add_model(harness: &mut AgentHarness, config: &mut HarnessConfig, arg: &str) -> Result<String> {

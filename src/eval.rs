@@ -1069,6 +1069,7 @@ fn talk(
         let settings = AgentConfig {
             stream: false,
             max_steps: config.max_steps,
+            max_cost_usd: config.max_cost_usd,
             verify: config.verify,
             verify_command: config.verify_command.clone(),
             thinking_budget_tokens: config.thinking_budget_tokens,
