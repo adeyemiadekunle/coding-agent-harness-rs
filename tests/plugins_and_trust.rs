@@ -403,6 +403,7 @@ read_only = true
         skills: Arc::new(SkillManager::empty()),
         depth: 0,
         max_depth: 1,
+        line_numbers: Default::default(),
         gate: Default::default(),
     };
 

@@ -1,6 +1,7 @@
 //! Context window sizes, and when and how the conversation is compacted.
 
 use kestrel::agent::{AgentConfig, AgentHarness, CollectingEventSink, HarnessEvent};
+use kestrel::config::HarnessConfig;
 use kestrel::llm::capabilities::{
     builtin_model_catalog, compaction_threshold, ModelCapabilities, ModelSpec,
 };
@@ -43,6 +44,8 @@ fn windows_match_the_providers_documentation() {
         ("grok/grok-4.3", 1_000_000),
         ("grok/grok-4.20-0309-reasoning", 1_000_000),
         ("meta/muse-spark-1.3", 1_048_576),
+        ("nvidia/nemotron-3.5-super-vl-120b-a12b", 1_000_000),
+        ("openrouter/z-ai/glm-5.4", 1_048_576),
         ("ollama/qwen2.5-coder:7b", 32_768),
         ("ollama/qwen2.5-coder:32b", 128_000),
         ("compatible/gpt-", 128_000),
@@ -376,4 +379,122 @@ fn found_tools_do_not_make_a_long_conversation_expensive() {
         .contains("Call these tools with `code_execute`"));
     long.compact_now(0).unwrap();
     assert!(has_tool(&long));
+}
+
+/// Counts most of a request as cached, and says something else if it is asked for a summary.
+struct Cached {
+    seen: Mutex<Vec<(PreparedRequest, bool)>>,
+    cached_tokens: u64,
+    summary: Message,
+}
+
+impl LlmProvider for Cached {
+    fn complete(
+        &self,
+        prep: &PreparedRequest,
+        _caps: &ModelCapabilities,
+        _on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<CompletionResponse, LlmError> {
+        let asked = prep.request.messages.last().unwrap().text_content();
+        let is_inside = asked.starts_with("[harness] This conversation is getting too long");
+        let is_text = prep.request.tools.is_empty();
+        let mut seen = self.seen.lock().unwrap();
+        seen.push((prep.clone(), is_inside));
+        let (message, input_tokens) = match (is_inside, is_text) {
+            (true, _) => (self.summary.clone(), 210_000),
+            (_, true) => (Message::assistant_text("FROM TEXT"), 50_000),
+            _ if seen.len() == 1 => tool_step(210_000)?,
+            _ => done(60_000)?,
+        };
+        Ok(CompletionResponse {
+            stop_reason: StopReason::EndTurn,
+            message,
+            model: "test".into(),
+            raw_provider: "test".into(),
+            usage: TokenUsage {
+                input_tokens,
+                cached_tokens: if is_text { 0 } else { self.cached_tokens },
+                ..Default::default()
+            },
+        })
+    }
+}
+
+/// Runs one prompt in a long conversation. Returns the requests, whether each was for a summary
+/// inside of the conversation, and what became of the conversation.
+fn run_cached(on: bool, cached_tokens: u64, summary: Message) -> (Arc<Cached>, AgentHarness) {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(Cached {
+        seen: Mutex::default(),
+        cached_tokens,
+        summary,
+    });
+    let spec = ModelSpec::parse("anthropic/claude-opus-5-6");
+    let caps = ModelCapabilities::infer(&spec);
+    let client = LlmClient::with_custom_provider(spec, caps, provider.clone());
+    let policy = WorkspacePolicy::new(dir.path().into(), PermissionMode::WorkspaceWrite).unwrap();
+    assert!(AgentConfig::default().cached_summaries && HarnessConfig::default().cached_summaries);
+    let config = AgentConfig {
+        stream: false,
+        cached_summaries: on,
+        ..Default::default()
+    };
+    let mut harness = AgentHarness::new(Arc::new(client), policy, config);
+    add_turns(&mut harness, 15, 4_000);
+    let sink = CollectingEventSink::default();
+    let reply = harness.run_prompt("go", Vec::new(), &sink).unwrap();
+    assert_eq!(reply, "DONE");
+    (provider, harness)
+}
+
+#[test]
+fn a_summary_can_use_what_the_provider_has_cached() {
+    let summary = || Message::assistant_text("FROM INSIDE");
+    let (provider, harness) = run_cached(true, 200_000, summary());
+    let seen = provider.seen.lock().unwrap();
+    let kinds: Vec<bool> = seen.iter().map(|(_, is_inside)| *is_inside).collect();
+    assert_eq!(kinds, [false, true, false]);
+    // Everything up to the end of the step before is the same, or it would not be in the cache.
+    let (step, asked) = (&seen[0].0.request, &seen[1].0.request);
+    let start = |messages: &[Message]| serde_json::to_value(messages).unwrap();
+    let count = step.messages.len();
+    assert_eq!(start(&step.messages), start(&asked.messages[..count]));
+    let tools = |tools| serde_json::to_value(tools).unwrap();
+    assert_eq!(tools(&step.tools), tools(&asked.tools));
+    assert_eq!(step.tool_choice, asked.tool_choice);
+    assert_eq!(seen[0].0.system_prompt, seen[1].0.system_prompt);
+    let text = conversation(&harness);
+    assert!(text.contains("FROM INSIDE") && !text.contains("too long, so its older"));
+    // The step before, the summary and the step after it.
+    assert_eq!(harness.session.total_usage.input_tokens, 480_000);
+    let inside = harness.session.total_cost_usd;
+    drop(seen);
+
+    // Without it, the older messages are sent as a text.
+    let (provider, harness) = run_cached(false, 200_000, summary());
+    let asked = |provider: &Cached| {
+        let seen = provider.seen.lock().unwrap();
+        let kinds = seen.iter().map(|(_, is_inside)| *is_inside);
+        kinds.collect::<Vec<_>>()
+    };
+    assert_eq!(asked(&provider), [false, false, false]);
+    assert!(conversation(&harness).contains("FROM TEXT"));
+    assert!(inside < harness.session.total_cost_usd);
+    // So they are if nothing is in the cache.
+    let (provider, harness) = run_cached(true, 0, summary());
+    assert_eq!(asked(&provider), [false, false, false]);
+    assert!(conversation(&harness).contains("FROM TEXT"));
+}
+
+#[test]
+fn a_model_that_goes_on_working_instead_of_a_summary_does_no_harm() {
+    let (call, _) = tool_step(7).unwrap();
+    for wrong in [call, Message::assistant_text(" ")] {
+        let (provider, harness) = run_cached(true, 200_000, wrong);
+        assert_eq!(provider.seen.lock().unwrap().len(), 4);
+        let text = conversation(&harness);
+        assert!(text.contains("FROM TEXT"), "{text}");
+        // What the attempt used counts as well.
+        assert_eq!(harness.session.total_usage.input_tokens, 530_000);
+    }
 }

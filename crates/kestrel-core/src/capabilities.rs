@@ -453,7 +453,7 @@ impl ModelCapabilities {
 /// Reply limit for models that think before answering, since thinking counts against it.
 const THINKING_MAX_TOKENS: u32 = 32_000;
 
-/// How many input tokens a model accepts, from the providers' documentation (checked 2026-12-23).
+/// How many input tokens a model accepts, from the providers' documentation (checked 2026-12-25).
 /// Unknown models get a cautious guess: one that is too low only compacts early, one that is too
 /// high makes requests fail.
 fn context_window(provider: ProviderKind, model: &str) -> usize {
@@ -463,22 +463,32 @@ fn context_window(provider: ProviderKind, model: &str) -> usize {
     // Who hosts an open model decides its window.
     match provider {
         ProviderKind::Meta | ProviderKind::DeepSeek => return MILLION,
+        ProviderKind::Nvidia | ProviderKind::OpenRouter if name.contains("nemotron-3.5") => {
+            return 1_000_000
+        }
         ProviderKind::Nvidia
+            if ["qwen4", "kimi-k3", "nemotron-3-ultra", "glm-5.3"]
+                .iter()
+                .any(|m| name.contains(m)) =>
+        {
+            return MILLION
+        }
+        // Only for when OpenRouter's own list cannot be reached.
+        ProviderKind::OpenRouter if name.contains("qwen4-max") => return 1_000_000,
+        ProviderKind::OpenRouter
             if [
-                "qwen4",
-                "kimi-k3",
-                "nemotron-3-ultra",
-                "nemotron-3.5",
                 "glm-5.3",
+                "glm-5.4",
+                "kimi-k3",
+                "qwen4",
+                "minimax-m4",
+                "mistral-large-4",
             ]
             .iter()
             .any(|m| name.contains(m)) =>
         {
             return MILLION
         }
-        // Only for when OpenRouter's own list cannot be reached.
-        ProviderKind::OpenRouter if name.contains("nemotron-3.5") => return 1_000_000,
-        ProviderKind::OpenRouter if name.contains("glm-5.3") => return MILLION,
         _ => {}
     }
 
@@ -562,7 +572,7 @@ pub struct CatalogEntry {
 /// The models Kestrel suggests for coding, best starting point first for each provider. Any other
 /// model still works by name, and users can add their own with `kestrel models add`.
 ///
-/// Checked against each provider's documentation on 2026-12-23. Remove models here once their
+/// Checked against each provider's documentation on 2026-12-25. Remove models here once their
 /// provider retires or replaces them.
 pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
     let entry = |spec, provider, family, context_window, notes| CatalogEntry {
@@ -593,6 +603,13 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             "Google Gemini",
             1_048_576,
             "Fast and cheaper everyday coding",
+        ),
+        entry(
+            "gemini/gemini-4-hydrogen",
+            ProviderKind::Gemini,
+            "Google Gemini",
+            1_048_576,
+            "Everyday coding at Helium's price, with very long replies",
         ),
         entry(
             "gemini/gemini-3.5-flash-lite",
@@ -668,8 +685,15 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             "nvidia/nemotron-3.5-super-vl-120b-a12b",
             ProviderKind::Nvidia,
             "NVIDIA NIM",
-            1_048_576,
+            1_000_000,
             "NVIDIA's coding and agent model; quick on the free tier",
+        ),
+        entry(
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            ProviderKind::Nvidia,
+            "NVIDIA NIM",
+            1_000_000,
+            "Small and fast; good for subagents and summaries",
         ),
         entry(
             "meta/muse-spark-1.3",
@@ -714,11 +738,46 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             "Free with a daily limit; prompts may be kept and trained on",
         ),
         entry(
-            "openrouter/z-ai/glm-5.3",
+            "openrouter/z-ai/glm-5.3:free",
             ProviderKind::OpenRouter,
             "OpenRouter",
             1_048_576,
-            "Strong open coding model at a low price",
+            "Free with a daily limit; prompts may be kept and trained on",
+        ),
+        entry(
+            "openrouter/z-ai/glm-5.4",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            1_048_576,
+            "Z.ai's flagship for coding; also reads images",
+        ),
+        entry(
+            "openrouter/moonshotai/kimi-k3.1-pro",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            1_048_576,
+            "Moonshot AI's open flagship for long coding tasks",
+        ),
+        entry(
+            "openrouter/qwen/qwen4-max",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            1_000_000,
+            "Alibaba's strongest Qwen",
+        ),
+        entry(
+            "openrouter/minimax/minimax-m4",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            1_048_576,
+            "MiniMax's newest model for coding and agents",
+        ),
+        entry(
+            "openrouter/mistralai/mistral-large-4-0",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            1_048_576,
+            "Mistral AI's strongest model",
         ),
         entry(
             "openrouter/anthropic/claude-opus-5.6",
@@ -781,7 +840,7 @@ pub fn claude_version(model: &str) -> Option<(&'static str, u32, u32)> {
 }
 
 /// Claude list prices: ($ per 1M input, $ per 1M output, cache-read multiplier).
-/// Source: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-23).
+/// Source: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-25).
 fn claude_rates(model: &str, prompt_tokens: u64) -> (f64, f64, f64) {
     let Some((family, major, minor)) = claude_version(model) else {
         return (3.0, 15.0, 0.1);
@@ -834,14 +893,31 @@ fn rates(spec: &ModelSpec, prompt_tokens: u64) -> Rates {
         ProviderKind::DeepSeek if m.contains("pro") => (1.32, 3.96, 0.044 / 1.32),
         ProviderKind::DeepSeek => (0.30, 1.20, 0.02),
         ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
-            let (input, output, cache_read) = match m.as_str() {
-                _ if m.contains("mini") => (0.75, 4.50, 0.1),
+            let version = version_after(&m, "gpt-").unwrap_or((6, 2));
+            let small = m.contains("mini") || m.contains("nano");
+            let (input, output, cache_read) = match version {
+                (4, 1) if small => (0.40, 1.60, 0.25),
+                (4, 1) => (2.0, 8.0, 0.25),
+                (4, _) if small => (0.15, 0.60, 0.5),
+                (4, _) => (2.50, 10.0, 0.5),
+                (5, 4 | 5) if m.contains("-pro") => (30.0, 180.0, 1.0),
+                (5, _) if m.contains("-pro") => (21.0, 168.0, 1.0),
+                _ if m.contains("nano") => (0.20, 1.25, 0.1),
+                _ if small => (0.75, 4.50, 0.1),
+                (5, 0 | 1) => (1.25, 10.0, 0.1),
+                (5, 2 | 3) => (1.75, 14.0, 0.1),
+                (5, 4) => (2.50, 15.0, 0.1),
+                (5, _) if m.contains("terra") => (2.0, 12.0, 0.1),
+                (5, _) if m.contains("luna") => (0.20, 1.20, 0.1),
+                (5, _) => (5.0, 30.0, 0.1),
+                (6, 0) if m.contains("astra") => (10.0, 50.0, 0.1),
                 _ if m.contains("astra") => (8.0, 40.0, 0.05),
                 _ if m.contains("terra") => (1.0, 5.0, 0.05),
                 _ if m.contains("luna") => (0.10, 0.50, 0.1),
+                (6, 0) => (2.0, 10.0, 0.1),
                 _ => (2.0, 10.0, 0.05),
             };
-            if prompt_tokens > 272_000 && !m.contains("mini") {
+            if prompt_tokens > 272_000 && version >= (5, 4) && !small {
                 (input * 2.0, output * 1.5, cache_read)
             } else {
                 (input, output, cache_read)
@@ -849,9 +925,13 @@ fn rates(spec: &ModelSpec, prompt_tokens: u64) -> Rates {
         }
         ProviderKind::Xai if prompt_tokens >= 200_000 => (4.0, 12.0, 0.25),
         ProviderKind::Xai => (2.0, 6.0, 0.25),
-        ProviderKind::Meta if m.contains("wonder") => (4.0, 20.0, 1.0),
-        ProviderKind::Meta if m.contains("ember") => (0.07, 0.35, 1.0),
-        ProviderKind::Meta => (1.25, 4.25, 1.0),
+        ProviderKind::Meta if m.contains("wonder") => (4.0, 20.0, 0.05),
+        ProviderKind::Meta if m.contains("ember-1.0") && prompt_tokens > 200_000 => {
+            (0.30, 1.50, 0.04)
+        }
+        ProviderKind::Meta if m.contains("ember-1.0") => (0.10, 0.50, 0.04),
+        ProviderKind::Meta if m.contains("ember") => (0.07, 0.35, 0.002 / 0.07),
+        ProviderKind::Meta => (1.25, 4.25, 0.12),
         ProviderKind::Nvidia => (0.40, 1.20, 1.0),
         // It reports what each request cost, so this is only for a reply that was cut off.
         ProviderKind::OpenRouter if m.ends_with(":free") || m == "openrouter/free" => {

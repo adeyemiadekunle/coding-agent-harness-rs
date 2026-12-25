@@ -255,3 +255,39 @@ fn work_that_is_almost_right_has_a_score_and_a_broken_run_has_none() {
     let shown = kestrel::eval::format_eval_report(&report);
     assert!(shown.contains("passed 0/1, score  75%, 1 steps"), "{shown}");
 }
+
+#[test]
+fn line_numbers_are_shown_as_the_settings_say() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let sent = seen.clone();
+    let mut config = model(move |body| {
+        let messages = body["messages"].as_array().unwrap();
+        let Some(read) = messages.iter().find(|m| m["role"] == "tool") else {
+            let args = json!({ "path": "a.txt" }).to_string();
+            let call = json!({ "id": "c", "type": "function",
+                               "function": { "name": "read_file", "arguments": args } });
+            return json!({ "content": null, "tool_calls": [call] });
+        };
+        *sent.lock().unwrap() = read["content"].as_str().unwrap().to_string();
+        json!({ "content": "Done." })
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.toml");
+    std::fs::write(&settings, "line_numbers = \"short\"\n").unwrap();
+    let loaded = HarnessConfig::load(Some(&settings), dir.path()).unwrap();
+    let files = json!({ "a.txt": "one\n  two\n" });
+    let task = task(
+        json!({ "id": "read", "title": "t", "prompt": "p", "files": files,
+                            "verify_cmd": "true" }),
+    );
+    let models = ["compatible/test".to_string()];
+    for (style, expected) in [
+        (config.line_numbers, "   1 | one\n   2 |   two\n"),
+        (loaded.line_numbers, "1\tone\n2\t  two\n"),
+    ] {
+        config.line_numbers = style;
+        let tasks = std::slice::from_ref(&task);
+        run_eval_suite_jobs(&models, tasks, &config, EvalRuns::Always(1), 1, &|_| ());
+        assert_eq!(*seen.lock().unwrap(), expected);
+    }
+}

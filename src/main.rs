@@ -1674,6 +1674,8 @@ fn build_harness(
     let agent_cfg = AgentConfig {
         max_steps: cli.max_steps.unwrap_or(config.max_steps),
         compact_at_tokens: cli.compact_at.or(config.compact_at_tokens),
+        line_numbers: config.line_numbers,
+        cached_summaries: config.cached_summaries,
         verify: config.verify,
         verify_command: config.verify_command.clone(),
         stream: !cli.no_stream && config.stream,

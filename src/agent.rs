@@ -2,8 +2,8 @@ use crate::checkpoint::CheckpointManager;
 use crate::codemode::render_tool_guide;
 use crate::codemode::tool_search::ToolCatalog;
 use crate::context::{
-    build_system_prompt, compact_counting, estimate_request_tokens, prune_old_tool_outputs,
-    shorten_unread, workspace_state,
+    build_system_prompt, compact_with, deterministic_summary, estimate_request_tokens,
+    prune_old_tool_outputs, shorten_unread, summarize_with_llm, transcript, workspace_state,
 };
 use crate::llm::capabilities::{compaction_threshold, ModelCapabilities, ModelSpec, ProviderKind};
 use crate::llm::transport::LlmError;
@@ -653,6 +653,21 @@ pub struct AgentConfig {
     pub verify: bool,
     /// Runs instead of the built-in checks.
     pub verify_command: Option<String>,
+    pub line_numbers: crate::tools::fs_tools::LineNumbers,
+    /// Let the model summarize a long conversation inside of it if that is cheaper, as the provider
+    /// has it in its cache.
+    pub cached_summaries: bool,
+}
+
+/// Where the summary of older messages comes from.
+#[derive(Clone, Copy)]
+enum Summary<'a> {
+    /// The model itself, asked at the end of the conversation.
+    Inside,
+    /// This model, which gets the messages as a text.
+    By(&'a LlmClient),
+    /// No model: a list of what was done.
+    Crude,
 }
 
 /// How often one turn sends failed checks back to the model.
@@ -676,6 +691,8 @@ impl Default for AgentConfig {
             compact_at_tokens: None,
             verify: true,
             verify_command: None,
+            line_numbers: Default::default(),
+            cached_summaries: true,
         }
     }
 }
@@ -718,6 +735,8 @@ pub struct AgentHarness {
     skill_index_sent: bool,
     /// Input tokens the provider reported for the last request, relative to our estimate of it.
     token_ratio: Option<f64>,
+    /// When the last request was answered, and how much of it the provider keeps in its cache.
+    cached: Option<(std::time::SystemTime, u64)>,
     /// Raised when compaction cannot get far below the threshold, so it does not run every step.
     compact_floor: usize,
     /// Stops or steers a running turn. Clone it to use it from another thread.
@@ -871,6 +890,7 @@ impl AgentHarness {
             activated_skills: std::collections::HashSet::new(),
             skill_index_sent: false,
             token_ratio: None,
+            cached: None,
             compact_floor: 0,
             control,
             was_stopped: false,
@@ -1291,6 +1311,7 @@ impl AgentHarness {
         self.router.executor = new_client.clone();
         self.client = new_client;
         self.token_ratio = None;
+        self.cached = None;
         self.compact_floor = 0;
         Ok(caps)
     }
@@ -1703,7 +1724,7 @@ impl AgentHarness {
                 self.token_ratio = Some(ratio.max(window / estimate as f64));
                 let (before, after) = match self.compact_now(0) {
                     // Without room for the next request, a crude summary is better than none.
-                    Err(_) if !signal.is_stopped() => self.compact_with(0, None)?,
+                    Err(_) if !signal.is_stopped() => self.compact_with(0, Summary::Crude)?,
                     result => result?,
                 };
                 if after < before {
@@ -1754,6 +1775,9 @@ impl AgentHarness {
                     _ => 0.25,
                 };
                 self.token_ratio = Some(ratio.clamp(lowest, 8.0));
+                let has_cache = resp.usage.cached_tokens + resp.usage.cache_write_tokens > 0;
+                let now = std::time::SystemTime::now();
+                self.cached = has_cache.then_some((now, resp.usage.input_tokens));
             }
             if used_fallback {
                 sink.on_event(&HarnessEvent::FallbackActivated {
@@ -2140,7 +2164,7 @@ impl AgentHarness {
                     });
                     return Ok(());
                 }
-                self.compact_with(target, None)?
+                self.compact_with(target, Summary::Crude)?
             }
             result => result?,
         };
@@ -2165,6 +2189,16 @@ impl AgentHarness {
         if models[0].spec != self.client.spec {
             models.push(self.client.clone());
         }
+        if self.summary_is_cheaper_inside(&models[0]) {
+            match self.compact_with(target, Summary::Inside) {
+                Ok(sizes) => return Ok(sizes),
+                Err(_) if crate::turn::stopped() => {
+                    anyhow::bail!("stopped, so the conversation stays as it was")
+                }
+                // The usual way does not depend on the model following the request.
+                Err(_) => {}
+            }
+        }
         let last_model = models.len() - 1;
         for (i, model) in models.into_iter().enumerate() {
             let is_command = model.spec.provider == ProviderKind::Command;
@@ -2175,7 +2209,7 @@ impl AgentHarness {
                 0
             };
             for attempt in 0..=retries {
-                let err = match self.compact_with(target, Some(&model)) {
+                let err = match self.compact_with(target, Summary::By(&model)) {
                     Ok(sizes) => return Ok(sizes),
                     Err(e) => e,
                 };
@@ -2196,8 +2230,69 @@ impl AgentHarness {
         Err(err.context("the older messages could not be summarized"))
     }
 
-    /// One attempt, with a summary by this model, or a crude one without a model.
-    fn compact_with(&mut self, target: usize, model: Option<&LlmClient>) -> Result<(usize, usize)> {
+    /// Whether a summary costs less if the model writes it inside of the conversation, most of which
+    /// the provider has in its cache, than if `other` gets the older messages as a new text.
+    fn summary_is_cheaper_inside(&self, other: &LlmClient) -> bool {
+        /// Usual lengths, which only matter if the models have different prices.
+        const REQUEST: u64 = 200;
+        const REPLY: u64 = 1500;
+        let Some((at, cached_tokens)) = self.cached.filter(|_| self.config.cached_summaries) else {
+            return false;
+        };
+        // Most providers forget it after 5 minutes.
+        let minutes = if self.client.options().long_cache {
+            55
+        } else {
+            4
+        };
+        let is_fresh = |age: Duration| age < Duration::from_secs(minutes * 60);
+        let size = self.context_tokens();
+        let has_room = size + 10_000 < self.client.capabilities.context_window;
+        if !has_room || !at.elapsed().is_ok_and(is_fresh) {
+            return false;
+        }
+        let input_tokens = size as u64 + REQUEST;
+        let inside = TokenUsage {
+            input_tokens,
+            cached_tokens: cached_tokens.min(input_tokens),
+            output_tokens: REPLY,
+            ..Default::default()
+        };
+        let text = transcript(&self.session.messages, other.capabilities.context_window);
+        let tokens = text.len() as f64 / 4.0 * self.token_ratio.unwrap_or(1.0);
+        let outside = TokenUsage {
+            input_tokens: tokens as u64 + REQUEST,
+            output_tokens: REPLY,
+            ..Default::default()
+        };
+        self.client.estimate_cost_usd(&inside) < other.estimate_cost_usd(&outside)
+    }
+
+    /// Asks for a summary with the same request as for a step, so that the provider finds it in its
+    /// cache.
+    fn summarize_inside(&self, messages: &[Message], used: &mut TokenUsage) -> Result<String> {
+        let mut messages = messages.to_vec();
+        messages.push(crate::context::request_for_summary());
+        let mut req = CompletionRequest::new(self.client.spec.model.clone(), messages);
+        req.tools = self.tools.definitions();
+        if req.tools.is_empty() {
+            req.tool_choice = ToolChoice::None;
+        }
+        req.stream = false;
+        req.thinking_budget_tokens = self.config.thinking_budget_tokens;
+        let (resp, _) = self.client.complete(&req, None)?;
+        *used = resp.usage;
+        let text = resp.message.text_content();
+        if crate::turn::stopped() {
+            anyhow::bail!("the user stopped the turn");
+        }
+        let is_whole = resp.stop_reason != StopReason::MaxTokens && !resp.message.has_tool_calls();
+        anyhow::ensure!(is_whole && !text.trim().is_empty(), "there is no summary");
+        Ok(text)
+    }
+
+    /// One attempt.
+    fn compact_with(&mut self, target: usize, how: Summary) -> Result<(usize, usize)> {
         let before = self.context_tokens();
         // The summary is written from the full output.
         let full = self.session.messages.clone();
@@ -2207,11 +2302,19 @@ impl AgentHarness {
             let budget =
                 (self.compact_at() as f64 / self.token_ratio.unwrap_or(1.0) / 2.0) as usize;
             let mut used = TokenUsage::default();
-            let compacted = compact_counting(model, &full, 6, budget, &mut used);
-            if let Some(model) = model {
-                self.session.total_usage.accumulate(&used);
-                self.session.total_cost_usd += model.estimate_cost_usd(&used);
-            }
+            let compacted = compact_with(&full, 6, budget, |old| match how {
+                Summary::Inside => self.summarize_inside(&full, &mut used),
+                Summary::By(model) => summarize_with_llm(model, old, &mut used),
+                Summary::Crude => Ok(deterministic_summary(old)),
+            });
+            // It costs the same if it is of no use.
+            let model = match how {
+                Summary::By(model) => model,
+                _ => &self.client,
+            };
+            let cost = model.estimate_cost_usd(&used);
+            self.session.total_usage.accumulate(&used);
+            self.session.total_cost_usd += cost;
             let compacted = match compacted {
                 Ok(compacted) => compacted,
                 Err(e) => {
@@ -2234,6 +2337,7 @@ impl AgentHarness {
             }
         }
         // Nothing of the old conversation is cached any more.
+        self.cached = None;
         for name in std::mem::take(&mut self.waiting_tools) {
             self.load_tool(&name);
         }
@@ -2306,7 +2410,8 @@ impl AgentHarness {
             let text = crate::secrets::visible_text(&path, text.to_string());
             let text = crate::secrets::redact(&text, &root).unwrap_or(text);
             let lines: Vec<&str> = text.lines().collect();
-            let numbered = crate::tools::fs_tools::number_lines(&lines, 1);
+            let numbered =
+                crate::tools::fs_tools::number_lines(&lines, 1, self.config.line_numbers);
             let known = self.session.messages.iter().flat_map(|m| &m.parts).any(
                 |part| matches!(part, ContentPart::ToolResult(res) if res.content == numbered),
             );
@@ -2514,6 +2619,7 @@ impl AgentHarness {
             skills: self.skills.clone(),
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
+            line_numbers: self.config.line_numbers,
             gate: crate::tools::gate::ToolGate {
                 hooks: self.hooks.clone(),
                 audit: Some(self.audit.clone()),

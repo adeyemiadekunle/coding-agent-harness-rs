@@ -40,6 +40,12 @@ stream = true
 # Keep the conversation in Claude's cache for an hour instead of 5 minutes. Writing to it costs more,
 # so this only pays off if you often pause for longer (default false)
 # long_cache = true
+# How files are shown to the model: "full" is `  12 | text`. "short" is the number, a
+# tab and the text, which makes files about a tenth smaller (default "full")
+# line_numbers = "short"
+# When a long conversation has to be summarized, ask for it inside of the conversation if that is
+# cheaper, because the provider still has it in its cache (default true)
+# cached_summaries = false
 # Variables that commands in the sandbox may see. Keys and passwords are hidden from them otherwise.
 # sandbox_passthrough_env = ["CI", "JAVA_HOME"]
 # Compact the conversation at this many tokens (default 200000, at most 80% of the model's window)
