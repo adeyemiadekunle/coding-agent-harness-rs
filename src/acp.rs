@@ -346,6 +346,11 @@ impl Server {
             json!({ "name": "undo", "description": "Take back the file changes of the last turn" }),
             json!({ "name": "redo", "description": "Bring back what was undone last" }),
             json!({ "name": "compact", "description": "Shorten the conversation for the model" }),
+            json!({
+                "name": "memory",
+                "description": "Show what Kestrel remembers between sessions",
+                "input": { "hint": "delete <number>" },
+            }),
         ];
         let known = harness.commands.list();
         let known = known.iter().map(|c| (&c.name, &c.description));
@@ -355,6 +360,7 @@ impl Server {
             "undo".to_string(),
             "redo".to_string(),
             "compact".to_string(),
+            "memory".to_string(),
         ]);
         for (name, description) in known.chain(skills) {
             if seen.insert(name.to_ascii_lowercase()) {
@@ -481,13 +487,18 @@ impl Server {
             plan: harness.plan.clone(),
         };
         let command = line.trim();
-        let own = matches!(command, "/undo" | "/redo" | "/compact");
+        let memory = command.strip_prefix("/memory");
+        let memory = memory.filter(|arg| arg.is_empty() || arg.starts_with(char::is_whitespace));
+        let own = memory.is_some() || matches!(command, "/undo" | "/redo" | "/compact");
         let result = match command {
             _ if own => {
                 let turn = harness.control.run();
                 let _turn = crate::turn::join(Some(turn.signal.clone()));
                 harness.was_stopped = false;
                 let said = match command {
+                    _ if memory.is_some() => {
+                        crate::session_commands::memory(&harness.memory, memory.unwrap_or_default())
+                    }
                     "/undo" => harness.undo().map(|undone| {
                         let note = undone.note().map(|note| format!(" {note}"));
                         match undone.restored.len() {
@@ -647,6 +658,9 @@ impl EventSink for Sink<'_> {
                 say("agent_message_chunk", text);
             }
             HarnessEvent::ThinkingDelta(text) => say("agent_thought_chunk", text),
+            HarnessEvent::Notice { text } => {
+                say("agent_message_chunk", &format!("\n\n_{text}_\n\n"));
+            }
             HarnessEvent::ReplyDiscarded => {
                 say("agent_message_chunk", "\n\n_(The reply starts again.)_\n\n");
             }

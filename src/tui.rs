@@ -299,6 +299,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "List background tasks; /tasks stop <number> ends one",
     ),
     ("/sessions", "List the earlier sessions of this project"),
+    (
+        "/memory",
+        "Show what Kestrel remembers; /memory delete <number>",
+    ),
     ("/resume", "Go on with an earlier session: /resume <number>"),
     ("/clear", "Start a new conversation"),
     ("/save", "Save this session now"),
@@ -2480,7 +2484,7 @@ fn handle_key(
                 "/model" | "/help" | "/image" | "/copy" => {
                     handle_tui_slash(app, &line, harness_slot, config);
                 }
-                command @ ("/plan" | "/diff" | "/tokens" | "/tasks" | "/mode") => {
+                command @ ("/plan" | "/diff" | "/tokens" | "/tasks" | "/memory" | "/mode") => {
                     let arg = line[command.len()..].trim();
                     app.chat.push(match app.watch.run(command, arg) {
                         Some(Err(e)) => ChatEntry::Error(format!("{e:#}")),

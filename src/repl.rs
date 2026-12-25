@@ -213,7 +213,7 @@ fn typed_during_turn(
             control.stop();
             return;
         }
-        "/plan" | "/diff" | "/tokens" | "/tasks" | "/mode" => {
+        "/plan" | "/diff" | "/tokens" | "/tasks" | "/memory" | "/mode" => {
             let _hold = crate::status::hold();
             match watch.run(command, rest.trim()) {
                 Some(Err(e)) => say_err!("\x1b[31m[error]\x1b[0m {e:#}"),
@@ -278,7 +278,7 @@ fn handle_slash_command(
                  /queue <text>         Sent when the turn ends\n\
                  /model <spec>         Switches when the turn ends\n\
                  /mode <mode>          Applies from the next step on\n\
-                 /plan /diff /tokens /tasks   Show how it goes\n\
+                 /plan /diff /tokens /tasks /memory   Show how it goes\n\
                  /stop | Ctrl-C        Stop the turn\n"
             } else {
                 ""
@@ -293,6 +293,7 @@ fn handle_slash_command(
                  /tool-mode <mode>     Switch tool mode (auto|native|xml|none)\n\
                  /bench                Run speed & token-efficiency benchmark suite\n\
                  /tasks                List background tasks; /tasks stop <number> ends one\n\
+                 /memory               Show what is remembered; /memory delete <number>\n\
                  /plan                 Show current task plan\n\
                  /diff                 Show file changes from last turn\n\
                  /copy                 Copy the last reply; /copy code copies its last code\n\

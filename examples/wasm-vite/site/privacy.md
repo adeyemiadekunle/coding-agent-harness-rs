@@ -34,7 +34,7 @@ It does not report how you use it, send crash reports or look for updates.
 | Copies of files that `/undo` replaced and that may have held your own work, for the last 20 times | `.kestrel/undone/` in your project |
 | The whole output of the last 50 commands that printed too much to show, without the keys it knows | `.kestrel/output/` in your project |
 | What the files held before Kestrel changed them, so that `/undo` works after a restart, for 30 days after you last used the session | `~/Library/Application Support/kestrel/undo` on macOS, `~/.local/share/kestrel/undo` on Linux, `%LOCALAPPDATA%\kestrel\undo` on Windows |
-| Things you asked it to remember | `.kestrel/memory.json` in your project, or `memory.json` in the settings folder |
+| Things you asked it to remember, and rules and preferences it noted when you corrected it. It tells you each time | `.kestrel/memory.json` in your project, or `memory.json` in the settings folder |
 | Settings, and which projects and plugins you trust | The settings folder, which `kestrel doctor` shows |
 
 From version 0.10.0 on, Kestrel keeps these out of Git by itself. With an older one, add `.kestrel/` to your project's `.gitignore`. To remove what Kestrel kept, delete that folder and the one for `/undo`, and use `kestrel auth logout <provider>` for a key.

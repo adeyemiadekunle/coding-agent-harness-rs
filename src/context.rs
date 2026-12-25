@@ -180,6 +180,51 @@ pub fn has_question(text: &str) -> bool {
     false
 }
 
+/// Whether a message sounds as if it held a rule or preference for later too. The model decides
+/// whether it does, and is told to look for them in any language. Many pass over that instruction
+/// unless they are reminded with the message itself.
+pub(crate) fn may_state_a_rule(text: &str) -> bool {
+    const SIGNS: [&str; 26] = [
+        "always",
+        "never",
+        "from now on",
+        "going forward",
+        "in future",
+        "in the future",
+        "next time",
+        "last time",
+        "every time",
+        "each time",
+        "i prefer",
+        "i like",
+        "i want you to",
+        "i don't like",
+        "i do not like",
+        "i don't want",
+        "i hate",
+        "i told you",
+        "i said",
+        "remember",
+        "stop",
+        "in this project we",
+        "in this repo we",
+        "we use",
+        "we don't",
+        "our convention",
+    ];
+    // A long text is mostly not the user's own words, but a log or a document.
+    if text.len() > 2000 {
+        return false;
+    }
+    let letters = text.replace('’', "'").to_lowercase();
+    let words = letters.split(|c: char| !c.is_alphanumeric() && c != '\'');
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    let words = format!(" {} ", words.join(" "));
+    SIGNS
+        .iter()
+        .any(|sign| words.contains(&format!(" {sign} ")))
+}
+
 /// Opens the block of facts that can differ from one message to the next. They travel with the
 /// user's message, because a changed system prompt makes providers read the whole conversation
 /// again and ends the validity of signed reasoning.
@@ -208,12 +253,31 @@ pub fn workspace_state(
         return None;
     }
     let block = format!("{STATE_TAG}\n{facts}</workspace_state>");
-    let last = messages
-        .iter()
-        .rev()
-        .filter(|m| m.role == Role::User)
-        .map(Message::text_content)
-        .find(|text| text.contains(STATE_TAG));
+    let last = last_with(STATE_TAG, messages);
+    (!last.is_some_and(|text| text.contains(&block))).then_some(block)
+}
+
+/// The user's latest message that has a block of this kind.
+fn last_with(tag: &str, messages: &[Message]) -> Option<String> {
+    let mut theirs = messages.iter().rev().filter(|m| m.role == Role::User);
+    theirs.find_map(|m| Some(m.text_content()).filter(|text| text.contains(tag)))
+}
+
+const PREFERENCES_TAG: &str = "<user_preferences>";
+
+/// What the user wants in all projects, unless the conversation has it already.
+pub(crate) fn user_preferences(saved: Option<String>, messages: &[Message]) -> Option<String> {
+    let last = last_with(PREFERENCES_TAG, messages);
+    let text = match saved {
+        Some(saved) => format!(
+            "The user had these saved for all projects. What the user says now, and the instructions \
+             of the project, come first.\n{saved}"
+        ),
+        // The ones from before no longer apply.
+        None if last.is_some() => "There are none any more.\n".into(),
+        None => return None,
+    };
+    let block = format!("{PREFERENCES_TAG}\n{text}</user_preferences>");
     (!last.is_some_and(|text| text.contains(&block))).then_some(block)
 }
 

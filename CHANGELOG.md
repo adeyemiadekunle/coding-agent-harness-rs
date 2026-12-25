@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `/redo` brings back what `/undo` took back last. It works in the terminal app, `kestrel repl`, editors, the Rust and Python SDKs, and as `session.redo` in `kestrel serve`.
 - The terminal app keeps every command and script that the model runs in the conversation, also those of subagents. Each shows its start, its result, and the end of its output if it failed. Ctrl+O shows all of them in full. Until now a command was replaced by one line of its output.
+- Kestrel can remember what you correct: lasting rules and preferences, for this project or for all of them. It tells you each time it does, and does not save passwords or keys. What you want in all projects now reaches the model whatever you ask.
+- `/memory` shows what Kestrel remembers, and `/memory delete <number>` removes some of it.
 - The terminal app lays out the Markdown of replies: headings, lists, tables, code, bold text and links, which show where they lead.
 - `/copy` puts the last reply into the clipboard, and `/copy code` its last block of code. Over SSH it asks your terminal to do so.
 - `/undo`, `/redo` and `/diff` work after you close Kestrel and go on with a session, for its last 20 turns that changed files. The old contents are kept outside of the project, where commands in the sandbox cannot change them, for 30 days. Programs that use `AgentHarness` can set `undo_dir` for this.
