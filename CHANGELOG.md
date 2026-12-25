@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - With `web = true`, Claude, GPT and Gemini search the web with the search of their own company, so you need no account at Brave. Brave Search stays as an option: for other models, if the company's search fails, or for all searches with `web_search = "brave"`. [How it works](README.md#settings).
-  - **This can cost more:** if you have set `web = true`, these models now search for about a cent each time, also if you have a key for Brave. It counts toward `max_cost_usd`. `web_search = "off"` leaves the search out.
+  - **This can cost more:** if you have set `web = true`, these models now search for a few cents each time, also if you have a key for Brave. It counts toward `max_cost_usd`. `web_search = "off"` leaves the search out.
   - It works in the terminal, editors, `kestrel serve`, the GitHub Action, and the Rust, Python and Node.js SDKs. WebAssembly has no web tools, as your page brings its own.
   - In Rust, `LlmClient::web_search` searches directly. `ToolContext` has the new field `model`, `Tool` the new method `works_with`, and `WebSearchTool::api_key` is now an `Option`.
 - The model can try the web app it works on in a real browser: open it, click, type, take screenshots, use the size of a phone, and read console errors and failed requests. It uses the Chrome, Edge, Chromium or Brave on your computer, without a window and with an empty profile. Pages only reach your project's files, `localhost` if you allow it, and websites you allow. [How it works](README.md#trying-web-apps).

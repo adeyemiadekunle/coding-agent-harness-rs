@@ -339,11 +339,15 @@ impl LlmProvider for GeminiProvider {
                 crate::llm::capabilities::ProviderKind::Gemini,
             ));
         };
-        let body = json!({
+        let mut body = json!({
             "contents": [{ "role": "user", "parts": [{ "text": web_search::question(query) }] }],
             "tools": [{ "googleSearch": {} }],
             "generationConfig": { "maxOutputTokens": web_search::MAX_TOKENS },
         });
+        // The more it thinks, the more it searches. Older models do not know this setting.
+        if !model.starts_with("gemini-2") {
+            body["generationConfig"]["thinkingConfig"] = json!({ "thinkingLevel": "LOW" });
+        }
         let reply = web_search::post(
             &*self.transport,
             &format!("{}/models/{model}:generateContent", self.base_url),

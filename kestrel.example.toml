@@ -25,7 +25,7 @@ max_steps = 50
 # Let the model read web pages and search the web (default false). Kestrel asks before it opens a
 # website, but not before a search.
 # web = true
-# Who searches: "auto" (Claude, GPT and Gemini with their own search, which costs about a cent each
+# Who searches: "auto" (Claude, GPT and Gemini with their own search, which costs a few cents each
 # time, and other models with Brave if BRAVE_SEARCH_API_KEY is set), "brave" or "off"
 # web_search = "brave"
 # Websites to open without asking. "*" stands for all of them.

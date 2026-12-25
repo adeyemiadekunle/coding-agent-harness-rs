@@ -130,6 +130,8 @@ fn each_company_is_asked_in_its_own_way() {
         let is_key = |(k, v): &(String, String)| (k.as_str(), v.as_str()) == key;
         assert!(headers.iter().any(is_key), "{spec}: {headers:?}");
         assert_eq!(body["tools"], json!([tool]), "{spec}");
+        let thinks_less = body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW";
+        assert_eq!(thinks_less, spec.starts_with("gemini"), "{spec}");
         assert!(body.to_string().contains("serde's newest version"));
     }
 }
