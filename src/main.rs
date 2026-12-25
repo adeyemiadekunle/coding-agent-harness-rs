@@ -435,6 +435,9 @@ fn main() -> Result<()> {
         .splice(0..0, reused.into_iter().chain(mode_note));
     // A server leaves its sessions to the program that uses it.
     harness.save_each_step = !matches!(cli.command, Some(Commands::Serve { .. }));
+    if harness.save_each_step {
+        harness.undo_dir = kestrel::undo_store::default_dir();
+    }
     if let Some(loaded) = earlier {
         harness.resume(loaded);
     }
@@ -1718,6 +1721,7 @@ fn open_for_editor(
     let client = LlmClient::from_spec(&spec, options);
     let mut harness = build_harness(cli, &config, client, workspace, Some(approval))?;
     harness.save_each_step = true;
+    harness.undo_dir = kestrel::undo_store::default_dir();
     for note in &harness.notes {
         eprintln!("note: {note}");
     }
