@@ -130,6 +130,9 @@ pub struct HarnessConfig {
     /// Offer `web_fetch`, and `web_search` when `BRAVE_SEARCH_API_KEY` is set.
     #[serde(default)]
     pub web: bool,
+    /// Websites that `web_fetch` opens without asking, such as `docs.rs`, `*.python.org` or `*`.
+    #[serde(default)]
+    pub web_hosts: Vec<String>,
     #[serde(default = "default_stream")]
     pub stream: bool,
     #[serde(default)]
@@ -201,6 +204,7 @@ impl Default for HarnessConfig {
             builtin_skills: true,
             disabled_skills: Vec::new(),
             web: false,
+            web_hosts: Vec::new(),
             compact_at_tokens: None,
             stream: default_stream(),
             thinking_budget_tokens: None,
@@ -241,6 +245,8 @@ struct PartialHarnessConfig {
     #[serde(default)]
     disabled_skills: Vec<String>,
     web: Option<bool>,
+    #[serde(default)]
+    web_hosts: Vec<String>,
     stream: Option<bool>,
     thinking_budget_tokens: Option<u32>,
     long_cache: Option<bool>,
@@ -351,6 +357,7 @@ impl PartialHarnessConfig {
             sandbox_localhost: _,
             verify_command: _,
             web: _,
+            web_hosts: _,
             router: _,
             mcp_servers: _,
             custom_tools: _,
@@ -399,6 +406,7 @@ impl PartialHarnessConfig {
             ("sandbox_writable", &mut self.sandbox_writable),
             ("sandbox_readable", &mut self.sandbox_readable),
             ("plugin_catalogs", &mut self.plugin_catalogs),
+            ("web_hosts", &mut self.web_hosts),
         ] {
             let folders = std::mem::take(folders).into_iter();
             ignored.extend(folders.map(|folder| format!("{label}: {folder}")));
@@ -653,6 +661,7 @@ impl HarnessConfig {
         if let Some(web) = parsed.web {
             self.web = web;
         }
+        self.web_hosts.extend(parsed.web_hosts);
         if let Some(long_cache) = parsed.long_cache {
             self.long_cache = long_cache;
         }
@@ -760,6 +769,20 @@ impl HarnessConfig {
                 && text(old, "project") == project.as_deref()
                 && exact == rule.exact
         })
+    }
+
+    /// Lets a website be opened without asking, in all projects.
+    pub fn add_web_host(path: &Path, host: &str) -> Result<()> {
+        let mut doc = read_document(path)?;
+        let list = doc
+            .entry("web_hosts")
+            .or_insert(toml_edit::value(toml_edit::Array::new()))
+            .as_array_mut()
+            .with_context(|| format!("web_hosts in {} is not a list", path.display()))?;
+        if !list.iter().any(|old| old.as_str() == Some(host)) {
+            list.push(host);
+        }
+        write_document(path, &doc)
     }
 
     /// Removes the rules for a command. Those for other projects stay.

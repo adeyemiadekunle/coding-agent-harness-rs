@@ -66,31 +66,37 @@ impl Tool for WebFetchTool {
         let Some(url) = args.get("url").and_then(Value::as_str) else {
             return ToolOutput::err("missing required argument: url");
         };
-        if let Err(e) = approve(ctx, "web_fetch", url) {
-            return ToolOutput::err(e);
-        }
-        match self.fetch(url.trim()) {
+        match self.fetch(url.trim(), ctx) {
             Ok(text) => ToolOutput::ok(truncate_output(&text, 32_000, 800)),
             Err(e) => ToolOutput::err(format!("could not read {url}: {e}")),
         }
     }
 }
 
+fn refuse_credentials(ctx: &ToolContext, what: &str) -> Result<(), String> {
+    match crate::secrets::redact(what, &ctx.policy.canonical_root) {
+        Some(_) => Err("this request contains a credential from the workspace".into()),
+        None => Ok(()),
+    }
+}
+
 /// Asks for permission, and refuses to send out anything that is a known credential.
 pub(crate) fn approve(ctx: &ToolContext, tool: &str, what: &str) -> Result<(), String> {
-    if crate::secrets::redact(what, &ctx.policy.canonical_root).is_some() {
-        return Err("this request contains a credential from the workspace".into());
-    }
+    refuse_credentials(ctx, what)?;
     ctx.policy
         .check_action(&ActionKind::ExternalTool(format!("{tool}: {what}")))
         .map_err(|e| e.to_string())
 }
 
 impl WebFetchTool {
-    fn fetch(&self, url: &str) -> Result<String, String> {
+    fn fetch(&self, url: &str, ctx: &ToolContext) -> Result<String, String> {
         let mut url = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
+            // A page can lead on to another website, so each step is checked.
+            refuse_credentials(ctx, &url)?;
             let host = host_and_port(&url)?;
+            let allowed = ctx.policy.check_website(&host.0, &url);
+            allowed.map_err(|e| e.to_string())?;
             // Asked for once, as the name could lead to another address the next time.
             let addresses = if self.allow_private {
                 Vec::new()
@@ -174,7 +180,14 @@ fn host_and_port(url: &str) -> Result<(String, u16), String> {
         }
         _ => (authority, port),
     };
-    Ok((host.trim_matches(['[', ']'].as_slice()).to_string(), port))
+    let host = host.trim_matches(['[', ']'].as_slice());
+    // The name is shown to the user, so it has to be the one that is connected to.
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':');
+    if host.is_empty() || !host.chars().all(is_plain) {
+        return Err("not a plain web address".into());
+    }
+    // As it is written, because `connect_only_to` compares it with that.
+    Ok((host.to_string(), port))
 }
 
 /// Keeps pages from steering the model to services on this machine or its network.
@@ -384,7 +397,13 @@ mod tests {
         assert_eq!(host_and_port("https://a.b/x").unwrap(), ("a.b".into(), 443));
         assert_eq!(host_and_port("http://[::1]:8/").unwrap(), ("::1".into(), 8));
         assert_eq!(host_and_port("http://[::1]/").unwrap(), ("::1".into(), 80));
-        for bad in ["file:///etc/passwd", "http://ok@evil/", "https://"] {
+        for bad in [
+            "file:///etc/passwd",
+            "http://ok@evil/",
+            "https://",
+            "http://a%2eb/",
+            "http://{a,b}.c/",
+        ] {
             assert!(host_and_port(bad).is_err(), "{bad}");
         }
         let base = "https://a.b/docs/x?y=/z";

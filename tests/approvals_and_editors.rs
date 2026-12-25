@@ -180,6 +180,122 @@ fn an_answer_can_be_saved_as_a_rule() {
     assert!(!HarnessConfig::remove_command_rule(&file, "make all", &root).unwrap());
 }
 
+/// A website that sends whoever asks for `/away` on to `localhost`.
+fn website() -> u16 {
+    use std::io::BufRead;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            request.read_line(&mut line).unwrap();
+            let start = match line.contains("/away") {
+                true => format!("302 Found\r\nLocation: http://localhost:{port}/new"),
+                false => "200 OK\r\nContent-Type: text/plain".into(),
+            };
+            let reply = format!("HTTP/1.1 {start}\r\nContent-Length: 4\r\n\r\npage");
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    port
+}
+
+#[test]
+fn each_website_is_asked_for() {
+    use kestrel::llm::transport::DefaultHttpTransport;
+    use kestrel::policy::{ApprovalRequest, AutoApprovalHandler, ChannelApprovalHandler};
+    use kestrel::tools::{web_tools::WebFetchTool, Tool};
+
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("settings/kestrel.toml");
+    let port = website();
+    let place = |host: &str, path: &str| format!("http://{host}:{port}/{path}");
+    let open = |h: &AgentHarness, url: &str| {
+        let tool = WebFetchTool::new(Arc::new(DefaultHttpTransport), true);
+        tool.execute(json!({ "url": url }), &h.make_tool_context())
+    };
+    let write = PermissionMode::WorkspaceWrite;
+
+    // The user sees the website and all of the address, also of the one that a page leads to.
+    let yes = Answers::new(ApprovalDecision::AllowOnce);
+    let h = harness(dir.path(), write, yes.clone());
+    let page = open(&h, &place("127.0.0.1", "away?q=1"));
+    assert!(page.content.ends_with("page"), "{}", page.content);
+    let asked = yes.1.lock().unwrap().clone();
+    let question = |host, path| format!("open the website {host}\n{}", place(host, path));
+    let wanted = [
+        question("127.0.0.1", "away?q=1"),
+        question("localhost", "new"),
+    ];
+    assert_eq!(asked, wanted);
+
+    // The website that a page leads to is not opened if only the first one is allowed.
+    let no = Answers::new(ApprovalDecision::Deny);
+    let h = harness(dir.path(), write, no.clone());
+    *h.policy.web_hosts.write().unwrap() = vec!["127.0.0.1".into()];
+    let page = open(&h, &place("127.0.0.1", "away"));
+    assert!(page.is_error && page.content.contains("localhost"));
+    assert_eq!(no.asked(), 1);
+
+    // For this session: one question for each website, however many pages are opened at once.
+    let (questions, asked) = mpsc::channel::<ApprovalRequest>();
+    let user = std::thread::spawn(move || {
+        let mut count = 0;
+        for request in asked {
+            count += 1;
+            assert!(request.can_be_saved());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let answer = ApprovalDecision::AlwaysAllowCategory;
+            request.reply_tx.send(answer).unwrap();
+        }
+        count
+    });
+    let h = harness(
+        dir.path(),
+        write,
+        Arc::new(ChannelApprovalHandler::new(questions)),
+    );
+    std::thread::scope(|scope| {
+        for path in ["a", "b", "c"] {
+            let (h, url) = (&h, place("127.0.0.1", path));
+            scope.spawn(move || assert!(!open(h, &url).is_error));
+        }
+    });
+    assert!(!open(&h, &place("localhost", "d")).is_error);
+    drop(h);
+    assert_eq!(user.join().unwrap(), 2);
+
+    // From now on, in all projects. Other names are other websites.
+    let always = Answers::new(ApprovalDecision::AlwaysSave);
+    let mut h = harness(dir.path(), write, always.clone());
+    h.policy.rules_file = Some(file.clone());
+    for host in ["localhost", "LOCALHOST"] {
+        assert!(!open(&h, &place(host, "")).is_error);
+    }
+    assert_eq!(always.asked(), 1);
+    let config = HarnessConfig::load(Some(&file), dir.path()).unwrap();
+    assert_eq!(config.web_hosts, ["localhost"]);
+
+    // Without anybody to ask, only what the settings allow.
+    let mut h = harness(
+        dir.path(),
+        write,
+        Arc::new(AutoApprovalHandler { allow: false }),
+    );
+    h.policy.use_config(&config);
+    assert!(!open(&h, &place("localhost", "")).is_error);
+    let page = open(&h, &place("127.0.0.1", ""));
+    assert!(page.is_error && page.content.contains("web_hosts"));
+    for (entry, is_enough) in [("*", true), ("*.0.0.1", true), ("*.7.0.0.1", false)] {
+        *h.policy.web_hosts.write().unwrap() = vec![entry.into()];
+        assert_eq!(!open(&h, &place("127.0.0.1", "")).is_error, is_enough);
+    }
+    h.policy.mode = PermissionMode::ReadOnly;
+    assert!(open(&h, &place("127.0.0.1", "")).is_error);
+}
+
 #[test]
 fn rules_also_restrict() {
     let dir = TempDir::new().unwrap();

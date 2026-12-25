@@ -146,7 +146,7 @@ Keys are saved in the macOS Keychain, Windows Credential Manager or Linux Secret
 | `workspace-write` | Changes files in the project and runs commands, without asking (default). Asks before a command uses the network |
 | `interactive` | Asks before each change and command |
 
-On macOS, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network unless you allow it. If you start Kestrel in a subfolder or a linked worktree of a Git repository, they can also commit to it, but not change its settings and hooks. They can read most of your files, but not the keys in `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube` and `~/.gnupg`, except for programs such as `git` and `aws` that you allow to use the network. Windows has no sandbox yet, so consider `interactive` there. `kestrel doctor` shows whether yours works. Kestrel's API keys are kept from commands on every system. Every tool call is logged in `.kestrel/audit.jsonl`.
+On macOS, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network unless you allow it. If you start Kestrel in a subfolder or a linked worktree of a Git repository, they can also commit to it, but not change its settings and hooks. They can read most of your files, but not the keys in `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.gnupg` and the macOS Keychain, except for programs such as `git` and `aws` that you allow to use the network. Windows has no sandbox yet, so consider `interactive` there. `kestrel doctor` shows whether yours works. Kestrel's API keys are kept from commands on every system. Every tool call is logged in `.kestrel/audit.jsonl`.
 
 When a command needs the network, such as `npm install`, Kestrel asks you. Without anyone to ask, as with `kestrel run` in a script, it is refused. You can decide in advance about individual commands:
 
@@ -175,10 +175,11 @@ default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "interactive"
 max_steps = 50                    # for one turn
 verify_command = "npm test"       # check edits with this, instead of only compiling them
-web = true                        # let the model read web pages, without asking (off by default)
+web = true                        # let the model read web pages (off by default)
+web_hosts = ["docs.rs"]           # websites it may open without asking
 ```
 
-With `web = true`, the model chooses which addresses to open, and an address can carry text from your project.
+With `web = true`, Kestrel asks before it opens a website, because an address can carry text from your project. You can allow one page, the website for this session, or the website from now on. When nobody can answer, as in a script, it only opens those in `web_hosts`; `"*.python.org"` includes all names below it, and `"*"` allows every website. Searches with a Brave Search key go to Brave without a question.
 
 Put instructions for the model, such as the rules of your project, in `AGENTS.md`, `CLAUDE.md` or `KESTREL.md`. If you start in a subfolder of a repository, those of the folders above count too. Kestrel reads up to 32,000 bytes of them, and says so if there is more.
 

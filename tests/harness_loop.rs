@@ -501,6 +501,11 @@ fn web_pages_are_read_through_redirects_and_never_carry_credentials() {
     std::fs::write(dir.path().join(".env"), "MY_API_KEY=abcd1234efgh\n").unwrap();
     let (_, h) = harness(dir.path(), Vec::new(), AgentConfig::default());
     let ctx = h.make_tool_context();
+    ctx.policy
+        .web_hosts
+        .write()
+        .unwrap()
+        .push("127.0.0.1".into());
     let fetch = |allow_private, url: String| {
         let transport = Arc::new(DefaultHttpTransport);
         WebFetchTool::new(transport, allow_private).execute(json!({ "url": url }), &ctx)
