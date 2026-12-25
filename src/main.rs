@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 fn main() -> Result<()> {
     kestrel::process::hide_secret_environment();
+    kestrel::process::stdin_is_terminal(); // before anything reads it
     let mut cli = Cli::parse();
     kestrel::process::install_signal_forwarding();
 
@@ -549,7 +550,7 @@ fn with_piped_text(prompt: String) -> Result<String> {
     use std::io::Read;
     const MOST: usize = 1_000_000;
     let all = prompt.trim() == "-";
-    if std::io::stdin().is_terminal() {
+    if kestrel::process::stdin_is_terminal() {
         if all {
             anyhow::bail!(
                 "`-` takes the prompt from another command: echo \"fix it\" | kestrel run -"

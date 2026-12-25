@@ -375,6 +375,13 @@ impl Drop for CatchInterrupt {
     }
 }
 
+/// Whether the input is a terminal. Asked for only once, as Windows does not answer while another
+/// thread waits for input. So a program that reads its input has to call this first.
+pub fn stdin_is_terminal() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| std::io::IsTerminal::is_terminal(&std::io::stdin()))
+}
+
 /// Held by whoever reads what the user types, so that an answer to a question is not taken for a
 /// message to the model.
 pub(crate) static TERMINAL_INPUT: Mutex<()> = Mutex::new(());
