@@ -115,7 +115,7 @@ Use `--model`, `/model`, or `default_model` in the settings:
 | DeepSeek | `deepseek/deepseek-flash` | `DEEPSEEK_API_KEY` |
 | Meta | `meta/muse-spark-1.3` | `META_API_KEY` |
 | NVIDIA | `nvidia/nemotron-3.5-super-vl-120b-a12b` | `NVIDIA_API_KEY` |
-| OpenRouter | `openrouter/z-ai/glm-5.3` | `OPENROUTER_API_KEY` |
+| OpenRouter | `openrouter/z-ai/glm-5.4` | `OPENROUTER_API_KEY` |
 | Ollama | `ollama/qwen4:35b-a3b` | none |
 
 `kestrel models` lists more.

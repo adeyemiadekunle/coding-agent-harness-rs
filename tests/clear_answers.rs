@@ -105,7 +105,13 @@ fn input_from_the_cache_counts_at_its_own_price() {
     // Dollars for 100,000 tokens, of which 90,000 come from the cache.
     for (model, expected) in [
         ("openai/gpt-6.2-sol", 0.02 + 0.009),
+        ("openai/gpt-6-astra", 0.1 + 0.09),
+        ("openai/gpt-5.5", 0.05 + 0.045),
+        ("openai/gpt-5.4-mini", 0.0075 + 0.00675),
         ("gemini/gemini-4-carbon", 0.04 + 0.018),
+        ("gemini/gemini-4-hydrogen", 0.015 + 0.00675),
+        ("meta/muse-spark-1.3", 0.0125 + 0.0135),
+        ("meta/muse-ember-1.1", 0.0007 + 0.00018),
         ("deepseek/deepseek-v4-pro", 0.0132 + 0.00396),
         ("xai/grok-4.7", 0.02 + 0.045),
         (
