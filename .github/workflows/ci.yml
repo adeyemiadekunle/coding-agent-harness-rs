@@ -183,6 +183,24 @@ jobs:
           KESTREL_TEST_EXPECT_SANDBOX: '1'
           REQUIRE_ALL_EVAL_TOOLS: '1'
         run: cargo test --workspace --tests
+      # This model only repeats what it is asked.
+      - name: Use the Action
+        id: kestrel
+        uses: ./
+        with:
+          prompt: Say "it works"
+          model: mock/echo
+          mode: workspace-write
+          executable: target/debug/kestrel
+      - name: Check What the Action Passed On
+        env:
+          ANSWER_FILE: ${{ steps.kestrel.outputs.answer-file }}
+          ANSWER: ${{ steps.kestrel.outputs.answer }}
+          OUTCOME: ${{ steps.kestrel.outputs.outcome }}
+        run: |
+          [ "$OUTCOME" = finished ]
+          grep -q 'Say "it works"' "$ANSWER_FILE"
+          [[ "$ANSWER" == *'Say "it works"'* ]]
 
   wasm-target:
     name: WebAssembly (wasm32) Build & Size Budget

@@ -231,6 +231,7 @@ Kestrel can also split work between subagents, and work in separate Git worktree
 | Python | `pip install kestrel-code-sdk` | [README](https://github.com/adeyemiadekunle/kestrel/blob/main/sdks/python/README.md) |
 | Rust | `cargo add kestrel-sdk` | [Documentation](https://docs.rs/kestrel-sdk) |
 | Browsers (WebAssembly) | `npm install @kestrel-code/wasm` | [Example](https://github.com/adeyemiadekunle/kestrel/tree/main/examples/wasm-vite) |
+| GitHub Actions | from version 0.10.0 on | [Review pull requests](https://adeyemiadekunle.github.io/kestrel/code/#github-actions) |
 
 ```python
 from kestrel_sdk import KestrelClient
