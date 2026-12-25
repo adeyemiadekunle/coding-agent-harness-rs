@@ -334,6 +334,7 @@ fn test_tool_ctx(
     }
     ToolContext {
         browser: Default::default(),
+        model: None,
         policy,
         checkpoints: Arc::new(kestrel::checkpoint::CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),

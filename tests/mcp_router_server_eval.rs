@@ -60,6 +60,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
     let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     ToolContext {
         browser: Default::default(),
+        model: None,
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),
@@ -263,6 +264,7 @@ fn real_stdio_mcp_client_to_harness_mcp_server_bridge() {
         WorkspacePolicy::new(tmp.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let ctx = ToolContext {
         browser: Default::default(),
+        model: None,
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),

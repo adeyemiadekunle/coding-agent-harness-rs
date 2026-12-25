@@ -22,6 +22,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
     let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     ToolContext {
         browser: Default::default(),
+        model: None,
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),

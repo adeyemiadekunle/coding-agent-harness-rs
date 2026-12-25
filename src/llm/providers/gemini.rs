@@ -7,9 +7,11 @@ use crate::llm::types::{
     CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
     ToolChoice,
 };
+use crate::llm::web_search::{self, WebAnswer};
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -318,6 +320,40 @@ impl LlmProvider for GeminiProvider {
         }
         let mode = self.thinking_mode.load(Ordering::Relaxed);
         self.execute_once(prep, caps, mode, &mut on_event)
+    }
+
+    fn has_web_search(&self) -> bool {
+        // The second one is Google Cloud.
+        web_search::is_at(&self.base_url, "generativelanguage.googleapis.com")
+            || self.base_url.contains("aiplatform.")
+    }
+
+    fn web_search(
+        &self,
+        model: &str,
+        query: &str,
+        extra_headers: &BTreeMap<String, String>,
+    ) -> Result<WebAnswer, LlmError> {
+        let Some(key) = &self.api_key else {
+            return Err(crate::llm::auth_missing(
+                crate::llm::capabilities::ProviderKind::Gemini,
+            ));
+        };
+        let body = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": web_search::question(query) }] }],
+            "tools": [{ "googleSearch": {} }],
+            "generationConfig": { "maxOutputTokens": web_search::MAX_TOKENS },
+        });
+        let reply = web_search::post(
+            &*self.transport,
+            &format!("{}/models/{model}:generateContent", self.base_url),
+            &[("x-goog-api-key", key)],
+            extra_headers,
+            &body,
+        )?;
+        let mut answer = web_search::read_gemini(&reply);
+        answer.usage = parse_gemini_usage(reply.get("usageMetadata"));
+        Ok(answer)
     }
 }
 

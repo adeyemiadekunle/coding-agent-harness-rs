@@ -44,6 +44,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
             dir.path().to_path_buf(),
         )),
         browser: Default::default(),
+        model: None,
         skills: Arc::new(kestrel::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,

@@ -225,11 +225,12 @@ fn main() -> Result<()> {
             let mut policy = WorkspacePolicy::new(workspace.clone(), mode)?;
             policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
             policy.use_config(&config);
-            let (_, catalog) = ToolRegistry::with_catalog(
-                mode == PermissionMode::ReadOnly,
-                false,
-                config.build_custom_tools(),
-            );
+            let (_, catalog) =
+                ToolRegistry::with_catalog(mode == PermissionMode::ReadOnly, false, {
+                    let mut tools = config.build_custom_tools();
+                    tools.retain(|tool| tool.works_with(None));
+                    tools
+                });
             let mut ctx = kestrel::tools::ToolContext::new(policy);
             ctx.catalog = Some(catalog);
             ctx.lsp = Arc::new(kestrel::intel::lsp::LspManager::new(

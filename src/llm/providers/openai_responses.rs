@@ -7,6 +7,7 @@ use crate::llm::types::{
     parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
     TokenUsage, ToolCall, ToolChoice,
 };
+use crate::llm::web_search::{self, WebAnswer};
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -517,5 +518,40 @@ impl LlmProvider for OpenAiResponsesProvider {
             model: prep.request.model.clone(),
             raw_provider: "openai-responses".to_string(),
         })
+    }
+
+    fn has_web_search(&self) -> bool {
+        web_search::is_at(&self.base_url, "api.openai.com")
+    }
+
+    fn web_search(
+        &self,
+        model: &str,
+        query: &str,
+        extra_headers: &BTreeMap<String, String>,
+    ) -> Result<WebAnswer, LlmError> {
+        let Some(key) = &self.api_key else {
+            return Err(crate::llm::auth_missing(
+                crate::llm::capabilities::ProviderKind::OpenAiResponses,
+            ));
+        };
+        let body = json!({
+            "model": model,
+            "input": web_search::question(query),
+            "tools": [{ "type": "web_search" }],
+            "max_tool_calls": web_search::MAX_SEARCHES,
+            "max_output_tokens": web_search::MAX_TOKENS,
+            "store": false,
+        });
+        let reply = web_search::post(
+            &*self.transport,
+            &format!("{}/responses", self.base_url),
+            &[("Authorization", &format!("Bearer {key}"))],
+            extra_headers,
+            &body,
+        )?;
+        let mut answer = web_search::read_openai(&reply);
+        answer.usage = parse_responses_usage(reply.get("usage"));
+        Ok(answer)
     }
 }
