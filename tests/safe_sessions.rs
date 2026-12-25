@@ -21,6 +21,11 @@ fn agent(dir: &Path) -> AgentHarness {
 }
 
 fn kestrel(home: &Path, project: &Path, args: &[&str]) -> (bool, String) {
+    let path = std::env::var_os("PATH").unwrap();
+    let path = [home.join("bin")]
+        .into_iter()
+        .chain(std::env::split_paths(&path));
+    let path = std::env::join_paths(path).unwrap();
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_kestrel"))
         .env_clear()
         .env("HOME", home)
@@ -31,7 +36,8 @@ fn kestrel(home: &Path, project: &Path, args: &[&str]) -> (bool, String) {
             "SystemRoot",
             std::env::var_os("SystemRoot").unwrap_or_default(),
         )
-        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", path)
+        .env("GITHUB_TOKEN", "github-token-0123456789")
         .env("KESTREL_CREDENTIAL_STORE", "file")
         .env("DB_PASS", "from-outside")
         .env("CACHE", "redis://me:from-outside@host")
@@ -42,6 +48,56 @@ fn kestrel(home: &Path, project: &Path, args: &[&str]) -> (bool, String) {
         .unwrap();
     let text = [run.stdout, run.stderr].concat();
     (run.status.success(), String::from_utf8_lossy(&text).into())
+}
+
+#[cfg(unix)]
+#[test]
+fn only_an_allowed_command_for_github_gets_the_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let (home, project) = (dir.path().join("home"), dir.path().join("project"));
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let gh = home.join("bin/gh");
+    let script =
+        "#!/bin/sh\n[ -n \"$GITHUB_TOKEN\" ] && echo \"signed in with $GITHUB_TOKEN\" && exit\n\
+                  echo 'please run:  gh auth login'; exit 4\n";
+    std::fs::write(&gh, script).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let settings = dir.path().join("settings.toml");
+    let run = |config: &str, command: &str, network: bool| {
+        std::fs::write(&settings, config).unwrap();
+        let args = json!({ "command": command, "network": network });
+        let script = format!("const r = tools.bash({args}); r");
+        let config = settings.to_str().unwrap();
+        kestrel(&home, &project, &["--config", config, "exec-code", &script]).1
+    };
+    let rules = |mode: &str| {
+        let rule =
+            |command: &str| format!("[[command_rules]]\ncommand = \"{command}\"\nnetwork = true\n");
+        let rules = [rule("gh *"), rule("true && gh pr list")].concat();
+        format!("sandbox_mode = \"{mode}\"\n{rules}")
+    };
+    // Without a sandbox nobody is asked about the network, so nobody allowed this.
+    let unconfined = run(&rules("env-scrub"), "gh pr list", true);
+    assert!(unconfined.contains("gh auth login"), "{unconfined}");
+
+    if !kestrel::sandbox::os_sandbox_available() {
+        assert!(std::env::var_os("KESTREL_TEST_EXPECT_SANDBOX").is_none());
+        return;
+    }
+    let allowed = run(&rules("auto"), "gh pr list", true);
+    assert!(allowed.contains("signed in"), "{allowed}");
+    assert!(!allowed.contains("0123456789"), "{allowed}");
+    let offline = run(&rules("auto"), "gh pr list", false);
+    assert!(!offline.contains("signed in"), "{offline}");
+    assert!(offline.contains("`network: true`"), "{offline}");
+    // Another program runs too, so the model is told how to do it.
+    let joined = run(&rules("auto"), "true && gh pr list", true);
+    assert!(!joined.contains("signed in"), "{joined}");
+    assert!(joined.contains("Run `gh` by itself"), "{joined}");
+    let refused = run("", "gh pr list", true);
+    assert!(refused.contains("needs the user's approval"), "{refused}");
 }
 
 #[cfg(unix)]
