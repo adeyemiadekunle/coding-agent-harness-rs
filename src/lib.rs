@@ -44,6 +44,8 @@ pub mod agent;
 pub mod auth;
 #[doc(hidden)]
 pub mod bench;
+#[doc(hidden)]
+pub mod browser;
 pub mod checkpoint;
 #[doc(hidden)]
 pub mod cli;

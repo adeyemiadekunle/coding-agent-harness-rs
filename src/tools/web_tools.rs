@@ -73,7 +73,7 @@ impl Tool for WebFetchTool {
     }
 }
 
-fn refuse_credentials(ctx: &ToolContext, what: &str) -> Result<(), String> {
+pub(crate) fn refuse_credentials(ctx: &ToolContext, what: &str) -> Result<(), String> {
     match crate::secrets::redact(what, &ctx.policy.canonical_root) {
         Some(_) => Err("this request contains a credential from the workspace".into()),
         None => Ok(()),
@@ -162,7 +162,7 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 /// The `host:port` of an address, which may not carry a user name.
-fn host_and_port(url: &str) -> Result<(String, u16), String> {
+pub(crate) fn host_and_port(url: &str) -> Result<(String, u16), String> {
     let (rest, port) = if let Some(rest) = url.strip_prefix("https://") {
         (rest, 443)
     } else if let Some(rest) = url.strip_prefix("http://") {
@@ -191,7 +191,7 @@ fn host_and_port(url: &str) -> Result<(String, u16), String> {
 }
 
 /// Keeps pages from steering the model to services on this machine or its network.
-fn public_addresses(host: &(String, u16)) -> Result<Vec<SocketAddr>, String> {
+pub(crate) fn public_addresses(host: &(String, u16)) -> Result<Vec<SocketAddr>, String> {
     let addresses = (host.0.as_str(), host.1)
         .to_socket_addrs()
         .map_err(|e| format!("could not find {}: {e}", host.0))?;

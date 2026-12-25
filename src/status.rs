@@ -78,6 +78,10 @@ pub(crate) fn running(calls: &[ToolCall]) -> String {
         "code_execute" => ("Running a script", ""),
         "diagnostics" | "lsp_diagnostics" => ("Checking the code", ""),
         "web_fetch" => ("Reading", "url"),
+        "browser" => match call.arguments["action"].as_str() {
+            Some("open") => ("Opening", "url"),
+            _ => ("Using the browser", ""),
+        },
         "web_search" => ("Searching the web for", "query"),
         "subagent" => ("A subagent is working", ""),
         "subagents_parallel" => ("Subagents are working", ""),

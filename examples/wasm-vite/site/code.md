@@ -52,6 +52,8 @@ fn main() -> anyhow::Result<()> {
 
 From version 0.10.0 on, `.on_question(|question| …)` lets the model ask your user something, and `.max_cost_usd(2.0)` stops a session when it has cost that much. `turn.outcome` says whether it did.
 
+From version 0.10.0 on, the model can also [try web apps in a browser](../docs/#trying-web-apps), here and in the Node.js and Python packages. Nobody may be there to answer its question about `localhost`, so allow it in the settings.
+
 [docs.rs](https://docs.rs/kestrel-sdk) describes everything else.
 
 ## Browsers (WebAssembly)
@@ -131,6 +133,8 @@ jobs:
           NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
 ```
+
+To let Kestrel [try a web app in the browser](../docs/#trying-web-apps), use the mode `workspace-write` and add `web_hosts = ["localhost"]` to its settings. GitHub's own machines for Linux and macOS have Chrome.
 
 To use [your company's cloud](../docs/#models-in-your-companys-cloud), sign in with the cloud's own action before this step, such as `aws-actions/configure-aws-credentials`, `google-github-actions/auth` with `setup-gcloud`, or `azure/login`. Kestrel then needs no key, only the variable that says where your models are.
 

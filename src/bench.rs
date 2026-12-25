@@ -631,6 +631,7 @@ fn run_micro_benchmarks(iterations: usize) -> Vec<LatencyStats> {
         tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(
             dir.path().to_path_buf(),
         )),
+        browser: Default::default(),
         skills: Arc::new(crate::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,
@@ -745,6 +746,7 @@ return `sum=${sum}`;
         tasks: Arc::new(crate::tasks::BackgroundTaskManager::new(
             grep_dir.path().to_path_buf(),
         )),
+        browser: Default::default(),
         skills: Arc::new(crate::skills::SkillManager::empty()),
         depth: 0,
         max_depth: 1,

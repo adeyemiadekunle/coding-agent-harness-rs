@@ -21,6 +21,7 @@ fn make_ctx(dir: &TempDir) -> ToolContext {
         WorkspacePolicy::new(dir.path().to_path_buf(), PermissionMode::WorkspaceWrite).unwrap();
     let (_, catalog) = ToolRegistry::with_catalog(false, false, Vec::new());
     ToolContext {
+        browser: Default::default(),
         policy,
         checkpoints: Arc::new(CheckpointManager::new()),
         plan: Arc::new(Mutex::new(Vec::new())),

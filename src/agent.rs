@@ -765,6 +765,7 @@ pub struct AgentHarness {
     /// The folder for what `/undo` needs after this program has ended. Not one that commands can
     /// write to, as undoing writes what is there into the project. `None` keeps nothing.
     pub undo_dir: Option<std::path::PathBuf>,
+    browser: Arc<crate::browser::BrowserSlot>,
     /// Keeps other Kestrels from saving this session too.
     open_session: Option<Arc<crate::session::OpenSession>>,
     pub(crate) usage_now: Arc<Mutex<crate::session_commands::Usage>>,
@@ -796,6 +797,11 @@ struct Progress {
     /// What the model has said in a reply that is not in the conversation yet.
     unsaved_text: Mutex<String>,
 }
+
+const BROWSER_GUIDE: &str = "\
+Before you say that a web page or web app works, try it with the tool `browser`: click, type, and read \
+the result and the errors. It opens an HTML file of the project by its path, without a server. An app \
+that needs a server has to run first, with `task_start`.\n";
 
 /// When to save something for later sessions, and when not to.
 const MEMORY_GUIDE: &str = "\
@@ -881,6 +887,7 @@ impl AgentHarness {
             tools,
             catalog,
             extra_deferred_tools: Vec::new(),
+            browser: Arc::default(),
             waiting_tools: Vec::new(),
             session,
             config,
@@ -1288,6 +1295,9 @@ impl AgentHarness {
             self.config.extra_instructions.as_deref(),
         );
         prompt.push_str(&render_tool_guide(&self.catalog));
+        if self.catalog.get("browser").is_some() {
+            prompt.push_str(BROWSER_GUIDE);
+        }
         // A subagent does not hear from the user.
         if self.depth == 0 && self.catalog.get("memory_save").is_some() {
             prompt.push_str(MEMORY_GUIDE);
@@ -2703,6 +2713,7 @@ impl AgentHarness {
             memory: self.memory.clone(),
             lsp: self.lsp.clone(),
             tasks: self.tasks.clone(),
+            browser: self.browser.clone(),
             skills: self.skills.clone(),
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
