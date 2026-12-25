@@ -392,7 +392,6 @@ fn a_script_that_fails_does_not_lose_what_the_user_wrote_meanwhile() {
     assert_eq!(kept, "my notes\n");
 }
 
-#[cfg(unix)]
 #[test]
 fn undo_and_redo_work_after_a_restart() {
     let (dir, private) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -490,6 +489,7 @@ fn redo_does_not_read_through_links() {
     assert_eq!(now, "one\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn undo_leaves_a_file_alone_if_it_cannot_keep_a_copy() {
     let dir = TempDir::new().unwrap();
