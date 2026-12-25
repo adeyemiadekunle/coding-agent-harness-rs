@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-const MAX_FILES: usize = 20_000;
+const MAX_FILES: usize = 50_000;
 /// Looking has to stay quick next to the command itself.
 const MAX_TIME: Duration = Duration::from_millis(400);
 /// After this many looks that took too long, the project is too large to bother.

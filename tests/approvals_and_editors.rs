@@ -700,3 +700,76 @@ fn evaluations_are_compared_by_all_their_runs() {
     let found = &compare(&report, &changed).unwrap()[0];
     assert_eq!(found.left_out, ["yes"]);
 }
+
+#[test]
+fn always_allowing_a_command_with_a_star_allows_no_other() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("settings/kestrel.toml");
+    let always = Answers::new(ApprovalDecision::AlwaysSave);
+    let mut h = harness(dir.path(), PermissionMode::Interactive, always.clone());
+    h.policy.rules_file = Some(file.clone());
+    h.policy.check_command("git add *", false).unwrap();
+    h.policy.check_command("git add *", false).unwrap();
+    assert_eq!(always.asked(), 1);
+
+    // Also in the next session.
+    let config = HarnessConfig::load(Some(&file), dir.path()).unwrap();
+    assert!(config.unknown_settings.is_empty());
+    let no = Answers::new(ApprovalDecision::Deny);
+    let next = harness(dir.path(), PermissionMode::Interactive, no);
+    for rules in [h.policy.rules.read().unwrap().clone(), config.command_rules] {
+        assert!(rules[0].describe().contains("only this exact command"));
+        *next.policy.rules.write().unwrap() = rules;
+        assert!(next.policy.check_command("git add *", false).is_ok());
+        assert!(next
+            .policy
+            .check_command("git add secret.txt", false)
+            .is_err());
+    }
+}
+
+#[test]
+fn the_user_sees_what_changes_in_a_file_before_allowing_it() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("app.txt");
+    let change = |answers: &Arc<Answers>, tool: &str, args: Value| {
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let mode = PermissionMode::Interactive;
+        let h = harness(dir.path(), mode, answers.clone());
+        h.execute_tool("read_file", json!({ "path": "app.txt" }));
+        let out = h.execute_tool(tool, args);
+        let asked = answers.1.lock().unwrap().drain(..).collect::<Vec<_>>();
+        (out, asked, std::fs::read_to_string(&file).ok())
+    };
+    let edit = json!({ "path": "app.txt", "old_string": "two", "new_string": "2" });
+    let write = json!({ "path": "app.txt", "content": "one\n2\nthree\n" });
+    let patch =
+        "*** Begin Patch\n*** Update File: app.txt\n@@\n one\n-two\n+2\n three\n*** End Patch";
+    let calls = [
+        ("edit_file", edit),
+        ("write_file", write),
+        ("apply_patch", json!({ "patch": patch })),
+    ];
+    let shown = "write to app.txt\n@@ line 1 @@\n  one\n- two\n+ 2\n  three";
+    for (tool, args) in calls {
+        let yes = Answers::new(ApprovalDecision::AllowOnce);
+        let (out, asked, text) = change(&yes, tool, args.clone());
+        assert!(!out.is_error, "{tool}: {}", out.content);
+        assert_eq!(asked, [shown], "{tool}");
+        assert_eq!(text.unwrap(), "one\n2\nthree\n", "{tool}");
+
+        let no = Answers::new(ApprovalDecision::Deny);
+        let (out, asked, text) = change(&no, tool, args);
+        assert!(out.is_error && asked.len() == 1, "{tool}");
+        assert_eq!(text.unwrap(), "one\ntwo\nthree\n", "{tool}");
+    }
+    // Something that cannot work is not asked about, and neither is a change to `.git`.
+    let yes = Answers::new(ApprovalDecision::AllowOnce);
+    let missing = json!({ "path": "app.txt", "old_string": "four", "new_string": "4" });
+    let (out, asked, _) = change(&yes, "edit_file", missing);
+    assert!(out.is_error && asked.is_empty());
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let hook = json!({ "path": ".git/config", "content": "x" });
+    let (out, asked, _) = change(&yes, "write_file", hook);
+    assert!(out.is_error && asked.is_empty(), "{asked:?}");
+}

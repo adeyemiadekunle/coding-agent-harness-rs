@@ -1,11 +1,14 @@
 import asyncio
+import json
 import os
 import pathlib
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable
 
 import re
 import subprocess
@@ -212,6 +215,65 @@ class TestPythonKestrelSdk(unittest.TestCase):
                 self.assertFalse(client.stop())
         finally:
             release.set()
+            server.shutdown()
+            server.server_close()
+
+    def test_closing_during_a_turn_also_ends_its_command(self) -> None:
+        command = "echo $$ > pid.tmp; mv pid.tmp pid; sleep 300; true"
+        call = {
+            "index": 0,
+            "id": "c",
+            "type": "function",
+            "function": {"name": "bash", "arguments": json.dumps({"command": command})},
+        }
+        choice = {"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}
+        body = f"data: {json.dumps({'choices': [choice]})}\n\ndata: [DONE]\n\n".encode()
+
+        class Model(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["content-length"]))
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        def runs(pid: int) -> bool:
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+
+        def until(done: Callable[[], bool]) -> None:
+            end = time.monotonic() + 20
+            while not done():
+                self.assertLess(time.monotonic(), end, "it took too long")
+                time.sleep(0.02)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as ws, ThreadPoolExecutor() as pool:
+                client = KestrelClient(
+                    workspace=ws,
+                    model="openai/a",
+                    base_url=f"http://127.0.0.1:{server.server_port}",
+                    api_key="test-key",
+                    binary_path=resolve_kestrel_binary(),
+                )
+                running = pool.submit(client.prompt, "go")
+                file = pathlib.Path(ws) / "pid"
+                until(file.exists)
+                pid = int(file.read_text())
+                self.assertTrue(runs(pid))
+                client.close()
+                running.exception(20)
+                until(lambda: not runs(pid))
+        finally:
             server.shutdown()
             server.server_close()
 

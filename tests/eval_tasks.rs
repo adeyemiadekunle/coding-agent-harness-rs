@@ -62,6 +62,6 @@ fn check(task: &EvalTask) {
 #[test]
 fn hidden_tests_accept_only_the_solutions() {
     let tasks = builtin_polyglot_eval_tasks();
-    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks.len(), 4);
     tasks.iter().for_each(check);
 }

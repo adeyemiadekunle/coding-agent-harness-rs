@@ -36,6 +36,57 @@ pub struct PlanStep {
     pub status: String,
 }
 
+/// A saved session, as shown in a list.
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub turns: usize,
+    pub modified: SystemTime,
+}
+
+impl std::fmt::Display for SessionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The files may have come with the project.
+        let clean = crate::policy::visible;
+        write!(
+            f,
+            "{:<13} {}  ({}, {})",
+            age(self.modified),
+            clean(&self.title),
+            clean(&self.model),
+            clean(&self.id)
+        )
+    }
+}
+
+/// How long ago something was, in one unit.
+fn age(time: SystemTime) -> String {
+    let minutes = time.elapsed().unwrap_or_default().as_secs() / 60;
+    let (count, unit) = match minutes {
+        0 => return "just now".into(),
+        1..60 => (minutes, "minute"),
+        60..1440 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
+}
+
+/// The numbered list of sessions that `--resume` and `/sessions` show.
+pub fn session_list(workspace_root: &Path) -> Result<Option<String>> {
+    let sessions = Session::overview(workspace_root)?;
+    let lines = sessions.iter().take(20).enumerate();
+    let mut lines: Vec<_> = lines
+        .map(|(i, session)| format!("{:>3}. {session}", i + 1))
+        .collect();
+    if sessions.len() > lines.len() {
+        lines.push(format!("     and {} older", sessions.len() - lines.len()));
+    }
+    Ok((!lines.is_empty()).then(|| lines.join("\n")))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -120,6 +171,40 @@ impl Session {
         said
     }
 
+    /// Mends what would make a provider refuse the whole conversation: calls without a result,
+    /// because the program ended while they ran, and images that no provider takes.
+    pub(crate) fn repair(&mut self) {
+        let mut mended = Vec::with_capacity(self.messages.len());
+        let mut messages = std::mem::take(&mut self.messages).into_iter().peekable();
+        while let Some(mut message) = messages.next() {
+            for part in &mut message.parts {
+                if let ContentPart::Image { data_base64, .. } = part {
+                    if let Err(why) = crate::images::check(data_base64) {
+                        *part = ContentPart::text(format!("[An image was here, but {why}.]"));
+                    }
+                }
+            }
+            let mut open: Vec<_> = message.tool_calls().into_iter().cloned().collect();
+            mended.push(message);
+            while let Some(result) = messages.next_if(|m| !open.is_empty() && m.role == Role::Tool)
+            {
+                for part in &result.parts {
+                    if let ContentPart::ToolResult(result) = part {
+                        open.retain(|call| call.id != result.tool_call_id);
+                    }
+                }
+                mended.push(result);
+            }
+            mended.extend(open.into_iter().map(|call| {
+                let note = "[harness: Kestrel was closed before this call was finished. It may \
+                            have done all of its work, a part of it, or nothing. Look before you \
+                            do it again.]";
+                Message::tool_result(call.id, call.name, note, true)
+            }));
+        }
+        self.messages = mended;
+    }
+
     /// Whether the user has said anything yet.
     pub fn has_messages(&self) -> bool {
         self.messages.iter().any(|m| m.role == Role::User)
@@ -174,6 +259,52 @@ impl Session {
             vm_state: BTreeMap::new(),
             after_clear: false,
             commands: BTreeMap::new(),
+        }
+    }
+
+    /// What the user first asked, on one line.
+    pub fn title(&self) -> Option<String> {
+        self.transcript().into_iter().find_map(|said| match said {
+            Said::User(text) => {
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                Some(crate::status::fit(&text, 80))
+            }
+            _ => None,
+        })
+    }
+
+    /// The sessions of this project in which something was said, the last used first.
+    pub fn overview(workspace_root: &Path) -> Result<Vec<SessionInfo>> {
+        let mut found = Vec::new();
+        for (id, model, turns) in Self::list(workspace_root)? {
+            let time =
+                Self::path_of(workspace_root, &id).and_then(|p| Ok(p.metadata()?.modified()?));
+            let title = Self::load(workspace_root, &id).ok().and_then(|s| s.title());
+            if let (Ok(modified), Some(title)) = (time, title) {
+                found.push(SessionInfo {
+                    id,
+                    title,
+                    model,
+                    turns,
+                    modified,
+                });
+            }
+        }
+        found.sort_by(|a, b| (b.modified, &b.id).cmp(&(a.modified, &a.id)));
+        Ok(found)
+    }
+
+    /// A session by its number in [`Self::overview`], counted from 1, or by its ID.
+    pub fn find(workspace_root: &Path, choice: &str) -> Result<Self> {
+        let number = choice.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        let known = match number {
+            Some(number) => Self::overview(workspace_root)?.into_iter().nth(number),
+            None => None,
+        };
+        match known {
+            Some(info) => Self::load(workspace_root, &info.id),
+            None if number.is_some() => anyhow::bail!("there is no session with number {choice}"),
+            None => Self::load(workspace_root, choice),
         }
     }
 

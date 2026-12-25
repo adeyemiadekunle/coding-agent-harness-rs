@@ -59,6 +59,15 @@ fn main() -> Result<()> {
             live,
             all,
         }) => {
+            if let Some(name) = provider {
+                ProviderKind::from_prefix(name).with_context(|| {
+                    let names: Vec<_> = ProviderKind::all().iter().map(|p| p.as_str()).collect();
+                    format!(
+                        "'{name}' is not a provider; choose from {}",
+                        names.join(", ")
+                    )
+                })?;
+            }
             if let Some(act) = action {
                 cmd_models_action(act, &workspace)?;
             } else {
@@ -127,16 +136,10 @@ fn main() -> Result<()> {
             return cmd_demo();
         }
         Some(Commands::Sessions) => {
-            let list = Session::list(&workspace)?;
-            if list.is_empty() {
-                println!(
-                    "No saved sessions in {}",
-                    Session::sessions_dir(&workspace).display()
-                );
-            } else {
-                for (id, model, turns) in list {
-                    println!("{id:<28} model={model:<36} turns={turns}");
-                }
+            let dir = Session::sessions_dir(&workspace);
+            match kestrel::session::session_list(&workspace)? {
+                Some(list) => println!("{list}\n\nGo on with one: kestrel --resume <number>"),
+                None => println!("No saved sessions in {}", dir.display()),
             }
             return Ok(());
         }
@@ -320,9 +323,27 @@ fn main() -> Result<()> {
         _ => {}
     }
 
+    let earlier = match cli.resume.as_deref() {
+        Some("") => Some(choose_session(&workspace)?),
+        Some(choice) => Some(Session::find(&workspace, choice)?),
+        None if cli.continue_last => Some(
+            Session::latest(&workspace)?
+                .context("there is no earlier session in this project to continue")?,
+        ),
+        None => None,
+    };
+    let of_session = earlier
+        .as_ref()
+        .filter(|_| cli.model.is_none() && cli.base_url.is_none())
+        .and_then(|s| config.model_of_session(&s.model_spec));
+    if let Some(model) = &of_session {
+        let model = sanitize_terminal_inline(model);
+        eprintln!("Using {model}, as before in this session. Choose another one with --model.");
+    }
     let mut requested_model = cli
         .model
         .clone()
+        .or(of_session)
         .unwrap_or_else(|| config.default_model.clone());
     let can_ask = matches!(cli.command, None | Some(Commands::Tui | Commands::Repl))
         && std::io::stdin().is_terminal()
@@ -368,14 +389,8 @@ fn main() -> Result<()> {
     }
     let client = LlmClient::from_spec(&resolved_spec, client_opts);
     let mut harness = build_harness(&cli, &config, client, &workspace, approval)?;
-    let earlier = match &cli.resume {
-        Some(id) => Some(Session::load(&workspace, id)?),
-        None if cli.continue_last => Some(
-            Session::latest(&workspace)?
-                .context("there is no earlier session in this project to continue")?,
-        ),
-        None => None,
-    };
+    // A server leaves its sessions to the program that uses it.
+    harness.save_each_step = !matches!(cli.command, Some(Commands::Serve { .. }));
     if let Some(loaded) = earlier {
         harness.resume(loaded);
     }
@@ -387,6 +402,7 @@ fn main() -> Result<()> {
             json_events,
         }) => {
             let img_parts = load_image_parts(&images)?;
+            let prompt = with_piped_text(prompt)?;
             let result = if json_events {
                 harness.run_prompt(&prompt, img_parts, &JsonlEventSink)
             } else {
@@ -436,6 +452,76 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn choose_session(workspace: &Path) -> Result<Session> {
+    let list = kestrel::session::session_list(workspace)?
+        .context("there is no earlier session in this project to resume")?;
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        anyhow::bail!("choose a session with `--resume <number>`:\n{list}");
+    }
+    println!("{list}\n");
+    loop {
+        let answer = kestrel::auth::ask("Number of the session: ")?;
+        if answer.is_empty() {
+            anyhow::bail!("no session was chosen");
+        }
+        match Session::find(workspace, &answer) {
+            Ok(session) => return Ok(session),
+            Err(e) => println!("{e:#}"),
+        }
+    }
+}
+
+/// Adds the text that was piped into `kestrel run`, such as the output of another command.
+fn with_piped_text(prompt: String) -> Result<String> {
+    use std::io::Read;
+    const MOST: usize = 1_000_000;
+    let all = prompt.trim() == "-";
+    if std::io::stdin().is_terminal() {
+        if all {
+            anyhow::bail!(
+                "`-` takes the prompt from another command: echo \"fix it\" | kestrel run -"
+            );
+        }
+        return Ok(prompt);
+    }
+    // Some programs leave the input open and never write to it, so the first part has to come soon.
+    let (first, started) = std::sync::mpsc::channel();
+    let (done, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock().take(MOST as u64 + 1);
+        let mut text = vec![0; 8192];
+        let result = input.read(&mut text).and_then(|n| {
+            text.truncate(n);
+            let _ = first.send(());
+            input.read_to_end(&mut text)
+        });
+        let _ = done.send(result.map(|_| text));
+    });
+    let patience = std::time::Duration::from_secs(if all { 600 } else { 3 });
+    if started.recv_timeout(patience) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+        return Ok(prompt);
+    }
+    let text = match read.recv()? {
+        Ok(text) => text,
+        // It was closed, or is a folder.
+        Err(_) if !all => return Ok(prompt),
+        Err(e) => return Err(e).context("the prompt could not be read"),
+    };
+    if text.len() > MOST {
+        anyhow::bail!(
+            "more than 1 MB of text was piped in; save it to a file and name that instead"
+        );
+    }
+    let text = String::from_utf8_lossy(&text);
+    let text = text.trim_end();
+    Ok(match (all, text.is_empty()) {
+        (true, true) => anyhow::bail!("the prompt is empty"),
+        (true, false) => text.to_string(),
+        (false, true) => prompt,
+        (false, false) => format!("{prompt}\n\n<piped_input>\n{text}\n</piped_input>"),
+    })
 }
 
 fn load_image_parts(paths: &[PathBuf]) -> Result<Vec<ContentPart>> {
@@ -1433,6 +1519,7 @@ fn cmd_rules(action: Option<&RulesAction>, workspace: &Path, config: &HarnessCon
                 },
                 network: *network,
                 project: (!everywhere).then_some(project),
+                exact: false,
             };
             if rule.command.is_empty() {
                 anyhow::bail!("the command is empty");
@@ -1577,6 +1664,7 @@ fn open_for_editor(
     let (spec, options) =
         config.resolve_main_model(&model, cli.base_url.clone(), cli.api_key.clone(), tool_mode);
     let client = LlmClient::from_spec(&spec, options);
-    let harness = build_harness(cli, &config, client, workspace, Some(approval))?;
+    let mut harness = build_harness(cli, &config, client, workspace, Some(approval))?;
+    harness.save_each_step = true;
     Ok((harness, config))
 }

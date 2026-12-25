@@ -3,12 +3,13 @@ use crate::llm::normalize::PreparedRequest;
 use crate::llm::openrouter::add_reasoning_details;
 use crate::llm::transport::{provider_error, HttpTransport, LlmError, SseReader};
 use crate::llm::types::{
-    parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
-    TokenUsage, ToolCall, ToolChoice,
+    parse_tool_arguments, CompletionRequest, CompletionResponse, ContentPart, Message, Role,
+    StopReason, StreamEvent, TokenUsage, ToolCall, ToolChoice,
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -55,6 +56,19 @@ pub struct OpenAiChatProvider {
     pub api_key: Option<String>,
     pub transport: Arc<dyn HttpTransport>,
     pub adaptations: AtomicU8,
+}
+
+/// The same for every request of a conversation, and different for others.
+pub(super) fn cache_key(req: &CompletionRequest) -> String {
+    let mut hasher = std::hash::DefaultHasher::new();
+    let mut beginning = req.messages.iter();
+    for message in beginning.by_ref() {
+        message.text_content().hash(&mut hasher);
+        if message.role == Role::User {
+            break;
+        }
+    }
+    format!("kestrel-{:016x}", hasher.finish())
 }
 
 impl OpenAiChatProvider {
@@ -261,6 +275,11 @@ impl OpenAiChatProvider {
             && req.model.trim_start_matches('~').starts_with("anthropic/")
         {
             body.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+        }
+        // Sends a conversation to where its beginning is cached.
+        if self.provider_kind == ProviderKind::OpenAi && self.base_url.contains("//api.openai.com")
+        {
+            body.insert("prompt_cache_key".into(), json!(cache_key(req)));
         }
         Value::Object(body)
     }
@@ -507,6 +526,7 @@ impl OpenAiChatProvider {
         let mut reasoning_details: Vec<Value> = Vec::new();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
+        let mut is_done = false;
         let mut usage = TokenUsage::default();
         let mut resp_model = prep.request.model.clone();
         let mut cb = on_event.as_deref_mut();
@@ -514,6 +534,7 @@ impl OpenAiChatProvider {
         let mut process_data = |data: &str| -> Result<(), LlmError> {
             let trimmed = data.trim();
             if trimmed.is_empty() || trimmed == "[DONE]" {
+                is_done |= !trimmed.is_empty();
                 return Ok(());
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
@@ -629,6 +650,16 @@ impl OpenAiChatProvider {
         )?;
         for (_, data) in sse.finish() {
             process_data(&data)?;
+        }
+        // A connection that breaks can look like the regular end. Unknown servers may leave out
+        // both signs of it.
+        if finish_reason.is_none()
+            && !is_done
+            && self.provider_kind != ProviderKind::OpenAiCompatible
+        {
+            return Err(LlmError::Transport(
+                "the connection broke off in the middle of the reply".into(),
+            ));
         }
 
         let mut parts = Vec::new();

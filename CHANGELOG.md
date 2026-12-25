@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.9.2] - 2026-12-24
+## [0.9.2] - 2026-12-25
 
 Commands can use the network when you allow it, Kestrel works inside your editor, and long tasks no longer lose work.
 
@@ -18,11 +18,18 @@ Commands can use the network when you allow it, Kestrel works inside your editor
 - **Images in the terminal app**: press Ctrl+V, drop an image file on the terminal, or type `/image <file>`.
 - A ready-made program for Linux on ARM, such as a Raspberry Pi or AWS Graviton.
 - `kestrel eval --repeat 5` runs each task several times, and `--compare before.json` says whether a version is better than an earlier one, or whether the difference may be chance.
-- `kestrel --continue` (`-c`) goes on with the last session of the project.
+- `kestrel --continue` (`-c`) goes on with the last session of the project, and `--resume` with an earlier one. `kestrel sessions` lists them with their number, date and first message. Both keep the model of the session.
+- Approvals show what changes in a file, line by line, before you allow it.
+- The terminal app has `/diff`, `/compact`, `/tokens`, `/plan`, `/sessions`, `/resume` and `/save`. `/model <model> --default` keeps the model for the next start.
+- Writing messages in the terminal app is easier: several lines (Ctrl+J or Alt+Enter), Home, End, Delete, moving and deleting by word, and suggestions for `/` commands and `@` files. The terminal rings when Kestrel needs your approval, or is done after a longer turn.
+- Pipe text into `kestrel run`: `cargo test 2>&1 | kestrel run "Explain these errors"`.
+- You can choose Ollama when Kestrel starts for the first time, and need no API key.
+- `kestrel eval --suite polyglot` has a harder task, the engine of a spreadsheet.
 - A session that goes on shows the earlier conversation. The screen used to stay empty.
 - Kestrel names settings that it does not know, and what you probably meant: ``defualt_model (did you mean `default_model`?)``. They used to be ignored without a word.
 
 ### Changed
+- Ctrl+C in the terminal app stops the turn first, then clears the input. Only a second press leaves Kestrel. It used to quit at once.
 - `kestrel run --image` refuses a damaged or too large image, instead of sending it to the model.
 - The downloads for Linux run on older systems, from Ubuntu 22.04 and Debian 12 on.
 - `kestrel repl` saves the conversation after each turn. Before, only `/save` did.
@@ -30,17 +37,44 @@ Commands can use the network when you allow it, Kestrel works inside your editor
 - `--json-events` has a new event, `reply_discarded`: the text of the current reply is void, as it starts again.
 - For Rust programs: `HarnessConfig` has a new field, `unknown_settings`, and `Session` has `after_clear` and `commands`. `HarnessEvent::ReplyDiscarded` and `StreamEvent::Restarted` are new.
 - For Rust programs: `ApprovalDecision` has a new variant, `AlwaysSave`, `WorkspacePolicy` has `rules` and `rules_file`, and the reports of `eval` have new fields.
+- For Rust programs: `AgentHarness` has a new field, `save_each_step`, and `compact_now` and `compact_conversation` fail if the model cannot make a summary.
 - For Rust programs: `TokenUsage` has a new field, `cache_write_tokens`, and `FileSnapshot` and `TurnCheckpoint` have new fields too, and so has `ToolGate`.
 
 ### Security
+- Keys from the `.env` file of one project are no longer used for another that the same program has open.
+- A project that you do not trust can no longer choose a model that only its own key works for.
+- Web pages are read from the address that was checked. A server could answer with another one the second time.
+- Commands in the sandbox cannot reach the clipboard on macOS, or the SSH agent and other programs' sockets in `/tmp` on Linux.
+- The terminal library no longer brings a package with known problems. Dependencies are checked every night, and the tools that build Kestrel are pinned to exact versions.
 - A session is always saved in its own project, whatever its file says. A file that came with a project could make Kestrel write elsewhere.
+- The model can no longer choose a command (`cmd://…`) as the model of a subagent. Such a command runs outside of the sandbox. Those that you set up yourself, as a profile or preset, still work.
+- The file tools no longer change anything in `.git`, such as hooks and settings. The sandbox already kept commands from doing so.
 - Undoing, or rolling back a script that failed, no longer writes outside of the project when a command has put a link in place of a file or folder.
 
 ### Fixed
+- An MCP server that is slow to answer no longer holds up other calls to it. Kestrel tells the server when a call is stopped.
+- Background tasks keep running when they print something other than text, and what a finished task left running is stopped with Kestrel.
+- `kestrel serve --stdio` stops working when the program that uses it is gone. It could go on for as long as the turn took. The Node.js and Python packages end it cleanly.
+- An answer that breaks off without an error is asked for again. The part that had arrived used to pass as the whole answer.
+- On Windows, stopping a command also stops the programs it started, and Kestrel says so when Git for Windows, whose shell it needs, is missing.
+- A search that finds nothing no longer reads the whole project twice.
+- Commands such as `rm -rf /tmp/build` are no longer mistaken for `rm -rf /`.
+- The terminal app uses no processor time while it waits for you, and stays quick in long sessions.
+- In long conversations, loading another tool no longer makes the provider read everything again at the full price. OpenAI is told which requests belong together, so that its cache is used more often.
+- `repo_map` covers projects with more than 400 files, and says what it left out.
+- In a project too large to see what commands change, Kestrel says that `/undo` does not cover them. The limit is higher too.
 - Errors of compilers that print in color, as with `CARGO_TERM_COLOR=always`, are found when Kestrel checks its edits. The edits used to pass as fine.
 - The terminal app no longer shows an answer twice when the model said something before using a tool, when a reply broke off and started again, or when it reached the output limit. If a fallback model takes over in the middle of an answer, only its own answer is shown.
 - The lists of models and commands scroll with the selection. PgUp and PgDn move ten rows.
 - Messages and tool descriptions name `kestrel.toml` and `.kestrel` instead of the old `harness.toml` and `.harness`. The old files still work.
+- The conversation is saved after each step, so that closing the terminal, or a crash, during a turn no longer loses it. Go on with `kestrel --continue`.
+- If the conversation cannot be summarized, because the provider is overloaded or you stop it, it stays as it is. It used to be replaced by a crude list. Only a full context still makes that necessary.
+- A damaged image that the model reads no longer makes every later request fail. An earlier session that has this problem works again when you go on with it.
+- `/undo` takes back a whole turn, also when subagents worked on it.
+- `/undo` leaves files alone that you changed after the turn, and says which. Undo again to put them back anyway. It used to overwrite them.
+- Files that could not be restored can be undone again once the problem is solved. The only copy used to be thrown away.
+- The terminal app shows when it waits for an overloaded provider, for how long and why. It looked as if it hung.
+- The types of the Node package name the sandbox settings that exist: `env-scrub` and `os-enforced`.
 - A `kestrel run` that fails saves its conversation, and prints the command to go on with. It used to be lost.
 - Kestrel waits as long as a provider asks, up to five minutes, and longer than before when it is overloaded. A limit of one minute used to end a long task. If the fallback models fail too, you see why your own model failed, and subagents use the fallback models as well.
 - `/undo` takes back what shell commands and custom tools changed. It used to skip such changes, and could undo an older turn instead. It says what it cannot take back: large files, files that Git ignores, and files that a command moved into the project. Background tasks are not covered.

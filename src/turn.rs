@@ -4,6 +4,7 @@
 //! (commands, model requests, scripts) can end early without having the signal passed to it.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ struct Signal {
     stopped: bool,
     next_id: u64,
     actions: Vec<(u64, Action)>,
+    project: Option<PathBuf>,
 }
 
 /// Set once, when the user stops the turn it belongs to.
@@ -21,6 +23,14 @@ struct Signal {
 pub struct StopSignal(Arc<(Mutex<Signal>, Condvar)>);
 
 impl StopSignal {
+    /// For work on this project, where one program works on several.
+    pub fn for_project(root: Option<&Path>) -> Self {
+        let signal = Self::default();
+        let root = root.map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+        signal.0 .0.lock().unwrap().project = root;
+        signal
+    }
+
     pub fn stop(&self) {
         let mut signal = self.0 .0.lock().unwrap();
         signal.stopped = true;
@@ -89,6 +99,11 @@ impl Drop for Joined {
     }
 }
 
+/// The project this thread works on, if there are several.
+pub(crate) fn project() -> Option<PathBuf> {
+    current()?.0 .0.lock().unwrap().project.clone()
+}
+
 /// Whether the turn this thread works for was stopped.
 pub fn stopped() -> bool {
     current().is_some_and(|signal| signal.is_stopped())
@@ -147,6 +162,7 @@ struct State {
     /// Whether the turn will still look at new messages.
     accepts: bool,
     messages: Vec<String>,
+    project: Option<PathBuf>,
 }
 
 /// Handle to the turn of one agent, usable from any thread.
@@ -154,13 +170,18 @@ struct State {
 pub struct TurnControl(Arc<Mutex<State>>);
 
 impl TurnControl {
+    pub(crate) fn set_project(&self, root: PathBuf) {
+        self.0.lock().unwrap().project = Some(root);
+    }
+
     /// Marks a turn as running. `run_prompt` does this too. Call it first if the turn runs on
     /// another thread, so that a stop cannot come too early.
     pub fn begin(&self) {
         let mut state = self.0.lock().unwrap();
         if state.signal.is_none() {
             // A subagent stops with the turn that started it.
-            state.signal = Some(current().unwrap_or_default());
+            let project = state.project.as_deref();
+            state.signal = Some(current().unwrap_or_else(|| StopSignal::for_project(project)));
             state.accepts = true;
         }
     }

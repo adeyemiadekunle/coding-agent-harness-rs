@@ -292,6 +292,7 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
          (allow process*)\n\
          (allow sysctl-read)\n\
          (allow mach-lookup)\n\
+         (deny mach-lookup (global-name \"com.apple.pasteboard.1\"))\n\
          (allow file-read*)\n\
          {hidden}\
          (allow file-write* {writable}(subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/var/folders\") (subpath \"/dev\"))\n\
@@ -317,7 +318,46 @@ fn hidden_files() -> Vec<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.exists() && !p.starts_with("/run/user")),
     );
+    files.extend(sockets_in(Path::new("/tmp")));
+    let agent = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from);
+    files.extend(agent.filter(|p| p.exists() && !p.starts_with("/run/user")));
+    files.sort();
+    files.dedup();
     files
+}
+
+/// Sockets of the user's programs, such as tmux or the SSH agent. Through them a command could
+/// start programs outside of the sandbox, or use the user's keys.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn sockets_in(dir: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut found = Vec::new();
+    for entry in list(dir).take(5000) {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_socket() {
+            found.push(entry.path());
+        } else if kind.is_dir() && entry.file_name() != ".X11-unix" {
+            let inside = list(&entry.path()).take(200);
+            found.extend(
+                inside
+                    .filter(|e| e.file_type().is_ok_and(|kind| kind.is_socket()))
+                    .map(|e| e.path()),
+            );
+        }
+    }
+    found
+}
+
+/// Removes a file that only separate worktrees of Git have. A command could write one, so that the
+/// user's next Git command takes its settings from elsewhere. macOS prevents that by itself.
+pub(crate) fn remove_git_redirect(root: &Path) -> bool {
+    let git = root.join(".git");
+    let file = git.join("commondir");
+    let is_own = git.symlink_metadata().is_ok_and(|m| m.is_dir());
+    is_own && file.symlink_metadata().is_ok() && std::fs::remove_file(&file).is_ok()
 }
 
 /// The arguments of `bwrap`, up to the program to run.
@@ -449,7 +489,7 @@ pub(crate) fn build_command(
         };
         confined("sh", &args, workspace_root, &access)?
     } else {
-        let mut c = Command::new("sh");
+        let mut c = crate::process::shell()?;
         c.args(args);
         c
     };
@@ -471,6 +511,28 @@ pub(crate) fn build_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn sockets_of_other_programs_are_found_and_planted_git_files_removed() {
+        // Not in the usual folder, whose path is too long for a socket on macOS.
+        let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+        std::fs::create_dir(dir.path().join("tmux-1")).unwrap();
+        std::fs::write(dir.path().join("plain"), "").unwrap();
+        let sockets = [dir.path().join("own"), dir.path().join("tmux-1/default")];
+        let _open = sockets
+            .each_ref()
+            .map(|path| std::os::unix::net::UnixListener::bind(path).unwrap());
+        let mut found = sockets_in(dir.path());
+        found.sort();
+        assert_eq!(found, sockets);
+
+        let git = dir.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        assert!(!remove_git_redirect(dir.path()));
+        std::fs::write(git.join("commondir"), "/elsewhere").unwrap();
+        assert!(remove_git_redirect(dir.path()) && !git.join("commondir").exists());
+    }
 
     #[test]
     fn secret_env_scrubbing_covers_legacy_and_current_provider_tokens() {

@@ -1420,11 +1420,16 @@ fn gpt_6_uses_the_responses_api_on_openai_itself() {
             _method: &str,
             url: &str,
             _headers: &[(&str, &str)],
-            _body: Option<&[u8]>,
+            body: Option<&[u8]>,
             _timeout_secs: u64,
             _on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
         ) -> Result<(u16, Vec<(String, String)>), LlmError> {
             self.0.lock().unwrap().push(url.to_string());
+            let body = String::from_utf8_lossy(body.unwrap());
+            assert_eq!(
+                body.contains("prompt_cache_key"),
+                url.contains("api.openai.com")
+            );
             Err(LlmError::Transport("offline".into()))
         }
     }
@@ -1683,4 +1688,42 @@ fn the_status_follows_what_the_agent_does_and_ends_when_it_fails() {
             "Idle"
         ]
     );
+}
+
+#[test]
+fn openai_is_told_which_requests_share_a_beginning() {
+    let reply = json!({
+        "model": "gpt-4o",
+        "choices": [{"message": {"role": "assistant", "content": "Ok"}, "finish_reason": "stop"}]
+    });
+    let key = |base_url: &str, messages: Vec<Message>| {
+        let transport = MockHttpTransport::new(vec![MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: reply.to_string(),
+        }]);
+        let options = ClientOptions {
+            base_url: Some(base_url.into()),
+            api_key: Some("sk-test".into()),
+            transport: Some(transport.clone()),
+            ..Default::default()
+        };
+        let mut req = CompletionRequest::new("gpt-4o", messages);
+        req.stream = false;
+        let client = LlmClient::from_spec("openai/gpt-4o", options);
+        client.complete(&req, None).unwrap();
+        transport.requests()[0].body["prompt_cache_key"].clone()
+    };
+    let openai = "https://api.openai.com/v1";
+    let first = key(openai, vec![Message::user("Q1")]);
+    let answered = vec![
+        Message::user("Q1"),
+        Message::assistant_text("A1"),
+        Message::user("Q2"),
+    ];
+    assert!(first.is_string());
+    assert_eq!(first, key(openai, answered));
+    assert_ne!(first, key(openai, vec![Message::user("Q2")]));
+    // Other servers may refuse what they do not know.
+    assert!(key("http://mock.local", vec![Message::user("Q1")]).is_null());
 }

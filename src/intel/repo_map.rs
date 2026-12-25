@@ -6,6 +6,11 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const MAX_FILES: usize = 3_000;
+const MAX_TIME: Duration = Duration::from_secs(3);
+const MAX_READ: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
@@ -113,9 +118,33 @@ type FileRecord = (String, String, SymbolList);
 
 pub fn build_repo_map(root: &Path, query: Option<&str>, max_tokens: usize) -> String {
     let mut file_records: Vec<FileRecord> = Vec::new();
+    let query_terms: Vec<String> = query
+        .unwrap_or("")
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
 
-    for entry in walk_files(root, false, false) {
-        if !is_supported_ext(entry.path()) {
+    // In a project with more files than can be read, those named in the query come first, then
+    // those closest to the top.
+    let mut entries: Vec<_> = walk_files(root, false, false)
+        .filter(|entry| is_supported_ext(entry.path()))
+        .collect();
+    entries.sort_by_cached_key(|entry| {
+        let path = entry.path().strip_prefix(root).unwrap_or(entry.path());
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        let is_named = query_terms.iter().any(|term| lower.contains(term));
+        (!is_named, entry.depth(), lower)
+    });
+    let start = Instant::now();
+    let mut unread = 0;
+    for (at, entry) in entries.iter().enumerate() {
+        if file_records.len() >= MAX_FILES || start.elapsed() > MAX_TIME {
+            unread = entries.len() - at;
+            break;
+        }
+        // Larger files are generated, as a rule.
+        if entry.metadata().is_ok_and(|meta| meta.len() > MAX_READ) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(entry.path()) else {
@@ -132,9 +161,6 @@ pub fn build_repo_map(root: &Path, query: Option<&str>, max_tokens: usize) -> St
             .to_string_lossy()
             .replace('\\', "/");
         file_records.push((rel, text, syms));
-        if file_records.len() >= 400 {
-            break;
-        }
     }
 
     if file_records.is_empty() {
@@ -154,13 +180,6 @@ pub fn build_repo_map(root: &Path, query: Option<&str>, max_tokens: usize) -> St
         }
         word_sets.push(words);
     }
-
-    let query_terms: Vec<String> = query
-        .unwrap_or("")
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
 
     let mut ranked: Vec<FileSymbols> = file_records
         .iter()
@@ -204,7 +223,9 @@ pub fn build_repo_map(root: &Path, query: Option<&str>, max_tokens: usize) -> St
 
     let max_bytes = max_tokens.clamp(128, 16_384) * 4;
     let mut out = String::new();
-    for fsym in ranked {
+    let count = ranked.len();
+    let mut left_out = 0;
+    for (at, fsym) in ranked.into_iter().enumerate() {
         let mut block = format!("{} (score {:.1}):\n", fsym.rel_path, fsym.score);
         for (line, kind, name) in fsym.symbols.iter().take(20) {
             block.push_str(&format!("  L{line}: {} {name}\n", kind.tag()));
@@ -216,16 +237,26 @@ pub fn build_repo_map(root: &Path, query: Option<&str>, max_tokens: usize) -> St
             ));
         }
         if out.len() + block.len() > max_bytes {
+            left_out = count - at;
             break;
         }
         out.push_str(&block);
     }
 
     if out.is_empty() {
-        "(repo_map budget too small)".into()
-    } else {
-        out
+        return "(repo_map budget too small)".into();
     }
+    if left_out > 0 {
+        out.push_str(&format!(
+            "({left_out} more files did not fit: use a larger `max_tokens`, a `query` or a `path`)\n"
+        ));
+    }
+    if unread > 0 {
+        out.push_str(&format!(
+            "({unread} source files were not looked at, as the project is large: name a folder with `path`)\n"
+        ));
+    }
+    out
 }
 
 pub struct RepoMapTool;

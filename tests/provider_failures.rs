@@ -200,3 +200,21 @@ fn hitting_the_output_limit_is_visible() {
     assert_eq!(resp.stop_reason, StopReason::MaxTokens);
     assert!(matches!(&resp.message.parts[0], ContentPart::Text { text } if text == "unfinis"));
 }
+
+#[test]
+fn a_reply_that_breaks_off_is_not_taken_for_a_whole_one() {
+    let part = json!({"choices": [{"index": 0, "delta": {"content": "The three problems are"}}]});
+    let end = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+    let go = |model: &str, body: String| run(model, hello(), true, None, vec![(200, body)]).0;
+    let cut = go("openai/gpt-4o", format!("data: {part}\n\n"));
+    assert!(cut.unwrap_err().to_string().contains("broke off"));
+
+    // Either sign of the end is enough, and unknown servers may give none.
+    for (model, body) in [
+        ("openai/gpt-4o", format!("data: {part}\n\ndata: {end}\n\n")),
+        ("openai/gpt-4o", format!("data: {part}\n\ndata: [DONE]\n\n")),
+        ("openai-compatible/x", format!("data: {part}\n\n")),
+    ] {
+        go(model, body).unwrap();
+    }
+}

@@ -8,7 +8,6 @@ use crate::llm::LlmProvider;
 use crate::process::run_captured;
 use serde_json::json;
 use std::collections::VecDeque;
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -55,7 +54,7 @@ impl LlmProvider for CommandProvider {
         mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let prompt = Self::format_prompt(prep);
-        let mut cmd = Command::new("sh");
+        let mut cmd = crate::process::shell().map_err(|e| LlmError::Transport(e.to_string()))?;
         cmd.arg("-c").arg(&self.command);
         let output = run_captured(cmd, Some(prompt.into_bytes()), COMMAND_TIMEOUT)
             .map_err(|e| LlmError::Transport(format!("cmd provider failed: {e}")))?;

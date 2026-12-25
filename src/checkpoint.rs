@@ -1,11 +1,12 @@
 use crate::paths::PathExt;
 use crate::project_changes::{Change, ProjectState, ProjectWatch};
 use anyhow::{bail, Context, Result};
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone)]
@@ -40,6 +41,25 @@ pub struct TurnCheckpoint {
     pub unwatched_command: bool,
     /// The same, only for files that Git ignores.
     pub unwatched_ignored: bool,
+    /// Hash of each file as this turn left it, or `None` if it deleted the file. Whatever differs
+    /// from that was changed by someone else.
+    pub left_as: BTreeMap<PathBuf, Option<u64>>,
+    /// Files that were not undone because someone else changed them, by the hash of what they held.
+    /// Undoing again puts them back too, unless they were changed once more.
+    pub kept_once: BTreeMap<PathBuf, u64>,
+}
+
+impl TurnCheckpoint {
+    /// The hash of what someone else wrote to the file after this turn, if undoing would lose it.
+    fn changed_by_others(&self, snap: &FileSnapshot) -> Option<u64> {
+        let left_as = self.left_as.get(&snap.path)?;
+        let now = std::fs::read(&snap.path).ok()?;
+        let hash = content_hash(&now);
+        let is_known = Some(hash) == *left_as
+            || Some(&now) == snap.previous_bytes.as_ref()
+            || self.kept_once.get(&snap.path) == Some(&hash);
+        (!is_known).then_some(hash)
+    }
 }
 
 /// Tracks pre-write file snapshots per turn and nested transactional savepoints
@@ -57,6 +77,7 @@ pub struct CheckpointManager {
     seen: Mutex<HashMap<PathBuf, (u64, usize)>>,
     clock: AtomicUsize,
     watch: ProjectWatch,
+    told_unwatched: AtomicBool,
 }
 
 fn content_hash(bytes: &[u8]) -> u64 {
@@ -99,8 +120,43 @@ impl CheckpointManager {
         if let Some(bytes) = known {
             self.mark_seen(path, bytes);
         }
+        self.note_left_as(path);
         self.unchecked.lock().unwrap().insert(path.to_path_buf());
         self.edits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Notes that what the file holds now is the work of this turn.
+    fn note_left_as(&self, path: &Path) {
+        let hash = std::fs::read(path).ok().map(|now| content_hash(&now));
+        self.with_turn(|turn| turn.left_as.insert(path.into(), hash));
+    }
+
+    /// Runs something that writes files after it has announced each of them.
+    pub(crate) fn recording<T>(&self, work: impl FnOnce(&dyn Fn(&Path) -> Result<()>) -> T) -> T {
+        let written = RefCell::new(Vec::new());
+        let out = work(&|path| {
+            self.record_before_write(path)?;
+            written.borrow_mut().push(path.to_path_buf());
+            Ok(())
+        });
+        written
+            .into_inner()
+            .iter()
+            .for_each(|p| self.note_left_as(p));
+        out
+    }
+
+    /// Runs a program of the user, such as a hook that formats files. What it does to the files of
+    /// this turn is a part of the turn.
+    pub(crate) fn along_with_turn<T>(&self, work: impl FnOnce() -> T) -> T {
+        let left_as = self.with_turn(|turn| turn.left_as.clone());
+        let untouched = |(path, hash): &(PathBuf, Option<u64>)| {
+            std::fs::read(path).ok().map(|now| content_hash(&now)) == *hash
+        };
+        let ours: Vec<_> = left_as.into_iter().filter(untouched).collect();
+        let out = work();
+        ours.iter().for_each(|(path, _)| self.note_left_as(path));
+        out
     }
 
     pub fn mark_checked(&self) {
@@ -174,8 +230,17 @@ impl CheckpointManager {
     }
 
     /// Notes that a command ran whose changes are not known.
+    /// Notes that a command ran whose changes are not known.
     pub(crate) fn mark_unwatched_command(&self) {
         self.with_turn(|turn| turn.unwatched_command = true);
+    }
+
+    /// Says once that this project is too large to watch.
+    pub(crate) fn remark_on_size(&self) -> Option<&'static str> {
+        (!self.told_unwatched.swap(true, Ordering::Relaxed)).then_some(
+            "[This project is too large to see which files a command changes. Undo takes back edits \
+             made with the file tools, but not what commands do. Mention this to the user once.]",
+        )
     }
 
     /// Works on the running turn.
@@ -275,7 +340,7 @@ impl CheckpointManager {
         let Some(entries) = popped else {
             return Ok(Vec::new());
         };
-        let restored = restore_snapshots(entries)?;
+        let (restored, failed) = restore_snapshots(entries);
         // The model saw these before the script it just rolled back.
         for path in &restored {
             let known = self.seen.lock().unwrap().contains_key(path);
@@ -288,6 +353,13 @@ impl CheckpointManager {
             if !self.is_recorded(path) {
                 self.unchecked.lock().unwrap().remove(path);
             }
+            self.note_left_as(path);
+        }
+        if !failed.is_empty() {
+            let why = describe_failures(&failed);
+            // `/undo` can still put them back.
+            failed.into_iter().for_each(|(snap, _)| self.record(snap));
+            bail!("restored {} file(s), but {why}", restored.len());
         }
         Ok(restored)
     }
@@ -402,8 +474,34 @@ impl CheckpointManager {
         format_snapshot_diffs(&turn.snapshots)
     }
 
+    /// What the last turn that changed files did to them, line by line.
+    pub fn changes_of_last_turn(&self) -> Vec<String> {
+        let guard = self.turns.lock().unwrap();
+        let Some(turn) = guard.iter().rev().find(|t| !t.snapshots.is_empty()) else {
+            return Vec::new();
+        };
+        let summaries = format_snapshot_diffs(&turn.snapshots).into_iter();
+        let changed = turn.snapshots.iter().filter_map(|(path, snap)| {
+            let old = snap.previous_bytes.as_deref();
+            let now = std::fs::read(path).ok();
+            (old != now.as_deref()).then(|| (old.unwrap_or_default().to_vec(), now))
+        });
+        summaries
+            .zip(changed)
+            .map(|(summary, (old, now))| {
+                let now = now.unwrap_or_default();
+                if old.contains(&0) || now.contains(&0) || now.is_empty() {
+                    return summary;
+                }
+                let (old, now) = (String::from_utf8_lossy(&old), String::from_utf8_lossy(&now));
+                format!("{summary}\n{}", crate::text_diff::between(&old, &now, 400))
+            })
+            .collect()
+    }
+
     /// Reverts the most recent turn that modified files, returning restored paths. Fails, after
-    /// restoring what it can, if a command in that turn changed more than what was kept.
+    /// restoring what it can, if a command in that turn changed more than what was kept, or if
+    /// someone else has changed a file since. What could not be restored can be tried again.
     pub fn undo_last_turn(&self) -> Result<Vec<PathBuf>> {
         let mut guard = self.turns.lock().unwrap();
         let changed = |t: &TurnCheckpoint| {
@@ -415,13 +513,46 @@ impl CheckpointManager {
         let Some(idx) = guard.iter().rposition(changed) else {
             return Ok(Vec::new());
         };
-        let turn = guard.remove(idx);
+        let mut turn = guard.remove(idx);
+        let mut to_restore = std::mem::take(&mut turn.snapshots);
+        let mut again = TurnCheckpoint {
+            turn_index: turn.turn_index,
+            ..Default::default()
+        };
+        for (path, snap) in std::mem::take(&mut to_restore) {
+            match turn.changed_by_others(&snap) {
+                Some(hash) => {
+                    again.kept_once.insert(path.clone(), hash);
+                    again.snapshots.insert(path, snap);
+                }
+                None => {
+                    to_restore.insert(path, snap);
+                }
+            }
+        }
+        let (restored, failed) = restore_snapshots(to_restore);
+        let mut left = Vec::new();
+        if !failed.is_empty() {
+            left.push(describe_failures(&failed));
+        }
+        if !again.snapshots.is_empty() {
+            left.push(format!(
+                "these files were changed after this turn, so they were left as they are (undo \
+                 again to put them back anyway, which loses those changes): {}",
+                name_some(again.snapshots.keys())
+            ));
+        }
+        for (snap, _) in failed {
+            again.snapshots.insert(snap.path.clone(), snap);
+        }
+        if !again.snapshots.is_empty() {
+            again.left_as = std::mem::take(&mut turn.left_as);
+            guard.insert(idx, again);
+        }
         drop(guard);
         let mut unchecked = self.unchecked.lock().unwrap();
-        unchecked.retain(|path| !turn.snapshots.contains_key(path));
+        unchecked.retain(|path| !restored.contains(path));
         drop(unchecked);
-        let restored = restore_snapshots(turn.snapshots)?;
-        let mut left = Vec::new();
         for (why, text) in [
             (
                 NotUndone::TooLarge,
@@ -436,17 +567,14 @@ impl CheckpointManager {
                 "these files were there before, so they were not deleted",
             ),
         ] {
-            let all = turn.not_undone.iter().filter(|(_, w)| **w == why);
-            let names: Vec<_> = all.map(|(p, _)| p.display().to_string()).collect();
-            if names.is_empty() {
-                continue;
+            let mut all = turn
+                .not_undone
+                .iter()
+                .filter(|(_, w)| **w == why)
+                .peekable();
+            if all.peek().is_some() {
+                left.push(format!("{text}: {}", name_some(all.map(|(path, _)| path))));
             }
-            let more = match names.len().saturating_sub(5) {
-                0 => String::new(),
-                n => format!(" and {n} more"),
-            };
-            let first = names[..names.len().min(5)].join(", ");
-            left.push(format!("{text}: {first}{more}"));
         }
         if turn.unwatched_ignored && !turn.unwatched_command {
             left.push(
@@ -466,6 +594,16 @@ impl CheckpointManager {
         }
         Ok(restored)
     }
+}
+
+/// The first few paths, and how many more there are.
+fn name_some<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> String {
+    let names: Vec<_> = paths.map(|p| p.display().to_string()).collect();
+    let more = match names.len().saturating_sub(5) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!("{}{more}", names[..names.len().min(5)].join(", "))
 }
 
 fn capture_snapshot(path: &Path) -> Result<FileSnapshot> {
@@ -496,7 +634,7 @@ fn real_place(path: &Path) -> Option<PathBuf> {
 }
 
 /// Puts one file back, and never through a link.
-fn restore(snap: FileSnapshot) -> std::io::Result<()> {
+fn restore(snap: &FileSnapshot) -> std::io::Result<()> {
     let path = &snap.path;
     let place = real_place(path);
     if place.is_none() || place != snap.real_place {
@@ -506,7 +644,7 @@ fn restore(snap: FileSnapshot) -> std::io::Result<()> {
     }
     let now = path.symlink_metadata().ok();
     let is_link = now.as_ref().is_some_and(|m| m.file_type().is_symlink());
-    let Some(bytes) = snap.previous_bytes else {
+    let Some(bytes) = &snap.previous_bytes else {
         return match now {
             Some(_) => std::fs::remove_file(path),
             None => Ok(()),
@@ -524,32 +662,36 @@ fn restore(snap: FileSnapshot) -> std::io::Result<()> {
     // Fails if something, such as a link, has appeared there meanwhile.
     use std::io::Write;
     let mut file = std::fs::File::create_new(path)?;
-    file.write_all(&bytes)?;
-    match snap.permissions {
-        Some(permissions) => file.set_permissions(permissions),
+    file.write_all(bytes)?;
+    match &snap.permissions {
+        Some(permissions) => file.set_permissions(permissions.clone()),
         None => Ok(()),
     }
 }
 
-/// Restores every file it can, then reports the ones it could not.
-fn restore_snapshots(snapshots: BTreeMap<PathBuf, FileSnapshot>) -> Result<Vec<PathBuf>> {
+type Failed = Vec<(FileSnapshot, std::io::Error)>;
+
+/// Restores every file it can, and gives back the snapshots of the others.
+fn restore_snapshots(snapshots: BTreeMap<PathBuf, FileSnapshot>) -> (Vec<PathBuf>, Failed) {
     let mut restored = Vec::new();
-    let mut failures = Vec::new();
+    let mut failed = Vec::new();
     for (path, snap) in snapshots {
-        let result = restore(snap);
-        match result {
+        match restore(&snap) {
             Ok(()) => restored.push(path),
-            Err(e) => failures.push(format!("{}: {e}", path.display())),
+            Err(e) => failed.push((snap, e)),
         }
     }
-    if !failures.is_empty() {
-        bail!(
-            "restored {} file(s), but could not restore: {}",
-            restored.len(),
-            failures.join("; ")
-        );
-    }
-    Ok(restored)
+    (restored, failed)
+}
+
+fn describe_failures(failed: &Failed) -> String {
+    let each = failed
+        .iter()
+        .map(|(snap, e)| format!("{}: {e}", snap.path.display()));
+    format!(
+        "could not restore (undo again once that is solved): {}",
+        each.collect::<Vec<_>>().join("; ")
+    )
 }
 
 fn format_snapshot_diffs(snapshots: &BTreeMap<PathBuf, FileSnapshot>) -> Vec<String> {

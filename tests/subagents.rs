@@ -440,3 +440,87 @@ fn commands_that_need_approval_are_asked_about_one_by_one() {
     assert_eq!(asker.asked.load(SeqCst), 3);
     assert_eq!(asker.overlaps.load(SeqCst), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_subagent_cannot_be_given_a_command_as_its_model() {
+    let dir = TempDir::new().unwrap();
+    let mut h = harness(dir.path());
+    let ran = dir.path().join("ran");
+    let command = format!("cmd://touch '{}'; echo done", ran.display());
+    let task = json!({ "prompt": "x", "model": command });
+    let padded = json!({ "prompt": "x", "model": format!("  {command}") });
+    for mode in ["explore", "worker"] {
+        for task in [&task, &padded] {
+            let mut task = task.clone();
+            task["mode"] = json!(mode);
+            let one = h.execute_tool("subagent", task.clone());
+            let many = h.execute_tool("subagents_parallel", json!({ "tasks": [task, task] }));
+            assert!(one.is_error, "{}", one.content);
+            for out in [one, many] {
+                assert!(
+                    out.content.contains("command as its model"),
+                    "{}",
+                    out.content
+                );
+            }
+        }
+    }
+    let script = format!("return tools.subagent({});", task);
+    h.execute_code(json!({ "code": script }));
+    assert!(!ran.exists());
+
+    // The user may set one up.
+    let mut config = kestrel::config::HarnessConfig::default();
+    let profile = toml::from_str(&format!("model = {:?}", command)).unwrap();
+    config.profiles.insert("local".into(), profile);
+    h.harness_config = Some(Arc::new(config));
+    h.execute_tool(
+        "subagent",
+        json!({ "prompt": "x", "model": "local", "mode": "worker" }),
+    );
+    assert!(ran.exists());
+    std::fs::remove_file(&ran).unwrap();
+    h.set_subagent_presets(vec![SubagentPreset {
+        name: "own".into(),
+        mode: "worker".into(),
+        model: Some(command),
+        ..Default::default()
+    }]);
+    h.execute_tool("subagent", json!({ "prompt": "x", "preset": "own" }));
+    assert!(ran.exists());
+}
+
+#[test]
+fn undo_takes_back_a_whole_turn_with_subagents() {
+    let dir = repo();
+    let root = dir.path();
+    let mut h = harness(root);
+    let task = |path: &str, isolation: Option<&str>| {
+        json!({ "prompt": doing(json!([write(path, "x\n")])), "mode": "worker",
+                "isolation": isolation, "auto_merge": isolation.is_some() })
+    };
+    let prompt = doing(json!([
+        write("own.txt", "before\n"),
+        ["subagent", task("first.txt", None)],
+        ["subagents_parallel", { "tasks": [task("second.txt", None), task("third.txt", None)] }],
+        write("late.txt", "after\n"),
+        ["subagent", task("own2.txt", Some("worktree"))],
+    ]));
+    let before = git(root, &["status", "--porcelain"]);
+    h.run_prompt(&prompt, Vec::new(), &CollectingEventSink::default())
+        .unwrap();
+    let names = [
+        "own.txt",
+        "first.txt",
+        "second.txt",
+        "third.txt",
+        "late.txt",
+        "own2.txt",
+    ];
+    for name in names {
+        assert!(root.join(name).exists(), "{name}");
+    }
+    assert_eq!(h.checkpoints.undo_last_turn().unwrap().len(), names.len());
+    assert_eq!(git(root, &["status", "--porcelain"]), before);
+}

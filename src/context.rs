@@ -318,6 +318,8 @@ fn fit_texts(texts: &mut [String], budget: usize) {
 /// an Assistant `ToolCall` from its following `ToolResult` messages).
 ///
 /// The user's own older messages stay word for word after the summary, up to `user_budget` bytes.
+///
+/// Without a client, the summary is a plain list of what was done. Fails if the client does.
 pub fn compact_conversation(
     client: Option<&LlmClient>,
     messages: &[Message],
@@ -357,9 +359,7 @@ pub fn compact_conversation(
     let recent_slice = &messages[split_idx..];
 
     let summary_text = match client {
-        Some(c) => {
-            summarize_with_llm(c, old_slice).unwrap_or_else(|_| deterministic_summary(old_slice))
-        }
+        Some(c) => summarize_with_llm(c, old_slice)?,
         None => deterministic_summary(old_slice),
     };
 
@@ -446,11 +446,14 @@ fn summarize_with_llm(client: &LlmClient, old_messages: &[Message]) -> Result<St
 
     let (resp, _) = client.complete(&req, None)?;
     let out = resp.message.text_content();
-    if out.trim().is_empty() {
-        Ok(deterministic_summary(old_messages))
-    } else {
-        Ok(out)
+    // A connection that was cut can look like the regular end of a reply.
+    if crate::turn::stopped() {
+        anyhow::bail!("the user stopped the turn");
     }
+    if out.trim().is_empty() {
+        anyhow::bail!("{} gave an empty summary", client.spec.canonical_id());
+    }
+    Ok(out)
 }
 
 fn deterministic_summary(old_messages: &[Message]) -> String {

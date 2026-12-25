@@ -1,5 +1,5 @@
 export type PermissionMode = "read-only" | "workspace-write" | "interactive";
-export type SandboxMode = "auto" | "env-only" | "os-strict" | "none";
+export type SandboxMode = "auto" | "env-scrub" | "os-enforced" | "none";
 
 export interface KestrelConnectOptions {
   workspace?: string;

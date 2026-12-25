@@ -21,7 +21,7 @@ args = ["-y", "some-mcp-server"]
 # or, for a server on the web: url = "https://example.com/mcp"
 ```
 
-If a server on the web needs a key, the user runs `kestrel mcp login docs` in their own terminal, or you set `api_key_env = "DOCS_TOKEN"`. `kestrel mcp list` shows whether each server works. Signing in through a browser (OAuth) is not supported.
+If a server on the web needs a sign-in, the user runs `kestrel mcp login docs` in their own terminal. It opens the browser if the server has OAuth, and asks for a key otherwise, or with `--token`. For a key in a variable, set `api_key_env = "DOCS_TOKEN"`. `kestrel mcp list` shows whether each server works.
 
 Its tools are named `docs__<tool>` and found with `tool_search`. Its skills are named `docs:<skill>`, and Kestrel asks the user before the first use. `kestrel skill trust docs:<skill>` allows one for good.
 

@@ -226,3 +226,54 @@ test("a running turn can be steered and stopped, and requests can wait for it", 
     server.close();
   }
 });
+
+test("closing during a turn also ends the command that it runs", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "kestrel-close-"));
+  const args = JSON.stringify({ command: "echo $$ > pid.tmp; mv pid.tmp pid; sleep 300; true" });
+  const call = { id: "c", type: "function", function: { name: "bash", arguments: args } };
+  const message = { role: "assistant", content: "", tool_calls: [call] };
+  const delta = { ...message, tool_calls: [{ index: 0, ...call }] };
+  const server = http.createServer((req, res) => {
+    req.resume().on("end", () => {
+      res.setHeader("content-type", "text/event-stream");
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`,
+      );
+    });
+  });
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  const client = await KestrelClient.connect({
+    workspace,
+    model: "openai/a",
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    apiKey: "test-key",
+    binaryPath: resolveKestrelBinary(),
+  });
+  const runs = (pid) => {
+    try {
+      return process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+  };
+  const until = async (done) => {
+    for (let i = 0; !done(); i++) {
+      assert.ok(i < 400, "it took too long");
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  try {
+    const prompt = client.prompt("go").catch(() => {});
+    const file = path.join(workspace, "pid");
+    await until(() => fs.existsSync(file));
+    const pid = Number(fs.readFileSync(file, "utf8"));
+    assert.ok(runs(pid));
+    await client.close();
+    await prompt;
+    await until(() => !runs(pid));
+  } finally {
+    await client.close();
+    server.closeAllConnections();
+    server.close();
+  }
+});

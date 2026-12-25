@@ -288,8 +288,6 @@ pub fn builtin_real_repo_eval_tasks() -> Vec<EvalTask> {
     ]
 }
 
-/// Loads an evaluation suite by name (`default`, `real-repo`, `all`) or from a `.toml` or `.jsonl` file
-/// (supporting both `EvalTask` JSON objects and SWE-bench-style `instance_id` / `problem_statement` records).
 /// Harder tasks in Python, TypeScript and Go: several files, a list of rules, and hidden tests for
 /// the rules that the visible tests leave out. `evals/polyglot` also holds a solution to each.
 pub fn builtin_polyglot_eval_tasks() -> Vec<EvalTask> {
@@ -332,6 +330,20 @@ pub fn builtin_polyglot_eval_tasks() -> Vec<EvalTask> {
             ["tests/test_hidden.py"]
         ),
         task!(
+            "python_sheet",
+            "Fix and finish the engine of a spreadsheet",
+            "python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))'",
+            "python3 -m unittest discover -s tests -t .",
+            [
+                "sheet/__init__.py",
+                "sheet/engine.py",
+                "sheet/parser.py",
+                "tests/__init__.py",
+                "tests/test_sheet.py"
+            ],
+            ["tests/test_hidden.py"]
+        ),
+        task!(
             "typescript_cache",
             "Fix a weighted cache with expiry and shared loading",
             "node -e 'process.exit(process.features.typescript ? 0 : 1)'",
@@ -360,11 +372,15 @@ fn can_run(task: &EvalTask) -> bool {
     let Some(probe) = &task.requires else {
         return true;
     };
-    let mut cmd = Command::new("sh");
+    let Ok(mut cmd) = crate::process::shell() else {
+        return false;
+    };
     cmd.arg("-c").arg(probe);
     crate::process::run_captured(cmd, None, Duration::from_secs(30)).is_ok_and(|out| out.success())
 }
 
+/// Loads an evaluation suite by name (`default`, `real-repo`, `polyglot`, `all`), or from a `.toml`
+/// or `.jsonl` file with `EvalTask` or SWE-bench records.
 pub fn load_eval_suite(path: Option<&Path>) -> Result<Vec<EvalTask>> {
     match path {
         None => Ok(builtin_eval_tasks()),

@@ -28,6 +28,9 @@ pub struct CommandRule {
     /// The project it is for. Without one, it is for all of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
+    /// Whether a `*` at the end is a part of the command, as in `ls *`, and not a placeholder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
 }
 
 impl CommandRule {
@@ -42,7 +45,12 @@ impl CommandRule {
             Some(project) => format!("in {}", project.display()),
             None => "everywhere".into(),
         };
-        format!("{}  ({action}, {place})", self.command)
+        let exact = if self.exact {
+            ", only this exact command"
+        } else {
+            ""
+        };
+        format!("{}  ({action}, {place}{exact})", self.command)
     }
 
     fn is_for(&self, root: &Path) -> bool {
@@ -52,6 +60,9 @@ impl CommandRule {
     /// Whether `command` is the one of this rule, word by word.
     fn covers(&self, command: &str) -> bool {
         let (rule, command) = (one_spaced(&self.command), one_spaced(command));
+        if self.exact {
+            return rule == command;
+        }
         match rule.strip_suffix('*') {
             Some("") => true,
             Some(start) if start.ends_with(' ') => {
@@ -68,7 +79,7 @@ impl CommandRule {
             ';', '&', '|', '<', '>', '$', '`', '(', ')', '{', '}', '\n', '\r', '\\',
         ];
         let command = command.trim();
-        if self.command.ends_with('*') {
+        if self.command.ends_with('*') && !self.exact {
             !command.contains(JOINS) && self.covers(command)
         } else {
             self.command.trim() == command
@@ -135,7 +146,22 @@ mod tests {
             action,
             network,
             project: None,
+            exact: false,
         }
+    }
+
+    #[test]
+    fn a_star_in_an_exact_command_stands_for_nothing_else() {
+        let mut ls = rule("chmod +x scripts/ *", RuleAction::Allow, false);
+        let allows = |rule: &CommandRule, command| {
+            let rules = [rule.clone()];
+            find(&rules, command, false, Path::new("/p")).is_some()
+        };
+        assert!(allows(&ls, "chmod +x scripts/ ../other"), "a placeholder");
+        ls.exact = true;
+        assert!(allows(&ls, "chmod +x scripts/ *"));
+        assert!(!allows(&ls, "chmod +x scripts/ ../other"));
+        assert!(!allows(&ls, "chmod +x scripts/"));
     }
 
     #[test]

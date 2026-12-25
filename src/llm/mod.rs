@@ -21,6 +21,7 @@ use providers::{
 };
 use react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use transport::{classify_http_error, DefaultHttpTransport, HttpTransport, LlmError};
@@ -832,16 +833,45 @@ pub fn list_provider_models(
     Ok(out)
 }
 
-static DOTENV_VARS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, String>>> =
-    std::sync::OnceLock::new();
+type Variables = BTreeMap<String, String>;
 
-/// Credentials from the `.env` of a project that the user has not trusted. Used last, so that a
-/// project cannot replace the user's own key and get to see what is sent with it.
-static PROJECT_VARS: std::sync::Mutex<BTreeMap<String, String>> =
-    std::sync::Mutex::new(BTreeMap::new());
+/// What was read from `.env` files. An editor can have several projects open in one Kestrel, so
+/// each has its own.
+struct EnvFiles {
+    /// From the user's own settings folder.
+    user: Variables,
+    trusted: BTreeMap<PathBuf, Variables>,
+    /// Credentials of projects that the user has not trusted. Used last, so that a project cannot
+    /// replace the user's own key and get to see what is sent with it.
+    untrusted: BTreeMap<PathBuf, Variables>,
+    latest: PathBuf,
+}
 
-fn dotenv_store() -> &'static std::sync::Mutex<BTreeMap<String, String>> {
-    DOTENV_VARS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+static ENV_FILES: std::sync::Mutex<EnvFiles> = std::sync::Mutex::new(EnvFiles {
+    user: BTreeMap::new(),
+    trusted: BTreeMap::new(),
+    untrusted: BTreeMap::new(),
+    latest: PathBuf::new(),
+});
+
+impl EnvFiles {
+    fn project(&self) -> PathBuf {
+        crate::turn::project().unwrap_or_else(|| self.latest.clone())
+    }
+
+    /// A variable of the project that this thread works for.
+    fn of_project(&self, from: &BTreeMap<PathBuf, Variables>, key: &str) -> Option<String> {
+        from.get(&self.project())?.get(key).cloned()
+    }
+}
+
+/// Starts to read the `.env` files of a project anew.
+pub(crate) fn begin_project(root: &std::path::Path) {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut files = ENV_FILES.lock().unwrap();
+    files.trusted.remove(&root);
+    files.untrusted.remove(&root);
+    files.latest = root;
 }
 
 /// Parses `.env` file contents without mutating process-wide environment variables.
@@ -903,19 +933,35 @@ pub fn load_dotenv_filtered(path: &std::path::Path, accept: impl Fn(&str) -> boo
         return rejected;
     }
     if let Ok(raw) = std::fs::read_to_string(path) {
-        let mut store = dotenv_store().lock().unwrap();
+        let mut files = ENV_FILES.lock().unwrap();
         for (k, v) in parse_dotenv(&raw) {
             if crate::sandbox::is_secret_env_var(&k) {
                 crate::secrets::register(&v);
             }
             if accept(&k) {
-                store.insert(k, v);
+                files.user.insert(k, v);
             } else {
                 rejected.push(k);
             }
         }
     }
     rejected
+}
+
+/// Loads the `.env` of a project that the user has trusted.
+pub(crate) fn load_trusted_dotenv(path: &std::path::Path) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut files = ENV_FILES.lock().unwrap();
+    let project = files.project();
+    let project = files.trusted.entry(project).or_default();
+    for (k, v) in parse_dotenv(&raw) {
+        if crate::sandbox::is_secret_env_var(&k) {
+            crate::secrets::register(&v);
+        }
+        project.insert(k, v);
+    }
 }
 
 /// Loads the credentials in the `.env` of a project that is not trusted, to be used where the user
@@ -925,7 +971,9 @@ pub(crate) fn load_untrusted_dotenv(path: &std::path::Path) -> (Vec<String>, Vec
     let Ok(raw) = std::fs::read_to_string(path) else {
         return (rejected, credentials);
     };
-    let mut project = PROJECT_VARS.lock().unwrap();
+    let mut files = ENV_FILES.lock().unwrap();
+    let project = files.project();
+    let project = files.untrusted.entry(project).or_default();
     for (k, v) in parse_dotenv(&raw) {
         let secret = crate::sandbox::is_secret_env_var(&k);
         if secret {
@@ -944,7 +992,10 @@ pub(crate) fn load_untrusted_dotenv(path: &std::path::Path) -> (Vec<String>, Vec
 
 /// Reads a variable from OS env first, falling back to loaded `.env` entries.
 pub fn get_env_var(key: &str) -> Option<String> {
-    own_env_var(key).or_else(|| PROJECT_VARS.lock().unwrap().get(key).cloned())
+    own_env_var(key).or_else(|| {
+        let files = ENV_FILES.lock().unwrap();
+        files.of_project(&files.untrusted, key)
+    })
 }
 
 /// Like [`get_env_var`], without what comes from a project that is not trusted.
@@ -955,10 +1006,10 @@ pub(crate) fn own_env_var(key: &str) -> Option<String> {
             return Some(t.to_string());
         }
     }
-    dotenv_store()
-        .lock()
-        .unwrap()
-        .get(key)
+    let files = ENV_FILES.lock().unwrap();
+    files
+        .of_project(&files.trusted, key)
+        .or_else(|| files.user.get(key).cloned())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }

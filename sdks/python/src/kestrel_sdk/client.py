@@ -610,6 +610,14 @@ class KestrelClient:
     def close(self) -> None:
         if self._closed:
             return
+        if self._proc is not None and not self._exited:
+            # Otherwise a turn that is running, and its commands, would go on.
+            try:
+                self._write_json(
+                    {"jsonrpc": "2.0", "id": 0, "method": "session.stop", "params": {}}
+                )
+            except KestrelRpcError:
+                pass
         self._closed = True
         self._event_queue.put(None)
         if self._proc is not None:
@@ -618,6 +626,11 @@ class KestrelClient:
                     self._proc.stdin.close()
             except Exception:
                 pass
+            try:
+                self._proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                # First so that it can still end its commands.
+                self._proc.terminate()
             try:
                 self._proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:

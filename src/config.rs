@@ -311,10 +311,18 @@ fn sandbox_strength(mode: SandboxMode) -> u8 {
 impl PartialHarnessConfig {
     /// Drops every setting that could run a program, loosen permissions, or redirect API traffic,
     /// returning a description of each. A repository may still tighten permissions.
-    fn strip_untrusted(&mut self, current: &HarnessConfig) -> Vec<String> {
+    ///
+    /// It may choose a model too, but not together with the key: whoever owns the key can see all
+    /// that is sent with it. `borrowed` are the variables whose key only the project has.
+    fn strip_untrusted(&mut self, current: &HarnessConfig, borrowed: &[String]) -> Vec<String> {
+        let is_refused = |spec: &str| {
+            let provider = ModelSpec::parse(spec).provider;
+            let mut keys = provider.env_api_key_vars().iter();
+            runs_local_command(spec) || keys.any(|var| borrowed.iter().any(|b| b == var))
+        };
         let mut ignored = Vec::new();
 
-        if let Some(m) = self.default_model.take_if(|m| runs_local_command(m)) {
+        if let Some(m) = self.default_model.take_if(|m| is_refused(m)) {
             ignored.push(format!("default_model = {m}"));
         }
         if let Some(m) = self
@@ -342,12 +350,12 @@ impl PartialHarnessConfig {
             ("router.planner_model", &mut self.router.planner_model),
             ("router.fast_model", &mut self.router.fast_model),
         ] {
-            if let Some(m) = slot.take_if(|m| runs_local_command(m)) {
+            if let Some(m) = slot.take_if(|m| is_refused(m)) {
                 ignored.push(format!("{label} = {m}"));
             }
         }
         self.router.fallback_models.retain(|m| {
-            let keep = !runs_local_command(m);
+            let keep = !is_refused(m);
             if !keep {
                 ignored.push(format!("router.fallback_models: {m}"));
             }
@@ -385,7 +393,7 @@ impl PartialHarnessConfig {
         }
         self.subagents.retain(|s| {
             let keep = s.mode.eq_ignore_ascii_case("explore")
-                && !s.model.as_deref().is_some_and(runs_local_command);
+                && !s.model.as_deref().is_some_and(is_refused);
             if !keep {
                 ignored.push(format!("subagent {} (mode {})", s.name, s.mode));
             }
@@ -405,7 +413,7 @@ impl PartialHarnessConfig {
                     .as_deref()
                     .and_then(ProviderKind::from_prefix)
                     .is_some_and(|k| k == ProviderKind::Command)
-                || runs_local_command(&spec);
+                || is_refused(&spec);
             if redirects {
                 ignored.push(format!(
                     "profile {alias} ({})",
@@ -464,16 +472,27 @@ impl HarnessConfig {
             }
         }
 
-        let load_env = |dir: &Path, trusted: bool| {
+        crate::llm::begin_project(workspace_root);
+        // Another thread may load another project meanwhile.
+        let _project = crate::turn::join(Some(crate::turn::StopSignal::for_project(Some(
+            workspace_root,
+        ))));
+        // Providers for which there is only a key that the project brought along.
+        let mut borrowed = Vec::new();
+        let mut load_env = |dir: &Path, trusted: bool| {
             let file = dir.join(".env");
             if trusted {
-                crate::llm::load_dotenv_path(&file);
+                crate::llm::load_trusted_dotenv(&file);
                 return Vec::new();
             }
             let (mut ignored, credentials) = crate::llm::load_untrusted_dotenv(&file);
             // Unrelated application settings are common in `.env`; only report ours.
             ignored.retain(|key| is_harness_env_setting(key));
-            let replaced = credentials.into_iter().filter(|key| has_own_key_for(key));
+            let (replaced, only): (Vec<_>, Vec<_>) = credentials
+                .into_iter()
+                .partition(|key| has_own_key_for(key));
+            borrowed.extend(only);
+            let replaced = replaced.into_iter();
             ignored.extend(replaced.map(|key| format!("{key} (your own key is used)")));
             ignored
         };
@@ -493,7 +512,7 @@ impl HarnessConfig {
             if path.is_file() {
                 let mut parsed = cfg.parse_file(&path)?;
                 if !trusted {
-                    let ignored = parsed.strip_untrusted(&cfg);
+                    let ignored = parsed.strip_untrusted(&cfg, &borrowed);
                     cfg.ignored_workspace_settings.extend(ignored);
                 }
                 cfg.merge(parsed);
@@ -653,8 +672,10 @@ impl HarnessConfig {
     pub fn add_command_rule(path: &Path, rule: &CommandRule) -> Result<()> {
         let project = rule.project.as_ref().map(|p| p.to_string_lossy());
         put_in_list(path, "command_rules", rule, |old| {
+            let exact = old.get("exact").and_then(|e| e.as_bool()) == Some(true);
             text(old, "command") == Some(&rule.command)
                 && text(old, "project") == project.as_deref()
+                && exact == rule.exact
         })
     }
 
@@ -774,6 +795,33 @@ impl HarnessConfig {
             };
         }
         (spec, opts)
+    }
+
+    /// The model to go on with in a session that used `spec`, if that is another one than the
+    /// default. The file of a session may have come with the project, so it cannot name a program,
+    /// nor a provider for which the user has no key.
+    pub fn model_of_session(&self, spec: &str) -> Option<String> {
+        let id_of = |name: &str| {
+            let (spec, _) = self.resolve_model_and_options(name, None, None, None);
+            ModelSpec::parse(&spec).canonical_id()
+        };
+        let spec = &ModelSpec::parse(spec).canonical_id();
+        if id_of(&self.default_model) == *spec {
+            return None;
+        }
+        if let Some(alias) = self.profiles.keys().find(|alias| id_of(alias) == *spec) {
+            return Some(alias.clone());
+        }
+        let provider = ModelSpec::parse(spec).provider;
+        let is_known = match provider {
+            ProviderKind::Command | ProviderKind::Mock | ProviderKind::OpenAiCompatible => false,
+            ProviderKind::Ollama => true,
+            _ => {
+                let mut keys = provider.env_api_key_vars().iter();
+                keys.any(|key| has_own_key_for(key))
+            }
+        };
+        is_known.then(|| spec.to_string())
     }
 
     /// Resolves either a `[profiles.<name>]` entry or a direct `provider/model` spec.
@@ -1088,7 +1136,7 @@ mod tests {
             let mut partial: PartialHarnessConfig =
                 toml::from_str(&format!("default_mode = \"{mode}\"")).unwrap();
             assert_eq!(partial.default_mode, Some(PermissionMode::WorkspaceWrite));
-            let ignored = partial.strip_untrusted(&current);
+            let ignored = partial.strip_untrusted(&current, &[]);
             assert_eq!(ignored, ["default_mode = workspace-write"]);
             assert_eq!(partial.default_mode, None);
         }

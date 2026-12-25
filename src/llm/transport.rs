@@ -1,5 +1,6 @@
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -366,6 +367,26 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, LlmError> {
     })
 }
 
+thread_local! {
+    /// A host with the addresses to use for it.
+    static KNOWN: RefCell<Option<(String, Vec<SocketAddr>)>> = const { RefCell::new(None) };
+}
+
+/// Makes requests of this thread to `host` go to one of these addresses, without looking the name
+/// up again, until the result is dropped.
+pub(crate) fn connect_only_to(host: &str, addresses: Vec<SocketAddr>) -> OnlyTo {
+    let known = (!addresses.is_empty()).then(|| (host.to_string(), addresses));
+    OnlyTo(KNOWN.replace(known))
+}
+
+pub(crate) struct OnlyTo(Option<(String, Vec<SocketAddr>)>);
+
+impl Drop for OnlyTo {
+    fn drop(&mut self) {
+        KNOWN.set(self.0.take());
+    }
+}
+
 fn send_http_plain_inner(
     method: &str,
     url: &str,
@@ -376,9 +397,19 @@ fn send_http_plain_inner(
     on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
 ) -> Result<(u16, Vec<(String, String)>), LlmError> {
     let parsed = parse_http_url(url)?;
-    let addrs = (parsed.host.as_str(), parsed.port)
-        .to_socket_addrs()
-        .map_err(|e| LlmError::Transport(format!("DNS resolve failed for {}: {e}", parsed.host)))?;
+    let known = KNOWN.with_borrow(|known| {
+        let known = known.as_ref().filter(|(host, _)| *host == parsed.host);
+        known.map(|(_, addresses)| addresses.clone())
+    });
+    let addrs = match known {
+        Some(addresses) => addresses,
+        None => (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|e| {
+                LlmError::Transport(format!("DNS resolve failed for {}: {e}", parsed.host))
+            })?
+            .collect(),
+    };
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
     // `localhost` often resolves to `::1` first while the server listens on 127.0.0.1 only.
@@ -636,6 +667,19 @@ fn send_https_curl_inner(
         escape_curl_config_value(method)
     ));
     config.push_str("header = \"Expect:\"\n");
+    if let Some((host, addresses)) = KNOWN.with_borrow(Clone::clone) {
+        let port = addresses.first().map_or(443, SocketAddr::port);
+        let addresses: Vec<_> = addresses
+            .iter()
+            .map(|address| match address.ip() {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            })
+            .collect();
+        let known = format!("{host}:{port}:{}", addresses.join(","));
+        let known = escape_curl_config_value(&known);
+        config.push_str(&format!("resolve = \"{known}\"\n"));
+    }
     for (k, v) in headers {
         let line = format!("{k}: {v}");
         config.push_str(&format!(
@@ -895,6 +939,27 @@ impl NdjsonReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_known_address_is_used_instead_of_looking_up_the_name() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 1000]);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+            }
+        });
+        // A name that is never there.
+        let url = format!("http://nowhere.invalid:{}/", address.port());
+        let get = || DefaultHttpTransport.send("GET", &url, &[], None, 5);
+        {
+            let _only = connect_only_to("nowhere.invalid", vec![address]);
+            assert_eq!(get().unwrap().body, b"hi");
+        }
+        assert!(get().is_err());
+    }
     use std::io::Cursor;
 
     #[test]

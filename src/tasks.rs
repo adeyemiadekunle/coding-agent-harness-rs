@@ -45,11 +45,21 @@ struct ManagedTask {
     started_at: u64,
     child: Mutex<Child>,
     _group: crate::process::GroupRegistration,
+    root: PathBuf,
     state: Mutex<(BackgroundTaskState, Option<i32>, Option<u64>)>,
     ring: Arc<Mutex<VecDeque<String>>>,
+    /// The command has ended, but not everything it started.
+    #[cfg(unix)]
+    left_running: std::sync::atomic::AtomicBool,
 }
 
 impl ManagedTask {
+    #[cfg(unix)]
+    fn signal_group(&self, signal: libc::c_int) -> bool {
+        // SAFETY: a plain syscall. The command was made the leader of its own group.
+        unsafe { libc::kill(-(self.pid as libc::pid_t), signal) == 0 }
+    }
+
     fn poll_state(&self) -> (BackgroundTaskState, Option<i32>, Option<u64>) {
         let mut st = self.state.lock().unwrap();
         if st.0 != BackgroundTaskState::Running {
@@ -59,6 +69,11 @@ impl ManagedTask {
             if let Ok(Some(exit)) = child.try_wait() {
                 let code = exit.code();
                 let now = epoch_secs();
+                crate::sandbox::remove_git_redirect(&self.root);
+                // Its number cannot belong to another group as long as someone is in this one.
+                #[cfg(unix)]
+                self.left_running
+                    .store(self.signal_group(0), Ordering::Relaxed);
                 *st = (BackgroundTaskState::Completed, code, Some(now));
             }
         }
@@ -94,17 +109,23 @@ impl ManagedTask {
     }
 
     fn terminate(&self) {
-        let st = self.state.lock().unwrap();
-        if st.0 != BackgroundTaskState::Running {
+        if self.poll_state().0 != BackgroundTaskState::Running {
+            #[cfg(unix)]
+            if self.left_running.swap(false, Ordering::Relaxed) && self.signal_group(libc::SIGTERM)
+            {
+                let start = Instant::now();
+                while self.signal_group(0) && start.elapsed() < Duration::from_millis(300) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                self.signal_group(libc::SIGKILL);
+            }
+            crate::sandbox::remove_git_redirect(&self.root);
             return;
         }
-        drop(st);
 
+        // Send SIGTERM to the entire process group first for graceful shutdown.
         #[cfg(unix)]
-        unsafe {
-            // Send SIGTERM to the entire process group first for graceful shutdown.
-            libc::kill(-(self.pid as libc::pid_t), libc::SIGTERM);
-        }
+        self.signal_group(libc::SIGTERM);
 
         let start = Instant::now();
         let mut exited_code: Option<i32> = None;
@@ -117,7 +138,7 @@ impl ManagedTask {
                 }
             }
             #[cfg(unix)]
-            let group_alive = unsafe { libc::kill(-(self.pid as libc::pid_t), 0) == 0 };
+            let group_alive = self.signal_group(0);
             #[cfg(not(unix))]
             let group_alive = exited_code.is_none();
 
@@ -128,16 +149,15 @@ impl ManagedTask {
         }
 
         #[cfg(unix)]
-        let needs_sigkill =
-            exited_code.is_none() || unsafe { libc::kill(-(self.pid as libc::pid_t), 0) == 0 };
+        let needs_sigkill = exited_code.is_none() || self.signal_group(0);
         #[cfg(not(unix))]
         let needs_sigkill = exited_code.is_none();
 
         if needs_sigkill {
             #[cfg(unix)]
-            unsafe {
-                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
-            }
+            self.signal_group(libc::SIGKILL);
+            #[cfg(windows)]
+            crate::process::kill_descendants(self.pid);
             if let Ok(mut child) = self.child.lock() {
                 let _ = child.kill();
                 if let Ok(status) = child.wait() {
@@ -146,6 +166,7 @@ impl ManagedTask {
             }
         }
 
+        crate::sandbox::remove_git_redirect(&self.root);
         let mut st = self.state.lock().unwrap();
         if st.0 == BackgroundTaskState::Running {
             *st = (
@@ -254,6 +275,7 @@ impl BackgroundTaskManager {
             id: id.clone(),
             label: label.map(ToString::to_string),
             command: trimmed.to_string(),
+            root: policy.canonical_root.clone(),
             pid,
             log_path,
             started_at: now,
@@ -261,6 +283,8 @@ impl BackgroundTaskManager {
             _group: crate::process::register_group(pid),
             state: Mutex::new((BackgroundTaskState::Running, None, None)),
             ring,
+            #[cfg(unix)]
+            left_running: Default::default(),
         });
         let summary = managed.summary();
         self.tasks.lock().unwrap().insert(id, managed);
@@ -337,11 +361,10 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
 ) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(pipe);
-        let mut line = String::new();
-        while let Ok(n) = reader.read_line(&mut line) {
-            if n == 0 {
-                break;
-            }
+        let mut bytes = Vec::new();
+        // By bytes, as programs may write something else than UTF-8.
+        while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
+            let line = String::from_utf8_lossy(&bytes);
             let clean = line.trim_end_matches(&['\r', '\n'][..]);
             let formatted = match prefix {
                 Some(p) => format!("{p}{clean}"),
@@ -357,7 +380,7 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
             if let Ok(mut f) = log_file.lock() {
                 let _ = writeln!(f, "{formatted}");
             }
-            line.clear();
+            bytes.clear();
         }
     });
 }

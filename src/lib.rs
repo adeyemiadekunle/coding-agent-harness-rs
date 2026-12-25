@@ -34,6 +34,7 @@ pub mod session;
 pub mod skills;
 pub mod status;
 pub mod tasks;
+pub mod text_diff;
 pub mod tools;
 pub mod trust;
 pub mod tui;
