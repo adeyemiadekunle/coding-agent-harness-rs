@@ -20,7 +20,7 @@ fn setup() -> &'static PathBuf {
             ("az", r#"echo "eyJ-azure-token-$(grep -c '^az' "$HOME/started")""#),
             (
                 "aws",
-                r#"echo '{"Version": 1, "AccessKeyId": "AKIDEXAMPLE", "SecretAccessKey": "secret-of-aws-1234", "SessionToken": "s"}'"#,
+                r#"echo '{"Version": 1, "AccessKeyId": "AKIDEXAMPLE", "SecretAccessKey": "made-up", "SessionToken": "s"}'"#,
             ),
         ] {
             let path = home.join(name);
