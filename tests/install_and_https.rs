@@ -249,6 +249,7 @@ fn ci_runs_what_a_change_can_affect() {
         jobs("scripts/install.sh\nkestrel.example.toml"),
         "integration"
     );
+    assert_eq!(jobs("action.yml\nscripts/action.sh"), "integration");
     assert_eq!(jobs("examples/wasm-vite/README.md"), "");
     assert_eq!(jobs("examples/wasm-vite/site/mcp.md"), "wasm");
     assert_eq!(jobs("examples/wasm-vite/site/api.md"), "integration wasm");

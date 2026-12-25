@@ -174,7 +174,7 @@ impl ApprovalHandler for StdinApprovalHandler {
     }
 
     fn can_ask(&self) -> bool {
-        io::IsTerminal::is_terminal(&io::stdin())
+        crate::process::stdin_is_terminal()
     }
 
     fn confirm(&self, action_summary: &str) -> bool {

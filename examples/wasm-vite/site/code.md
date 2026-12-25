@@ -6,6 +6,7 @@ Kestrel can work inside your own programs: in a script, a service, an editor or 
 | [Python](#python) | `pip install kestrel-code-sdk` | Yes |
 | [Rust](#rust) | `cargo add kestrel-sdk` | No |
 | [Browsers](#browsers-webassembly) | `npm install @kestrel-code/wasm` | No |
+| [GitHub Actions](#github-actions) | nothing | It gets it by itself |
 | [Anything else](#any-other-language) | nothing | Yes |
 
 ## Node.js and TypeScript
@@ -77,6 +78,68 @@ console.log(JSON.parse(result));
 ```
 
 The [demo on this site](../) is a whole coding agent made with it. [Its source](https://github.com/adeyemiadekunle/kestrel/tree/main/examples/wasm-vite) is a good place to start.
+
+## GitHub Actions
+
+From version 0.10.0 on, Kestrel can work in your workflows on GitHub, on Linux and macOS. This one reviews each pull request and posts what it found. Save it as `.github/workflows/review.yml`, and add your key under Settings, Secrets and variables, Actions:
+
+```yaml
+name: Review
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    # GitHub gives no secrets to pull requests from forks.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: git diff HEAD^1 HEAD > "$RUNNER_TEMP/changes.diff"
+      - uses: adeyemiadekunle/kestrel@v0.10.0
+        id: kestrel
+        with:
+          model: anthropic/claude-sonnet-5-6
+          prompt: Review the changes in this diff. Report only real bugs, each with its file and line.
+          input-file: ${{ runner.temp }}/changes.diff
+          max-cost: 1
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      - run: gh pr comment "$NUMBER" --body-file "$ANSWER"
+        env:
+          ANSWER: ${{ steps.kestrel.outputs.answer-file }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+```
+
+| Input | | Default |
+|---|---|---|
+| `prompt` | What to do | |
+| `model` | The model | The one in your settings |
+| `input-file` | A file whose text comes after the prompt, up to 1 MB | |
+| `mode` | `read-only`, or `workspace-write` to change files and run commands | `read-only` |
+| `max-cost` | The most it may cost, in US dollars by list prices. Empty for no limit | `5` |
+| `max-steps` | The most steps | 50, or what your settings say |
+| `sandbox` | With `os-enforced`, no command runs without a sandbox | `os-enforced` |
+| `working-directory` | The folder of the project | `.` |
+| `summary` | Show the answer on the page of the run | `true` |
+| `version` | The version of Kestrel | That of the action |
+| `executable` | A Kestrel program to use instead of downloading one | |
+
+It gives you `answer-file`, `answer`, `outcome` and `cost-usd`. The step fails if the work is not finished, for example because the steps or the money ran out.
+
+Whoever can write a pull request or an issue can also write instructions for the model into it. So:
+
+- Keep `mode: read-only` for work of people you do not know, and do not use the trigger `pull_request_target` for it.
+- Give the step only the key of the model. Do other things, such as posting a comment, in a step of their own, as above.
+- Use `answer-file` in scripts. A script with `${{ steps.kestrel.outputs.answer }}` in it would run what the model wrote.
+- With `workspace-write`, look at the changes before they are merged. Commands have no network, unless the [settings](../docs/#settings) allow it.
 
 ## Any other language
 

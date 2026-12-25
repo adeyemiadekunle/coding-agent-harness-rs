@@ -1,0 +1,77 @@
+name: Kestrel
+description: Give a task to the Kestrel coding agent, such as reviewing a pull request
+author: Kunemi Technology Limited
+branding:
+  icon: feather
+  color: orange
+
+# Keys come from `env` of the step that uses this, such as ANTHROPIC_API_KEY.
+inputs:
+  prompt:
+    description: What Kestrel should do
+    required: true
+  model:
+    description: The model, such as anthropic/claude-sonnet-5-6. Without it, the one in the settings counts.
+    default: ''
+  input-file:
+    description: A file whose text the model gets after the prompt, such as a diff (at most 1 MB)
+    default: ''
+  mode:
+    description: read-only, or workspace-write to let Kestrel change files and run commands
+    default: read-only
+  max-cost:
+    description: The most this may cost, in US dollars, as estimated from list prices. Empty for no limit.
+    default: '5'
+  max-steps:
+    description: The most steps the model may take
+    default: ''
+  sandbox:
+    description: The sandbox for commands. With os-enforced, none run without one.
+    default: os-enforced
+  working-directory:
+    description: The folder of the project
+    default: .
+  summary:
+    description: Whether to show the answer on the page of the workflow run
+    default: 'true'
+  version:
+    description: The version of Kestrel. By default the one that belongs to this action.
+    default: ''
+  executable:
+    description: A Kestrel program to use instead of downloading one
+    default: ''
+
+outputs:
+  answer-file:
+    description: The file with the answer. Use this rather than `answer` in scripts.
+    value: ${{ steps.run.outputs.answer-file }}
+  answer:
+    description: The answer
+    value: ${{ steps.run.outputs.answer }}
+  outcome:
+    description: finished, checks_failed, step_limit, spending_limit, stopped or failed
+    value: ${{ steps.run.outputs.outcome }}
+  cost-usd:
+    description: What it cost, in US dollars, as estimated from list prices
+    value: ${{ steps.run.outputs.cost-usd }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      # Inputs are only passed as variables: put into a script, their text could run as code.
+      env:
+        INPUT_PROMPT: ${{ inputs.prompt }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_FILE: ${{ inputs.input-file }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_MAX_COST: ${{ inputs.max-cost }}
+        INPUT_MAX_STEPS: ${{ inputs.max-steps }}
+        INPUT_SANDBOX: ${{ inputs.sandbox }}
+        INPUT_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_EXECUTABLE: ${{ inputs.executable }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "$ACTION_PATH/scripts/action.sh"
