@@ -116,6 +116,7 @@ class KestrelClient {
     if (this.options.baseUrl) args.push("--base-url", String(this.options.baseUrl));
     if (this.options.configPath) args.push("--config", String(this.options.configPath));
     if (this.options.maxCostUsd != null) args.push("--max-cost", String(this.options.maxCostUsd));
+    if (this.options.thinking) args.push("--thinking", String(this.options.thinking));
     args.push("serve", "--stdio");
 
     const env = { ...process.env, ...(this.options.env || {}) };
@@ -404,6 +405,10 @@ class KestrelClient {
 
   async setMaxCost(usd) {
     await this.rpc("session.set_max_cost", { max_cost_usd: usd });
+  }
+
+  async setThinking(level) {
+    return (await this.rpc("session.set_thinking", { level })).level;
   }
 
   async repoMap(opts = {}) {

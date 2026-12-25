@@ -8,105 +8,10 @@ use crate::tools::truncate_output;
 use anyhow::Result;
 use std::path::Path;
 
-/// Files with instructions for the model, which it always gets.
-const INSTRUCTION_FILES: [&str; 5] = [
-    "AGENTS.md",
-    "KESTREL.md",
-    "CLAUDE.md",
-    ".kestrel/instructions.md",
-    ".harness/instructions.md",
-];
-
-/// How much of one instruction file the model gets.
-const MAX_INSTRUCTION_BYTES: usize = 32_000;
-
-/// The folders whose instruction files count for a project: the top of its Git repository, and all
-/// between that and the project itself.
-fn instruction_folders(root: &Path) -> Vec<&Path> {
-    // On a shared computer, others can put a repository into a folder such as /tmp.
-    #[cfg(unix)]
-    let is_ours = |dir: &Path| {
-        use std::os::unix::fs::MetadataExt;
-        let owner = |path: &Path| path.metadata().map(|m| m.uid()).ok();
-        owner(dir) == owner(root)
-    };
-    #[cfg(not(unix))]
-    let is_ours = |_: &Path| true;
-    let top = crate::git_dirs::top_of(root).unwrap_or(root);
-    let mut folders: Vec<&Path> = root
-        .ancestors()
-        .take_while(|dir| dir.starts_with(top))
-        .take_while(|dir| *dir == root || is_ours(dir))
-        .collect();
-    folders.reverse();
-    folders
-}
-
-struct Instructions {
-    file: String,
-    text: String,
-}
-
-/// The instructions for a project, from the most general to the most specific, and what the user
-/// should know about them.
-fn read_instructions(root: &Path) -> (Vec<Instructions>, Vec<String>) {
-    let (mut found, mut notes) = (Vec::<Instructions>::new(), Vec::new());
-    for folder in instruction_folders(root) {
-        for name in INSTRUCTION_FILES {
-            let path = folder.join(name);
-            if path.symlink_metadata().is_err() {
-                continue;
-            }
-            let is_in_project = folder == root;
-            let file = if is_in_project {
-                name.to_string()
-            } else {
-                path.display().to_string()
-            };
-            // A link to a file elsewhere, such as one with keys, would send that file to the model.
-            let Some(path) = crate::policy::inside(folder, Path::new(name)) else {
-                notes.push(format!(
-                    "{file} is not used: it is a link to a file outside of this project"
-                ));
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let mut text = crate::secrets::redact(&text, folder).unwrap_or(text);
-            if text.len() > MAX_INSTRUCTION_BYTES {
-                let end = crate::tools::floor_char_boundary(&text, MAX_INSTRUCTION_BYTES);
-                let (all, line) = (text.len(), text[..end].lines().count());
-                text.truncate(end);
-                let how = if is_in_project {
-                    text.push_str(&format!(
-                        "\n[There is more. Read `{name}` from line {line} with `read_file` before you \
-                         change anything.]"
-                    ));
-                    "The model is told to read the rest"
-                } else {
-                    text.push_str("\n[The rest of this file is left out.]");
-                    "The rest is left out"
-                };
-                notes.push(format!(
-                    "{file} is long: the model gets the first {} of its {} KB. {how}.",
-                    MAX_INSTRUCTION_BYTES / 1000,
-                    all.div_ceil(1000)
-                ));
-            }
-            // Often one of the files is a link to another, or a copy of it.
-            if !text.trim().is_empty() && found.iter().all(|other| other.text != text) {
-                found.push(Instructions { file, text });
-            }
-        }
-    }
-    (found, notes)
-}
-
 /// What the user should know about the instruction files of a project: which ones are not used, and
 /// which ones the model only gets a part of.
 pub fn instruction_notes(workspace_root: &Path) -> Vec<String> {
-    read_instructions(workspace_root).1
+    crate::instructions::of_project(workspace_root).1
 }
 
 /// Builds the system prompt for the workspace, OS, permission mode, and any project instruction files (`AGENTS.md`, `KESTREL.md`, `CLAUDE.md`, `.kestrel/instructions.md`, `.harness/instructions.md`).
@@ -149,10 +54,8 @@ pub fn build_system_prompt(
         mode.as_str()
     );
 
-    for Instructions { file, text } in read_instructions(workspace_root).0 {
-        prompt.push_str(&format!(
-            "\n<project_instructions file=\"{file}\">\n{text}\n</project_instructions>\n"
-        ));
+    for one in crate::instructions::of_project(workspace_root).0 {
+        prompt.push_str(&one.block());
     }
 
     if let Some(extra) = extra_instructions {

@@ -21,10 +21,15 @@ export interface ChatMessage {
   tool_calls?: object[];
   tool_call_id?: string;
 }
+/** How much a model can think before it answers. Not every model has all of these. */
+export const THINKING_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export interface ModelRequest {
   messages: ChatMessage[];
   /** Left out when the tools are described in the system prompt. */
   tools?: object[];
+  /** Without it, the company behind the model decides. */
+  thinking?: ThinkingLevel;
 }
 export type Model = (request: ModelRequest, signal: AbortSignal) => AsyncIterable<Delta>;
 
@@ -46,13 +51,21 @@ export function providerModel(provider: string, model: string, maxTokens: number
 }
 
 /** A model that speaks the OpenAI chat format. */
-export function chatModel(to: { url: string; headers?: Record<string, string>; body: object }): Model {
-  return async function* ({ messages, tools }, signal) {
+export function chatModel(to: {
+  url: string;
+  headers?: Record<string, string>;
+  body: object;
+  /** How to ask for a thinking level, if not in OpenAI's way. */
+  thinking?: (level: ThinkingLevel) => object;
+}): Model {
+  const effort = to.thinking ?? ((level) => ({ reasoning_effort: level }));
+  return async function* ({ messages, tools, thinking }, signal) {
     const answer = await fetch(to.url, {
       method: "POST",
       headers: { "content-type": "application/json", ...to.headers },
       body: JSON.stringify({
         ...to.body,
+        ...(thinking ? effort(thinking) : {}),
         messages,
         tools,
         stream: true,

@@ -4,8 +4,10 @@ use crate::intel::lsp::LspServerConfig;
 use crate::llm::capabilities::{
     builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind, SystemRoleMode, ToolCallMode,
 };
+use crate::llm::thinking::ThinkingLevel;
 use crate::llm::ClientOptions;
 use crate::mcp::{McpClient, McpPromptSpec, McpServerConfig};
+use crate::notify::Notify;
 use crate::policy::PermissionMode;
 use crate::router::RouterConfig;
 use crate::rules::{CommandRule, RuleAction};
@@ -35,6 +37,7 @@ pub struct ModelProfile {
     pub tool_mode: Option<ToolCallMode>,
     pub system_role_mode: Option<SystemRoleMode>,
     pub context_window: Option<usize>,
+    pub thinking_level: Option<ThinkingLevel>,
     pub thinking_budget_tokens: Option<u32>,
     pub is_reasoning_model: Option<bool>,
     pub supports_vision: Option<bool>,
@@ -149,6 +152,9 @@ pub struct HarnessConfig {
     pub browser_path: Option<String>,
     #[serde(default = "default_stream")]
     pub stream: bool,
+    /// How much the model thinks before it answers. Without it, the company behind it decides.
+    #[serde(default)]
+    pub thinking_level: Option<ThinkingLevel>,
     #[serde(default)]
     pub thinking_budget_tokens: Option<u32>,
     /// Keeps the conversation in Claude's cache for an hour instead of 5 minutes, which costs more.
@@ -157,6 +163,9 @@ pub struct HarnessConfig {
     /// How `read_file` shows the numbers of lines.
     #[serde(default)]
     pub line_numbers: LineNumbers,
+    /// How the user learns that Kestrel is done or needs an answer.
+    #[serde(default)]
+    pub notify: Notify,
     /// Let the model summarize a long conversation inside of it if that is cheaper.
     #[serde(default = "default_cached_summaries")]
     pub cached_summaries: bool,
@@ -239,9 +248,11 @@ impl Default for HarnessConfig {
             browser_path: None,
             compact_at_tokens: None,
             stream: default_stream(),
+            thinking_level: None,
             thinking_budget_tokens: None,
             long_cache: false,
             line_numbers: LineNumbers::default(),
+            notify: Notify::default(),
             cached_summaries: true,
             router: RouterConfig::default(),
             mcp_servers: Vec::new(),
@@ -286,9 +297,11 @@ struct PartialHarnessConfig {
     browser: Option<bool>,
     browser_path: Option<String>,
     stream: Option<bool>,
+    thinking_level: Option<ThinkingLevel>,
     thinking_budget_tokens: Option<u32>,
     long_cache: Option<bool>,
     line_numbers: Option<LineNumbers>,
+    notify: Option<Notify>,
     cached_summaries: Option<bool>,
     #[serde(default)]
     router: RouterConfig,
@@ -434,9 +447,11 @@ impl PartialHarnessConfig {
             builtin_skills: _,
             disabled_skills: _,
             stream: _,
+            thinking_level: _,
             thinking_budget_tokens: _,
             long_cache: _,
             line_numbers: _,
+            notify: _,
             cached_summaries: _,
         } = &*self;
 
@@ -761,6 +776,7 @@ impl HarnessConfig {
         if let Some(long_cache) = parsed.long_cache {
             self.long_cache = long_cache;
         }
+        self.notify = parsed.notify.unwrap_or(self.notify);
         if let Some(line_numbers) = parsed.line_numbers {
             self.line_numbers = line_numbers;
         }
@@ -770,6 +786,7 @@ impl HarnessConfig {
         if let Some(st) = parsed.stream {
             self.stream = st;
         }
+        self.thinking_level = parsed.thinking_level.or(self.thinking_level);
         if parsed.thinking_budget_tokens.is_some() {
             self.thinking_budget_tokens = parsed.thinking_budget_tokens;
         }
@@ -1129,6 +1146,11 @@ impl HarnessConfig {
                     .as_deref()
                     .and_then(crate::llm::get_env_var)
             });
+            let (thinking_level, thinking_budget_tokens) =
+                match (prof.thinking_level, prof.thinking_budget_tokens) {
+                    (None, None) => (self.thinking_level, self.thinking_budget_tokens),
+                    own => own,
+                };
             let opts = ClientOptions {
                 base_url: cli_base_url.or_else(|| prof.base_url.clone()),
                 api_key,
@@ -1142,6 +1164,8 @@ impl HarnessConfig {
                 cached_input_cost_per_m: prof.cached_input_cost_per_m,
                 output_cost_per_m: prof.output_cost_per_m,
                 long_cache: self.long_cache,
+                thinking_level,
+                thinking_budget_tokens,
                 extra_headers: prof.extra_headers.clone(),
                 transport: None,
             };
@@ -1155,6 +1179,8 @@ impl HarnessConfig {
                 api_key: cli_api_key,
                 tool_mode_override: cli_tool_mode,
                 long_cache: self.long_cache,
+                thinking_level: self.thinking_level,
+                thinking_budget_tokens: self.thinking_budget_tokens,
                 ..Default::default()
             },
         )

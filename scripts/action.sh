@@ -64,6 +64,7 @@ fi
 args=(--mode "$INPUT_MODE" --sandbox "$INPUT_SANDBOX")
 [ -z "$INPUT_MODEL" ] || args+=(--model "$INPUT_MODEL")
 [ -z "$INPUT_MAX_COST" ] || args+=(--max-cost "$INPUT_MAX_COST")
+[ -z "${INPUT_THINKING:-}" ] || args+=(--thinking "$INPUT_THINKING")
 [ -z "$INPUT_MAX_STEPS" ] || args+=(--max-steps "$INPUT_MAX_STEPS")
 
 input="$work/input"

@@ -22,6 +22,9 @@ inputs:
   max-cost:
     description: The most this may cost, in US dollars, as estimated from list prices. Empty for no limit.
     default: '5'
+  thinking:
+    description: How much the model thinks (low, medium, high, xhigh or max). Without it, the settings count, or else its company decides.
+    default: ''
   max-steps:
     description: The most steps the model may take
     default: ''
@@ -67,6 +70,7 @@ runs:
         INPUT_FILE: ${{ inputs.input-file }}
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_MAX_COST: ${{ inputs.max-cost }}
+        INPUT_THINKING: ${{ inputs.thinking }}
         INPUT_MAX_STEPS: ${{ inputs.max-steps }}
         INPUT_SANDBOX: ${{ inputs.sandbox }}
         INPUT_DIRECTORY: ${{ inputs.working-directory }}

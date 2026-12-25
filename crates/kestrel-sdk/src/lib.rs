@@ -16,6 +16,7 @@ use kestrel::intel::repo_map::build_repo_map;
 pub use kestrel::llm::capabilities::{
     builtin_model_catalog, ModelCapabilities, ModelSpec, ProviderKind, ToolCallMode,
 };
+pub use kestrel::llm::thinking::ThinkingLevel;
 pub use kestrel::llm::types::{ContentPart, TokenUsage, ToolDefinition};
 pub use kestrel::llm::{list_provider_models, ClientOptions, LlmClient, RemoteModelInfo};
 pub use kestrel::mcp::McpServerConfig;
@@ -135,6 +136,7 @@ pub struct HeadlessHarnessBuilder {
     max_cost_usd: Option<f64>,
     compact_at_tokens: Option<usize>,
     stream: Option<bool>,
+    thinking_level: Option<ThinkingLevel>,
     thinking_budget_tokens: Option<u32>,
     planner_model: Option<String>,
     fast_model: Option<String>,
@@ -165,6 +167,7 @@ impl HeadlessHarnessBuilder {
             max_cost_usd: None,
             compact_at_tokens: None,
             stream: None,
+            thinking_level: None,
             thinking_budget_tokens: None,
             planner_model: None,
             fast_model: None,
@@ -227,8 +230,6 @@ impl HeadlessHarnessBuilder {
         self
     }
 
-    /// Context size at which to compact the conversation (default 200,000 tokens, at most 80% of
-    /// the model's window).
     /// Lets the model ask the user something. `answer` returns one of the options, other words, or
     /// `None` for no answer, and the turn waits for it.
     pub fn on_question(
@@ -239,6 +240,8 @@ impl HeadlessHarnessBuilder {
         self
     }
 
+    /// Context size at which to compact the conversation (default 200,000 tokens, at most 80% of
+    /// the model's window).
     pub fn compact_at_tokens(mut self, tokens: usize) -> Self {
         self.compact_at_tokens = Some(tokens);
         self
@@ -249,6 +252,14 @@ impl HeadlessHarnessBuilder {
         self
     }
 
+    /// How much the model thinks before it answers. Without it, the settings of the user count, or
+    /// else the company behind the model decides.
+    pub fn thinking_level(mut self, level: ThinkingLevel) -> Self {
+        self.thinking_level = Some(level);
+        self
+    }
+
+    /// The same as a number of tokens. A level counts instead of it.
     pub fn thinking_budget_tokens(mut self, budget: u32) -> Self {
         self.thinking_budget_tokens = Some(budget);
         self
@@ -429,9 +440,8 @@ impl HeadlessHarnessBuilder {
             verify: config.verify,
             verify_command: config.verify_command.clone(),
             stream: self.stream.unwrap_or(config.stream),
-            thinking_budget_tokens: self
-                .thinking_budget_tokens
-                .or(config.thinking_budget_tokens),
+            thinking_level: self.thinking_level,
+            thinking_budget_tokens: self.thinking_budget_tokens,
             ..Default::default()
         };
 
@@ -528,6 +538,13 @@ impl HeadlessHarness {
     /// to go on after [`TurnOutcome::SpendingLimit`].
     pub fn set_max_cost(&mut self, usd: Option<f64>) {
         self.inner.config.max_cost_usd = usd;
+    }
+
+    /// Changes how much the model thinks, from the next prompt on. `None` for what the settings say.
+    /// Returns the level that the model really gets, as not every model has all of them.
+    pub fn set_thinking_level(&mut self, level: Option<ThinkingLevel>) -> Option<ThinkingLevel> {
+        self.inner.set_thinking_level(level);
+        self.inner.thinking_level().and_then(|(_, got)| got)
     }
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {

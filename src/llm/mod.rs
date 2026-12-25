@@ -6,7 +6,9 @@ mod openrouter;
 pub mod providers;
 pub use kestrel_core::react_xml;
 pub mod transport;
+pub use kestrel_core::thinking;
 pub use kestrel_core::types;
+mod level_cap;
 pub mod web_search;
 
 use capabilities::{
@@ -27,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use thinking::ThinkingLevel;
 use transport::{classify_http_error, DefaultHttpTransport, HttpTransport, LlmError};
 use types::{
     CompletionRequest, CompletionResponse, ContentPart, Message, StopReason, StreamEvent,
@@ -41,6 +44,11 @@ pub trait LlmProvider: Send + Sync {
         caps: &ModelCapabilities,
         on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError>;
+
+    /// What the model gets in place of a thinking level, if its server refused that one before.
+    fn thinking_level(&self, level: ThinkingLevel) -> Option<ThinkingLevel> {
+        Some(level)
+    }
 
     /// Whether the company behind the model can search the web for it.
     fn has_web_search(&self) -> bool {
@@ -75,6 +83,10 @@ pub struct ClientOptions {
     pub output_cost_per_m: Option<f64>,
     /// Keeps the conversation in Claude's cache for an hour instead of 5 minutes, which costs more.
     pub long_cache: bool,
+    /// How much the model thinks, unless a session says otherwise.
+    pub thinking_level: Option<ThinkingLevel>,
+    /// The same as a number of tokens. A level counts instead of it.
+    pub thinking_budget_tokens: Option<u32>,
     pub extra_headers: BTreeMap<String, String>,
     pub transport: Option<Arc<dyn HttpTransport>>,
 }
@@ -279,6 +291,62 @@ impl LlmClient {
         self.options.clone()
     }
 
+    /// The level that the model has in place of this one, as far as Kestrel knows. `None` if it has
+    /// none.
+    pub fn thinking_level(&self, level: ThinkingLevel) -> Option<ThinkingLevel> {
+        self.level_of_model(level)
+            .and_then(|level| self.provider.thinking_level(level))
+    }
+
+    /// The levels that the model has.
+    pub fn thinking_levels(&self) -> Vec<ThinkingLevel> {
+        let levels = ThinkingLevel::ALL.into_iter();
+        levels
+            .filter(|level| self.thinking_level(*level) == Some(*level))
+            .collect()
+    }
+
+    fn level_of_model(&self, level: ThinkingLevel) -> Option<ThinkingLevel> {
+        level
+            .for_model(&self.spec.original())
+            .filter(|_| self.capabilities.supports_thinking)
+    }
+
+    /// Sets how much the model thinks: as the session wants it, or else as the settings do.
+    pub(crate) fn set_thinking(
+        &self,
+        req: &mut CompletionRequest,
+        level: Option<ThinkingLevel>,
+        budget: Option<u32>,
+    ) {
+        (req.thinking_level, req.thinking_budget_tokens) = match (level, budget) {
+            (None, None) => (
+                self.options.thinking_level,
+                self.options.thinking_budget_tokens,
+            ),
+            own => own,
+        };
+    }
+
+    /// Thinking counts as a part of the reply, so a model that thinks a lot needs a longer one.
+    fn room_to_think(&self, level: Option<ThinkingLevel>) -> Option<u32> {
+        let spec = self.spec.original();
+        let most = match level? {
+            ThinkingLevel::Xhigh | ThinkingLevel::Max => 64_000,
+            _ => 32_000,
+        };
+        let has_long_replies = match spec.provider {
+            ProviderKind::Anthropic => capabilities::claude_version(&spec.model)
+                .is_some_and(|(_, major, minor)| (major, minor) >= (4, 6)),
+            ProviderKind::OpenAi | ProviderKind::OpenAiResponses | ProviderKind::Gemini => {
+                self.capabilities.default_max_tokens >= 32_000
+            }
+            _ => false,
+        };
+        (has_long_replies && self.capabilities.context_window >= 200_000)
+            .then(|| most.max(self.capabilities.default_max_tokens))
+    }
+
     /// Fills in this client's key and endpoint for another model, if it uses the same provider and
     /// `opts` names neither. They are never split up or handed to a different provider.
     pub fn share_connection(&self, spec: &str, opts: &mut ClientOptions) {
@@ -364,8 +432,14 @@ impl LlmClient {
         mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<(CompletionResponse, bool), LlmError> {
         let merged_req;
-        let effective_req = if !self.default_headers.is_empty() {
+        let effective_req = if !self.default_headers.is_empty() || req.thinking_level.is_some() {
             let mut r = req.clone();
+            if let Some(level) = req.thinking_level {
+                r.thinking_level = self.level_of_model(level);
+                // Those tokens would count again if the model has no levels.
+                r.thinking_budget_tokens = None;
+                r.max_tokens = r.max_tokens.or(self.room_to_think(r.thinking_level));
+            }
             for (k, v) in &self.default_headers {
                 r.extra_headers
                     .entry(k.clone())

@@ -1,5 +1,7 @@
 use crate::llm::capabilities::ModelCapabilities;
+use crate::llm::level_cap::LevelCap;
 use crate::llm::normalize::PreparedRequest;
+use crate::llm::thinking::ThinkingLevel;
 use crate::llm::transport::{
     provider_error, stream_reply, HttpTransport, LlmError, ReplyEnd, SseReader,
 };
@@ -23,6 +25,7 @@ pub struct OpenAiResponsesProvider {
     pub transport: Arc<dyn HttpTransport>,
     /// The name to send, if the user's cloud has another one for the model.
     pub deployment: Option<String>,
+    levels: LevelCap,
 }
 
 impl OpenAiResponsesProvider {
@@ -36,6 +39,7 @@ impl OpenAiResponsesProvider {
             api_key,
             transport,
             deployment: None,
+            levels: LevelCap::default(),
         }
     }
 
@@ -139,14 +143,7 @@ impl OpenAiResponsesProvider {
         if let Some(temp) = req.temperature {
             body.insert("temperature".into(), json!(temp));
         }
-        if let Some(budget) = req.thinking_budget_tokens {
-            let effort = if budget <= 2048 {
-                "low"
-            } else if budget <= 8192 {
-                "medium"
-            } else {
-                "high"
-            };
+        if let Some(effort) = self.levels.for_request(req) {
             body.insert(
                 "reasoning".into(),
                 json!({ "effort": effort, "summary": "auto" }),
@@ -309,12 +306,11 @@ fn parse_responses_usage(u_opt: Option<&Value>) -> TokenUsage {
     }
 }
 
-impl LlmProvider for OpenAiResponsesProvider {
-    fn complete(
+impl OpenAiResponsesProvider {
+    fn execute_once(
         &self,
         prep: &PreparedRequest,
-        _caps: &ModelCapabilities,
-        on_event: Option<&mut dyn FnMut(StreamEvent)>,
+        on_event: &mut Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
         let Some(key) = &self.api_key else {
             return Err(crate::llm::auth_missing(
@@ -355,7 +351,7 @@ impl LlmProvider for OpenAiResponsesProvider {
         let mut completed_resp: Option<Value> = None;
         let end = Cell::new(ReplyEnd::NotSeen);
         let mut usage = TokenUsage::default();
-        let mut cb = on_event;
+        let mut cb = on_event.as_deref_mut();
 
         let mut handle_event = |ev: Option<String>, data: &str| -> Result<(), LlmError> {
             let trimmed = data.trim();
@@ -518,6 +514,32 @@ impl LlmProvider for OpenAiResponsesProvider {
             model: prep.request.model.clone(),
             raw_provider: "openai-responses".to_string(),
         })
+    }
+}
+
+impl LlmProvider for OpenAiResponsesProvider {
+    fn complete(
+        &self,
+        prep: &PreparedRequest,
+        _caps: &ModelCapabilities,
+        mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<CompletionResponse, LlmError> {
+        loop {
+            let level = self.levels.for_request(&prep.request);
+            match (self.execute_once(prep, &mut on_event), level) {
+                (Err(LlmError::HttpStatus { status: 400, body }), Some(level))
+                    if super::openai::is_about_effort(&body) =>
+                {
+                    // At most twice: then none is left to refuse.
+                    self.levels.refuse(level);
+                }
+                (result, _) => return result,
+            }
+        }
+    }
+
+    fn thinking_level(&self, level: ThinkingLevel) -> Option<ThinkingLevel> {
+        self.levels.apply(level)
     }
 
     fn has_web_search(&self) -> bool {

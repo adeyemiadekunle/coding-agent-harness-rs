@@ -69,6 +69,7 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `/model <model> --default` | Change the model, and keep it for the next start |
 | `/mode <mode>` | Change what Kestrel may do |
 | `/limit <dollars>` | Stop when this session has cost that much; `/limit off` removes the limit |
+| `/thinking <level>` | How much the model thinks: `low`, `medium`, `high`, `xhigh`, `max`, or `default` for what your settings say |
 | `/plan`, `/diff`, `/tokens` | Show the plan, the changes, or the use of tokens, also while it works |
 | `/memory`, `/memory delete <number>` | Show what Kestrel remembers between sessions, and delete some of it |
 | `/tasks`, `/tasks stop <number>` | List what runs in the background, such as a server, and stop it |
@@ -227,10 +228,13 @@ default_model = "anthropic/claude-sonnet-5-6"
 default_mode = "interactive"
 max_steps = 50                    # for one turn
 max_cost_usd = 5                  # stop when a session has cost this much
+thinking_level = "high"           # low, medium, high, xhigh or max
 verify_command = "npm test"       # check edits with this, instead of only compiling them
 web = true                        # let the model read web pages and search (off by default)
 web_hosts = ["docs.rs"]           # websites it may open without asking
 ```
+
+From version 0.10.0 on, `thinking_level`, or `--thinking high` for one start, sets how much the model thinks before it answers. More helps with hard problems, takes longer and costs more. Without it, the company behind the model decides. A model that does not have a level gets the nearest one below it, and Kestrel tells you. Changing the level in the middle of a long conversation makes the next request cost more, as companies keep their cache for one level.
 
 `max_cost_usd`, or `--max-cost 5` for one start, counts subagents too. It goes by list prices, or by what the provider reports, so your bill can differ. Requests that are running when the limit is reached still end, and can go a little over it. A project can only lower your limit, unless you trust it.
 
@@ -244,7 +248,12 @@ With `web = true`, Kestrel asks before it opens a website, because an address ca
 
 Anthropic and OpenAI charge about $10 for 1,000 searches, and Google $14 after a free amount each month. The model may need up to three searches for one question, sometimes more with Gemini, and the tokens come on top of that. Expect a few cents for each question. Kestrel counts both toward `max_cost_usd`. Google has [its own rules](https://ai.google.dev/gemini-api/terms#grounding-with-google-search) for results of its search: they are for the person who asked, and not for collecting or passing on automatically.
 
-Put instructions for the model, such as the rules of your project, in `AGENTS.md`, `CLAUDE.md` or `KESTREL.md`. If you start in a subfolder of a repository, those of the folders above count too. Kestrel reads up to 32,000 bytes of them, and says so if there is more.
+Put instructions for the model, such as the rules of your project, in `AGENTS.md`, `CLAUDE.md` or `KESTREL.md`. If you start in a subfolder of a repository, those of the folders above count too. Kestrel reads up to 32,000 bytes of each file, and says so if there is more. From version 0.10.0 on:
+
+- A folder in your project can have a file with rules of its own. The model gets it when it first opens or changes a file there. Folders that Git ignores and `node_modules` do not count.
+- `@docs/style.md` in one of these files adds that file, as in Claude Code. The path starts at the folder of the file it is in. Linked files can link to more, up to four in a row, and add up to 32,000 bytes together. Links in code do not count, and neither do files outside of your repository, as a project could otherwise send your private files to the model. Kestrel tells you about those.
+
+When you do something else while Kestrel works, it tells you when it is done after more than 10 seconds, or needs an answer: with the sound of your terminal and, from version 0.10.0 on, a notification on the desktop. That works on macOS, on Linux with `notify-send`, and in iTerm2, Ghostty, WezTerm, kitty and foot also over SSH. On Windows there is only the sound. `notify = "bell"` leaves the notification out, and `notify = "off"` the sound too.
 
 ## Add skills and tools
 

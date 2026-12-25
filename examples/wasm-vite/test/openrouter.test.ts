@@ -82,6 +82,15 @@ test("requests go to OpenRouter with the key and its name for the model", async 
   }
 });
 
+test("a thinking level goes to OpenRouter in its own words", async () => {
+  answer = () => new Response("data: [DONE]\n");
+  const model = openRouter.openRouterModel(openRouter.FREE_MODEL, "sk-or-test");
+  for (const thinking of ["high", undefined] as const) {
+    for await (const _ of model({ messages: [], thinking }, new AbortController().signal));
+    assert.deepEqual(sent.at(-1)!.body.reasoning, thinking && { effort: thinking });
+  }
+});
+
 test("only free models that can call tools are listed", async () => {
   const model = (id: string, price: string, tools: boolean) => ({
     id,

@@ -50,7 +50,7 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-From version 0.10.0 on, `.on_question(|question| …)` lets the model ask your user something, and `.max_cost_usd(2.0)` stops a session when it has cost that much. `turn.outcome` says whether it did.
+From version 0.10.0 on, `.on_question(|question| …)` lets the model ask your user something, and `.max_cost_usd(2.0)` stops a session when it has cost that much. `turn.outcome` says whether it did. `.thinking_level(ThinkingLevel::High)` sets how much the model thinks, and `set_thinking_level` changes it between prompts.
 
 From version 0.10.0 on, the model can also [try web apps in a browser](../docs/#trying-web-apps), here and in the Node.js and Python packages. Nobody may be there to answer its question about `localhost`, so allow it in the settings.
 
@@ -147,6 +147,7 @@ To use [your company's cloud](../docs/#models-in-your-companys-cloud), sign in w
 | `input-file` | A file whose text comes after the prompt, up to 1 MB | |
 | `mode` | `read-only`, or `workspace-write` to change files and run commands | `read-only` |
 | `max-cost` | The most it may cost, in US dollars by list prices. Empty for no limit | `5` |
+| `thinking` | How much the model thinks: `low`, `medium`, `high`, `xhigh` or `max` | What your settings say, or else the company behind the model |
 | `max-steps` | The most steps | 50, or what your settings say |
 | `sandbox` | With `os-enforced`, no command runs without a sandbox | `os-enforced` |
 | `working-directory` | The folder of the project | `.` |

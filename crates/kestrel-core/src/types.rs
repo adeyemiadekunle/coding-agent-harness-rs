@@ -1,3 +1,4 @@
+use crate::thinking::ThinkingLevel;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -176,6 +177,9 @@ pub struct CompletionRequest {
     pub stop_sequences: Vec<String>,
     pub stream: bool,
     pub thinking_budget_tokens: Option<u32>,
+    /// Counts instead of the number of tokens.
+    #[serde(default)]
+    pub thinking_level: Option<ThinkingLevel>,
     pub extra_headers: BTreeMap<String, String>,
 }
 
@@ -191,6 +195,7 @@ impl CompletionRequest {
             stop_sequences: Vec::new(),
             stream: true,
             thinking_budget_tokens: None,
+            thinking_level: None,
             extra_headers: BTreeMap::new(),
         }
     }

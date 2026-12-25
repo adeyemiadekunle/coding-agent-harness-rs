@@ -190,6 +190,7 @@ pub(crate) fn run(
         "/redo" => redo(harness),
         "/mode" => Ok(set_mode(harness, arg)),
         "/limit" => limit(harness, arg),
+        "/thinking" => thinking(harness, arg),
         "/models" if sub == Some("add") => add_model(harness, config, arg),
         "/models" if sub == Some("remove") => remove_model(harness, config, arg),
         _ => return None,
@@ -321,6 +322,36 @@ pub(crate) fn limit(harness: &mut AgentHarness, arg: &str) -> Result<String> {
             "This session has cost ${spent:.4} and has no spending limit. Set one with /limit <dollars>."
         ),
     })
+}
+
+/// Shows or changes how much the model thinks in this session.
+pub(crate) fn thinking(harness: &mut AgentHarness, arg: &str) -> Result<String> {
+    match arg {
+        "" => {}
+        "default" => harness.set_thinking_level(None),
+        level => {
+            let level = level.parse().map_err(|why| {
+                anyhow::anyhow!("There is no level `{}`: {why}, or default.", visible(level))
+            })?;
+            harness.set_thinking_level(Some(level));
+        }
+    }
+    let model = harness.client.spec.canonical_id();
+    let now = harness.thinking_level().map(|(wanted, got)| {
+        let unlike = harness.thinking_note();
+        unlike.unwrap_or_else(|| format!("{model} thinks at the level {}.", got.unwrap_or(wanted)))
+    });
+    let now = now.unwrap_or_else(|| format!("{model} thinks as much as its company has set."));
+    let levels = harness.client.thinking_levels();
+    if levels.is_empty() {
+        return Ok(now);
+    }
+    let levels: Vec<&str> = levels.iter().map(|level| level.as_str()).collect();
+    Ok(format!(
+        "{now} Change that for this session with /thinking <level>: {}, or default for what your \
+         settings say.",
+        levels.join(", ")
+    ))
 }
 
 fn add_model(harness: &mut AgentHarness, config: &mut HarnessConfig, arg: &str) -> Result<String> {

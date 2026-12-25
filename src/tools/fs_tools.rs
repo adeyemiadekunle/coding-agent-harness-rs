@@ -108,6 +108,7 @@ fn read_file(args: &Value, ctx: &ToolContext, exact: bool) -> ToolOutput {
         }
     }
 
+    ctx.opened(&path);
     ctx.checkpoints.mark_seen(&path, &bytes);
     match shown_file(&path, &bytes, exact) {
         Some(Ok(shown)) => return read_shown(args, ctx, raw_path, &shown, exact),
@@ -331,6 +332,7 @@ impl Tool for WriteFileTool {
         if let Err(e) = crate::writes::write_checked(&path, content.as_bytes()) {
             return ToolOutput::err(format!("failed writing {}: {e}", path.display()));
         }
+        ctx.opened(&path);
         ctx.checkpoints.mark_edited(&path, Some(content.as_bytes()));
         let line_count = content.lines().count();
         ToolOutput::ok(format!(
@@ -484,6 +486,7 @@ impl Tool for EditFileTool {
         if let Err(e) = crate::writes::write_checked(&path, updated.as_bytes()) {
             return ToolOutput::err(format!("failed writing {}: {e}", path.display()));
         }
+        ctx.opened(&path);
         ctx.checkpoints
             .mark_edited(&path, was_current.then_some(updated.as_bytes()));
         let note = match cells {

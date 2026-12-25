@@ -1072,7 +1072,6 @@ fn talk(
             max_cost_usd: config.max_cost_usd,
             verify: config.verify,
             verify_command: config.verify_command.clone(),
-            thinking_budget_tokens: config.thinking_budget_tokens,
             compact_at_tokens: task.compact_at_tokens.or(config.compact_at_tokens),
             line_numbers: config.line_numbers,
             cached_summaries: config.cached_summaries,

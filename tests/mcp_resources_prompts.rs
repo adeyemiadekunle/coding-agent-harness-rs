@@ -351,6 +351,7 @@ fn test_tool_ctx(
         depth: 0,
         max_depth: 2,
         line_numbers: Default::default(),
+        folders: Default::default(),
         gate: Default::default(),
     }
 }

@@ -7,6 +7,7 @@ use kestrel_core::pdf;
 use kestrel_core::react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
 use kestrel_core::shown::ShownFile;
 use kestrel_core::skills::{parse_skill_markdown, ParsedSkill, PortableSkillCatalog, SkillSummary};
+use kestrel_core::thinking::ThinkingLevel;
 use kestrel_core::tool_search::PortableToolCatalog;
 use kestrel_core::types::{CompletionRequest, StreamEvent, TokenUsage, ToolDefinition};
 use kestrel_core::vm::{CodeModeVm, VmHost, VmLimits, VmToolOutput, VmToolSearchHit};
@@ -198,6 +199,7 @@ impl WasmHarness {
             "provider": parsed.provider.as_str(),
             "base_url": parsed.provider.default_base_url(),
             "capabilities": caps,
+            "thinking_levels": ThinkingLevel::of_model(&parsed),
         }))
         .unwrap_or_else(|_| "{}".into())
     }
@@ -270,9 +272,13 @@ impl WasmHarness {
         request_json: &str,
         force_xml_tools: bool,
     ) -> Result<String, JsValue> {
-        let req: CompletionRequest = serde_json::from_str(request_json)
+        let mut req: CompletionRequest = serde_json::from_str(request_json)
             .map_err(|e| JsValue::from_str(&format!("invalid CompletionRequest JSON: {e}")))?;
         let parsed = ModelSpec::parse(spec);
+        // The nearest level that this model has.
+        req.thinking_level = req
+            .thinking_level
+            .and_then(|level| level.for_model(&parsed));
         let caps = ModelCapabilities::infer(&parsed);
         let prep = prepare_request(&req, &caps, force_xml_tools);
         serde_json::to_string(&json!({
@@ -413,6 +419,22 @@ mod tests {
         assert!(added.contains("my-web-llm"));
         let inspected: Value = serde_json::from_str(&h.inspect_model("my-web-llm")).unwrap();
         assert_eq!(inspected["provider"], "compatible");
+        assert_eq!(
+            inspected["thinking_levels"],
+            json!(["low", "medium", "high"])
+        );
+
+        let mut request = serde_json::to_value(CompletionRequest::new("m", Vec::new())).unwrap();
+        request["thinking_level"] = json!("max");
+        let level = |request: &Value| {
+            let done = h.normalize_request("gemini/gemini-4-neon", &request.to_string(), false);
+            let done: Value = serde_json::from_str(&done.unwrap()).unwrap();
+            done["request"]["thinking_level"].clone()
+        };
+        assert_eq!(level(&request), "xhigh");
+        // Requests of older pages do not have it.
+        request.as_object_mut().unwrap().remove("thinking_level");
+        assert_eq!(level(&request), Value::Null);
 
         let cost = |spec: &str, usage: Value| h.estimate_cost(spec, &usage.to_string()).unwrap();
         let usage = json!({ "input_tokens": 1000, "output_tokens": 1000 });

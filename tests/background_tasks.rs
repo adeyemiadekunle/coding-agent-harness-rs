@@ -39,6 +39,7 @@ fn background_task_lifecycle_logs_tail_and_stop() {
         depth: 0,
         max_depth: 1,
         line_numbers: Default::default(),
+        folders: Default::default(),
         gate: Default::default(),
     };
 

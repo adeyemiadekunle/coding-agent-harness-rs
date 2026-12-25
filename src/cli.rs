@@ -95,7 +95,12 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_stream: bool,
 
-    /// Thinking/reasoning token budget (for Anthropic/Gemini reasoning models)
+    /// How much the model thinks before it answers: low, medium, high, xhigh or max. More takes
+    /// longer and costs more.
+    #[arg(long, global = true, value_name = "LEVEL")]
+    pub thinking: Option<crate::llm::thinking::ThinkingLevel>,
+
+    /// The same as a number of tokens, for models that take one
     #[arg(long, global = true)]
     pub thinking_budget: Option<u32>,
 

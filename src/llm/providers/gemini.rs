@@ -1,11 +1,13 @@
 use crate::llm::capabilities::ModelCapabilities;
+use crate::llm::level_cap::LevelCap;
 use crate::llm::normalize::PreparedRequest;
+use crate::llm::thinking::ThinkingLevel;
 use crate::llm::transport::{
     provider_error, stream_reply, HttpTransport, LlmError, ReplyEnd, SseReader,
 };
 use crate::llm::types::{
-    CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent, TokenUsage, ToolCall,
-    ToolChoice,
+    CompletionRequest, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
+    TokenUsage, ToolCall, ToolChoice,
 };
 use crate::llm::web_search::{self, WebAnswer};
 use crate::llm::LlmProvider;
@@ -25,6 +27,7 @@ pub struct GeminiProvider {
     pub transport: Arc<dyn HttpTransport>,
     /// 0 = thinkingBudget, 1 = thinkingLevel (Gemini 3+), 2 = omit thinkingConfig
     pub thinking_mode: AtomicU8,
+    levels: LevelCap,
 }
 
 impl GeminiProvider {
@@ -38,6 +41,7 @@ impl GeminiProvider {
             api_key,
             transport,
             thinking_mode: AtomicU8::new(0),
+            levels: LevelCap::default(),
         }
     }
 
@@ -172,36 +176,20 @@ impl GeminiProvider {
         if !req.stop_sequences.is_empty() {
             gen_cfg.insert("stopSequences".into(), json!(req.stop_sequences));
         }
-        if let Some(budget) = req.thinking_budget_tokens {
-            if caps.supports_thinking {
-                match thinking_mode {
-                    0 => {
-                        gen_cfg.insert(
-                            "thinkingConfig".into(),
-                            json!({
-                                "includeThoughts": true,
-                                "thinkingBudget": budget,
-                            }),
-                        );
-                    }
-                    1 => {
-                        let level = if budget <= 2048 {
-                            "LOW"
-                        } else if budget <= 8192 {
-                            "MEDIUM"
-                        } else {
-                            "HIGH"
-                        };
-                        gen_cfg.insert(
-                            "thinkingConfig".into(),
-                            json!({
-                                "includeThoughts": true,
-                                "thinkingLevel": level,
-                            }),
-                        );
-                    }
-                    _ => {}
-                }
+        if caps.supports_thinking {
+            let budget = req.thinking_level.map(ThinkingLevel::budget_tokens);
+            let budget = budget.or(req.thinking_budget_tokens);
+            let how = match thinking_mode {
+                0 => budget.map(|budget| ("thinkingBudget", json!(budget))),
+                1 => self.levels.for_request(req).map(|level| {
+                    let level = level.as_str().to_ascii_uppercase();
+                    ("thinkingLevel", json!(level))
+                }),
+                _ => None,
+            };
+            if let Some((name, value)) = how {
+                let config = json!({ "includeThoughts": true, name: value });
+                gen_cfg.insert("thinkingConfig".into(), config);
             }
         }
         if !gen_cfg.is_empty() {
@@ -291,14 +279,23 @@ impl LlmProvider for GeminiProvider {
         caps: &ModelCapabilities,
         mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<CompletionResponse, LlmError> {
-        for _attempt in 0..3 {
-            let mode = self.thinking_mode.load(Ordering::Relaxed);
+        let req = &prep.request;
+        for _attempt in 0..4 {
+            let mode = self.mode_for(req);
             match self.execute_once(prep, caps, mode, &mut on_event) {
                 Ok(resp) => return Ok(resp),
                 Err(LlmError::HttpStatus { status: 400, body })
-                    if prep.request.thinking_budget_tokens.is_some() && mode < 2 =>
+                    if (req.thinking_level.is_some() || req.thinking_budget_tokens.is_some())
+                        && mode < 2 =>
                 {
                     let lower = body.to_ascii_lowercase();
+                    let level = self.levels.for_request(req).filter(|_| mode == 1);
+                    if let Some(level) = level
+                        .filter(|level| *level > ThinkingLevel::High && lower.contains("thinking"))
+                    {
+                        self.levels.refuse(level);
+                        continue;
+                    }
                     if lower.contains("thinking") {
                         let next = if mode == 0
                             && (lower.contains("not supported for this model")
@@ -318,8 +315,12 @@ impl LlmProvider for GeminiProvider {
                 Err(e) => return Err(e),
             }
         }
+        self.execute_once(prep, caps, self.mode_for(req), &mut on_event)
+    }
+
+    fn thinking_level(&self, level: ThinkingLevel) -> Option<ThinkingLevel> {
         let mode = self.thinking_mode.load(Ordering::Relaxed);
-        self.execute_once(prep, caps, mode, &mut on_event)
+        self.levels.apply(level).filter(|_| mode < 2)
     }
 
     fn has_web_search(&self) -> bool {
@@ -362,6 +363,13 @@ impl LlmProvider for GeminiProvider {
 }
 
 impl GeminiProvider {
+    /// How to tell this model how much to think. Up to Gemini 2.5 that is a number of tokens.
+    fn mode_for(&self, req: &CompletionRequest) -> u8 {
+        let known = self.thinking_mode.load(Ordering::Relaxed);
+        let has_levels = req.thinking_level.is_some() && !req.model.contains("gemini-2");
+        known.max(has_levels.into())
+    }
+
     fn execute_once(
         &self,
         prep: &PreparedRequest,

@@ -42,6 +42,7 @@ pub fn run_repl(
         let mut raw = Vec::new();
         // Locked only while reading, because questions during a turn read answers too.
         let n = io::stdin().lock().read_until(b'\n', &mut raw)?;
+        crate::notify::seen();
         let line = String::from_utf8_lossy(&raw);
         if n == 0 {
             println!();
@@ -125,6 +126,10 @@ fn run_turn(
     if let Some(mode) = control.take_mode() {
         harness.set_permission_mode(mode);
     }
+    crate::notify::tell(match &result {
+        Err(_) => "Kestrel could not finish",
+        Ok(_) => "Kestrel is done",
+    });
     let mut unsent = control.take_unsent();
     if harness.was_stopped || result.is_err() {
         let (commands, prompts) = queued.drain(..).partition(|line| line.starts_with('/'));
@@ -174,6 +179,7 @@ fn with_typing<T>(
                     read.then(|| String::from_utf8_lossy(&raw).trim().to_string())
                 });
                 if let Some(line) = line {
+                    crate::notify::seen();
                     typed_during_turn(line, control, watch, queued);
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -302,6 +308,7 @@ fn handle_slash_command(
                  /compact              Compact conversation history\n\
                  /tokens               Show token usage & context estimate\n\
                  /limit <dollars>      Stop when this session has cost that much; /limit off\n\
+                 /thinking <level>     How much the model thinks: low, medium, high, xhigh, max or default\n\
                  /save                 Save session to .kestrel/sessions/\n\
                  /sessions             List saved sessions\n\
                  /resume <number>      Go on with a saved session\n\

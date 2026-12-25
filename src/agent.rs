@@ -7,6 +7,7 @@ use crate::context::{
     prune_old_tool_outputs, shorten_unread, summarize_with_llm, transcript, workspace_state,
 };
 use crate::llm::capabilities::{compaction_threshold, ModelCapabilities, ModelSpec, ProviderKind};
+use crate::llm::thinking::ThinkingLevel;
 use crate::llm::transport::LlmError;
 use crate::llm::types::{
     strip_signed_reasoning, CompletionRequest, ContentPart, Message, Role, StopReason, StreamEvent,
@@ -648,6 +649,9 @@ pub struct AgentConfig {
     pub max_cost_usd: Option<f64>,
     pub max_retries: usize,
     pub stream: bool,
+    /// How much the model thinks in this session. If neither this nor the number of tokens is set,
+    /// the options of the client count, which hold the user's settings.
+    pub thinking_level: Option<ThinkingLevel>,
     pub thinking_budget_tokens: Option<u32>,
     pub max_subagent_depth: usize,
     pub extra_instructions: Option<String>,
@@ -692,6 +696,7 @@ impl Default for AgentConfig {
             max_cost_usd: None,
             max_retries: 3,
             stream: true,
+            thinking_level: None,
             thinking_budget_tokens: None,
             max_subagent_depth: 2,
             extra_instructions: None,
@@ -733,6 +738,8 @@ pub struct AgentHarness {
     pub hooks: Arc<crate::hooks::HookRunner>,
     pub audit: Arc<crate::hooks::AuditLogger>,
     pub subagent_presets: Vec<SubagentPreset>,
+    /// The folders the model has worked in since it last got the rules of folders.
+    folders: Arc<Mutex<std::collections::BTreeSet<std::path::PathBuf>>>,
     /// Tokens and cost of subagents and searches that are not in the session's totals yet.
     subagent_usage: Arc<Mutex<(TokenUsage, f64)>>,
     /// What is left of the spending limit, in dollars. The agent shares it with its subagents, so
@@ -907,6 +914,7 @@ impl AgentHarness {
             hooks,
             audit,
             subagent_presets: Vec::new(),
+            folders: Default::default(),
             subagent_usage: Default::default(),
             budget: None,
             harness_config: None,
@@ -1766,9 +1774,16 @@ impl AgentHarness {
                 ToolChoice::Auto
             };
             req.stream = self.config.stream && self.client.capabilities.supports_streaming;
-            req.thinking_budget_tokens = self.config.thinking_budget_tokens;
+            self.set_thinking(&mut req);
 
+            let level = self.thinking_level();
             let mut result = self.call_with_retries(&req, sink);
+            if self.thinking_level() != level {
+                // The server has just refused it.
+                if let Some(text) = self.thinking_note() {
+                    sink.on_event(&HarnessEvent::Notice { text });
+                }
+            }
             if result.as_ref().is_err_and(is_context_overflow) {
                 // The window is smaller, or the text denser, than we thought.
                 let estimate = estimate_request_tokens(&req.messages, &req.tools).max(1);
@@ -2034,6 +2049,8 @@ impl AgentHarness {
                 ));
             }
 
+            self.add_folder_rules(sink);
+
             let left = self.config.max_steps - step;
             let mut wrap_up = (left == WRAP_UP_STEPS && self.config.max_steps >= 2 * WRAP_UP_STEPS)
                 .then(|| format!("{left} steps left in this turn"));
@@ -2086,6 +2103,81 @@ impl AgentHarness {
         }
 
         Ok(final_text)
+    }
+
+    fn set_thinking(&self, req: &mut CompletionRequest) {
+        let AgentConfig {
+            thinking_level,
+            thinking_budget_tokens,
+            ..
+        } = self.config;
+        let client = &self.client;
+        client.set_thinking(req, thinking_level, thinking_budget_tokens);
+    }
+
+    /// How much the model thinks, if somebody chose that, and what it gets instead if it has no such
+    /// level.
+    pub fn thinking_level(&self) -> Option<(ThinkingLevel, Option<ThinkingLevel>)> {
+        let mut req = CompletionRequest::new("", Vec::new());
+        self.set_thinking(&mut req);
+        let budget = req.thinking_budget_tokens.map(ThinkingLevel::from_budget);
+        let wanted = req.thinking_level.or(budget)?;
+        Some((wanted, self.client.thinking_level(wanted)))
+    }
+
+    /// Changes how much the model thinks from the next request on. `None` for what the settings say.
+    /// The next request then costs more, as companies keep their cache for one level.
+    pub fn set_thinking_level(&mut self, level: Option<ThinkingLevel>) {
+        self.config.thinking_level = level;
+        self.config.thinking_budget_tokens = None;
+    }
+
+    /// What to tell the user if the model does not have the level they chose.
+    pub fn thinking_note(&self) -> Option<String> {
+        let (wanted, got) = self.thinking_level()?;
+        let model = self.client.spec.canonical_id();
+        match got {
+            Some(got) if got == wanted => None,
+            Some(got) => Some(format!(
+                "{model} has no thinking level `{wanted}`, so it gets `{got}`."
+            )),
+            None => Some(format!(
+                "{model} takes no thinking level, so `{wanted}` changes nothing."
+            )),
+        }
+    }
+
+    /// Gives the model the instruction files of the folders it has just worked in, after the results
+    /// of its tools. It gets each of them once, and again if it is no longer in the conversation.
+    fn add_folder_rules(&mut self, sink: &dyn EventSink) {
+        for dir in std::mem::take(&mut *self.folders.lock().unwrap()) {
+            let is_known = |file: &str| {
+                let parts = self.session.messages.iter().flat_map(|m| &m.parts);
+                let mut texts = parts.filter_map(|part| match part {
+                    ContentPart::ToolResult(result) => Some(&result.content),
+                    _ => None,
+                });
+                texts.any(|text| crate::instructions::has(text, file))
+            };
+            let root = &self.policy.canonical_root;
+            let (rules, notes) = crate::instructions::of_folder(root, &dir, &is_known);
+            for text in notes {
+                sink.on_event(&HarnessEvent::Notice { text });
+            }
+            if rules.is_empty() {
+                continue;
+            }
+            let last = self.session.messages.last_mut();
+            if let Some(ContentPart::ToolResult(res)) = last.and_then(|m| m.parts.last_mut()) {
+                res.content.push_str(
+                    "\n\n[harness: the folder you work in has instructions of its own. Follow them \
+                     there, also in what you have changed already.]",
+                );
+                for one in &rules {
+                    res.content.push_str(&one.block());
+                }
+            }
+        }
     }
 
     /// Which calls to refuse, because they keep giving the same result and nothing has changed.
@@ -2381,7 +2473,7 @@ impl AgentHarness {
             req.tool_choice = ToolChoice::None;
         }
         req.stream = false;
-        req.thinking_budget_tokens = self.config.thinking_budget_tokens;
+        self.set_thinking(&mut req);
         let (resp, _) = self.client.complete(&req, None)?;
         *used = resp.usage;
         let text = resp.message.text_content();
@@ -2729,6 +2821,7 @@ impl AgentHarness {
             depth: self.depth,
             max_depth: self.config.max_subagent_depth,
             line_numbers: self.config.line_numbers,
+            folders: Default::default(),
             gate: crate::tools::gate::ToolGate {
                 hooks: self.hooks.clone(),
                 audit: Some(self.audit.clone()),
@@ -2805,7 +2898,10 @@ impl AgentHarness {
                     let _ = wait.recv();
                 }
             });
-            let ctx = self.tool_context(Some(report));
+            let ctx = ToolContext {
+                folders: self.folders.clone(),
+                ..self.tool_context(Some(report))
+            };
             if refused.iter().all(Option::is_none) {
                 return self.run_tool_calls(calls, sink, ctx);
             }

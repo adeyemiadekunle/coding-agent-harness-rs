@@ -564,6 +564,25 @@ fn an_editor_shows_what_the_model_asks() {
     let seen = editor.until(|m| m["id"] == json!(limit));
     let said = said(&seen, "agent_message_chunk");
     assert!(said.contains("stops at $2.50"), "{said}");
+
+    // How much the model thinks, as an option and as a command.
+    let thinking = |seen: &[Value]| {
+        let options = updates(seen, "config_option_update").pop().unwrap()["configOptions"].clone();
+        let options = options.as_array().unwrap().iter();
+        let option = options.clone().find(|o| o["category"] == "thought_level");
+        option.unwrap().clone()
+    };
+    let params = json!({ "sessionId": session, "configId": "thinking", "value": "max" });
+    let set = editor.ask("session/set_config_option", params);
+    let seen = editor.until(|m| m["id"] == json!(set));
+    assert_eq!(thinking(&seen)["currentValue"], "max", "{seen:?}");
+    assert_eq!(thinking(&seen)["options"].as_array().unwrap().len(), 6);
+    let command = editor.prompt(&session, "/thinking low");
+    let seen = editor.until(|m| m["id"] == json!(command));
+    assert_eq!(thinking(&seen)["currentValue"], "low", "{seen:?}");
+    let params = json!({ "sessionId": session, "configId": "thinking", "value": "much" });
+    let (_, refused) = editor.reply("session/set_config_option", params);
+    assert!(refused["error"].is_object(), "{refused}");
 }
 
 #[test]

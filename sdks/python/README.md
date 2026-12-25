@@ -62,6 +62,10 @@ The turn waits for the answer as long as it takes. `AsyncKestrelClient` also tak
 
 `outcome` is `finished`, `step_limit`, `spending_limit`, `checks_failed` or `stopped`. Costs are estimated from list prices.
 
+## How much the model thinks
+
+This needs Kestrel 0.10.0. `KestrelClient(thinking="high")` takes `low`, `medium`, `high`, `xhigh` or `max`. `client.set_thinking("low")` changes it between prompts and returns the level that the model really gets, as not every model has all of them. None goes back to the settings of the user.
+
 ## HTTP daemon
 
 `kestrel serve --http` requires a bearer token. It prints one at startup unless `KESTREL_HTTP_TOKEN` is set, which this client also reads:

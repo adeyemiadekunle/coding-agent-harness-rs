@@ -92,6 +92,8 @@ pub struct ToolContext {
     pub depth: usize,
     pub max_depth: usize,
     pub line_numbers: fs_tools::LineNumbers,
+    /// The folders of the files that tools opened or changed. They can have rules of their own.
+    pub folders: Arc<Mutex<std::collections::BTreeSet<std::path::PathBuf>>>,
     /// Hook + audit choke point applied to every tool call made through this context.
     pub gate: gate::ToolGate,
 }
@@ -116,7 +118,15 @@ impl ToolContext {
             depth: 0,
             max_depth: 1,
             line_numbers: Default::default(),
+            folders: Arc::default(),
             gate: Default::default(),
+        }
+    }
+
+    /// Notes that the model works with this file.
+    pub(crate) fn opened(&self, file: &std::path::Path) {
+        if let Some(dir) = file.parent() {
+            self.folders.lock().unwrap().insert(dir.to_path_buf());
         }
     }
 }

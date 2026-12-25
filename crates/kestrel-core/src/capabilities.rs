@@ -621,7 +621,7 @@ fn context_window(provider: ProviderKind, model: &str) -> usize {
 }
 
 /// Reads the `5.4` in `gpt-5.4-mini`, or the `4` in `gpt-4o`, as `(major, minor)`.
-fn version_after(name: &str, prefix: &str) -> Option<(u32, u32)> {
+pub(crate) fn version_after(name: &str, prefix: &str) -> Option<(u32, u32)> {
     let rest = &name[name.find(prefix)? + prefix.len()..];
     let end = rest
         .find(|c: char| !c.is_ascii_digit() && c != '.')
