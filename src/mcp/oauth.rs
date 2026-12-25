@@ -26,7 +26,7 @@ const EXPIRY_REFRESH_MARGIN_SECS: u64 = 60;
 pub(crate) const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Persisted OAuth 2.1 token bundle stored in the system credential store (or owner-only fallback).
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OAuthTokenBundle {
     pub access_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +103,7 @@ pub struct ProtectedResourceMetadata {
 
 /// RFC 8414 / OpenID Connect Authorization Server Metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AuthorizationServerMetadata {
     #[serde(default)]
     pub issuer: Option<String>,
@@ -118,6 +119,7 @@ pub struct AuthorizationServerMetadata {
 
 /// Result of OAuth 2.1 metadata discovery for an MCP server.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OAuthDiscovery {
     pub resource: String,
     pub challenge: Option<WwwAuthenticateBearer>,

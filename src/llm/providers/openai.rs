@@ -1,13 +1,16 @@
 use crate::llm::capabilities::{ModelCapabilities, ProviderKind, SystemRoleMode};
 use crate::llm::normalize::PreparedRequest;
 use crate::llm::openrouter::add_reasoning_details;
-use crate::llm::transport::{provider_error, HttpTransport, LlmError, SseReader};
+use crate::llm::transport::{
+    provider_error, stream_reply, HttpTransport, LlmError, ReplyEnd, SseReader,
+};
 use crate::llm::types::{
     parse_tool_arguments, CompletionRequest, CompletionResponse, ContentPart, Message, Role,
     StopReason, StreamEvent, TokenUsage, ToolCall, ToolChoice,
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -50,6 +53,7 @@ fn detect_openai_param_adaptation(body: &str) -> u8 {
 
 /// OpenAI Chat Completions adapter covering OpenAI, NVIDIA NIM, OpenRouter, DeepSeek, Groq,
 /// Together, Mistral, xAI, and any local/cloud OpenAI-compatible server (vLLM, llama.cpp, LM Studio).
+#[non_exhaustive]
 pub struct OpenAiChatProvider {
     pub provider_kind: ProviderKind,
     pub base_url: String,
@@ -233,9 +237,6 @@ impl OpenAiChatProvider {
                 .collect();
             body.insert("tools".into(), Value::Array(tools_json));
             match &req.tool_choice {
-                ToolChoice::Auto => {
-                    body.insert("tool_choice".into(), json!("auto"));
-                }
                 ToolChoice::None => {
                     body.insert("tool_choice".into(), json!("none"));
                 }
@@ -247,6 +248,9 @@ impl OpenAiChatProvider {
                         "tool_choice".into(),
                         json!({"type": "function", "function": {"name": name}}),
                     );
+                }
+                _ => {
+                    body.insert("tool_choice".into(), json!("auto"));
                 }
             }
         }
@@ -526,15 +530,21 @@ impl OpenAiChatProvider {
         let mut reasoning_details: Vec<Value> = Vec::new();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
-        let is_done = std::cell::Cell::new(false);
+        // Unknown servers may give no sign of the end at all.
+        let end = Cell::new(match self.provider_kind {
+            ProviderKind::OpenAiCompatible => ReplyEnd::Whole,
+            _ => ReplyEnd::NotSeen,
+        });
         let mut usage = TokenUsage::default();
         let mut resp_model = prep.request.model.clone();
         let mut cb = on_event.as_deref_mut();
 
         let mut process_data = |data: &str| -> Result<(), LlmError> {
             let trimmed = data.trim();
+            if trimmed == "[DONE]" {
+                end.set(ReplyEnd::Last);
+            }
             if trimmed.is_empty() || trimmed == "[DONE]" {
-                is_done.set(is_done.get() || !trimmed.is_empty());
                 return Ok(());
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
@@ -555,6 +565,9 @@ impl OpenAiChatProvider {
             if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
                 if let Some(fr) = choice.get("finish_reason").and_then(|s| s.as_str()) {
                     finish_reason = Some(fr.to_string());
+                    if end.get() == ReplyEnd::NotSeen {
+                        end.set(ReplyEnd::Whole);
+                    }
                 }
                 if let Some(delta) = choice.get("delta") {
                     if let Some(pieces) = delta.get("reasoning_details").and_then(|d| d.as_array())
@@ -635,39 +648,23 @@ impl OpenAiChatProvider {
             Ok(())
         };
 
-        let sent = self.transport.send_stream(
-            "POST",
+        stream_reply(
+            &*self.transport,
             &url,
             &header_refs,
-            Some(&body_bytes),
-            300,
-            &mut |chunk| {
-                for (_, data) in sse.feed(chunk) {
+            &body_bytes,
+            &end,
+            &mut |piece| {
+                let events = match piece {
+                    Some(piece) => sse.feed(piece),
+                    None => sse.finish(),
+                };
+                for (_, data) in events {
                     process_data(&data)?;
                 }
                 Ok(())
             },
-        );
-        match sent {
-            // The reply is complete: some servers just hang up after it, which is an error over TLS.
-            Err(LlmError::Transport(_)) if is_done.get() => {}
-            sent => {
-                sent?;
-                for (_, data) in sse.finish() {
-                    process_data(&data)?;
-                }
-            }
-        }
-        // A connection that breaks can look like the regular end. Unknown servers may leave out
-        // both signs of it.
-        if finish_reason.is_none()
-            && !is_done.get()
-            && self.provider_kind != ProviderKind::OpenAiCompatible
-        {
-            return Err(LlmError::Transport(
-                "the connection broke off in the middle of the reply".into(),
-            ));
-        }
+        )?;
 
         let mut parts = Vec::new();
         parts.extend(self.thinking_part(thinking_buf, reasoning_details));

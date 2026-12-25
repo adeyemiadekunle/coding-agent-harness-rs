@@ -95,7 +95,7 @@ pub struct McpResourceTemplate {
 }
 
 /// Named argument specification for an MCP prompt (`prompts/list`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpPromptArg {
     pub name: String,
     #[serde(default)]
@@ -105,7 +105,7 @@ pub struct McpPromptArg {
 }
 
 /// Prompt entry returned by MCP `prompts/list`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpPromptSpec {
     pub name: String,
     #[serde(default)]

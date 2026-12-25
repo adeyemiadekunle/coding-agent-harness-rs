@@ -4,7 +4,7 @@ use crate::paths::PathExt;
 use crate::policy::ActionKind;
 use crate::process::run_captured;
 use crate::sandbox::build_sandboxed_command;
-use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
+use crate::tools::{truncate_keeping_all, Tool, ToolContext, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -320,7 +320,7 @@ impl Tool for DeclarativeUserTool {
                     } else {
                         format!("{}\n[stderr]\n{}", run.stdout, run.stderr)
                     };
-                    let combined = truncate_output(&combined, 32_000, 600);
+                    let combined = truncate_keeping_all(&combined, 32_000, 600, root);
                     if run.success() {
                         ToolOutput::ok(combined)
                     } else if run.timed_out {

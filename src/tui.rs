@@ -37,6 +37,134 @@ pub enum ChatEntry {
     Thinking(String),
     System(String),
     Error(String),
+    Command(CommandEntry),
+}
+
+/// A command or script that the model ran.
+#[derive(Debug, Clone)]
+pub struct CommandEntry {
+    /// The subagent that ran it, if one did.
+    agent: Option<(u64, String)>,
+    call_id: String,
+    mark: &'static str,
+    text: String,
+    result: Option<CommandResult>,
+}
+
+#[derive(Debug, Clone)]
+struct CommandResult {
+    is_error: bool,
+    duration: Duration,
+    output: String,
+}
+
+impl CommandEntry {
+    /// `None` for a tool that runs no commands.
+    fn new(
+        agent: Option<(u64, String)>,
+        call_id: String,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Option<Self> {
+        let (mark, name) = match tool {
+            "bash" => ("$ ", "command"),
+            "task_start" => ("[background] $ ", "command"),
+            "code_execute" => ("[script] ", "code"),
+            _ => return None,
+        };
+        let text = crate::policy::visible(arguments.get(name)?.as_str()?.trim());
+        Some(Self {
+            agent,
+            call_id,
+            mark,
+            text,
+            result: None,
+        })
+    }
+
+    /// The start of the command and of its output, or the end of that if it failed. All of both
+    /// with `is_open`.
+    fn lines(&self, is_open: bool) -> Vec<Line<'static>> {
+        const ROWS: usize = 4;
+        const WIDTH: usize = 300;
+        let gray = Style::default().fg(Color::DarkGray);
+        let cut = |line: &str| {
+            let start = match line.char_indices().nth(WIDTH) {
+                Some((at, _)) if !is_open => format!("{}…", &line[..at]),
+                _ => line.to_string(),
+            };
+            start.replace('\t', "    ")
+        };
+        let more =
+            |n: usize| Line::styled(format!("    … {n} more line(s), Ctrl+O shows all"), gray);
+        let mut lines = Vec::new();
+
+        let style = Style::default().fg(Color::Magenta);
+        let who = self.agent.as_ref().map(|(_, role)| format!("[{role}] "));
+        let count = self.text.lines().count();
+        let shown = if is_open || count <= ROWS + 1 {
+            count
+        } else {
+            ROWS
+        };
+        for (i, line) in self.text.lines().take(shown).enumerate() {
+            let start = match i {
+                0 => format!("{}{}", who.as_deref().unwrap_or_default(), self.mark),
+                _ => "  ".into(),
+            };
+            lines.push(Line::styled(format!("{start}{}", cut(line)), style));
+        }
+        if shown < count {
+            lines.push(more(count - shown));
+        }
+
+        if let Some(result) = &self.result {
+            let (word, color) = if result.is_error {
+                ("failed", Color::Red)
+            } else {
+                ("ok", Color::Green)
+            };
+            let time = format!("{:.1} s", result.duration.as_secs_f32());
+            lines.push(Line::styled(
+                format!("  {word}, {time}"),
+                Style::default().fg(color),
+            ));
+            let output: Vec<&str> = result.output.lines().collect();
+            let (rows, is_end) = if result.is_error {
+                (ROWS, true)
+            } else {
+                (1, false)
+            };
+            let shown = if is_open || output.len() <= rows + 1 {
+                output.len()
+            } else {
+                rows
+            };
+            let hidden = output.len() - shown;
+            let part = if is_end {
+                &output[hidden..]
+            } else {
+                &output[..shown]
+            };
+            if hidden > 0 && is_end {
+                lines.push(more(hidden));
+            }
+            let part = part.iter().map(|line| format!("    {}", cut(line)));
+            lines.extend(part.map(|line| Line::styled(line, gray)));
+            if hidden > 0 && !is_end {
+                lines.push(more(hidden));
+            }
+        }
+        lines.push(Line::raw(""));
+        lines
+    }
+}
+
+/// Which parts of the conversation are shown in full.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Shown {
+    thinking: bool,
+    commands: bool,
 }
 
 impl ChatEntry {
@@ -45,20 +173,22 @@ impl ChatEntry {
         | Self::Assistant(text)
         | Self::Thinking(text)
         | Self::System(text)
-        | Self::Error(text)) = self;
+        | Self::Error(text)
+        | Self::Command(CommandEntry { text, .. })) = self;
         text
     }
 
     /// Without wrapping, and with an empty line after it.
-    fn lines(&self, show_thinking: bool) -> Vec<Line<'static>> {
+    fn lines(&self, shown: Shown) -> Vec<Line<'static>> {
         let style = Style::default();
         let (mark, style) = match self {
             Self::User(_) => ("you> ", style.fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Self::Assistant(_) => ("", style.fg(Color::White)),
-            Self::Thinking(_) if !show_thinking => return Vec::new(),
+            Self::Thinking(_) if !shown.thinking => return Vec::new(),
             Self::Thinking(text) => return thinking_lines(text, true),
             Self::System(_) => ("[sys] ", style.fg(Color::Yellow)),
             Self::Error(_) => ("[err] ", style.fg(Color::Red)),
+            Self::Command(command) => return command.lines(shown.commands),
         };
         let text = format!("{mark}{}", self.text());
         let color = |line: &str| match line.as_bytes() {
@@ -87,7 +217,10 @@ fn thinking_lines(text: &str, is_done: bool) -> Vec<Line<'static>> {
 pub struct ToolLogEntry {
     pub name: String,
     pub status: String,
+    /// What it was called with.
     pub detail: String,
+    /// The start of its output, once it is done.
+    pub result: String,
     pub is_error: bool,
 }
 
@@ -134,6 +267,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/mode", "read-only, interactive or workspace-write"),
     ("/diff", "Show what the last turn changed"),
     ("/undo", "Take back the file changes of the last turn"),
+    ("/redo", "Bring back what was undone last"),
     ("/compact", "Shorten the conversation for the model"),
     (
         "/tokens",
@@ -159,34 +293,35 @@ const COMMANDS: &[(&str, &str)] = &[
 /// Most rows of the input box, and of the suggestions above it.
 const INPUT_ROWS: usize = 8;
 
-/// The conversation, wrapped for the screen. Entries never change, so only new ones take work.
+/// The conversation, wrapped for the screen. Entries hardly ever change, so only new ones take work.
 #[derive(Default)]
 struct WrappedChat {
     width: usize,
-    thinking: bool,
-    /// With the place of the text each was made from.
-    entries: Vec<((usize, usize), Vec<Line<'static>>)>,
+    shown: Shown,
+    /// With the place of the text each was made from, and whether it had its result.
+    entries: Vec<((usize, usize, bool), Vec<Line<'static>>)>,
 }
 
 impl WrappedChat {
-    fn update(&mut self, chat: &[ChatEntry], width: usize, thinking: bool) {
-        if (self.width, self.thinking) != (width, thinking) {
+    fn update(&mut self, chat: &[ChatEntry], width: usize, shown: Shown) {
+        if (self.width, self.shown) != (width, shown) {
             *self = Self {
                 width,
-                thinking,
+                shown,
                 entries: Vec::new(),
             };
         }
         let place = |entry: &ChatEntry| {
             let text = entry.text();
-            (text.as_ptr() as usize, text.len())
+            let is_done = matches!(entry, ChatEntry::Command(c) if c.result.is_some());
+            (text.as_ptr() as usize, text.len(), is_done)
         };
         let known = self.entries.iter().zip(chat);
         let known = known.take_while(|((from, _), entry)| *from == place(entry));
         let known = known.count();
         self.entries.truncate(known);
         for entry in &chat[known..] {
-            let rows = entry.lines(thinking).into_iter();
+            let rows = entry.lines(shown).into_iter();
             let rows = rows.flat_map(|line| wrap_line(line, width)).collect();
             self.entries.push((place(entry), rows));
         }
@@ -212,6 +347,8 @@ pub struct TuiApp {
     pub workspace_display: String,
     pub session_id: String,
     pub show_thinking: bool,
+    /// Whether commands and their output are shown in full.
+    pub show_commands: bool,
     pub busy: bool,
     pub tick: usize,
     pub input: String,
@@ -664,6 +801,7 @@ impl TuiApp {
             chat: Vec::new(),
             streaming_text: String::new(),
             streaming_thinking: String::new(),
+            show_commands: false,
             tools_log: Vec::new(),
             scroll_from_bottom: 0,
             total_in_tokens: harness.session.total_usage.input_tokens,
@@ -891,7 +1029,9 @@ impl TuiApp {
                 self.streaming_thinking.push_str(&th);
             }
             HarnessEvent::ToolCallRequested {
-                name, arguments, ..
+                id,
+                name,
+                arguments,
             } => {
                 let preview = serde_json::to_string(&arguments).unwrap_or_default();
                 let short = if preview.chars().count() > 64 {
@@ -899,51 +1039,47 @@ impl TuiApp {
                 } else {
                     preview
                 };
+                if let Some(command) = CommandEntry::new(None, id, &name, &arguments) {
+                    // What the model said comes before what it did.
+                    self.finish_streaming();
+                    self.chat.push(ChatEntry::Command(command));
+                }
                 self.tools_log.push(ToolLogEntry {
                     name,
                     status: "run".into(),
                     detail: short,
+                    result: String::new(),
                     is_error: false,
                 });
             }
             HarnessEvent::ToolCallCompleted {
+                id,
                 name,
                 is_error,
                 preview,
+                output,
                 duration_ms,
-                ..
             } => {
+                self.command_ended(None, &id, is_error, duration_ms, &output);
                 let tag = if is_error {
                     format!("err {duration_ms}ms")
                 } else {
                     format!("ok {duration_ms}ms")
                 };
-                if let Some(last) = self
-                    .tools_log
-                    .iter_mut()
-                    .rev()
-                    .find(|t| t.name == name && t.status == "run")
-                {
+                let first = preview.lines().next().unwrap_or("");
+                let result = first.chars().take(72).collect();
+                let running = self.tools_log.iter_mut().rev();
+                let mut running = running.filter(|t| t.name == name && t.status == "run");
+                if let Some(last) = running.next() {
                     last.status = tag;
                     last.is_error = is_error;
-                    last.detail = preview
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(72)
-                        .collect();
+                    last.result = result;
                 } else {
                     self.tools_log.push(ToolLogEntry {
                         name,
                         status: tag,
-                        detail: preview
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .chars()
-                            .take(72)
-                            .collect(),
+                        detail: String::new(),
+                        result,
                         is_error,
                     });
                 }
@@ -1003,22 +1139,72 @@ impl TuiApp {
                 self.status_message =
                     format!("Done ({steps} step(s), +{added_in} in / +{added_out} out tokens)");
             }
-            HarnessEvent::Subagent { role, event, .. } => match *event {
-                HarnessEvent::ToolCallRequested { name, .. } => {
+            HarnessEvent::Subagent { id, role, event } => match *event {
+                HarnessEvent::ToolCallRequested {
+                    id: call_id,
+                    name,
+                    arguments,
+                } => {
                     self.status_message = format!("{role}: {name}...");
+                    let agent = Some((id, role));
+                    if let Some(command) = CommandEntry::new(agent, call_id, &name, &arguments) {
+                        self.chat.push(ChatEntry::Command(command));
+                    }
                 }
                 event => {
+                    if let HarnessEvent::ToolCallCompleted {
+                        id: call_id,
+                        is_error,
+                        output,
+                        duration_ms,
+                        ..
+                    } = &event
+                    {
+                        self.command_ended(Some(id), call_id, *is_error, *duration_ms, output);
+                    }
                     if let Some(detail) = event.summary() {
                         self.tools_log.push(ToolLogEntry {
                             name: role,
                             status: "agent".into(),
                             detail: detail.chars().take(72).collect(),
+                            result: String::new(),
                             is_error: matches!(event, HarnessEvent::ToolCallCompleted { .. }),
                         });
                     }
                 }
             },
             _ => {}
+        }
+    }
+
+    /// Adds the result to the command that is running with this id.
+    fn command_ended(
+        &mut self,
+        agent: Option<u64>,
+        call_id: &str,
+        is_error: bool,
+        duration_ms: u64,
+        output: &str,
+    ) {
+        // Some providers use the same ids again in later replies.
+        let commands = self.chat.iter_mut().rev().filter_map(|entry| match entry {
+            ChatEntry::Command(command) => Some(command),
+            _ => None,
+        });
+        let is_it = |c: &&mut CommandEntry| {
+            c.result.is_none()
+                && c.call_id == call_id
+                && c.agent.as_ref().map(|(id, _)| *id) == agent
+        };
+        if let Some(command) = commands.into_iter().find(is_it) {
+            command.result = Some(CommandResult {
+                is_error,
+                duration: Duration::from_millis(duration_ms),
+                // A program that draws its progress goes back to the start of the line for that.
+                output: crate::policy::visible(
+                    &output.trim_end().replace("\r\n", "\n").replace('\r', "\n"),
+                ),
+            });
         }
     }
 
@@ -1146,7 +1332,11 @@ impl TuiApp {
         let inner_w = main_cols[0].width.saturating_sub(2) as usize;
         // Wrapped here rather than by the widget: scrolling to the end needs the real row count.
         let mut wrapped = self.wrapped.borrow_mut();
-        wrapped.update(&self.chat, inner_w, self.show_thinking);
+        let shown = Shown {
+            thinking: self.show_thinking,
+            commands: self.show_commands,
+        };
+        wrapped.update(&self.chat, inner_w, shown);
         let mut coming = Vec::new();
         if self.show_thinking {
             coming = thinking_lines(&self.streaming_thinking, false);
@@ -1190,16 +1380,17 @@ impl TuiApp {
                 } else {
                     Color::Green
                 };
-                ListItem::new(vec![
-                    Line::from(vec![
-                        Span::styled(format!("[{}] ", t.status), Style::default().fg(color)),
-                        Span::styled(&t.name, Style::default().add_modifier(Modifier::BOLD)),
-                    ]),
-                    Line::from(Span::styled(
-                        format!("  {}", t.detail),
-                        Style::default().fg(Color::DarkGray),
-                    )),
-                ])
+                let mut lines = vec![Line::from(vec![
+                    Span::styled(format!("[{}] ", t.status), Style::default().fg(color)),
+                    Span::styled(&t.name, Style::default().add_modifier(Modifier::BOLD)),
+                ])];
+                let gray = Style::default().fg(Color::DarkGray);
+                let details = [("  ", &t.detail), ("  -> ", &t.result)];
+                let details = details.into_iter().filter(|(_, text)| !text.is_empty());
+                lines.extend(
+                    details.map(|(start, text)| Line::styled(format!("{start}{text}"), gray)),
+                );
+                ListItem::new(lines)
             })
             .collect();
         let tools_widget = List::new(tool_items).block(
@@ -1221,6 +1412,7 @@ impl TuiApp {
             )),
             Line::from("F2 / Ctrl+P : Model Picker"),
             Line::from("F3 / Ctrl+K : Skills & Commands"),
+            Line::from("Ctrl+O : Commands in full"),
             Line::from("Ctrl+V / /image : Attach an image"),
             Line::from("/undo /quit : Undo / Exit"),
         ];
@@ -2093,6 +2285,14 @@ fn handle_key(
                 if app.show_thinking { "ON" } else { "OFF" }
             );
         }
+        KeyCode::Char('o') if control => {
+            app.show_commands = !app.show_commands;
+            app.status_message = if app.show_commands {
+                "Commands and their output are shown in full".into()
+            } else {
+                "Commands are shown shortened".into()
+            };
+        }
         KeyCode::PageUp => {
             let most = app.max_scroll.get().min(u16::MAX.into()) as u16;
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(8).min(most);
@@ -2289,7 +2489,7 @@ fn handle_tui_slash(
                 help.push_str(&format!("  {name:<11} {what}\n"));
             }
             help.push_str(
-                "Keys: Ctrl+J or Alt+Enter (new line), Tab (complete a /command or @file), Up/Down (earlier messages), Ctrl+V (image from the clipboard), F2/Ctrl+P (models), F3/Ctrl+K (skills and commands), F4 (thinking), Ctrl+C (stop, clear, then quit).\nWhile the model works: Enter (steer), Tab (queue), Esc (stop).",
+                "Keys: Ctrl+J or Alt+Enter (new line), Tab (complete a /command or @file), Up/Down (earlier messages), Ctrl+V (image from the clipboard), F2/Ctrl+P (models), F3/Ctrl+K (skills and commands), F4 (thinking), Ctrl+O (commands and their output in full), Ctrl+C (stop, clear, then quit).\nWhile the model works: Enter (steer), Tab (queue), Esc (stop).",
             );
             app.chat.push(ChatEntry::System(help));
         }
@@ -2425,6 +2625,7 @@ mod tests {
             name: "code_execute".into(),
             is_error: false,
             preview: "42".into(),
+            output: "42".into(),
             duration_ms: 2,
         });
         app.ingest_event(HarnessEvent::TextDelta("Result is 42.".into()));
@@ -2752,6 +2953,90 @@ mod tests {
         app.chat.push(ChatEntry::User("new topic".into()));
         let shown = screen(&app);
         assert!(shown.contains("you> new topic") && !shown.contains("first words"));
+    }
+
+    #[test]
+    fn every_command_stays_in_the_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let (mut app, mut slot, mut config) = idle_app(&tmp);
+        let asked = |id: &str, name: &str, arguments| HarnessEvent::ToolCallRequested {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        };
+        let done = |id: &str, name: &str, is_error, output: &str| HarnessEvent::ToolCallCompleted {
+            id: id.into(),
+            name: name.into(),
+            is_error,
+            preview: output.chars().take(180).collect(),
+            output: output.into(),
+            duration_ms: 1500,
+        };
+        let numbered = |n: usize| (1..=n).map(|i| format!("row {i}\n")).collect::<String>();
+        app.ingest_event(HarnessEvent::TextDelta("Let me test".into()));
+        // Two at once, which end in the other order.
+        let first = serde_json::json!({ "command": "make test\necho \u{1b}[2Jend" });
+        app.ingest_event(asked("a", "bash", first));
+        app.ingest_event(asked(
+            "b",
+            "bash",
+            serde_json::json!({ "command": "ls src" }),
+        ));
+        app.ingest_event(done("b", "bash", false, "lib.rs"));
+        app.ingest_event(done("a", "bash", true, &numbered(9)));
+        let code: String = (1..=8).map(|i| format!("let v{i};\n")).collect();
+        let role = "explorer".to_string();
+        app.ingest_event(HarnessEvent::Subagent {
+            id: 1,
+            role: role.clone(),
+            event: Box::new(asked(
+                "a",
+                "code_execute",
+                serde_json::json!({ "code": code }),
+            )),
+        });
+        app.ingest_event(HarnessEvent::Subagent {
+            id: 1,
+            role,
+            event: Box::new(done("a", "code_execute", false, "script done")),
+        });
+
+        // Without the list on the right.
+        let left = |row: &str| row.chars().take(80).collect::<String>() + "\n";
+        let shown: String = screen(&app).lines().map(left).collect();
+        let at = |text: &str| {
+            shown
+                .find(text)
+                .unwrap_or_else(|| panic!("{text}: {shown}"))
+        };
+        let order = [
+            at("Let me test"),
+            at("$ make test"),
+            at("failed, 1.5 s"),
+            at("… 5 more line(s)"),
+            at("row 9"),
+            at("$ ls src"),
+            at("ok, 1.5 s"),
+            at("lib.rs"),
+            at("[explorer] [script] let v1;"),
+            at("… 4 more line(s)"),
+            at("script done"),
+        ];
+        assert!(order.is_sorted(), "{order:?} {shown}");
+        assert!(
+            !shown.contains("row 5") && !shown.contains("let v8"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("u{1b}[2J"),
+            "hidden characters are visible: {shown}"
+        );
+
+        let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        handle_key(&mut app, ctrl_o, &mut slot, &mut None, &mut config);
+        assert!(screen(&app).contains("let v8"));
+        app.scroll_from_bottom = 12;
+        assert!(screen(&app).contains("row 5"), "{}", screen(&app));
     }
 
     #[test]

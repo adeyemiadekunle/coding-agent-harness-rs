@@ -680,7 +680,15 @@ fn answer_session_rpc(
         }
         // There are no execution modes any more. Older clients may still set one.
         "session.set_execution_mode" => json!({}),
-        "session.undo" => json!({ "restored": harness.checkpoints.undo_last_turn()? }),
+        "session.undo" => {
+            let undone = harness.checkpoints.undo()?;
+            json!({
+                "restored": undone.restored,
+                "changed_during_commands": undone.during_commands,
+                "copies": undone.copies,
+            })
+        }
+        "session.redo" => json!({ "restored": harness.checkpoints.redo()? }),
         "codemode.exec" => {
             let _guard = InFlightGuard::new(in_flight);
             let out = harness.execute_code(params);
@@ -719,7 +727,7 @@ fn register_host_tool(
 fn refused_now(method: &str) -> RpcError {
     let hint = match method {
         "session.prompt" | "session.switch_model" => " (pass \"queue\": true to run it afterwards)",
-        "session.undo" | "tools.register" | "codemode.exec" => "",
+        "session.undo" | "session.redo" | "tools.register" | "codemode.exec" => "",
         _ => return RpcError::unknown(method),
     };
     let message = format!(

@@ -26,6 +26,7 @@ pub struct RouterConfig {
 /// Routes completion requests across optional Planner, Executor, and Fast model tiers
 /// with automatic provider failover on transient/rate-limit/transport errors.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ModelRouter {
     pub executor: Arc<LlmClient>,
     pub planner: Option<Arc<LlmClient>>,

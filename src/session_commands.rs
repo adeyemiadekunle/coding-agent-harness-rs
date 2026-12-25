@@ -26,6 +26,7 @@ pub(crate) fn run(
         }),
         "/sessions" => sessions(harness),
         "/undo" => undo(harness),
+        "/redo" => redo(harness),
         "/mode" => Ok(set_mode(harness, arg)),
         "/models" if sub == Some("add") => add_model(harness, config, arg),
         "/models" if sub == Some("remove") => remove_model(harness, config, arg),
@@ -108,15 +109,30 @@ fn sessions(harness: &AgentHarness) -> Result<String> {
 }
 
 fn undo(harness: &AgentHarness) -> Result<String> {
-    let restored = harness.checkpoints.undo_last_turn()?;
-    if restored.is_empty() {
+    let undone = harness.checkpoints.undo()?;
+    if undone.restored.is_empty() {
         return Ok("Nothing to undo.".into());
     }
-    let files = restored
-        .iter()
-        .map(|path| format!("\n  {}", path.display()));
-    let files: String = files.collect();
-    Ok(format!("Reverted {} file(s):{files}", restored.len()))
+    let note = undone.note().map(|note| format!("\n{note}"));
+    Ok(format!(
+        "Reverted {}{}",
+        list_files(&undone.restored),
+        note.unwrap_or_default()
+    ))
+}
+
+fn redo(harness: &AgentHarness) -> Result<String> {
+    let files = harness.checkpoints.redo()?;
+    Ok(if files.is_empty() {
+        "Nothing to redo.".into()
+    } else {
+        format!("Brought back {}", list_files(&files))
+    })
+}
+
+fn list_files(files: &[std::path::PathBuf]) -> String {
+    let names = files.iter().map(|path| format!("\n  {}", path.display()));
+    format!("{} file(s):{}", files.len(), names.collect::<String>())
 }
 
 fn set_mode(harness: &mut AgentHarness, arg: &str) -> String {

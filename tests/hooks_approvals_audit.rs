@@ -239,10 +239,7 @@ fn channel_approval_handler_and_tui_modal_render_cleanly() {
     let cfg = HarnessConfig::default();
     let mut app = TuiApp::from_harness(&harness, &cfg, false);
     let (rtx, _rrx) = mpsc::channel();
-    app.pending_approval = Some(ApprovalRequest {
-        action_summary: "write file src/main.rs".into(),
-        reply_tx: rtx,
-    });
+    app.pending_approval = Some(ApprovalRequest::new("write file src/main.rs", rtx));
 
     let backend = TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -258,10 +255,10 @@ fn channel_approval_handler_and_tui_modal_render_cleanly() {
 
     // The end of a long command shows after scrolling, and the choices always do.
     let (rtx, _rrx) = mpsc::channel();
-    app.pending_approval = Some(ApprovalRequest {
-        action_summary: format!("run command `{}THE-END`", "echo x; ".repeat(500)),
-        reply_tx: rtx,
-    });
+    app.pending_approval = Some(ApprovalRequest::new(
+        format!("run command `{}THE-END`", "echo x; ".repeat(500)),
+        rtx,
+    ));
     let mut draw = |app: &mut TuiApp| {
         terminal.draw(|f| app.render(f)).unwrap();
         let cells = terminal.backend().buffer().content();

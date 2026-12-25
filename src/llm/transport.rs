@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -252,6 +252,47 @@ pub trait HttpTransport: Send + Sync {
         timeout_secs: u64,
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
     ) -> Result<(u16, Vec<(String, String)>), LlmError>;
+}
+
+/// How much of a streamed reply has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyEnd {
+    NotSeen,
+    /// The reply is whole, but something about it, such as the tokens used, may still follow.
+    Whole,
+    /// Nothing follows.
+    Last,
+}
+
+/// Takes each piece of a reply, and `None` after the last one.
+type ReplyReader<'a> = dyn FnMut(Option<&[u8]>) -> Result<(), LlmError> + 'a;
+
+/// Sends a request and hands each piece of the reply to `read`, and `None` after the last one.
+/// `read` notes in `end` when the reply says that it is whole. A connection that breaks can look
+/// like the regular end, so a reply that never said so is an error, which is tried again.
+pub(crate) fn stream_reply(
+    transport: &dyn HttpTransport,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    end: &Cell<ReplyEnd>,
+    read: &mut ReplyReader<'_>,
+) -> Result<(), LlmError> {
+    let sent = transport.send_stream("POST", url, headers, Some(body), 300, &mut |chunk| {
+        read(Some(chunk))
+    });
+    match sent {
+        // Some servers just hang up after the reply, which is an error over TLS.
+        Err(LlmError::Transport(_)) if end.get() == ReplyEnd::Last => return Ok(()),
+        sent => sent?,
+    };
+    read(None)?;
+    if end.get() == ReplyEnd::NotSeen {
+        return Err(LlmError::Transport(
+            "the connection broke off in the middle of the reply".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Redirects are not followed, so that callers can look at the target first.

@@ -24,6 +24,7 @@ use crate::intel::lsp::{
 };
 use crate::intel::repo_map::RepoMapTool;
 use crate::llm::types::{ContentPart, ToolDefinition};
+use crate::paths::PathExt;
 use crate::policy::WorkspacePolicy;
 use crate::session::PlanStep;
 use serde_json::Value;
@@ -264,24 +265,55 @@ pub fn truncate_output(text: &str, max_bytes: usize, max_lines: usize) -> String
 
     let head_bytes = ((max_bytes as f64) * 0.6) as usize;
     let tail_bytes = max_bytes.saturating_sub(head_bytes);
-    let (head, tail, omitted_lines) = if lines.len() > max_lines && max_lines >= 4 {
+    let (head, tail) = if lines.len() > max_lines && max_lines >= 4 {
         let h = lines[..head_lines_count].join("\n");
         let t = lines[lines.len() - tail_lines_count..].join("\n");
-        let omitted = lines
-            .len()
-            .saturating_sub(head_lines_count + tail_lines_count);
         // Long lines can still exceed the byte budget after trimming by line count.
         let h_end = floor_char_boundary(&h, head_bytes.min(h.len()));
         let t_start = ceil_char_boundary(&t, t.len().saturating_sub(tail_bytes));
-        (h[..h_end].to_string(), t[t_start..].to_string(), omitted)
+        (h[..h_end].to_string(), t[t_start..].to_string())
     } else {
         let h_end = floor_char_boundary(text, head_bytes.min(text.len()));
         let t_start = ceil_char_boundary(text, text.len().saturating_sub(tail_bytes));
-        (text[..h_end].to_string(), text[t_start..].to_string(), 0)
+        (text[..h_end].to_string(), text[t_start..].to_string())
     };
 
     let omitted_bytes = text.len().saturating_sub(head.len() + tail.len());
-    format!("{head}\n\n[... truncated {omitted_lines} lines / {omitted_bytes} bytes ...]\n\n{tail}")
+    // A line that is cut in two counts as shown.
+    let shown_lines = head.lines().count() + tail.lines().count();
+    let omitted = match lines.len().saturating_sub(shown_lines) {
+        0 => format!("{omitted_bytes} bytes"),
+        n => format!("{n} lines / {omitted_bytes} bytes"),
+    };
+    format!("{head}\n\n[... truncated {omitted} ...]\n\n{tail}")
+}
+
+/// The same for the output of a command, which cannot be had again without running it once more. The
+/// whole of it goes to a file that the model can search and read.
+pub(crate) fn truncate_keeping_all(
+    text: &str,
+    max_bytes: usize,
+    max_lines: usize,
+    root: &std::path::Path,
+) -> String {
+    const KEPT_OUTPUTS: usize = 50;
+    let shown = truncate_output(text, max_bytes, max_lines);
+    if shown == text {
+        return shown;
+    }
+    let redacted = crate::secrets::redact(text, root);
+    let all = redacted.as_deref().unwrap_or(text);
+    match crate::own_files::save(root, "output", all, KEPT_OUTPUTS) {
+        Ok(path) => {
+            let path = path.strip_prefix(root).unwrap_or(&path).slashed();
+            format!(
+                "{shown}\n[All {} lines are in {path}. Search it with grep_search, or read a part of it with \
+                 read_file, instead of running this again.]",
+                text.lines().count()
+            )
+        }
+        Err(_) => shown,
+    }
 }
 
 pub(crate) fn floor_char_boundary(s: &str, mut idx: usize) -> usize {

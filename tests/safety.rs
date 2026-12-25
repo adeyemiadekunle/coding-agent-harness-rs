@@ -6,7 +6,7 @@ use kestrel::policy::{
 };
 use kestrel::sandbox::{build_sandboxed_command, os_sandbox_available, SandboxMode};
 use kestrel::worktree::WorktreeManager;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{mpsc, Arc};
 use tempfile::TempDir;
@@ -432,6 +432,145 @@ fn sandboxed_commands_cannot_change_git_settings_or_hooks() {
     // Ordinary work goes on.
     let commit = sh("echo hi > f && git add f && git -c user.name=a -c user.email=a@b commit -qm f && git checkout -q -b other");
     assert!(commit.status.success(), "{}", text(&commit));
+}
+
+#[cfg(unix)]
+fn sandboxed_sh(root: &Path, script: &str) -> std::process::Output {
+    build_sandboxed_command(script, root, root, SandboxMode::Auto, &[])
+        .unwrap()
+        .output()
+        .unwrap()
+}
+
+/// A repository outside of the temporary folders, which commands can always write to.
+#[cfg(unix)]
+fn repository_elsewhere() -> (TempDir, PathBuf) {
+    let dir = TempDir::new_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let main = dir.path().canonicalize().unwrap().join("main");
+    std::fs::create_dir_all(main.join("web")).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["config", "user.name", "a"]);
+    git(&main, &["config", "user.email", "a@b"]);
+    std::fs::write(main.join("web/a.txt"), "a\n").unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-qm", "first"]);
+    (dir, main)
+}
+
+#[cfg(unix)]
+const COMMIT: &str = "echo b > b.txt && git add b.txt && git commit -qm second && git status";
+
+#[cfg(unix)]
+#[test]
+fn commands_can_commit_in_a_subfolder_and_in_a_worktree() {
+    if !os_sandbox_available() {
+        return;
+    }
+    let (dir, main) = repository_elsewhere();
+    git(&main, &["worktree", "add", "-q", "../linked"]);
+    let linked = main.parent().unwrap().join("linked");
+    let config = std::fs::read_to_string(main.join(".git/config")).unwrap();
+    for root in [main.join("web"), linked.clone(), linked.join("web")] {
+        let out = sandboxed_sh(&root, COMMIT);
+        assert!(out.status.success(), "{}: {}", root.display(), text(&out));
+        let data = main.join(".git").display().to_string();
+        for script in [
+            "git config core.fsmonitor ./x".to_string(),
+            format!("echo x >> '{data}/config'"),
+            format!("echo x > '{data}/hooks/pre-commit'"),
+            format!("echo /x > '{data}/worktrees/linked/commondir'"),
+            format!("mv '{data}/worktrees' '{data}/old'"),
+            format!("mv '{data}' '{data}2'"),
+            // Nor the rest of the repository.
+            format!("echo x > '{}/other.txt'", main.display()),
+        ] {
+            let out = sandboxed_sh(&root, &script);
+            assert!(!out.status.success(), "{}: {script}", root.display());
+        }
+    }
+    let now = std::fs::read_to_string(main.join(".git/config")).unwrap();
+    assert_eq!(now, config);
+    drop(dir);
+}
+
+/// A project can name any folder in its `.git` file.
+#[cfg(unix)]
+#[test]
+fn a_project_cannot_open_the_repository_of_another() {
+    if !os_sandbox_available() {
+        return;
+    }
+    let (_dir, main) = repository_elsewhere();
+    git(&main, &["worktree", "add", "-q", "../linked"]);
+    let project = main.parent().unwrap().join("project");
+    std::fs::create_dir_all(project.join("fake")).unwrap();
+    std::fs::write(project.join("fake/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let data = main.join(".git").display().to_string();
+    std::fs::write(project.join("fake/commondir"), &data).unwrap();
+    let own = project.join(".git").display().to_string();
+    std::fs::write(project.join("fake/gitdir"), &own).unwrap();
+    let attack = format!("echo x > '{data}/refs/heads/planted'");
+    for named in [
+        data.clone(),
+        format!("{data}/worktrees/linked"),
+        project.join("fake").display().to_string(),
+    ] {
+        std::fs::write(project.join(".git"), format!("gitdir: {named}\n")).unwrap();
+        let out = sandboxed_sh(&project, &attack);
+        assert!(!out.status.success(), "{named} was opened");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_of_submodules_and_nested_repositories_are_protected() {
+    if !os_sandbox_available() {
+        return;
+    }
+    let (_dir, main) = repository_elsewhere();
+    let library = main.parent().unwrap().join("library");
+    std::fs::create_dir(&library).unwrap();
+    git(&library, &["init", "-q"]);
+    let commit = ["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q"];
+    git(
+        &library,
+        &[&commit[..], &["--allow-empty", "-m", "x"]].concat(),
+    );
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+    ];
+    git(&main, &[&add[..], &["../library", "libs/sub"]].concat());
+    std::fs::create_dir(main.join("nested")).unwrap();
+    git(&main.join("nested"), &["init", "-q"]);
+
+    for script in [
+        "echo x >> .git/modules/libs/sub/config",
+        "echo x > .git/modules/libs/sub/hooks/pre-commit",
+        "mv .git/modules .git/old",
+        "echo 'gitdir: ../../x' > libs/sub/.git",
+        "echo x >> nested/.git/config",
+        "echo x > nested/.git/hooks/pre-commit",
+        "mv nested/.git nested/old",
+    ] {
+        assert!(!sandboxed_sh(&main, script).status.success(), "{script}");
+    }
+    // Work in them goes on, and in the submodule by itself.
+    let name = "export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b";
+    for folder in ["libs/sub", "nested"] {
+        let out = sandboxed_sh(&main, &format!("{name}; cd {folder}; {COMMIT}"));
+        assert!(out.status.success(), "{folder}: {}", text(&out));
+    }
+    let again = COMMIT.replace("b.txt", "c.txt");
+    let out = sandboxed_sh(&main.join("libs/sub"), &format!("{name}; {again}"));
+    assert!(out.status.success(), "{}", text(&out));
+    // What a command makes itself, it can remove.
+    let own = "git init -q own && rm -rf own";
+    let out = sandboxed_sh(&main, own);
+    assert!(out.status.success(), "{}", text(&out));
 }
 
 #[test]

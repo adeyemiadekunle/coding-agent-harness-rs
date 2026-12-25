@@ -2,12 +2,15 @@ use crate::llm::types::ToolDefinition;
 use crate::process::run_captured;
 use crate::project_changes::Change;
 use crate::sandbox::{build_command, is_enforced};
-use crate::tools::{truncate_output, Tool, ToolContext, ToolOutput};
+use crate::tools::{truncate_keeping_all, Tool, ToolContext, ToolOutput};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
+
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const MAX_TIMEOUT_SECS: u64 = 600;
 
 pub struct BashTool;
 
@@ -39,6 +42,23 @@ fn lacked_network(output: &str) -> bool {
         .expect("valid")
     })
     .is_match(output)
+}
+
+/// Whether a command is one that fetches something. Some of these, such as npm, wait for a network
+/// without a word.
+fn wants_network(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?x) \b(npm|pnpm|yarn|bun|pip3?|uv|poetry|gem|bundle|composer|cargo|go|brew|apt|apt-get)
+                 \s+([^;&|\n]*\s)?(i|ci|install|add|update|upgrade|get|fetch|download|sync|audit|publish)\b
+             | \byarn\s*($|[;&|])
+             | \b(npx|bunx|uvx|curl|wget|ssh|scp|rsync)\s
+             | \bgit\s+([^;&|\n]*\s)?(clone|fetch|pull|push|ls-remote)\b",
+        )
+        .expect("valid")
+    })
+    .is_match(command)
 }
 
 fn describe_changes(changes: &[(PathBuf, Change)], root: &Path) -> String {
@@ -74,7 +94,7 @@ impl Tool for BashTool {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command to run via sh -c" },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60)" },
+                    "timeout_secs": { "type": "integer", "description": "Time limit in seconds (default 120, at most 600). Set it for long builds and tests." },
                     "working_dir": { "type": "string", "description": "Optional subdirectory inside workspace" },
                     "network": { "type": "boolean", "description": "Set to true for a command that needs the network, such as installing packages, or that opens a port. The user may be asked. Without it there is no network." }
                 },
@@ -108,8 +128,8 @@ impl Tool for BashTool {
         let timeout_secs = args
             .get("timeout_secs")
             .and_then(|v| v.as_u64())
-            .unwrap_or(60)
-            .clamp(1, 600);
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .clamp(1, MAX_TIMEOUT_SECS);
 
         let command = match build_command(
             cmd,
@@ -130,7 +150,7 @@ impl Tool for BashTool {
         };
 
         let mut combined = String::new();
-        if crate::sandbox::remove_git_redirect(root) {
+        if crate::git_dirs::remove_redirects(root) {
             combined.push_str("[.git/commondir was removed: it belongs to Git itself]\n");
         }
         if run.timed_out {
@@ -161,7 +181,7 @@ impl Tool for BashTool {
         let mut content = format!(
             "exit_code: {}\n{}",
             run.code(),
-            truncate_output(&combined, 24_000, 400)
+            truncate_keeping_all(&combined, 24_000, 400, root)
         );
         let changes = before.and_then(|b| ctx.checkpoints.mark_changed_since(&b, root));
         if changes.is_none() {
@@ -170,16 +190,39 @@ impl Tool for BashTool {
                 content.push_str(&format!("\n{remark}"));
             }
         }
+        if run.timed_out {
+            let more = if timeout_secs < MAX_TIMEOUT_SECS {
+                format!("set `timeout_secs` higher (at most {MAX_TIMEOUT_SECS}), or ")
+            } else {
+                String::new()
+            };
+            content.push_str(&format!(
+                "\n[It was stopped at its time limit, and may have been working. If it needs longer, {more}run it \
+                 with the task_start tool, which has no limit.]"
+            ));
+        }
         if !network
             && !run.success()
             && is_enforced(ctx.policy.sandbox_mode)
-            // Some programs, such as npm, wait for a network without a word.
-            && (run.timed_out || lacked_network(&combined))
+            && (run.timed_out && wants_network(cmd) || lacked_network(&combined))
         {
             content.push_str(
                 "\n[this command had no network, which may be why it failed. If it needs one, call the tool again with \
                  `network: true`; the user may be asked.]",
             );
+        }
+        if !run.success()
+            && is_enforced(ctx.policy.sandbox_mode)
+            && ["Operation not permitted", "Read-only file system"]
+                .iter()
+                .any(|refusal| combined.contains(refusal))
+            && crate::git_dirs::is_part(root)
+        {
+            content.push_str(&format!(
+                "\n[Commands can only change files in {}, which is a part of its Git repository. So Git can \
+                 commit, but not change files elsewhere in the repository, as when switching branches.]",
+                root.display()
+            ));
         }
         match changes {
             Some(changes) if !changes.is_empty() => {
@@ -203,7 +246,7 @@ impl Tool for BashTool {
 
 #[cfg(test)]
 mod tests {
-    use super::{claims_edits, lacked_network};
+    use super::{claims_edits, lacked_network, wants_network};
 
     #[test]
     fn a_missing_network_is_recognised() {
@@ -216,6 +259,30 @@ mod tests {
             assert!(lacked_network(output), "{output}");
         }
         assert!(!lacked_network("error[E0425]: cannot find value `connect`"));
+    }
+
+    #[test]
+    fn commands_that_fetch_something_are_recognised() {
+        for command in [
+            "npm install",
+            "cd web && npm ci",
+            "yarn",
+            "pip install -r requirements.txt",
+            "git -C sub fetch origin",
+            "npx create-app",
+            "cargo add serde",
+        ] {
+            assert!(wants_network(command), "{command}");
+        }
+        for command in [
+            "cargo build",
+            "npm test",
+            "make && yarn test",
+            "git status",
+            "go test ./...",
+        ] {
+            assert!(!wants_network(command), "{command}");
+        }
     }
 
     #[test]

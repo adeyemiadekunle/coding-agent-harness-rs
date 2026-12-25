@@ -295,6 +295,226 @@ fn undo_says_what_it_cannot_take_back() {
     assert_eq!(now(), "one\n");
 }
 
+/// Runs a command that waits for the file `go`, does `meanwhile` as the user, and lets it end.
+#[cfg(unix)]
+fn while_a_command_runs(h: &AgentHarness, dir: &Path, code: Option<&str>, meanwhile: impl Fn()) {
+    let command = "touch started; until [ -e go ]; do sleep 0.02; done; rm started go";
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| match code {
+            Some(end) => {
+                let code = format!("tools.bash({{ command: {command:?} }}); {end}");
+                h.execute_tool("code_execute", json!({ "code": code }))
+            }
+            None => h.execute_tool("bash", json!({ "command": command })),
+        });
+        while !dir.join("started").exists() {
+            assert!(!running.is_finished(), "it ended early");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        meanwhile();
+        std::fs::write(dir.join("go"), "").unwrap();
+        running.join().unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_keeps_what_the_user_wrote_while_a_command_ran() {
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let read = |name: &str| std::fs::read_to_string(at(name)).ok();
+    std::fs::write(at("a.txt"), "one\n").unwrap();
+    std::fs::write(at("edited.txt"), "one\n").unwrap();
+    let h = idle(dir.path());
+    h.checkpoints.begin_turn();
+    h.execute_tool("read_file", json!({ "path": "edited.txt" }));
+    write_file(&h, "edited.txt", "by the model\n");
+    while_a_command_runs(&h, dir.path(), None, || {
+        std::fs::write(at("a.txt"), "mine\n").unwrap();
+        std::fs::write(at("edited.txt"), "by the model, and me\n").unwrap();
+        std::fs::create_dir(at("d")).unwrap();
+        std::fs::write(at("d/notes.md"), "my notes\n").unwrap();
+    });
+
+    let undone = h.checkpoints.undo().unwrap();
+    assert_eq!(read("a.txt").unwrap(), "one\n");
+    assert_eq!(read("edited.txt").unwrap(), "one\n");
+    assert_eq!(read("d/notes.md"), None);
+    // They are named, and there are copies, also for after a restart.
+    assert_eq!(undone.during_commands.len(), 3, "{undone:?}");
+    let note = undone.note().unwrap();
+    assert!(
+        note.contains("notes.md") && note.contains("/redo"),
+        "{note}"
+    );
+    let copies = undone.copies.unwrap();
+    let copy = |name: &str| std::fs::read_to_string(copies.join(name)).unwrap();
+    assert_eq!(copy("a.txt"), "mine\n");
+    assert_eq!(copy("d/notes.md"), "my notes\n");
+
+    // What changed since is left alone, and the rest comes back.
+    std::fs::write(at("a.txt"), "newer\n").unwrap();
+    let err = h.checkpoints.redo().unwrap_err().to_string();
+    assert!(err.contains("a.txt") && !err.contains("notes.md"), "{err}");
+    assert_eq!(read("a.txt").unwrap(), "newer\n");
+    assert_eq!(read("edited.txt").unwrap(), "by the model, and me\n");
+    assert_eq!(read("d/notes.md").unwrap(), "my notes\n");
+    std::fs::write(at("a.txt"), "one\n").unwrap();
+    assert_eq!(h.checkpoints.redo().unwrap().len(), 1);
+    assert_eq!(read("a.txt").unwrap(), "mine\n");
+    assert!(h.checkpoints.redo().unwrap().is_empty());
+
+    // Undo works again after a redo.
+    h.checkpoints.undo().unwrap();
+    h.checkpoints.undo().unwrap();
+    assert_eq!(read("a.txt").unwrap(), "one\n");
+    assert_eq!(read("d/notes.md"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_that_fails_does_not_lose_what_the_user_wrote_meanwhile() {
+    let dir = TempDir::new().unwrap();
+    let h = idle(dir.path());
+    h.checkpoints.begin_turn();
+    while_a_command_runs(&h, dir.path(), Some("throw new Error('no');"), || {
+        std::fs::write(dir.path().join("notes.md"), "my notes\n").unwrap();
+    });
+    assert!(
+        !dir.path().join("notes.md").exists(),
+        "it was not rolled back"
+    );
+    let undone = dir.path().join(".kestrel/undone");
+    let mut copies = std::fs::read_dir(undone).unwrap().flatten();
+    let copy = copies.find(|e| e.path().is_dir()).unwrap().path();
+    let kept = std::fs::read_to_string(copy.join("notes.md")).unwrap();
+    assert_eq!(kept, "my notes\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_leaves_a_file_alone_if_it_cannot_keep_a_copy() {
+    let dir = TempDir::new().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let h = idle(dir.path());
+    h.checkpoints.begin_turn();
+    h.execute_tool("bash", json!({ "command": "echo two > a.txt" }));
+    std::fs::create_dir_all(dir.path().join(".kestrel")).unwrap();
+    let place = dir.path().join(".kestrel/undone");
+    std::os::unix::fs::symlink(elsewhere.path(), &place).unwrap();
+    let err = h.checkpoints.undo().unwrap_err().to_string();
+    assert!(err.contains("could not be kept"), "{err}");
+    let read = || std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+    assert_eq!(read(), "two\n");
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    std::fs::remove_file(&place).unwrap();
+    h.checkpoints.undo().unwrap();
+    assert_eq!(read(), "one\n");
+}
+
+#[test]
+fn redo_brings_back_what_the_model_wrote() {
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("a.txt"), "one\n").unwrap();
+    let h = idle(dir.path());
+    h.checkpoints.begin_turn();
+    write_file(&h, "a.txt", "two\n");
+    write_file(&h, "b.txt", "new\n");
+    let undone = h.checkpoints.undo().unwrap();
+    assert!(
+        undone.note().is_none(),
+        "nobody else can have written these"
+    );
+    assert!(!at("b.txt").exists());
+    assert_eq!(h.checkpoints.redo().unwrap().len(), 2);
+    assert_eq!(std::fs::read_to_string(at("a.txt")).unwrap(), "two\n");
+    assert_eq!(std::fs::read_to_string(at("b.txt")).unwrap(), "new\n");
+    // New work ends the chance to redo.
+    h.checkpoints.undo().unwrap();
+    h.checkpoints.begin_turn();
+    write_file(&h, "c.txt", "later\n");
+    assert!(h.checkpoints.redo().unwrap().is_empty());
+}
+
+// ---- Output that is too long ----
+
+#[cfg(unix)]
+#[test]
+fn long_output_stays_within_reach() {
+    let dir = TempDir::new().unwrap();
+    let h = idle(dir.path());
+    let command = "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo line $i of the log; done";
+    let out = h.execute_tool("bash", json!({ "command": command }));
+    assert!(!out.content.contains("line 1200 of"), "{}", out.content);
+    assert!(
+        out.content.contains("truncated 2600 lines"),
+        "{}",
+        out.content
+    );
+    let place = out.content.split("lines are in ").nth(1).unwrap();
+    let place = place.split(". Search").next().unwrap();
+    let args = json!({ "path": place, "start_line": 1200, "end_line": 1200 });
+    let part = h.execute_tool("read_file", args);
+    assert!(
+        part.content.contains("line 1200 of the log"),
+        "{}",
+        part.content
+    );
+    let args = json!({ "path": place, "pattern": "line 1201 of" });
+    let found = h.execute_tool("grep_search", args);
+    assert!(
+        found.content.contains("line 1201 of the log"),
+        "{}",
+        found.content
+    );
+    // Short output is not saved.
+    h.execute_tool("bash", json!({ "command": "echo hi" }));
+    let files = std::fs::read_dir(dir.path().join(".kestrel/output")).unwrap();
+    assert_eq!(files.count(), 2, "the output and .gitignore");
+}
+
+#[cfg(unix)]
+#[test]
+fn saved_output_does_not_hold_the_keys_of_the_project() {
+    let dir = TempDir::new().unwrap();
+    let key = "sk-test-0123456789abcdefghij";
+    std::fs::write(dir.path().join(".env"), format!("MY_API_KEY={key}\n")).unwrap();
+    let h = idle(dir.path());
+    let command = "i=0; while [ $i -lt 900 ]; do i=$((i+1)); cat .env; done";
+    h.execute_tool("bash", json!({ "command": command }));
+    let files = std::fs::read_dir(dir.path().join(".kestrel/output")).unwrap();
+    let file = files.flatten().find(|e| e.file_name() != ".gitignore");
+    let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+    assert!(text.lines().count() >= 900 && !text.contains(key));
+}
+
+#[test]
+fn a_long_file_says_which_lines_are_missing() {
+    let dir = TempDir::new().unwrap();
+    let line = |n: usize| format!("{n} {}", "x".repeat(86));
+    let text: Vec<_> = (1..=450).map(line).collect();
+    std::fs::write(dir.path().join("a.txt"), text.join("\n")).unwrap();
+    let h = idle(dir.path());
+    let out = h
+        .execute_tool("read_file", json!({ "path": "a.txt" }))
+        .content;
+    let gap = out.split("[... lines ").nth(1).unwrap();
+    let mut words = gap.split(' ');
+    let from: usize = words.next().unwrap().parse().unwrap();
+    let to: usize = words.nth(1).unwrap().parse().unwrap();
+    let shown = |n: usize| out.contains(&format!("| {}", line(n)));
+    assert!(
+        shown(from - 1) && !shown(from) && !shown(to) && shown(to + 1),
+        "{gap}"
+    );
+    assert!((1..=450).all(|n| shown(n) != (from..=to).contains(&n)));
+    let args = json!({ "path": "a.txt", "start_line": from, "end_line": to });
+    let rest = h.execute_tool("read_file", args).content;
+    assert!((from..=to).all(|n| rest.contains(&format!("| {}", line(n)))));
+}
+
 /// Longer than file systems are behind the clock.
 #[cfg(unix)]
 fn a_moment() {

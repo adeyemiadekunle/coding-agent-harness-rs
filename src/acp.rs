@@ -338,13 +338,18 @@ impl Server {
         };
         let mut commands = vec![
             json!({ "name": "undo", "description": "Take back the file changes of the last turn" }),
+            json!({ "name": "redo", "description": "Bring back what was undone last" }),
             json!({ "name": "compact", "description": "Shorten the conversation for the model" }),
         ];
         let known = harness.commands.list();
         let known = known.iter().map(|c| (&c.name, &c.description));
         let skills = harness.skills.list();
         let skills = skills.iter().map(|s| (&s.meta.name, &s.meta.description));
-        let mut seen = HashSet::from(["undo".to_string(), "compact".to_string()]);
+        let mut seen = HashSet::from([
+            "undo".to_string(),
+            "redo".to_string(),
+            "compact".to_string(),
+        ]);
         for (name, description) in known.chain(skills) {
             if seen.insert(name.to_ascii_lowercase()) {
                 commands.push(json!({
@@ -467,22 +472,27 @@ impl Server {
             plan: harness.plan.clone(),
         };
         let command = line.trim();
-        let own = matches!(command, "/undo" | "/compact");
+        let own = matches!(command, "/undo" | "/redo" | "/compact");
         let result = match command {
             _ if own => {
                 let turn = harness.control.run();
                 let _turn = crate::turn::join(Some(turn.signal.clone()));
                 harness.was_stopped = false;
                 let said = match command {
-                    "/undo" => {
-                        harness
-                            .checkpoints
-                            .undo_last_turn()
-                            .map(|paths| match paths.len() {
-                                0 => "Nothing to undo.".to_string(),
-                                n => format!("Took back the changes to {n} file(s)."),
-                            })
-                    }
+                    "/undo" => harness.checkpoints.undo().map(|undone| {
+                        let note = undone.note().map(|note| format!(" {note}"));
+                        match undone.restored.len() {
+                            0 => "Nothing to undo.".to_string(),
+                            n => format!(
+                                "Took back the changes to {n} file(s).{}",
+                                note.unwrap_or_default()
+                            ),
+                        }
+                    }),
+                    "/redo" => harness.checkpoints.redo().map(|files| match files.len() {
+                        0 => "Nothing to redo.".to_string(),
+                        n => format!("Brought back the changes to {n} file(s)."),
+                    }),
                     _ => harness
                         .compact_now(harness.compact_at() / 2)
                         .map(|(before, after)| format!("From {before} to {after} tokens.")),

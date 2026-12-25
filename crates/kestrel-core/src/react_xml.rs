@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 /// Output extracted from a plain-text or open-weight model response.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ExtractedAssistantOutput {
     pub visible_text: String,
     pub thinking_blocks: Vec<String>,

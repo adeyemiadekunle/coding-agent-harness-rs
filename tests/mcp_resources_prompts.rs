@@ -547,19 +547,18 @@ fn mcp_rich_tool_content_and_annotations_never_bypass_external_tool_policy() {
 fn mcp_prompt_arg_parser_handles_quotes_named_and_positional_args() {
     let spec = McpPromptSpec {
         name: "deploy".into(),
-        description: None,
         arguments: vec![
             McpPromptArg {
                 name: "env".into(),
-                description: None,
                 required: true,
+                ..Default::default()
             },
             McpPromptArg {
                 name: "note".into(),
-                description: None,
-                required: false,
+                ..Default::default()
             },
         ],
+        ..Default::default()
     };
     let parsed = parse_mcp_prompt_args(&spec, r#"note="hotfix for auth" prod"#).unwrap();
     assert_eq!(parsed.get("env").map(String::as_str), Some("prod"));

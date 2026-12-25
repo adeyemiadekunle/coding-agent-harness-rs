@@ -31,6 +31,8 @@ It does not report how you use it, send crash reports or look for updates.
 | API keys | macOS Keychain, Windows Credential Manager or Linux Secret Service. If there is none, a file that only your user account can read |
 | Conversations, with the text of files that the model read | `.kestrel/sessions/` in your project |
 | A log of each tool call, with the start of what it was called with | `.kestrel/audit.jsonl` in your project |
+| Copies of files that `/undo` replaced and that may have held your own work, for the last 20 times | `.kestrel/undone/` in your project |
+| The whole output of the last 50 commands that printed too much to show, without the keys it knows | `.kestrel/output/` in your project |
 | Things you asked it to remember | `.kestrel/memory.json` in your project, or `memory.json` in the settings folder |
 | Settings, and which projects and plugins you trust | The settings folder, which `kestrel doctor` shows |
 

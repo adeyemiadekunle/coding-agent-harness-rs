@@ -15,6 +15,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Executes any local CLI binary or script (`cmd://<command>`) by piping the
 /// normalized conversation prompt to stdin and reading the response from stdout.
+#[non_exhaustive]
 pub struct CommandProvider {
     pub command: String,
 }

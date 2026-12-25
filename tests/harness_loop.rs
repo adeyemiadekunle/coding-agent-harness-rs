@@ -503,11 +503,7 @@ fn web_pages_are_read_through_redirects_and_never_carry_credentials() {
     let ctx = h.make_tool_context();
     let fetch = |allow_private, url: String| {
         let transport = Arc::new(DefaultHttpTransport);
-        WebFetchTool {
-            transport,
-            allow_private,
-        }
-        .execute(json!({ "url": url }), &ctx)
+        WebFetchTool::new(transport, allow_private).execute(json!({ "url": url }), &ctx)
     };
     let page = fetch(true, format!("{base}/old"));
     assert_eq!(page.content, format!("{base}/new\n\nDocs"));

@@ -264,6 +264,7 @@ fn handle_slash_command(
                  /plan                 Show current task plan\n\
                  /diff                 Show file changes from last turn\n\
                  /undo                 Revert file edits from last turn\n\
+                 /redo                 Bring back what was undone last\n\
                  /compact              Compact conversation history\n\
                  /tokens               Show token usage & context estimate\n\
                  /save                 Save session to .kestrel/sessions/\n\

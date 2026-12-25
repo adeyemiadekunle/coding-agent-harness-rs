@@ -57,8 +57,9 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `Ctrl+J` or `Alt+Enter` | Start a new line |
 | `Tab` after `/…` or `@…` | Complete a command or the name of a file |
 | `Ctrl+C` | Stop, then clear the input, then quit |
+| `Ctrl+O` | Show the commands that ran, and their output, in full |
 | `Ctrl+V` | Attach the image in the clipboard. You can also drop an image file on the terminal, or use `/image <file>` |
-| `/diff`, `/undo` | Show, or take back, the file changes of the last turn |
+| `/diff`, `/undo`, `/redo` | Show the file changes of the last turn, take them back, or bring them back again |
 | `/sessions`, `/resume <number>` | List earlier sessions, and go on with one |
 | `/model <model> --default` | Change the model, and keep it for the next start |
 | `/mode <mode>` | Change what Kestrel may do |
@@ -91,7 +92,7 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 }
 ```
 
-The editor shows each change and command, and asks you when Kestrel needs your approval. You can change the model and the mode there, go on with earlier sessions, and use `/undo`.
+The editor shows each change and command, and asks you when Kestrel needs your approval. You can change the model and the mode there, go on with earlier sessions, and use `/undo` and `/redo`.
 
 ## Choose a model
 
@@ -139,7 +140,7 @@ Keys are saved in the macOS Keychain, Windows Credential Manager or Linux Secret
 | `workspace-write` | Changes files in the project and runs commands, without asking (default). Asks before a command uses the network |
 | `interactive` | Asks before each change and command |
 
-On macOS, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network unless you allow it. They can still read most of your files. Windows has no sandbox yet, so consider `interactive` there. `kestrel doctor` shows whether yours works. Kestrel's API keys are kept from commands on every system. Every tool call is logged in `.kestrel/audit.jsonl`.
+On macOS, and on Linux with `bubblewrap` installed, commands and language servers run in a sandbox: they can change files only in the project and in temporary folders, and have no network unless you allow it. If you start Kestrel in a subfolder or a linked worktree of a Git repository, they can also commit to it, but not change its settings and hooks. They can still read most of your files. Windows has no sandbox yet, so consider `interactive` there. `kestrel doctor` shows whether yours works. Kestrel's API keys are kept from commands on every system. Every tool call is logged in `.kestrel/audit.jsonl`.
 
 When a command needs the network, such as `npm install`, Kestrel asks you. Without anyone to ask, as with `kestrel run` in a script, it is refused. You can decide in advance about individual commands:
 

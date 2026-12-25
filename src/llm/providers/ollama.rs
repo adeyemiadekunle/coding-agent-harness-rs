@@ -1,16 +1,18 @@
 use crate::llm::capabilities::ModelCapabilities;
 use crate::llm::normalize::PreparedRequest;
-use crate::llm::transport::{HttpTransport, LlmError, NdjsonReader};
+use crate::llm::transport::{stream_reply, HttpTransport, LlmError, NdjsonReader, ReplyEnd};
 use crate::llm::types::{
     parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
     TokenUsage, ToolCall,
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// Ollama native `/api/chat` adapter supporting NDJSON streaming, object-typed
 /// `tool_calls.function.arguments`, `thinking` blocks, and vision `images`.
+#[non_exhaustive]
 pub struct OllamaProvider {
     pub base_url: String,
     pub transport: Arc<dyn HttpTransport>,
@@ -151,6 +153,7 @@ impl LlmProvider for OllamaProvider {
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut usage = TokenUsage::default();
         let mut hit_length_limit = false;
+        let end = Cell::new(ReplyEnd::NotSeen);
         let mut cb = on_event;
 
         let mut process_line = |line: &str| -> Result<(), LlmError> {
@@ -210,6 +213,7 @@ impl LlmProvider for OllamaProvider {
                 }
             }
             if v.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
+                end.set(ReplyEnd::Last);
                 hit_length_limit = v.get("done_reason").and_then(|r| r.as_str()) == Some("length");
                 usage.input_tokens = v
                     .get("prompt_eval_count")
@@ -228,22 +232,23 @@ impl LlmProvider for OllamaProvider {
             process_line(&text)?;
         } else {
             let mut ndjson = NdjsonReader::default();
-            self.transport.send_stream(
-                "POST",
+            stream_reply(
+                &*self.transport,
                 &url,
                 &header_refs,
-                Some(&body_bytes),
-                300,
-                &mut |chunk| {
-                    for line in ndjson.feed(chunk) {
+                &body_bytes,
+                &end,
+                &mut |piece| {
+                    let lines = match piece {
+                        Some(piece) => ndjson.feed(piece),
+                        None => ndjson.finish(),
+                    };
+                    for line in lines {
                         process_line(&line)?;
                     }
                     Ok(())
                 },
             )?;
-            for line in ndjson.finish() {
-                process_line(&line)?;
-            }
         }
 
         let mut parts = Vec::new();

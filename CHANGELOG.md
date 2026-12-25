@@ -8,19 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `/redo` brings back what `/undo` took back last. It works in the terminal app, `kestrel repl`, editors, the Rust and Python SDKs, and as `session.redo` in `kestrel serve`.
+- The terminal app keeps every command and script that the model runs in the conversation, also those of subagents. Each shows its start, its result, and the end of its output if it failed. Ctrl+O shows all of them in full. Until now a command was replaced by one line of its output.
+- If the output of a command or of your own tool is too long to show, the model gets the place of a file with all of it, so it can search there instead of running the command again. Kestrel keeps the last 50 in `.kestrel/output/`, without the API keys it knows.
 - `copies = 4` lets an MCP server on your computer that can only do one thing at a time run up to four times, so that one slow call no longer holds up the others. It is off by default, as each copy has a memory of its own.
 - `/models remove <alias>` works in the terminal app too.
 - For Rust programs: `ToolContext::new`, `HookConfig::new` and `CompletionResponse::new`, and a `Default` for `ToolDefinition`, `ToolOutput`, `ToolCall`, `ToolResultData`, `LspServerConfig` and `PlanStep`.
+- For Rust programs: a `Default` for `McpPromptSpec`, `McpPromptArg`, `OAuthTokenBundle`, `VmToolOutput` and `VmToolSearchHit`, and `ApprovalRequest::new`, `WebFetchTool::new` and `WebSearchTool::new`.
 - `handle_jsonrpc_line` of the Rust SDK answers the same requests as `kestrel serve`, except `tools.register`, `session.stop` and `session.steer`. It knew only four of them, and did not expand `/commands`.
 
 ### Changed
 - **For Rust programs, new versions will break less.** Most enums, and the types that Kestrel hands to you, can now get new variants and fields without breaking your program. For that, a `match` on such an enum now needs a `_ =>` arm, a pattern for a `HarnessEvent` or a result type needs `..`, and you can no longer build result types yourself. End types that you fill in with `..Default::default()`.
 - For Rust programs: the modules of `kestrel-code` that only serve the program are no longer in its documentation, and can change at any time.
 - For Rust programs: `McpServerConfig` has a new field, `copies`.
+- For Rust programs: `ToolCallCompleted` has a new field, `output`, with all that the model gets to see of a result.
+- Commands may run for 120 seconds, not 60, unless the model sets another limit.
+- `session.undo` of `kestrel serve` also names the files that changed while a command ran, and the folder with copies of them.
 - The answers of `/v1/prompt` say whether the turn was stopped, as `stopped`.
 - `/skills`, `/plugins`, `/undo`, `/save` and `/sessions` say the same in the terminal app and in `kestrel repl`.
 
 ### Fixed
+- **`/undo` no longer loses what you wrote while a command ran.** Kestrel cannot tell your changes from those of the command, so it undid both without a word. Now it names these files, keeps a copy of each in `.kestrel/undone/`, and `/redo` brings them back. The same goes for scripts that are rolled back.
+- **The model can commit when you start Kestrel in a subfolder of a repository, in a linked worktree or in a submodule.** The sandbox did not let commands write to the repository there. They still cannot change its settings and hooks, nor files outside of the folder you started in.
+- The sandbox also protects the Git settings and hooks of submodules, other worktrees, and repositories inside of your project. Until now it only did so for the project's own.
+- A reply that breaks off is tried again with every provider. With Gemini, Ollama and the Responses API of OpenAI, it was taken for the whole answer.
+- When a command reaches its time limit, the model is told how to give it more time. It was told that the network may be missing, and asked you for access that did not help.
+- When a long output or file is shortened, the model is told the right number of missing lines, and for a file which ones to read next.
+- The log of a background task is never written through a link that a command left in its place.
 - An MCP server on your computer that has crashed, or that is still stuck in a call after you stopped the turn, is started again at the next call. It used to stay unusable until you restarted Kestrel.
 - When Kestrel ends an MCP server, it also ends the programs that the server started.
 

@@ -147,7 +147,45 @@ fn read_file(args: &Value, ctx: &ToolContext, exact: bool) -> ToolOutput {
         return ToolOutput::ok(lines.collect::<String>());
     }
     let shown = &lines[start - 1..end.min(total).max(start - 1)];
-    ToolOutput::ok(truncate_output(&number_lines(shown, start), 32_000, 500))
+    ToolOutput::ok(numbered_with_gap(shown, start))
+}
+
+/// Numbers the lines. If there are too many to show, leaves some out in the middle, and says which.
+fn numbered_with_gap(lines: &[&str], first: usize) -> String {
+    const MAX_BYTES: usize = 32_000;
+    const MAX_LINES: usize = 500;
+    let all = number_lines(lines, first);
+    if all.len() <= MAX_BYTES && lines.len() <= MAX_LINES {
+        return all;
+    }
+    // As many whole lines as fit, from one end.
+    let fitting = |sizes: &mut dyn Iterator<Item = usize>, share: usize| {
+        let mut left = MAX_BYTES * share / 10;
+        sizes
+            .take(MAX_LINES * share / 10)
+            .take_while(|size| {
+                let fits = *size <= left;
+                left = left.saturating_sub(*size);
+                fits
+            })
+            .count()
+    };
+    // The number and the end of the line count too.
+    let sizes = || lines.iter().map(|line| line.len() + 8);
+    let head = fitting(&mut sizes(), 6);
+    let tail = fitting(&mut sizes().rev(), 4).min(lines.len() - head);
+    let gap = head..lines.len() - tail;
+    if head == 0 || gap.is_empty() {
+        // Single lines are too long.
+        return truncate_output(&all, MAX_BYTES, MAX_LINES);
+    }
+    let (from, to) = (first + gap.start, first + gap.end - 1);
+    format!(
+        "{}\n[... lines {from} to {to} are not shown. To see them, read this file with start_line {from} \
+         ...]\n\n{}",
+        number_lines(&lines[..gap.start], first),
+        number_lines(&lines[gap.end..], first + gap.end)
+    )
 }
 
 pub(crate) fn number_lines(lines: &[&str], first: usize) -> String {

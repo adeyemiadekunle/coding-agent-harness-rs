@@ -604,6 +604,10 @@ class KestrelClient:
     def undo(self) -> List[str]:
         return list(self.rpc("session.undo", {}).get("restored", []))
 
+    def redo(self) -> List[str]:
+        """Does again what `undo` took back last."""
+        return list(self.rpc("session.redo", {}).get("restored", []))
+
     def diff(self) -> List[str]:
         return list(self.rpc("session.diff", {}).get("diffs", []))
 

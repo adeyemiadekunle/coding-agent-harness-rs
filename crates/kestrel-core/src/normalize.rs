@@ -4,6 +4,7 @@ use crate::types::{CompletionRequest, ContentPart, Message, Role, ToolChoice};
 
 /// A normalized request ready for a specific provider adapter.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PreparedRequest {
     pub request: CompletionRequest,
     pub system_prompt: Option<String>,

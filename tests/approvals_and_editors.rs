@@ -91,9 +91,17 @@ fn a_command_gets_the_network_only_if_the_user_allows_it() {
 
     // Nobody to ask.
     // A program that waits for the network without a word.
-    let slow = json!({ "command": "sleep 5", "timeout_secs": 1 });
+    let slow = json!({ "command": "npm() { sleep 5; }; npm install", "timeout_secs": 1 });
     let out = h.execute_tool("bash", slow).content;
     assert!(out.contains("had no network"), "{out}");
+    // Another slow one, which only needs more time.
+    let slow = json!({ "command": "echo compiling; sleep 5", "timeout_secs": 1 });
+    let out = h.execute_tool("bash", slow).content;
+    assert!(!out.contains("network"), "{out}");
+    assert!(
+        out.contains("timeout_secs") && out.contains("task_start"),
+        "{out}"
+    );
 
     let nobody = Arc::new(kestrel::policy::AutoApprovalHandler { allow: false });
     let h = harness(dir.path(), PermissionMode::WorkspaceWrite, nobody);

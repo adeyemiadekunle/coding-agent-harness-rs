@@ -1,17 +1,21 @@
 use crate::llm::capabilities::ModelCapabilities;
 use crate::llm::normalize::PreparedRequest;
-use crate::llm::transport::{provider_error, HttpTransport, LlmError, SseReader};
+use crate::llm::transport::{
+    provider_error, stream_reply, HttpTransport, LlmError, ReplyEnd, SseReader,
+};
 use crate::llm::types::{
     parse_tool_arguments, CompletionResponse, ContentPart, Message, Role, StopReason, StreamEvent,
     TokenUsage, ToolCall, ToolChoice,
 };
 use crate::llm::LlmProvider;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Adapter for the OpenAI Responses API (`/v1/responses`), supporting reasoning
 /// summaries and `function_call` / `function_call_output` items.
+#[non_exhaustive]
 pub struct OpenAiResponsesProvider {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -147,10 +151,10 @@ impl OpenAiResponsesProvider {
             body.insert(
                 "tool_choice".into(),
                 match &req.tool_choice {
-                    ToolChoice::Auto => json!("auto"),
                     ToolChoice::None => json!("none"),
                     ToolChoice::Required => json!("required"),
                     ToolChoice::Specific(name) => json!({"type": "function", "name": name}),
+                    _ => json!("auto"),
                 },
             );
         }
@@ -323,6 +327,7 @@ impl LlmProvider for OpenAiResponsesProvider {
         let mut thinking_buf = String::new();
         let mut calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut completed_resp: Option<Value> = None;
+        let end = Cell::new(ReplyEnd::NotSeen);
         let mut usage = TokenUsage::default();
         let mut cb = on_event;
 
@@ -410,6 +415,7 @@ impl LlmProvider for OpenAiResponsesProvider {
                         .unwrap_or_else(|| LlmError::Transport("response failed".into())));
                 }
                 "response.completed" | "response.incomplete" => {
+                    end.set(ReplyEnd::Last);
                     if let Some(resp) = v.get("response") {
                         usage = parse_responses_usage(resp.get("usage"));
                         completed_resp = Some(resp.clone());
@@ -420,22 +426,23 @@ impl LlmProvider for OpenAiResponsesProvider {
             Ok(())
         };
 
-        self.transport.send_stream(
-            "POST",
+        stream_reply(
+            &*self.transport,
             &url,
             &header_refs,
-            Some(&body_bytes),
-            300,
-            &mut |chunk| {
-                for (ev, data) in sse.feed(chunk) {
+            &body_bytes,
+            &end,
+            &mut |piece| {
+                let events = match piece {
+                    Some(piece) => sse.feed(piece),
+                    None => sse.finish(),
+                };
+                for (ev, data) in events {
                     handle_event(ev, &data)?;
                 }
                 Ok(())
             },
         )?;
-        for (ev, data) in sse.finish() {
-            handle_event(ev, &data)?;
-        }
 
         let mut stopped_early = false;
         if let Some(resp) = completed_resp {

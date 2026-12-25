@@ -44,7 +44,7 @@ Settings that can start programs, change where requests go or loosen permissions
 
 ### It changed something it should not have
 
-`/undo` takes back the file changes of the last turn. It leaves files alone that you changed after it, and says so. To be asked before each change and command, use `/mode interactive`, or set `default_mode = "interactive"`.
+`/undo` takes back the file changes of the last turn. It leaves files alone that you changed after it, and says so. If a file changed while a command ran, Kestrel cannot tell whether that was the command or you. It takes the change back, names the file, and keeps a copy in `.kestrel/undone/`. `/redo` brings back what was undone last. To be asked before each change and command, use `/mode interactive`, or set `default_mode = "interactive"`.
 
 ### Still stuck?
 

@@ -712,14 +712,11 @@ client_id = "evil-client"
     // 6. Proactively refreshing an OAuthTokenBundle with no refresh_token fails cleanly.
     let mut no_rt = OAuthTokenBundle {
         access_token: "tok".into(),
-        refresh_token: None,
         expires_at_epoch_secs: Some(1),
         token_type: Some("Bearer".into()),
-        scope: None,
         token_endpoint: "https://auth.example.com/token".into(),
         client_id: "cid".into(),
-        client_secret: None,
-        resource: None,
+        ..Default::default()
     };
     assert!(kestrel::mcp::oauth::refresh_access_token(&DefaultHttpTransport, &mut no_rt).is_err());
 }

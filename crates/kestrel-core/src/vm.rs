@@ -7,13 +7,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What a tool answered to a script.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VmToolOutput {
     pub is_error: bool,
     pub content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A tool that a script found with `search_tools`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VmToolSearchHit {
     pub name: String,
     pub score: f64,
