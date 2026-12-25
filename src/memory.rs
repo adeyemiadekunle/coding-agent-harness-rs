@@ -10,6 +10,7 @@ static MEM_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum MemoryScope {
     #[default]
     Workspace,
@@ -43,6 +44,7 @@ impl MemoryScope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MemoryEntry {
     pub id: String,
     #[serde(default)]

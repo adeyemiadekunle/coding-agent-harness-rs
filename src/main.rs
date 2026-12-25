@@ -9,7 +9,7 @@ use kestrel::config::{HarnessConfig, ModelProfile, NO_MODEL};
 use kestrel::llm::capabilities::{compaction_threshold, ModelSpec, ProviderKind};
 use kestrel::llm::types::ContentPart;
 use kestrel::llm::{
-    has_provider_credentials, is_key_missing, list_provider_models, ClientOptions, LlmClient,
+    is_key_missing, list_provider_models, live_providers, ClientOptions, LlmClient,
 };
 use kestrel::mcp::McpServerConfig;
 use kestrel::memory::{MemoryScope, MemoryStore};
@@ -172,47 +172,27 @@ fn main() -> Result<()> {
             let mut policy = WorkspacePolicy::new(workspace.clone(), mode)?;
             policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
             policy.use_config(&config);
-            let checkpoints = Arc::new(kestrel::checkpoint::CheckpointManager::new());
-            let plan = Arc::new(std::sync::Mutex::new(Vec::new()));
             let (_, catalog) = ToolRegistry::with_catalog(
                 mode == PermissionMode::ReadOnly,
                 false,
                 config.build_custom_tools(),
             );
-            let ctx = kestrel::tools::ToolContext {
-                policy,
-                checkpoints,
-                plan,
-                subagent_runner: None,
-                catalog: Some(catalog),
-                vm_state: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-                memory: Arc::new(MemoryStore::new(&workspace)),
-                lsp: Arc::new(kestrel::intel::lsp::LspManager::new(
-                    workspace.clone(),
-                    config.lsp_servers.clone(),
-                )),
-                tasks: Arc::new(kestrel::tasks::BackgroundTaskManager::new(
-                    workspace.clone(),
-                )),
-                skills: Arc::new(
-                    kestrel::skills::SkillManager::discover(
-                        &workspace,
-                        &plugins_mgr.enabled_skill_dirs(),
-                    )
-                    .chosen(&config),
-                ),
-                depth: 0,
-                max_depth: 1,
-                gate: kestrel::tools::gate::ToolGate {
-                    hooks: Arc::new(kestrel::hooks::HookRunner::new(
-                        config.hooks.clone(),
-                        config.sandbox_passthrough_env.clone(),
-                    )),
-                    audit: Some(Arc::new(kestrel::hooks::AuditLogger::new(&workspace))),
-                    session_id: "exec-code".into(),
-                    verify_command: config.verify_command.clone(),
-                },
-            };
+            let mut ctx = kestrel::tools::ToolContext::new(policy);
+            ctx.catalog = Some(catalog);
+            ctx.lsp = Arc::new(kestrel::intel::lsp::LspManager::new(
+                workspace.clone(),
+                config.lsp_servers.clone(),
+            ));
+            let skill_dirs = plugins_mgr.enabled_skill_dirs();
+            let skills = kestrel::skills::SkillManager::discover(&workspace, &skill_dirs);
+            ctx.skills = Arc::new(skills.chosen(&config));
+            ctx.gate.hooks = Arc::new(kestrel::hooks::HookRunner::new(
+                config.hooks.clone(),
+                config.sandbox_passthrough_env.clone(),
+            ));
+            ctx.gate.audit = Some(Arc::new(kestrel::hooks::AuditLogger::new(&workspace)));
+            ctx.gate.session_id = "exec-code".into();
+            ctx.gate.verify_command = config.verify_command.clone();
             let tool = kestrel::codemode::tool::CodeExecuteTool;
             let out = kestrel::tools::Tool::execute(
                 &tool,
@@ -600,18 +580,7 @@ fn cmd_models(
     config: &HarnessConfig,
 ) {
     if live {
-        let targets: Vec<ProviderKind> = if let Some(raw) = spec_opt {
-            let p =
-                ProviderKind::from_prefix(raw).unwrap_or_else(|| ModelSpec::parse(raw).provider);
-            vec![p]
-        } else {
-            ProviderKind::all()
-                .iter()
-                .copied()
-                .filter(|p| has_provider_credentials(*p))
-                .collect()
-        };
-
+        let targets = live_providers(spec_opt);
         if targets.is_empty() {
             println!("No provider has an API key. Add one with `kestrel auth login <provider>`, or pass `kestrel models --live <provider>`.");
             return;

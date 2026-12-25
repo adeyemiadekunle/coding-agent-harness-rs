@@ -1,0 +1,301 @@
+//! MCP servers that run on this computer: starting them, talking to them, and replacing one that
+//! has stopped or is stuck.
+
+use super::{read_jsonrpc_message, write_jsonrpc_message};
+use crate::sandbox::is_secret_env_var;
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::io::BufReader;
+use std::ops::Deref;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+/// The most copies of one server that `copies` can ask for.
+pub(super) const MAX_COPIES: usize = 8;
+/// How long a server may take to say that it is there, after a request nobody waits for any more.
+const PING_LIMIT: Duration = Duration::from_secs(5);
+
+/// What it takes to start a server.
+pub(super) struct Launch {
+    name: String,
+    command: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    passthrough_env: Vec<String>,
+}
+
+impl Launch {
+    pub fn new(
+        name: &str,
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        passthrough_env: &[String],
+    ) -> Self {
+        Self {
+            name: name.into(),
+            command: command.into(),
+            args: args.to_vec(),
+            env: env.clone(),
+            passthrough_env: passthrough_env.to_vec(),
+        }
+    }
+
+    pub fn start(&self) -> Result<StdioSession> {
+        let mut cmd = Command::new(&self.command);
+        cmd.args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        cmd.env_clear();
+        for (k, v) in std::env::vars() {
+            if !is_secret_env_var(&k) || self.passthrough_env.contains(&k) {
+                cmd.env(k, v);
+            }
+        }
+        cmd.envs(&self.env);
+
+        // A Ctrl-C that only stops the turn must not reach the server.
+        crate::process::isolate_process_group(&mut cmd);
+        let mut child = cmd.spawn().with_context(|| {
+            let (name, command) = (&self.name, &self.command);
+            format!("failed spawning MCP server '{name}' ({command})")
+        })?;
+        let stdin = child.stdin.take().context("missing MCP stdin")?;
+        let mut stdout = BufReader::new(child.stdout.take().context("missing MCP stdout")?);
+        // Read on a thread, so that waiting for an answer can have an end.
+        let requests = Arc::new(Mutex::new(Some(HashMap::new())));
+        let use_content_length = Arc::new(AtomicBool::new(false));
+        let (open, saw_length) = (requests.clone(), use_content_length.clone());
+        std::thread::spawn(move || {
+            while let Ok((message, length)) = read_jsonrpc_message(&mut stdout) {
+                if length {
+                    saw_length.store(true, Ordering::Relaxed);
+                }
+                // A request of the server can have the same number as one of ours.
+                let id = message.get("id").and_then(Value::as_u64);
+                let id = id.filter(|_| message.get("method").is_none());
+                let mut open = open.lock().unwrap();
+                if let Some(Request::Waiting(sender)) = id.and_then(|id| open.as_mut()?.remove(&id))
+                {
+                    let _ = sender.send(message);
+                }
+            }
+            *open.lock().unwrap() = None;
+        });
+        Ok(StdioSession {
+            _group: crate::process::register_group(child.id()),
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            requests,
+            use_content_length,
+        })
+    }
+}
+
+/// A request without an answer so far.
+enum Request {
+    Waiting(mpsc::Sender<Value>),
+    /// Nobody waits any more, but the server may still be working on it.
+    Abandoned,
+}
+
+/// One running copy of a server.
+pub(super) struct StdioSession {
+    child: Mutex<Child>,
+    stdin: Mutex<ChildStdin>,
+    /// `None` once the server has stopped.
+    requests: Arc<Mutex<Option<HashMap<u64, Request>>>>,
+    use_content_length: Arc<AtomicBool>,
+    _group: crate::process::GroupRegistration,
+}
+
+impl Drop for StdioSession {
+    fn drop(&mut self) {
+        let child = self.child.get_mut().unwrap_or_else(|e| e.into_inner());
+        // `npx` and the like run the server as a program of their own.
+        crate::process::kill_tree(child);
+        let _ = child.wait();
+    }
+}
+
+impl StdioSession {
+    pub fn write(&self, message: &Value) -> Result<()> {
+        let use_cl = self.use_content_length.load(Ordering::Relaxed);
+        write_jsonrpc_message(&mut *self.stdin.lock().unwrap(), message, use_cl)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.requests.lock().unwrap().is_some()
+    }
+
+    /// No longer expects answers that nobody waits for.
+    pub fn forget_abandoned(&self) {
+        if let Some(requests) = self.requests.lock().unwrap().as_mut() {
+            requests.retain(|_, request| matches!(request, Request::Waiting(_)));
+        }
+    }
+
+    /// Whether it may be stuck: it owes an answer, and works on nothing that somebody waits for,
+    /// which could keep it from answering now.
+    fn is_doubtful(&self) -> bool {
+        let requests = self.requests.lock().unwrap();
+        requests.as_ref().is_some_and(|requests| {
+            let mut requests = requests.values();
+            requests.len() > 0 && requests.all(|request| matches!(request, Request::Abandoned))
+        })
+    }
+
+    /// Whether it still answers. A server need not answer a cancelled request, so only this tells
+    /// one that is stuck from one that is done.
+    fn answers(&self) -> bool {
+        // The client counts from 1.
+        let id = 0;
+        let ping = json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+        let answered = matches!(self.ask(id, &ping, Some(PING_LIMIT)), Ok(Some(_)));
+        if answered {
+            self.forget_abandoned();
+        }
+        answered
+    }
+
+    /// Sends a request and waits for its answer. Others can do so at the same time. `None` if it
+    /// takes longer than the limit.
+    pub fn ask(&self, id: u64, request: &Value, limit: Option<Duration>) -> Result<Option<Value>> {
+        let (sender, answer) = mpsc::channel();
+        match self.requests.lock().unwrap().as_mut() {
+            Some(requests) => requests.insert(id, Request::Waiting(sender)),
+            None => bail!("the MCP server has stopped"),
+        };
+        let sent = self.write(request);
+        let answer = match sent {
+            Ok(()) => crate::turn::receive(&answer, limit),
+            Err(_) => None,
+        };
+        if sent.is_ok() && answer.is_some() {
+            return Ok(answer);
+        }
+        let is_there = match self.requests.lock().unwrap().as_mut() {
+            Some(requests) => {
+                // Unless the answer has just come after all.
+                if let Some(request) = requests.get_mut(&id) {
+                    *request = Request::Abandoned;
+                }
+                true
+            }
+            None => false,
+        };
+        sent?;
+        if !is_there {
+            bail!("the MCP server has stopped");
+        }
+        let _ = self.write(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": id, "reason": "nobody waits for the answer any more" },
+        }));
+        if crate::turn::stopped() {
+            bail!("the user stopped the turn");
+        }
+        Ok(None)
+    }
+}
+
+/// A place for one copy of the server.
+#[derive(Default)]
+struct Slot {
+    session: Mutex<Option<Arc<StdioSession>>>,
+    /// How many requests use it, or wait until it is ready.
+    users: AtomicUsize,
+}
+
+/// A server and its copies.
+pub(super) struct StdioServer {
+    launch: Launch,
+    copies: usize,
+    slots: Mutex<Vec<Arc<Slot>>>,
+}
+
+/// A copy of the server, for as long as a request uses it.
+pub(super) struct InUse {
+    slot: Arc<Slot>,
+    session: Option<Arc<StdioSession>>,
+}
+
+impl Deref for InUse {
+    type Target = StdioSession;
+
+    fn deref(&self) -> &StdioSession {
+        self.session.as_ref().expect("set before it is handed out")
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.slot.users.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl StdioServer {
+    pub fn new(launch: Launch, copies: usize, first: Arc<StdioSession>) -> Self {
+        let slot = Slot {
+            session: Mutex::new(Some(first)),
+            users: AtomicUsize::new(0),
+        };
+        Self {
+            launch,
+            copies,
+            slots: Mutex::new(vec![Arc::new(slot)]),
+        }
+    }
+
+    /// The copy with the least to do. Starts another one if all are busy and there may be more,
+    /// and a new one in place of one that has stopped or is stuck. `prepare` gets those ready.
+    pub fn session(&self, prepare: impl Fn(&StdioSession) -> Result<()>) -> Result<InUse> {
+        let mut found = self.least_busy();
+        // Others who want this copy wait here until it is ready.
+        let slot = found.slot.clone();
+        let mut current = slot.session.lock().unwrap();
+        if crate::turn::stopped() {
+            bail!("the user stopped the turn");
+        }
+        let usable = current.as_ref().is_some_and(|session| {
+            session.is_alive() && (!session.is_doubtful() || session.answers())
+        });
+        if !usable {
+            if crate::turn::stopped() {
+                bail!("the user stopped the turn");
+            }
+            // Ends the old one first, which may hold a file or a port that the new one needs.
+            *current = None;
+            let session = Arc::new(self.launch.start()?);
+            prepare(&session).context("the MCP server had to be started again, and failed")?;
+            session.forget_abandoned();
+            *current = Some(session);
+        }
+        found.session = current.clone();
+        Ok(found)
+    }
+
+    fn least_busy(&self) -> InUse {
+        let mut slots = self.slots.lock().unwrap();
+        let users = |slot: &Arc<Slot>| slot.users.load(Ordering::Acquire);
+        let free = slots.iter().min_by_key(|slot| users(slot));
+        let slot = match free {
+            Some(slot) if users(slot) == 0 || slots.len() >= self.copies => slot.clone(),
+            _ => {
+                slots.push(Arc::default());
+                slots[slots.len() - 1].clone()
+            }
+        };
+        slot.users.fetch_add(1, Ordering::AcqRel);
+        InUse {
+            slot,
+            session: None,
+        }
+    }
+}

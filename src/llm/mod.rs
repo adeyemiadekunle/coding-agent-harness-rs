@@ -59,6 +59,7 @@ pub struct ClientOptions {
 
 /// Live model metadata returned by querying a provider's `/models` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct RemoteModelInfo {
     pub id: String,
     pub spec: String,
@@ -133,6 +134,7 @@ impl std::fmt::Debug for ClientOptions {
 /// Universal LLM client that normalizes requests for any model, handles streaming,
 /// and automatically falls back from native tool calling to XML/ReAct on models
 /// that reject or ignore native `tools`.
+#[non_exhaustive]
 pub struct LlmClient {
     pub spec: ModelSpec,
     pub capabilities: ModelCapabilities,
@@ -207,13 +209,8 @@ impl LlmClient {
             }
             ProviderKind::Command => Arc::new(CommandProvider::new(spec.model.clone())),
             ProviderKind::Mock => Arc::new(MockProvider::new(spec.model.clone())),
-            ProviderKind::OpenAi
-            | ProviderKind::DeepSeek
-            | ProviderKind::Xai
-            | ProviderKind::Nvidia
-            | ProviderKind::Meta
-            | ProviderKind::OpenRouter
-            | ProviderKind::OpenAiCompatible => Arc::new(OpenAiChatProvider::new(
+            // All others speak OpenAI's protocol.
+            _ => Arc::new(OpenAiChatProvider::new(
                 spec.provider,
                 base_url,
                 api_key,
@@ -477,6 +474,17 @@ pub fn has_provider_credentials(provider: ProviderKind) -> bool {
     }
 }
 
+/// The providers whose models to ask for: the one that the user named, with or without a model, or
+/// all that have a key.
+pub fn live_providers(named: Option<&str>) -> Vec<ProviderKind> {
+    if let Some(raw) = named {
+        let of_model = || ModelSpec::parse(raw).provider;
+        return vec![ProviderKind::from_prefix(raw).unwrap_or_else(of_model)];
+    }
+    let all = ProviderKind::all().iter().copied();
+    all.filter(|p| has_provider_credentials(*p)).collect()
+}
+
 /// Says where the key for this endpoint comes from, without revealing it or opening the system's
 /// credential store.
 pub fn key_source(provider: ProviderKind, base_url: &str) -> Option<String> {
@@ -533,6 +541,7 @@ fn saved_key_problem() -> &'static std::sync::Mutex<Option<String>> {
 
 /// What happened when a key was tried out.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum KeyCheck {
     /// The provider accepted it and offers these models.
     Accepted(Vec<RemoteModelInfo>),

@@ -26,6 +26,10 @@ path = "src/main.rs"
 name = "kestrel"
 path = "src/lib.rs"
 
+# Programs end types that they fill in with `..Default::default()`; see the documentation.
+[package.metadata.cargo-semver-checks.lints]
+constructible_struct_adds_field = "allow"
+
 [dependencies]
 anyhow = "1"
 base64 = "0.23"

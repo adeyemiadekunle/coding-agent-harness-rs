@@ -3,9 +3,9 @@ use crate::checkpoint::CheckpointManager;
 use crate::commands::CommandRegistry;
 use crate::intel::diagnostics::run_workspace_diagnostics;
 use crate::intel::repo_map::build_repo_map;
-use crate::llm::capabilities::{builtin_model_catalog, ModelSpec, ProviderKind};
-use crate::llm::types::ToolDefinition;
-use crate::llm::{has_provider_credentials, list_provider_models, ClientOptions};
+use crate::llm::capabilities::{builtin_model_catalog, ProviderKind};
+use crate::llm::types::{ContentPart, ToolDefinition};
+use crate::llm::{list_provider_models, live_providers, ClientOptions};
 use crate::mcp::{read_jsonrpc_message, write_jsonrpc_message};
 use crate::memory::{MemoryScope, MemoryStore};
 use crate::plugins::PluginManager;
@@ -19,7 +19,6 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -163,75 +162,48 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
         }
         let req_id = id.unwrap();
 
-        let resp = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "kestrel",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }
-            }),
-            "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+        let described = |d: ToolDefinition| {
+            json!({
+                "name": d.name,
+                "description": d.description,
+                "inputSchema": d.parameters,
+            })
+        };
+        let result = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "kestrel", "version": env!("CARGO_PKG_VERSION") }
+            })),
+            "ping" => Ok(json!({})),
             "tools/list" => {
-                let mut tools_list: Vec<Value> = harness
-                    .tools
-                    .definitions()
-                    .into_iter()
-                    .map(|d| {
-                        json!({
-                            "name": d.name,
-                            "description": d.description,
-                            "inputSchema": d.parameters,
-                        })
-                    })
-                    .collect();
+                let mut tools = harness.tools.definitions();
                 for extra in ["repo_map", "diagnostics"] {
-                    if !tools_list
-                        .iter()
-                        .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(extra))
-                    {
-                        if let Some(tool) = harness.catalog.get(extra) {
-                            let d = tool.definition();
-                            tools_list.push(json!({
-                                "name": d.name,
-                                "description": d.description,
-                                "inputSchema": d.parameters,
-                            }));
-                        }
+                    if !tools.iter().any(|tool| tool.name == extra) {
+                        tools.extend(harness.catalog.get(extra).map(|tool| tool.definition()));
                     }
                 }
-                tools_list.push(json!({
+                let mut tools: Vec<Value> = tools.into_iter().map(described).collect();
+                tools.push(json!({
                     "name": "agent_prompt",
                     "description": "Run a full multi-step coding agent prompt in the workspace.",
                     "inputSchema": {
                         "type": "object",
-                        "properties": {
-                            "prompt": { "type": "string" }
-                        },
+                        "properties": { "prompt": { "type": "string" } },
                         "required": ["prompt"]
                     }
                 }));
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": { "tools": tools_list }
-                })
+                Ok(json!({ "tools": tools }))
             }
             "tools/call" => {
-                let name = params.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                let name = text(&params, "name");
                 let args = params
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let (text, is_err) = if name == "agent_prompt" {
-                    let p = args.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
                     let sink = CollectingEventSink::default();
-                    match harness.run_prompt(p, Vec::new(), &sink) {
+                    match harness.run_prompt(text(&args, "prompt"), Vec::new(), &sink) {
                         Ok(reply) => (reply, false),
                         Err(e) => (format!("{e:#}"), true),
                     }
@@ -239,21 +211,11 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
                     let out = harness.execute_tool(name, args);
                     (out.content, out.is_error)
                 };
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{ "type": "text", "text": text }],
-                        "isError": is_err
-                    }
-                })
+                Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_err }))
             }
-            other => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32601, "message": format!("method not found: {other}") }
-            }),
+            other => Err(RpcError::unknown(other)),
         };
+        let resp = answer(&req_id, result);
 
         write_jsonrpc_message(&mut stdout, &resp, use_cl)?;
     }
@@ -261,13 +223,82 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
     Ok(())
 }
 
+/// Why a request failed. The servers send it in their own way.
+struct RpcError {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+type RpcResult = std::result::Result<Value, RpcError>;
+
+/// The codes of JSON-RPC, and those of Kestrel.
+const UNKNOWN_METHOD: i64 = -32601;
+const BAD_PARAMS: i64 = -32602;
+const FAILED: i64 = -32000;
+const NOT_FOUND: i64 = -32004;
+const BUSY: i64 = -32009;
+const NOT_RUN: i64 = -32010;
+
+impl RpcError {
+    fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    fn unknown(method: &str) -> Self {
+        Self::new(UNKNOWN_METHOD, format!("method not found: {method}"))
+    }
+}
+
+impl From<anyhow::Error> for RpcError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::new(FAILED, format!("{e:#}"))
+    }
+}
+
+/// The JSON-RPC answer to a request.
+fn answer(id: &Value, result: RpcResult) -> Value {
+    match result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err(e) => {
+            let mut error = json!({ "code": e.code, "message": e.message });
+            if let Some(data) = e.data {
+                error["data"] = data;
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "error": error })
+        }
+    }
+}
+
+fn optional_text<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
+    params.get(name).and_then(Value::as_str)
+}
+
+fn text<'a>(params: &'a Value, name: &str) -> &'a str {
+    optional_text(params, name).unwrap_or_default()
+}
+
+fn number(params: &Value, name: &str, default: u64) -> u64 {
+    params.get(name).and_then(Value::as_u64).unwrap_or(default)
+}
+
+fn flag(params: &Value, name: &str, default: bool) -> bool {
+    params.get(name).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn memory_scope(params: &Value) -> Option<MemoryScope> {
+    optional_text(params, "scope").and_then(MemoryScope::parse)
+}
+
 #[derive(Clone)]
 struct SharedRpcState {
     session_id: String,
     model: String,
     permission_mode: String,
-    workspace_root: PathBuf,
-    canonical_root: PathBuf,
     policy: WorkspacePolicy,
     skills: Arc<SkillManager>,
     plugins: Arc<PluginManager>,
@@ -282,8 +313,6 @@ impl SharedRpcState {
             session_id: harness.session.id.clone(),
             model: harness.client.spec.canonical_id(),
             permission_mode: harness.policy.mode.as_str().to_string(),
-            workspace_root: harness.policy.workspace_root.clone(),
-            canonical_root: harness.policy.canonical_root.clone(),
             policy: harness.policy.clone(),
             skills: harness.skills.clone(),
             plugins: harness.plugins.clone(),
@@ -344,394 +373,359 @@ fn reader_is_gone(output: &mut io::Stdout) -> bool {
 }
 
 /// Answers `session.stop` and `session.steer`, which act on the turn that is running.
-fn control_turn(control: &TurnControl, queue: &RpcQueue, method: &str, params: &Value) -> Value {
+fn control_turn(
+    control: &TurnControl,
+    queue: &RpcQueue,
+    method: &str,
+    params: &Value,
+) -> RpcResult {
     // The prompt may have been read just now and not have started yet.
     while !control.is_running() && queue.open.load(Ordering::Acquire) > 0 {
         std::thread::sleep(Duration::from_millis(2));
     }
     if method == "session.stop" {
         queue.stops.fetch_add(1, Ordering::AcqRel);
-        return json!({ "result": { "stopped": control.stop() } });
+        return Ok(json!({ "stopped": control.stop() }));
     }
-    match params
-        .get("message")
-        .and_then(|m| m.as_str())
-        .map(str::trim)
-    {
-        Some(text) if !text.is_empty() => {
-            json!({ "result": { "accepted": control.steer(text) } })
-        }
-        _ => {
-            json!({ "error": { "code": -32602, "message": "missing required param: message" } })
-        }
+    match text(params, "message").trim() {
+        "" => Err(RpcError::new(BAD_PARAMS, "missing required param: message")),
+        message => Ok(json!({ "accepted": control.steer(message) })),
     }
 }
 
-/// Dispatches thread-safe RPC methods that can execute both on the main loop and re-entrantly
-/// while `session.prompt` or `codemode.exec` is awaiting a host `tool.invoke` callback.
-/// The answer to `commands.expand`. Only prompts of MCP servers can have images.
-fn expanded_command(
-    (name, prompt, images): (String, String, Vec<crate::llm::types::ContentPart>),
-) -> Value {
-    let mut answer = json!({ "name": name, "prompt": prompt });
-    if !images.is_empty() {
-        answer["images"] = json!(images);
-    }
-    answer
+/// Answers the requests that need no turn, for every server. They can also be answered while
+/// `session.prompt` or `codemode.exec` waits for a tool of the host. `None` if it is not one of them.
+fn dispatch_shared_rpc(state: &SharedRpcState, method: &str, params: &Value) -> Option<RpcResult> {
+    let is_shared = SHARED_METHODS.contains(&method);
+    is_shared.then(|| answer_shared_rpc(state, method, params))
 }
 
-fn dispatch_shared_rpc(
-    state: &SharedRpcState,
-    req_id: &Value,
-    method: &str,
-    params: &Value,
-) -> Option<Value> {
+const SHARED_METHODS: &[&str] = &[
+    "harness.info",
+    "skills.list",
+    "skills.load",
+    "skills.read_resource",
+    "plugins.list",
+    "commands.list",
+    "commands.expand",
+    "memory.save",
+    "memory.search",
+    "memory.list",
+    "memory.delete",
+    "worktree.list",
+    "worktree.create",
+    "worktree.diff",
+    "worktree.merge",
+    "worktree.remove",
+    "models.list",
+    "session.diff",
+    "intel.repo_map",
+    "intel.diagnostics",
+    "bench.run",
+];
+
+fn answer_shared_rpc(state: &SharedRpcState, method: &str, params: &Value) -> RpcResult {
+    let root = &state.policy.canonical_root;
     if matches!(
         method,
         "worktree.create" | "worktree.merge" | "worktree.remove"
     ) {
-        let target = WorktreeManager::worktrees_dir(&state.canonical_root);
+        let target = WorktreeManager::worktrees_dir(root);
         if let Err(e) = state.policy.check_action(&ActionKind::WriteFile(target)) {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32000, "message": format!("{method} denied: {e}") }
-            }));
+            return Err(RpcError::new(FAILED, format!("{method} denied: {e}")));
         }
     }
-    let resp = match method {
+    Ok(match method {
         "harness.info" => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "version": env!("CARGO_PKG_VERSION"),
-                "session_id": state.session_id,
-                "model": state.model,
-                "permission_mode": state.permission_mode,
-                "workspace": state.workspace_root,
-            }
+            "version": env!("CARGO_PKG_VERSION"),
+            "session_id": state.session_id,
+            "model": state.model,
+            "permission_mode": state.permission_mode,
+            "workspace": state.policy.workspace_root,
         }),
         "skills.list" => {
-            let query = params.get("query").and_then(|s| s.as_str()).unwrap_or("");
+            let query = text(params, "query");
             let list = if query.trim().is_empty() {
                 state.skills.list()
             } else {
                 state.skills.search(query, 50)
             };
-            let items: Vec<Value> = list
-                .into_iter()
-                .map(|s| {
-                    json!({
-                        "name": s.meta.name,
-                        "description": s.meta.description,
-                        "source": s.source.label(),
-                        "globs": s.meta.globs,
-                        "triggers": s.meta.triggers,
-                        "tags": s.meta.tags,
-                    })
+            let items = list.into_iter().map(|s| {
+                json!({
+                    "name": s.meta.name,
+                    "description": s.meta.description,
+                    "source": s.source.label(),
+                    "globs": s.meta.globs,
+                    "triggers": s.meta.triggers,
+                    "tags": s.meta.tags,
                 })
-                .collect();
-            json!({ "jsonrpc": "2.0", "id": req_id, "result": { "skills": items } })
+            });
+            json!({ "skills": items.collect::<Vec<_>>() })
         }
         "skills.load" => {
-            let name = params.get("name").and_then(|s| s.as_str()).unwrap_or("");
-            let found = state.skills.get(name);
-            match found.map(|s| (s, state.skills.body(s))) {
-                Some((_, Err(e))) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": format!("{e:#}") }
-                }),
-                Some((s, Ok(body))) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "name": s.meta.name,
-                        "description": s.meta.description,
-                        "source": s.source.label(),
-                        "body": body,
-                        "resources": state.skills.list_resources(&s.meta.name).unwrap_or_default(),
-                    }
-                }),
-                None => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32004, "message": format!("skill '{name}' not found") }
-                }),
-            }
+            let name = text(params, "name");
+            let skill = state
+                .skills
+                .get(name)
+                .ok_or_else(|| RpcError::new(NOT_FOUND, format!("skill '{name}' not found")))?;
+            json!({
+                "name": skill.meta.name,
+                "description": skill.meta.description,
+                "source": skill.source.label(),
+                "body": state.skills.body(skill)?,
+                "resources": state.skills.list_resources(&skill.meta.name).unwrap_or_default(),
+            })
         }
         "skills.read_resource" => {
-            let name = params.get("name").and_then(|s| s.as_str()).unwrap_or("");
-            let path = params.get("path").and_then(|s| s.as_str()).unwrap_or("");
-            match state.skills.read_resource(name, path) {
-                Ok(content) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": { "content": content }
-                }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }),
-            }
+            let (name, path) = (text(params, "name"), text(params, "path"));
+            json!({ "content": state.skills.read_resource(name, path)? })
         }
         "plugins.list" => {
-            let items: Vec<Value> = state
-                .plugins
-                .list()
-                .into_iter()
-                .map(|p| {
-                    json!({
-                        "name": p.manifest.name,
-                        "version": p.manifest.version,
-                        "description": p.manifest.description,
-                        "scope": p.scope.label(),
-                        "enabled": p.enabled,
-                        "trust": p.trust.label(),
-                        "capabilities": p.manifest.capability_labels(),
-                    })
+            let items = state.plugins.list().into_iter().map(|p| {
+                json!({
+                    "name": p.manifest.name,
+                    "version": p.manifest.version,
+                    "description": p.manifest.description,
+                    "scope": p.scope.label(),
+                    "enabled": p.enabled,
+                    "trust": p.trust.label(),
+                    "capabilities": p.manifest.capability_labels(),
                 })
-                .collect();
-            json!({ "jsonrpc": "2.0", "id": req_id, "result": { "plugins": items } })
+            });
+            json!({ "plugins": items.collect::<Vec<_>>() })
         }
         "commands.list" => {
-            let items: Vec<Value> = state
-                .commands
-                .list()
-                .into_iter()
-                .map(|c| {
-                    json!({
-                        "name": c.name,
-                        "description": c.description,
-                        "source": c.source.label(),
-                    })
+            let items = state.commands.list().into_iter().map(|c| {
+                json!({
+                    "name": c.name,
+                    "description": c.description,
+                    "source": c.source.label(),
                 })
-                .collect();
-            json!({ "jsonrpc": "2.0", "id": req_id, "result": { "commands": items } })
+            });
+            json!({ "commands": items.collect::<Vec<_>>() })
         }
         "commands.expand" => {
-            let input = params.get("input").and_then(|s| s.as_str()).unwrap_or("");
-            match state.commands.expand_slash_input_with_parts(
-                input,
-                &state.skills,
-                Some(&state.workspace_root),
-            ) {
-                Ok(Some(expanded)) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": expanded_command(expanded)
-                }),
-                Ok(None) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32004, "message": format!("no command or skill matched '{input}'") }
-                }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": format!("{e:#}") }
-                }),
+            let input = text(params, "input");
+            let expanded =
+                state
+                    .commands
+                    .expand_slash_input_with_parts(input, &state.skills, Some(root))?;
+            let Some((name, prompt, images)) = expanded else {
+                let message = format!("no command or skill matched '{input}'");
+                return Err(RpcError::new(NOT_FOUND, message));
+            };
+            let mut result = json!({ "name": name, "prompt": prompt });
+            // Only prompts of MCP servers can have images.
+            if !images.is_empty() {
+                result["images"] = json!(images);
             }
+            result
         }
         "memory.save" => {
-            let content = params.get("content").and_then(|s| s.as_str()).unwrap_or("");
-            let key = params
-                .get("key")
-                .and_then(|s| s.as_str())
-                .map(ToString::to_string);
-            let tags: Vec<String> = params
-                .get("tags")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let scope = params
-                .get("scope")
-                .and_then(|s| s.as_str())
-                .and_then(MemoryScope::parse)
-                .unwrap_or(MemoryScope::Workspace);
-            let importance = params
-                .get("importance")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(3) as u8;
-            match state.memory.save(content, key, tags, scope, importance) {
-                Ok(entry) => json!({ "jsonrpc": "2.0", "id": req_id, "result": entry }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }),
-            }
+            let tags = params.get("tags").and_then(Value::as_array);
+            let tags = tags.into_iter().flatten();
+            let tags = tags.filter_map(|tag| tag.as_str().map(ToString::to_string));
+            json!(state.memory.save(
+                text(params, "content"),
+                optional_text(params, "key").map(ToString::to_string),
+                tags.collect(),
+                memory_scope(params).unwrap_or(MemoryScope::Workspace),
+                number(params, "importance", 3) as u8,
+            )?)
         }
         "memory.search" => {
-            let query = params.get("query").and_then(|s| s.as_str()).unwrap_or("");
-            let scope = params
-                .get("scope")
-                .and_then(|s| s.as_str())
-                .and_then(MemoryScope::parse);
-            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-            let hits: Vec<Value> = state
-                .memory
-                .search(query, scope, &[], limit)
-                .into_iter()
-                .map(|(entry, score)| json!({ "entry": entry, "score": score }))
-                .collect();
-            json!({ "jsonrpc": "2.0", "id": req_id, "result": { "hits": hits } })
+            let limit = number(params, "limit", 10) as usize;
+            let (query, scope) = (text(params, "query"), memory_scope(params));
+            let hits = state.memory.search(query, scope, &[], limit).into_iter();
+            let hits = hits.map(|(entry, score)| json!({ "entry": entry, "score": score }));
+            json!({ "hits": hits.collect::<Vec<_>>() })
         }
-        "memory.list" => {
-            let scope = params
-                .get("scope")
-                .and_then(|s| s.as_str())
-                .and_then(MemoryScope::parse);
-            let entries = state.memory.list(scope);
-            json!({ "jsonrpc": "2.0", "id": req_id, "result": { "entries": entries } })
-        }
+        "memory.list" => json!({ "entries": state.memory.list(memory_scope(params)) }),
         "memory.delete" => {
-            let id_or_key = params
-                .get("id_or_key")
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            let scope = params
-                .get("scope")
-                .and_then(|s| s.as_str())
-                .and_then(MemoryScope::parse);
-            match state.memory.delete(id_or_key, scope) {
-                Ok(deleted) => {
-                    json!({ "jsonrpc": "2.0", "id": req_id, "result": { "deleted": deleted } })
-                }
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }),
-            }
+            let which = text(params, "id_or_key");
+            json!({ "deleted": state.memory.delete(which, memory_scope(params))? })
         }
-        "worktree.list" => match WorktreeManager::list(&state.canonical_root) {
-            Ok(wts) => {
-                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "worktrees": wts } })
-            }
-            Err(e) => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32000, "message": e.to_string() }
-            }),
-        },
-        "worktree.create" => {
-            let label = params.get("label").and_then(|s| s.as_str());
-            let base = params.get("base").and_then(|s| s.as_str());
-            match WorktreeManager::create(&state.canonical_root, label, base) {
-                Ok(wt) => json!({ "jsonrpc": "2.0", "id": req_id, "result": wt }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }),
-            }
-        }
-        "worktree.diff" => {
-            let id = params.get("id").and_then(|s| s.as_str()).unwrap_or("");
-            match WorktreeManager::diff(&state.canonical_root, id) {
-                Ok(diff) => {
-                    json!({ "jsonrpc": "2.0", "id": req_id, "result": { "diff": diff } })
-                }
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }),
-            }
-        }
-        "worktree.merge" => {
-            let id = params.get("id").and_then(|s| s.as_str()).unwrap_or("");
-            let cleanup = params
-                .get("cleanup")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            match WorktreeManager::merge_into_workspace(&state.canonical_root, id, cleanup) {
-                Ok(out) => json!({ "jsonrpc": "2.0", "id": req_id, "result": out }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }),
-            }
-        }
+        "worktree.list" => json!({ "worktrees": WorktreeManager::list(root)? }),
+        "worktree.create" => json!(WorktreeManager::create(
+            root,
+            optional_text(params, "label"),
+            optional_text(params, "base"),
+        )?),
+        "worktree.diff" => json!({ "diff": WorktreeManager::diff(root, text(params, "id"))? }),
+        "worktree.merge" => json!(WorktreeManager::merge_into_workspace(
+            root,
+            text(params, "id"),
+            flag(params, "cleanup", true),
+        )?),
         "worktree.remove" => {
-            let id = params.get("id").and_then(|s| s.as_str()).unwrap_or("");
-            let force = params
-                .get("force")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            match WorktreeManager::remove(&state.canonical_root, id, force) {
-                Ok(()) => {
-                    json!({ "jsonrpc": "2.0", "id": req_id, "result": { "removed": id } })
-                }
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }),
-            }
+            let id = text(params, "id");
+            WorktreeManager::remove(root, id, flag(params, "force", true))?;
+            json!({ "removed": id })
         }
         "models.list" => {
-            let provider_filter = params
-                .get("provider")
-                .and_then(|s| s.as_str())
-                .and_then(ProviderKind::from_prefix);
-            let items: Vec<Value> = builtin_model_catalog()
-                .into_iter()
-                .filter(|e| provider_filter.is_none_or(|p| e.provider == p))
-                .map(|e| {
-                    json!({
-                        "spec": e.spec,
-                        "provider": e.provider.as_str(),
-                        "family": e.family,
-                        "context_window": e.context_window,
-                        "notes": e.notes,
-                    })
+            let provider = optional_text(params, "provider").and_then(ProviderKind::from_prefix);
+            let items = builtin_model_catalog().into_iter();
+            let items = items.filter(|e| provider.is_none_or(|p| e.provider == p));
+            let items = items.map(|e| {
+                json!({
+                    "spec": e.spec,
+                    "provider": e.provider.as_str(),
+                    "family": e.family,
+                    "context_window": e.context_window,
+                    "notes": e.notes,
                 })
-                .collect();
-            json!({ "jsonrpc": "2.0", "id": req_id, "result": { "models": items } })
+            });
+            json!({ "models": items.collect::<Vec<_>>() })
         }
-        "session.diff" => {
-            let diffs = state.checkpoints.diff_current_vs_last_turn();
-            json!({ "jsonrpc": "2.0", "id": req_id, "result": { "diffs": diffs } })
-        }
+        "session.diff" => json!({ "diffs": state.checkpoints.diff_current_vs_last_turn() }),
         "intel.repo_map" => {
-            let query = params.get("query").and_then(|s| s.as_str());
-            let max_tokens = params
-                .get("max_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(1024) as usize;
-            let map = build_repo_map(&state.canonical_root, query, max_tokens);
-            json!({ "jsonrpc": "2.0", "id": req_id, "result": { "repo_map": map } })
+            let max_tokens = number(params, "max_tokens", 1024) as usize;
+            let map = build_repo_map(root, optional_text(params, "query"), max_tokens);
+            json!({ "repo_map": map })
         }
         "intel.diagnostics" => {
-            let cmd = params.get("command").and_then(|s| s.as_str());
-            match run_workspace_diagnostics(&state.policy, cmd) {
-                Ok(rep) => json!({ "jsonrpc": "2.0", "id": req_id, "result": rep }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }),
-            }
+            let command = optional_text(params, "command");
+            json!(run_workspace_diagnostics(&state.policy, command)?)
         }
         "bench.run" => {
-            let iters = params
-                .get("iterations")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(20) as usize;
-            let rep = crate::bench::run_benchmark_suite(iters, 350, 85);
-            json!({ "jsonrpc": "2.0", "id": req_id, "result": rep })
+            let iterations = number(params, "iterations", 20) as usize;
+            json!(crate::bench::run_benchmark_suite(iterations, 350, 85))
         }
-        _ => return None,
+        other => return Err(RpcError::unknown(other)),
+    })
+}
+
+/// What to send to the model for the `prompt` of a request: a `/command` stands for its text.
+fn prompt_of(
+    harness: &AgentHarness,
+    params: &Value,
+) -> std::result::Result<(String, Vec<ContentPart>), RpcError> {
+    let raw = text(params, "prompt");
+    if flag(params, "expand_commands", true) && raw.trim().starts_with('/') {
+        let root = Some(harness.policy.canonical_root.as_path());
+        let expanded =
+            harness
+                .commands
+                .expand_slash_input_with_parts(raw, &harness.skills, root)?;
+        if let Some((_, prompt, images)) = expanded {
+            return Ok((prompt, images));
+        }
+    }
+    Ok((raw.to_string(), Vec::new()))
+}
+
+/// The result of a turn.
+fn turn_result(harness: &AgentHarness, reply: String) -> Value {
+    json!({
+        "reply": reply,
+        "stopped": harness.was_stopped,
+        "usage": harness.session.total_usage,
+        "estimated_cost_usd": harness.session.total_cost_usd,
+        "turns_completed": harness.session.turns_completed,
+        "session_id": harness.session.id,
+    })
+}
+
+/// Answers the requests that change the session. They run one after another.
+fn answer_session_rpc(
+    harness: &mut AgentHarness,
+    method: &str,
+    params: Value,
+    sink: &dyn EventSink,
+    in_flight: &AtomicBool,
+) -> RpcResult {
+    Ok(match method {
+        "session.prompt" => {
+            let (prompt, images) = prompt_of(harness, &params)?;
+            let ran = {
+                let _guard = InFlightGuard::new(in_flight);
+                harness.run_prompt(&prompt, images, sink)
+            };
+            let unsent = harness.control.take_unsent();
+            match ran {
+                Ok(reply) => {
+                    let mut result = turn_result(harness, reply);
+                    result["unsent"] = json!(unsent);
+                    result
+                }
+                Err(e) => {
+                    let mut error = RpcError::from(e);
+                    error.data = Some(json!({ "unsent": unsent }));
+                    return Err(error);
+                }
+            }
+        }
+        "session.switch_model" => {
+            let given = |name: &str| optional_text(&params, name).map(ToString::to_string);
+            let (spec, base_url, api_key) =
+                (text(&params, "model"), given("base_url"), given("api_key"));
+            let (resolved, mut opts) = match &harness.harness_config {
+                Some(config) => config.resolve_model_and_options(spec, base_url, api_key, None),
+                None => {
+                    let opts = ClientOptions {
+                        base_url,
+                        api_key,
+                        ..Default::default()
+                    };
+                    (spec.to_string(), opts)
+                }
+            };
+            harness.client.share_connection(&resolved, &mut opts);
+            let caps = harness.switch_model(&resolved, opts)?;
+            json!({
+                "model": harness.client.spec.canonical_id(),
+                "context_window": caps.context_window,
+                "base_url": harness.client.base_url_override,
+            })
+        }
+        // There are no execution modes any more. Older clients may still set one.
+        "session.set_execution_mode" => json!({}),
+        "session.undo" => json!({ "restored": harness.checkpoints.undo_last_turn()? }),
+        "codemode.exec" => {
+            let _guard = InFlightGuard::new(in_flight);
+            let out = harness.execute_code(params);
+            json!({ "content": out.content, "is_error": out.is_error })
+        }
+        other => return Err(RpcError::unknown(other)),
+    })
+}
+
+/// Adds a tool that runs in the program that started Kestrel.
+fn register_host_tool(
+    harness: &mut AgentHarness,
+    params: &Value,
+    bridge: &Arc<RpcCallbackBridge>,
+) -> RpcResult {
+    let name = text(params, "name").trim().to_string();
+    if name.is_empty() {
+        return Err(RpcError::new(BAD_PARAMS, "missing required param: name"));
+    }
+    let parameters = params.get("parameters").cloned();
+    // A read-only tool skips approval, so the host has to say so explicitly.
+    let read_only = flag(params, "read_only", false);
+    harness.add_extra_tool(Arc::new(RpcCallbackTool {
+        def: ToolDefinition {
+            name: name.clone(),
+            description: text(params, "description").to_string(),
+            parameters: parameters.unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+        },
+        read_only,
+        bridge: bridge.clone(),
+    }));
+    Ok(json!({ "registered": name, "read_only": read_only }))
+}
+
+/// Why a request that changes the session is not answered while a turn runs.
+fn refused_now(method: &str) -> RpcError {
+    let hint = match method {
+        "session.prompt" | "session.switch_model" => " (pass \"queue\": true to run it afterwards)",
+        "session.undo" | "tools.register" | "codemode.exec" => "",
+        _ => return RpcError::unknown(method),
     };
-    Some(resp)
+    let message = format!(
+        "cannot invoke '{method}' re-entrantly while a prompt or code execution is in flight{hint}"
+    );
+    RpcError::new(BUSY, message)
 }
 
 /// Runs the bidirectional JSON-RPC 2.0 control plane over stdio (used by Node/TS & Python SDKs).
@@ -773,9 +767,8 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                     let (control, queue) = (control.clone(), queue_reader.clone());
                     let (out, method) = (stdout_reader.clone(), method.to_string());
                     std::thread::spawn(move || {
-                        let mut resp = control_turn(&control, &queue, &method, &params);
-                        resp["jsonrpc"] = json!("2.0");
-                        resp["id"] = req_id;
+                        let result = control_turn(&control, &queue, &method, &params);
+                        let resp = answer(&req_id, result);
                         let mut g = out.lock().unwrap();
                         let _ = write_jsonrpc_message(&mut *g, &resp, use_cl);
                     });
@@ -788,43 +781,9 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                         let snap = shared_reader.read().unwrap().clone();
                         let out = stdout_reader.clone();
                         std::thread::spawn(move || {
-                            let resp = dispatch_shared_rpc(&snap, &req_id, &method, &params)
-                                .unwrap_or_else(|| {
-                                    let is_session_mutator = matches!(
-                                        method.as_str(),
-                                        "session.prompt"
-                                            | "session.switch_model"
-                                            | "session.undo"
-                                            | "tools.register"
-                                            | "codemode.exec"
-                                    );
-                                    let hint = match method.as_str() {
-                                        "session.prompt"
-                                        | "session.switch_model" => {
-                                            " (pass \"queue\": true to run it afterwards)"
-                                        }
-                                        _ => "",
-                                    };
-                                    if is_session_mutator {
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": req_id,
-                                            "error": {
-                                                "code": -32009,
-                                                "message": format!("cannot invoke '{method}' re-entrantly while a prompt or code execution is in flight{hint}")
-                                            }
-                                        })
-                                    } else {
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": req_id,
-                                            "error": {
-                                                "code": -32601,
-                                                "message": format!("method not found: {method}")
-                                            }
-                                        })
-                                    }
-                                });
+                            let result = dispatch_shared_rpc(&snap, &method, &params);
+                            let result = result.unwrap_or_else(|| Err(refused_now(&method)));
+                            let resp = answer(&req_id, result);
                             let mut g = out.lock().unwrap();
                             let _ = write_jsonrpc_message(&mut *g, &resp, use_cl);
                         });
@@ -881,196 +840,23 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
 
         *shared_state.write().unwrap() = SharedRpcState::from_harness(harness);
 
-        let resp = if let Some(shared_resp) = {
-            let snap = shared_state.read().unwrap().clone();
-            dispatch_shared_rpc(&snap, &req_id, method, &params)
-        } {
-            shared_resp
+        let snap = shared_state.read().unwrap().clone();
+        let was_stopped = || stops != queue.stops.load(Ordering::Acquire);
+        let result = if let Some(shared) = dispatch_shared_rpc(&snap, method, &params) {
+            shared
+        } else if method == "session.prompt" && params["queue"] == true && was_stopped() {
+            let why = "not run: the turn it was waiting for was stopped";
+            Err(RpcError::new(NOT_RUN, why))
+        } else if method == "tools.register" {
+            register_host_tool(harness, &params, &bridge)
         } else {
-            match method {
-                "session.prompt"
-                    if params["queue"] == true && stops != queue.stops.load(Ordering::Acquire) =>
-                {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32010, "message": "not run: the turn it was waiting for was stopped" }
-                    })
-                }
-                "session.prompt" => {
-                    let raw_prompt = params.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
-                    let expand_cmds = params
-                        .get("expand_commands")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    let (prompt, extra_parts) = if expand_cmds && raw_prompt.trim().starts_with('/')
-                    {
-                        match harness.commands.expand_slash_input_with_parts(
-                            raw_prompt,
-                            &harness.skills,
-                            Some(&harness.policy.canonical_root),
-                        ) {
-                            Ok(Some((_, exp, imgs))) => (exp, imgs),
-                            Ok(None) => (raw_prompt.to_string(), Vec::new()),
-                            Err(e) => {
-                                let err_resp = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "error": { "code": -32000, "message": format!("{e:#}") }
-                                });
-                                let mut out = stdout.lock().unwrap();
-                                let _ = write_jsonrpc_message(&mut *out, &err_resp, use_cl);
-                                continue;
-                            }
-                        }
-                    } else {
-                        (raw_prompt.to_string(), Vec::new())
-                    };
-                    let sink = StdioJsonRpcSink {
-                        out: stdout.clone(),
-                        use_content_length: use_cl,
-                    };
-                    let run_res = {
-                        let _guard = InFlightGuard::new(&in_flight);
-                        harness.run_prompt(&prompt, extra_parts, &sink)
-                    };
-                    let unsent = harness.control.take_unsent();
-                    match run_res {
-                        Ok(reply) => json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "reply": reply,
-                                "stopped": harness.was_stopped,
-                                "unsent": unsent,
-                                "usage": harness.session.total_usage,
-                                "estimated_cost_usd": harness.session.total_cost_usd,
-                                "turns_completed": harness.session.turns_completed,
-                                "session_id": harness.session.id,
-                            }
-                        }),
-                        Err(e) => json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": { "code": -32000, "message": format!("{e:#}"), "data": { "unsent": unsent } }
-                        }),
-                    }
-                }
-                "tools.register" => {
-                    let name = params
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    let description = params
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let parameters = params
-                        .get("parameters")
-                        .cloned()
-                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                    // A read-only tool skips approval, so the host has to say so explicitly.
-                    let read_only = params
-                        .get("read_only")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    if name.is_empty() {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": { "code": -32602, "message": "missing required param: name" }
-                        })
-                    } else {
-                        let tool = Arc::new(RpcCallbackTool {
-                            def: ToolDefinition {
-                                name: name.clone(),
-                                description,
-                                parameters,
-                            },
-                            read_only,
-                            bridge: bridge.clone(),
-                        });
-                        harness.add_extra_tool(tool);
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": { "registered": name, "read_only": read_only }
-                        })
-                    }
-                }
-                "session.switch_model" => {
-                    let spec = params.get("model").and_then(|s| s.as_str()).unwrap_or("");
-                    let req_base_url = params
-                        .get("base_url")
-                        .and_then(|s| s.as_str())
-                        .map(ToString::to_string);
-                    let req_api_key = params
-                        .get("api_key")
-                        .and_then(|s| s.as_str())
-                        .map(ToString::to_string);
-                    let (resolved, mut opts) = if let Some(ref cfg) = harness.harness_config {
-                        cfg.resolve_model_and_options(spec, req_base_url, req_api_key, None)
-                    } else {
-                        (
-                            spec.to_string(),
-                            ClientOptions {
-                                base_url: req_base_url,
-                                api_key: req_api_key,
-                                ..Default::default()
-                            },
-                        )
-                    };
-                    harness.client.share_connection(&resolved, &mut opts);
-                    match harness.switch_model(&resolved, opts) {
-                        Ok(caps) => json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "model": harness.client.spec.canonical_id(),
-                                "context_window": caps.context_window,
-                                "base_url": harness.client.base_url_override,
-                            }
-                        }),
-                        Err(e) => json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": { "code": -32000, "message": e.to_string() }
-                        }),
-                    }
-                }
-                // There are no execution modes any more. Older clients may still set one.
-                "session.set_execution_mode" => {
-                    json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })
-                }
-                "session.undo" => match harness.checkpoints.undo_last_turn() {
-                    Ok(files) => {
-                        json!({ "jsonrpc": "2.0", "id": req_id, "result": { "restored": files } })
-                    }
-                    Err(e) => {
-                        json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32000, "message": e.to_string() } })
-                    }
-                },
-                "codemode.exec" => {
-                    let out = {
-                        let _guard = InFlightGuard::new(&in_flight);
-                        harness.execute_code(params)
-                    };
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": { "content": out.content, "is_error": out.is_error }
-                    })
-                }
-                other => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32601, "message": format!("method not found: {other}") }
-                }),
-            }
+            let sink = StdioJsonRpcSink {
+                out: stdout.clone(),
+                use_content_length: use_cl,
+            };
+            answer_session_rpc(harness, method, params, &sink, &in_flight)
         };
+        let resp = answer(&req_id, result);
 
         let mut g = stdout.lock().unwrap();
         write_jsonrpc_message(&mut *g, &resp, use_cl)?;
@@ -1086,61 +872,12 @@ pub fn handle_jsonrpc_line(harness: &mut AgentHarness, line: &str) -> Option<Str
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    let resp = match method {
-        "harness.info" => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "session_id": harness.session.id,
-                "model": harness.client.spec.canonical_id(),
-                "permission_mode": harness.policy.mode.as_str(),
-                "workspace": harness.policy.workspace_root,
-            }
-        }),
-        "session.prompt" => {
-            let prompt = params.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
-            let sink = crate::agent::CollectingEventSink::default();
-            match harness.run_prompt(prompt, Vec::new(), &sink) {
-                Ok(reply) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "reply": reply,
-                        "usage": harness.session.total_usage,
-                        "session_id": harness.session.id,
-                    }
-                }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": format!("{e:#}") }
-                }),
-            }
-        }
-        "codemode.exec" => {
-            let out = harness.execute_code(params);
-            json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "content": out.content, "is_error": out.is_error }
-            })
-        }
-        "intel.repo_map" => {
-            let query = params.get("query").and_then(|s| s.as_str());
-            let max_tokens = params
-                .get("max_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(1024) as usize;
-            let map = build_repo_map(&harness.policy.canonical_root, query, max_tokens);
-            json!({ "jsonrpc": "2.0", "id": req_id, "result": { "repo_map": map } })
-        }
-        other => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": { "code": -32601, "message": format!("method not found: {other}") }
-        }),
-    };
-    serde_json::to_string(&resp).ok()
+    let state = SharedRpcState::from_harness(harness);
+    let result = dispatch_shared_rpc(&state, method, &params).unwrap_or_else(|| {
+        let sink = CollectingEventSink::default();
+        answer_session_rpc(harness, method, params, &sink, &AtomicBool::new(false))
+    });
+    serde_json::to_string(&answer(&req_id, result)).ok()
 }
 
 /// Pure HTTP daemon request router (testable in-memory without binding sockets).
@@ -1152,302 +889,90 @@ pub fn handle_http_daemon_request(
     body: &[u8],
 ) -> (u16, &'static str, String) {
     let (clean_path, query) = path.split_once('?').unwrap_or((path, ""));
-    match (method, clean_path) {
-        ("GET", "/health") => (
-            200,
-            "application/json",
-            json!({
-                "status": "ok",
-                "model": harness.client.spec.canonical_id(),
-                "session_id": harness.session.id,
-            })
-            .to_string(),
-        ),
-        ("GET", "/v1/models") => {
-            let is_live = query
-                .split('&')
-                .any(|kv| kv == "live=true" || kv == "live=1");
-            if is_live {
-                let show_all = query.split('&').any(|kv| kv == "all=true" || kv == "all=1");
-                let provider_opt = query
-                    .split('&')
-                    .find_map(|kv| kv.strip_prefix("provider="))
-                    .filter(|s| !s.is_empty());
-                let targets: Vec<ProviderKind> = if let Some(raw) = provider_opt {
-                    vec![ProviderKind::from_prefix(raw)
-                        .unwrap_or_else(|| ModelSpec::parse(raw).provider)]
-                } else {
-                    ProviderKind::all()
-                        .iter()
-                        .copied()
-                        .filter(|p| has_provider_credentials(*p))
-                        .collect()
-                };
-                let mut live_items = Vec::new();
-                for prov in targets {
-                    if let Ok(models) = list_provider_models(prov, &ClientOptions::default()) {
-                        live_items
-                            .extend(models.into_iter().filter(|m| show_all || m.coding_suitable));
-                    }
-                }
-                (
-                    200,
-                    "application/json",
-                    json!({ "live": true, "models": live_items }).to_string(),
-                )
-            } else {
-                let items: Vec<Value> = builtin_model_catalog()
-                    .into_iter()
-                    .map(|e| {
-                        json!({
-                            "spec": e.spec,
-                            "provider": e.provider.as_str(),
-                            "family": e.family,
-                            "context_window": e.context_window,
-                            "notes": e.notes
-                        })
-                    })
-                    .collect();
-                (
-                    200,
-                    "application/json",
-                    json!({ "models": items }).to_string(),
-                )
-            }
+    let args = || serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    // The requests that all servers share.
+    let shared = match (method, clean_path) {
+        ("GET", "/v1/skills") => Some(("skills.list", json!({}))),
+        ("GET", "/v1/plugins") => Some(("plugins.list", json!({}))),
+        ("GET", "/v1/commands") => Some(("commands.list", json!({}))),
+        ("POST", "/v1/commands/expand") => Some(("commands.expand", args())),
+        ("GET", "/v1/memory") => Some(("memory.list", json!({}))),
+        ("POST", "/v1/memory") => Some(("memory.save", args())),
+        ("GET", "/v1/worktrees") => Some(("worktree.list", json!({}))),
+        ("POST", "/v1/repo-map") => Some(("intel.repo_map", args())),
+        ("GET", "/v1/models") if !query.split('&').any(|kv| is_on(kv, "live")) => {
+            Some(("models.list", json!({})))
         }
-        ("POST", "/v1/codemode") => {
-            let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-            let out = harness.execute_code(args);
-            (
-                if out.is_error { 400 } else { 200 },
-                "application/json",
-                json!({ "is_error": out.is_error, "content": out.content }).to_string(),
-            )
-        }
-        ("POST", "/v1/repo-map") => {
-            let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-            let query = args.get("query").and_then(|s| s.as_str());
-            let max_tokens = args
-                .get("max_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(1024) as usize;
-            let map = build_repo_map(&harness.policy.canonical_root, query, max_tokens);
+        _ => None,
+    };
+    if let Some((method, params)) = shared {
+        let state = SharedRpcState::from_harness(harness);
+        return match answer_shared_rpc(&state, method, &params) {
+            Ok(result) => (200, "application/json", result.to_string()),
+            Err(e) if e.code == NOT_FOUND => http_error(404, &e.message),
+            Err(e) if method == "worktree.list" => http_error(500, &e.message),
+            Err(e) => http_error(400, &e.message),
+        };
+    }
+    let (status, result) = match (method, clean_path) {
+        ("GET", "/health") => {
+            let model = harness.client.spec.canonical_id();
+            let session = &harness.session.id;
             (
                 200,
-                "application/json",
-                json!({ "repo_map": map }).to_string(),
+                json!({ "status": "ok", "model": model, "session_id": session }),
+            )
+        }
+        ("GET", "/v1/models") => {
+            let show_all = query.split('&').any(|kv| is_on(kv, "all"));
+            let provider = query.split('&').find_map(|kv| kv.strip_prefix("provider="));
+            let models = live_providers(provider.filter(|p| !p.is_empty())).into_iter();
+            let models =
+                models.filter_map(|p| list_provider_models(p, &ClientOptions::default()).ok());
+            let models = models.flatten().filter(|m| show_all || m.coding_suitable);
+            let models: Vec<_> = models.collect();
+            (200, json!({ "live": true, "models": models }))
+        }
+        ("POST", "/v1/codemode") => {
+            let out = harness.execute_code(args());
+            let status = if out.is_error { 400 } else { 200 };
+            (
+                status,
+                json!({ "is_error": out.is_error, "content": out.content }),
             )
         }
         ("POST", "/v1/prompt") => {
-            let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-            let raw_prompt = args.get("prompt").and_then(|s| s.as_str()).unwrap_or("");
-            let expand_cmds = args
-                .get("expand_commands")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let (prompt, extra_parts) = if expand_cmds && raw_prompt.trim().starts_with('/') {
-                match harness.commands.expand_slash_input_with_parts(
-                    raw_prompt,
-                    &harness.skills,
-                    Some(&harness.policy.canonical_root),
-                ) {
-                    Ok(Some((_, exp, imgs))) => (exp, imgs),
-                    Ok(None) => (raw_prompt.to_string(), Vec::new()),
-                    Err(e) => {
-                        return (
-                            400,
-                            "application/json",
-                            json!({ "error": format!("{e:#}") }).to_string(),
-                        );
-                    }
-                }
-            } else {
-                (raw_prompt.to_string(), Vec::new())
+            let (prompt, images) = match prompt_of(harness, &args()) {
+                Ok(prompt) => prompt,
+                Err(e) => return http_error(400, &e.message),
             };
             let sink = CollectingEventSink::default();
-            match harness.run_prompt(&prompt, extra_parts, &sink) {
-                Ok(reply) => {
-                    if accept_sse {
-                        let mut sse = String::new();
-                        for ev in sink.events.lock().unwrap().iter() {
-                            if let Ok(line) = serde_json::to_string(ev) {
-                                sse.push_str(&format!("data: {line}\n\n"));
-                            }
-                        }
-                        sse.push_str(&format!(
-                            "event: done\ndata: {}\n\n",
-                            json!({
-                                "reply": reply,
-                                "usage": harness.session.total_usage,
-                                "estimated_cost_usd": harness.session.total_cost_usd,
-                                "turns_completed": harness.session.turns_completed,
-                                "session_id": harness.session.id,
-                            })
-                        ));
-                        (200, "text/event-stream", sse)
-                    } else {
-                        (
-                            200,
-                            "application/json",
-                            json!({
-                                "reply": reply,
-                                "usage": harness.session.total_usage,
-                                "estimated_cost_usd": harness.session.total_cost_usd,
-                                "turns_completed": harness.session.turns_completed,
-                                "session_id": harness.session.id,
-                            })
-                            .to_string(),
-                        )
-                    }
-                }
-                Err(e) => (
-                    500,
-                    "application/json",
-                    json!({ "error": format!("{e:#}") }).to_string(),
-                ),
+            let result = match harness.run_prompt(&prompt, images, &sink) {
+                Ok(reply) => turn_result(harness, reply),
+                Err(e) => return http_error(500, &format!("{e:#}")),
+            };
+            if accept_sse {
+                let events = sink.events.lock().unwrap();
+                let events = events.iter().filter_map(|e| serde_json::to_string(e).ok());
+                let mut sse: String = events.map(|line| format!("data: {line}\n\n")).collect();
+                sse.push_str(&format!("event: done\ndata: {result}\n\n"));
+                return (200, "text/event-stream", sse);
             }
+            (200, result)
         }
-        ("GET", "/v1/skills") => {
-            let items: Vec<Value> = harness
-                .skills
-                .list()
-                .into_iter()
-                .map(|s| {
-                    json!({
-                        "name": s.meta.name,
-                        "description": s.meta.description,
-                        "source": s.source.label(),
-                        "globs": s.meta.globs,
-                        "triggers": s.meta.triggers,
-                        "tags": s.meta.tags,
-                    })
-                })
-                .collect();
-            (
-                200,
-                "application/json",
-                json!({ "skills": items }).to_string(),
-            )
-        }
-        ("GET", "/v1/plugins") => {
-            let items: Vec<Value> = harness
-                .plugins
-                .list()
-                .into_iter()
-                .map(|p| {
-                    json!({
-                        "name": p.manifest.name,
-                        "version": p.manifest.version,
-                        "description": p.manifest.description,
-                        "scope": p.scope.label(),
-                        "enabled": p.enabled,
-                        "trust": p.trust.label(),
-                        "capabilities": p.manifest.capability_labels(),
-                    })
-                })
-                .collect();
-            (
-                200,
-                "application/json",
-                json!({ "plugins": items }).to_string(),
-            )
-        }
-        ("GET", "/v1/commands") => {
-            let items: Vec<Value> = harness
-                .commands
-                .list()
-                .into_iter()
-                .map(|c| {
-                    json!({
-                        "name": c.name,
-                        "description": c.description,
-                        "source": c.source.label(),
-                    })
-                })
-                .collect();
-            (
-                200,
-                "application/json",
-                json!({ "commands": items }).to_string(),
-            )
-        }
-        ("POST", "/v1/commands/expand") => {
-            let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-            let input = args.get("input").and_then(|s| s.as_str()).unwrap_or("");
-            match harness.commands.expand_slash_input_with_parts(
-                input,
-                &harness.skills,
-                Some(&harness.policy.canonical_root),
-            ) {
-                Ok(Some(expanded)) => (
-                    200,
-                    "application/json",
-                    expanded_command(expanded).to_string(),
-                ),
-                Ok(None) => (
-                    404,
-                    "application/json",
-                    json!({ "error": format!("no command or skill matched '{input}'") })
-                        .to_string(),
-                ),
-                Err(e) => (
-                    400,
-                    "application/json",
-                    json!({ "error": format!("{e:#}") }).to_string(),
-                ),
-            }
-        }
-        ("GET", "/v1/memory") => {
-            let entries = harness.memory.list(None);
-            (
-                200,
-                "application/json",
-                json!({ "entries": entries }).to_string(),
-            )
-        }
-        ("POST", "/v1/memory") => {
-            let args: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-            let content = args.get("content").and_then(|s| s.as_str()).unwrap_or("");
-            let key = args
-                .get("key")
-                .and_then(|s| s.as_str())
-                .map(ToString::to_string);
-            let scope = args
-                .get("scope")
-                .and_then(|s| s.as_str())
-                .and_then(MemoryScope::parse)
-                .unwrap_or(MemoryScope::Workspace);
-            let importance = args.get("importance").and_then(|v| v.as_u64()).unwrap_or(3) as u8;
-            match harness
-                .memory
-                .save(content, key, Vec::new(), scope, importance)
-            {
-                Ok(entry) => (200, "application/json", json!(entry).to_string()),
-                Err(e) => (
-                    400,
-                    "application/json",
-                    json!({ "error": e.to_string() }).to_string(),
-                ),
-            }
-        }
-        ("GET", "/v1/worktrees") => match WorktreeManager::list(&harness.policy.canonical_root) {
-            Ok(wts) => (
-                200,
-                "application/json",
-                json!({ "worktrees": wts }).to_string(),
-            ),
-            Err(e) => (
-                500,
-                "application/json",
-                json!({ "error": e.to_string() }).to_string(),
-            ),
-        },
-        _ => (
-            404,
-            "application/json",
-            json!({ "error": format!("not found: {method} {clean_path}") }).to_string(),
-        ),
-    }
+        _ => return http_error(404, &format!("not found: {method} {clean_path}")),
+    };
+    (status, "application/json", result.to_string())
+}
+
+/// Whether `name=true` or `name=1` is what this part of an address says.
+fn is_on(part: &str, name: &str) -> bool {
+    matches!(part.split_once('='), Some((n, "true" | "1")) if n == name)
+}
+
+fn http_error(status: u16, message: &str) -> (u16, &'static str, String) {
+    let body = json!({ "error": message }).to_string();
+    (status, "application/json", body)
 }
 
 /// Largest accepted HTTP request body.

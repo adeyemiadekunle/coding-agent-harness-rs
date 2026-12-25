@@ -31,11 +31,7 @@ fn screen_of(app: &TuiApp, height: u16) -> String {
 }
 
 fn step(step: usize) -> HarnessEvent {
-    HarnessEvent::StepStarted {
-        step,
-        max_steps: 9,
-        model: "m".into(),
-    }
+    HarnessEvent::step_started(step, 9, "m")
 }
 
 // ---- The answer shows once ----
@@ -67,11 +63,7 @@ fn the_answer_is_shown_once() {
     let events = vec![step(1), text("One, "), step(2), text("two.")];
     assert_eq!(answers(events, "One, two."), ["One, ", "two."]);
     // The same as it really happens: the rest is asked for with this event.
-    let again = || HarnessEvent::RetryScheduled {
-        attempt: 1,
-        wait_ms: 1,
-        reason: "gone".into(),
-    };
+    let again = || HarnessEvent::retry_scheduled(1, 1, "gone");
     let events = vec![step(1), text("One, "), again(), step(2), text("two.")];
     assert_eq!(answers(events, "One, two."), ["One, ", "two."]);
     // A reply that broke off and started again.

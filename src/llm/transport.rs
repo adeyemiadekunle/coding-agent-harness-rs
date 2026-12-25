@@ -10,6 +10,7 @@ use thiserror::Error;
 
 /// Unified error type for LLM transport and provider operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum LlmError {
     #[error("missing authentication credentials: {0}")]
     AuthMissing(String),
@@ -192,6 +193,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RAW_BODY: usize = 64 << 20;
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,

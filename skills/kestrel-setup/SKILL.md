@@ -23,6 +23,8 @@ args = ["-y", "some-mcp-server"]
 
 If a server on the web needs a sign-in, the user runs `kestrel mcp login docs` in their own terminal. It opens the browser if the server has OAuth, and asks for a key otherwise, or with `--token`. For a key in a variable, set `api_key_env = "DOCS_TOKEN"`. `kestrel mcp list` shows whether each server works.
 
+If one slow call to a server on this computer makes the others wait, `copies = 4` lets it run up to four times. Do not set it for a server that remembers something between calls, such as an open browser.
+
 Its tools are named `docs__<tool>` and found with `tool_search`. Its skills are named `docs:<skill>`, and Kestrel asks the user before the first use. `kestrel skill trust docs:<skill>` allows one for good.
 
 **A plugin** is a folder with skills, commands, tools, hooks and MCP servers together: `kestrel plugin install <folder or git address>`, and then `kestrel plugin trust <name>` if it runs programs. The user should read it before trusting it.

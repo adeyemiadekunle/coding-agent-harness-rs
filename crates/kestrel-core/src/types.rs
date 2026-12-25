@@ -12,7 +12,7 @@ pub enum Role {
 }
 
 /// A structured tool invocation requested by the model.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -22,7 +22,7 @@ pub struct ToolCall {
 }
 
 /// Result of executing a tool call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ToolResultData {
     pub tool_call_id: String,
     pub name: String,
@@ -34,6 +34,7 @@ pub struct ToolResultData {
 /// Individual multimodal or structured content block inside a message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ContentPart {
     Text {
         text: String,
@@ -143,7 +144,7 @@ impl Message {
 }
 
 /// JSON Schema definition for a tool exposed to an LLM.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
@@ -196,6 +197,7 @@ impl CompletionRequest {
 /// Reason the model stopped generating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum StopReason {
     EndTurn,
     ToolUse,
@@ -245,9 +247,22 @@ pub struct CompletionResponse {
     pub raw_provider: String,
 }
 
+impl CompletionResponse {
+    pub fn new(message: Message, stop_reason: StopReason) -> Self {
+        Self {
+            message,
+            stop_reason,
+            usage: TokenUsage::default(),
+            model: String::new(),
+            raw_provider: String::new(),
+        }
+    }
+}
+
 /// Incremental streaming event emitted while receiving a response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum StreamEvent {
     TextDelta(String),
     ThinkingDelta(String),

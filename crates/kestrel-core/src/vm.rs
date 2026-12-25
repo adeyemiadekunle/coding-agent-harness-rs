@@ -77,6 +77,7 @@ impl Default for VmLimits {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct VmExecutionReport {
     pub return_value: Value,
     pub logs: Vec<String>,

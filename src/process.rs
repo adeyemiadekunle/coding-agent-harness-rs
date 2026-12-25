@@ -104,7 +104,7 @@ pub fn isolate_process_group(cmd: &mut Command) {
     let _ = cmd;
 }
 
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     // SAFETY: plain syscall; the child was made leader of its own group at spawn.
     unsafe {

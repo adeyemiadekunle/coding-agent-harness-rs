@@ -10,6 +10,7 @@ use std::time::Instant;
 /// remote client (agent loop, Code Mode scripts, MCP, JSON-RPC, HTTP) goes through here so
 /// lifecycle hooks and the audit log cannot be bypassed by choosing a different path.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct ToolGate {
     pub hooks: Arc<HookRunner>,
     pub audit: Option<Arc<AuditLogger>>,
@@ -18,6 +19,7 @@ pub struct ToolGate {
     pub verify_command: Option<String>,
 }
 
+#[non_exhaustive]
 pub struct GatedOutput {
     pub output: ToolOutput,
     /// Context emitted by hooks, kept apart from `output` so Code Mode scripts still receive the

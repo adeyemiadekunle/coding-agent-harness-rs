@@ -46,6 +46,7 @@ pub struct ModelProfile {
 
 /// Unified built-in + user-added model catalog row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CatalogItem {
     pub spec: String,
     pub alias: Option<String>,
@@ -77,6 +78,7 @@ impl std::fmt::Debug for MainConnection {
 
 /// What the MCP servers offer, and what went wrong.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct McpConnections {
     pub clients: Vec<std::sync::Arc<McpClient>>,
     pub tools: Vec<std::sync::Arc<dyn Tool>>,

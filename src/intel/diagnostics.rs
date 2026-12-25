@@ -16,6 +16,7 @@ use std::time::Duration;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct DiagnosticEntry {
     pub file: String,
     pub line: usize,
@@ -25,6 +26,7 @@ pub struct DiagnosticEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct DiagnosticsReport {
     pub command: String,
     pub clean: bool,

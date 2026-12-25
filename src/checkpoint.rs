@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct FileSnapshot {
     pub path: PathBuf,
     /// `None` means the file did not exist before the turn (newly created).
@@ -23,6 +24,7 @@ pub struct FileSnapshot {
 
 /// Why a file that a command changed cannot be undone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum NotUndone {
     TooLarge,
     /// Git ignores it, so Kestrel keeps no copy.
@@ -32,6 +34,7 @@ pub enum NotUndone {
 }
 
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TurnCheckpoint {
     pub turn_index: usize,
     pub snapshots: BTreeMap<PathBuf, FileSnapshot>,

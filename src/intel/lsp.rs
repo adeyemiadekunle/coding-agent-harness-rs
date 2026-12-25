@@ -18,7 +18,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// Declarative override or addition for a stdio Language Server (`[[lsp_servers]]` in `harness.toml`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LspServerConfig {
     pub language: String,
     pub command: String,

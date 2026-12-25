@@ -38,6 +38,7 @@ struct Index {
 
 /// A saved key, described without revealing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SavedKey {
     pub provider: String,
     pub base_url: String,

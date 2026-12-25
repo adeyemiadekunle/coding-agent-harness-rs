@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Lifecycle hook event points supported under `[[hooks]]` in `harness.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum HookEvent {
     #[serde(alias = "pre_tool_use", alias = "pre-tool-use")]
     PreToolUse,
@@ -57,6 +58,16 @@ pub struct HookConfig {
 }
 
 impl HookConfig {
+    /// Runs `command` at every such event.
+    pub fn new(event: HookEvent, command: impl Into<String>) -> Self {
+        Self {
+            event,
+            matcher: None,
+            command: command.into(),
+            timeout_secs: None,
+        }
+    }
+
     pub fn matches_tool(&self, tool_name: Option<&str>) -> bool {
         let Some(ref pat) = self.matcher else {
             return true;
@@ -79,6 +90,7 @@ impl HookConfig {
 }
 
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct HookDecision {
     pub allow: bool,
     pub block_reason: Option<String>,
@@ -244,6 +256,7 @@ pub struct AuditLogger {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AuditEntry {
     pub ts: u64,
     pub session_id: String,

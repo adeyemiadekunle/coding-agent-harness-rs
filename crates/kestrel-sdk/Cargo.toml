@@ -8,6 +8,10 @@ description = "Headless Rust SDK for embedding Kestrel into services, CI pipelin
 keywords = ["ai", "coding-agent", "llm", "sdk", "codemode"]
 categories = ["development-tools", "api-bindings"]
 
+# Programs end types that they fill in with `..Default::default()`; see the documentation.
+[package.metadata.cargo-semver-checks.lints]
+constructible_struct_adds_field = "allow"
+
 [dependencies]
 anyhow = "1"
 kestrel = { package = "kestrel-code", version = "0.9.2", path = "../.." }

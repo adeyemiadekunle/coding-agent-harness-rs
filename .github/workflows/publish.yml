@@ -51,7 +51,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: wasm-pack
+          tool: wasm-pack,cargo-semver-checks
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
@@ -80,6 +80,9 @@ jobs:
           fi
           rm versions.txt
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      # A change that can break Rust programs needs a new second number, such as 0.10 after 0.9.
+      - name: Compare the Rust API with the Version on crates.io
+        run: cargo semver-checks -p kestrel-code-core -p kestrel-code -p kestrel-sdk
       - name: Build the Crates as crates.io Would
         run: cargo publish --workspace --dry-run --locked
       - name: Pack the npm Packages

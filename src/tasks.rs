@@ -16,6 +16,7 @@ const RING_CAP: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum BackgroundTaskState {
     Running,
     Completed,
@@ -23,6 +24,7 @@ pub enum BackgroundTaskState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TaskSummary {
     pub id: String,
     pub label: Option<String>,

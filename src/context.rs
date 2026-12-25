@@ -183,6 +183,7 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
                     chars += res.name.len() + res.content.len() + 24;
                 }
                 ContentPart::Image { .. } => image_tokens += 1024,
+                other => chars += serde_json::to_string(other).map_or(0, |text| text.len()),
             }
         }
     }

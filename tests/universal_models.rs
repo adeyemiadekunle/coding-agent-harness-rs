@@ -1669,7 +1669,9 @@ fn the_status_follows_what_the_agent_does_and_ends_when_it_fails() {
     let seen: Vec<String> = events
         .iter()
         .filter_map(|e| match e {
-            HarnessEvent::Status { activity, detail } => Some(
+            HarnessEvent::Status {
+                activity, detail, ..
+            } => Some(
                 activity
                     .label(detail)
                     .unwrap_or_else(|| format!("{activity:?}")),

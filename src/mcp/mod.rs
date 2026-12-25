@@ -1,22 +1,22 @@
 pub mod keys;
 pub mod oauth;
 mod skills;
+mod stdio;
 pub use skills::McpSkill;
 
 use crate::llm::transport::{DefaultHttpTransport, HttpTransport};
 use crate::llm::types::{ContentPart, ToolDefinition};
 use crate::policy::ActionKind;
-use crate::sandbox::is_secret_env_var;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use stdio::{Launch, StdioServer, StdioSession};
 
 /// The version that starts with a handshake, and the one that describes itself in each request.
 const HANDSHAKE_VERSION: &str = "2024-11-05";
@@ -34,6 +34,7 @@ const MCP_ANSWER_LIMIT: Duration = Duration::from_secs(60);
 /// These are surfaced in descriptions and approval prompts, but NEVER trusted to bypass local
 /// permission checks (`ActionKind::ExternalTool`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct McpToolAnnotations {
     #[serde(default)]
     pub title: Option<String>,
@@ -62,6 +63,7 @@ impl McpToolAnnotations {
 
 /// Tool definition returned by `tools/list` alongside its optional MCP annotations.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct McpToolSpec {
     pub definition: ToolDefinition,
     pub annotations: McpToolAnnotations,
@@ -69,6 +71,7 @@ pub struct McpToolSpec {
 
 /// Resource entry returned by MCP `resources/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct McpResource {
     pub uri: String,
     pub name: String,
@@ -80,6 +83,7 @@ pub struct McpResource {
 
 /// Resource URI template returned by MCP `resources/templates/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct McpResourceTemplate {
     #[serde(rename = "uriTemplate")]
     pub uri_template: String,
@@ -147,6 +151,11 @@ pub struct McpServerConfig {
     /// Optional OAuth 2.1 settings for `url`.
     #[serde(default)]
     pub oauth: Option<McpOAuthConfig>,
+    /// How many copies of `command` may run at the same time, for a server that can only do one
+    /// thing at a time (default 1). Each copy has a memory of its own, so this does not suit a
+    /// server that remembers something between calls, such as an open browser.
+    #[serde(default)]
+    pub copies: Option<usize>,
 }
 
 struct OAuthRuntime {
@@ -166,7 +175,7 @@ impl OAuthRuntime {
 }
 
 enum McpTransport {
-    Stdio(StdioSession),
+    Stdio(StdioServer),
     Http {
         url: String,
         transport: Arc<dyn HttpTransport>,
@@ -174,70 +183,6 @@ enum McpTransport {
         headers: Vec<(String, String)>,
         oauth: Option<Box<Mutex<OAuthRuntime>>>,
     },
-}
-
-/// Who waits for the answer to which request. `None` once the server has stopped.
-type Waiting = Arc<Mutex<Option<HashMap<u64, mpsc::Sender<Value>>>>>;
-
-struct StdioSession {
-    child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
-    waiting: Waiting,
-    use_content_length: Arc<AtomicBool>,
-    _group: crate::process::GroupRegistration,
-}
-
-impl Drop for StdioSession {
-    fn drop(&mut self) {
-        let child = self.child.get_mut().unwrap_or_else(|e| e.into_inner());
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-impl StdioSession {
-    fn write(&self, message: &Value) -> Result<()> {
-        let use_cl = self.use_content_length.load(Ordering::Relaxed);
-        write_jsonrpc_message(&mut *self.stdin.lock().unwrap(), message, use_cl)
-    }
-
-    /// Sends a request and waits for its answer. Others can do so at the same time. `None` if it
-    /// takes longer than the limit.
-    fn ask(&self, id: u64, request: &Value, limit: Option<Duration>) -> Result<Option<Value>> {
-        let (sender, answer) = mpsc::channel();
-        match self.waiting.lock().unwrap().as_mut() {
-            Some(waiting) => waiting.insert(id, sender),
-            None => bail!("the MCP server has stopped"),
-        };
-        let sent = self.write(request);
-        let answer = match sent {
-            Ok(()) => crate::turn::receive(&answer, limit),
-            Err(_) => None,
-        };
-        let is_there = match self.waiting.lock().unwrap().as_mut() {
-            Some(waiting) => {
-                waiting.remove(&id);
-                true
-            }
-            None => false,
-        };
-        sent?;
-        if answer.is_some() {
-            return Ok(answer);
-        }
-        if !is_there {
-            bail!("the MCP server has stopped");
-        }
-        let _ = self.write(&json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/cancelled",
-            "params": { "requestId": id, "reason": "nobody waits for the answer any more" },
-        }));
-        if crate::turn::stopped() {
-            bail!("the user stopped the turn");
-        }
-        Ok(None)
-    }
 }
 
 /// Client for connecting to external stdio or HTTP MCP servers and bridging their tools
@@ -260,66 +205,24 @@ impl McpClient {
         extra_env: &BTreeMap<String, String>,
         passthrough_env: &[String],
     ) -> Result<Arc<Self>> {
-        let mut cmd = Command::new(command);
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        let launch = Launch::new(name, command, args, extra_env, passthrough_env);
+        Self::connect_copies(name, launch, 1)
+    }
 
-        cmd.env_clear();
-        for (k, v) in std::env::vars() {
-            if !is_secret_env_var(&k) || passthrough_env.iter().any(|p| p == &k) {
-                cmd.env(k, v);
-            }
-        }
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-
-        // A Ctrl-C that only stops the turn must not reach the server.
-        crate::process::isolate_process_group(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed spawning MCP server '{name}' ({command})"))?;
-        let stdin = child.stdin.take().context("missing MCP stdin")?;
-        let mut stdout = BufReader::new(child.stdout.take().context("missing MCP stdout")?);
-        // Read on a thread, so that waiting for an answer can have an end.
-        let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
-        let use_content_length = Arc::new(AtomicBool::new(false));
-        let (readers, saw_length) = (waiting.clone(), use_content_length.clone());
-        std::thread::spawn(move || {
-            while let Ok((message, length)) = read_jsonrpc_message(&mut stdout) {
-                if length {
-                    saw_length.store(true, Ordering::Relaxed);
-                }
-                // A request of the server can have the same number as one of ours.
-                let id = message.get("id").and_then(Value::as_u64);
-                let id = id.filter(|_| message.get("method").is_none());
-                let mut readers = readers.lock().unwrap();
-                if let Some(sender) = id.and_then(|id| readers.as_mut()?.remove(&id)) {
-                    let _ = sender.send(message);
-                }
-            }
-            *readers.lock().unwrap() = None;
-        });
-
+    fn connect_copies(name: &str, launch: Launch, copies: usize) -> Result<Arc<Self>> {
+        let first = Arc::new(launch.start()?);
         let client = Arc::new(Self {
             server_name: name.to_string(),
-            transport: McpTransport::Stdio(StdioSession {
-                _group: crate::process::register_group(child.id()),
-                child: Mutex::new(child),
-                stdin: Mutex::new(stdin),
-                waiting,
-                use_content_length,
-            }),
+            transport: McpTransport::Stdio(StdioServer::new(launch, copies, first.clone())),
             next_id: AtomicU64::new(1),
             stateless: Default::default(),
             skills: Default::default(),
             resources: Default::default(),
             prompts: Default::default(),
         });
-
-        client.start()?;
+        client.start(Some(&first))?;
+        // An older server may leave the question about its extensions open.
+        first.forget_abandoned();
         Ok(client)
     }
 
@@ -353,7 +256,7 @@ impl McpClient {
             resources: Default::default(),
             prompts: Default::default(),
         });
-        client.start()?;
+        client.start(None)?;
         Ok(client)
     }
 
@@ -388,13 +291,13 @@ impl McpClient {
             resources: Default::default(),
             prompts: Default::default(),
         });
-        client.start()?;
+        client.start(None)?;
         Ok(client)
     }
 
     /// Agrees with the server on how to talk, and discovers advertised capabilities (skills,
     /// resources, prompts).
-    fn start(&self) -> Result<()> {
+    fn start(&self, on: Option<&StdioSession>) -> Result<()> {
         let record_caps = |result: &Value| {
             let caps = &result["capabilities"];
             if caps["extensions"][SKILLS_EXTENSION].is_object() {
@@ -411,15 +314,8 @@ impl McpClient {
             let extension = &result["capabilities"]["extensions"][SKILLS_EXTENSION];
             extension.is_object()
         };
-        let hello = json!({
-            "protocolVersion": HANDSHAKE_VERSION,
-            "capabilities": { "extensions": { SKILLS_EXTENSION: {} } },
-            "clientInfo": { "name": "kestrel", "version": env!("CARGO_PKG_VERSION") }
-        });
-        // The first start may download the server.
-        let started = self.rpc("initialize", hello, Some(Duration::from_secs(180)));
+        let started = self.shake_hands(on);
         if let Ok(result) = &started {
-            self.rpc_notify("notifications/initialized", json!({}))?;
             record_caps(result);
             if has_skills(result) {
                 return Ok(());
@@ -429,7 +325,7 @@ impl McpClient {
         // may not answer at all.
         self.stateless.store(true, Ordering::Relaxed);
         let limit = Duration::from_secs(if started.is_ok() { 2 } else { 20 });
-        match self.rpc("server/discover", json!({}), Some(limit)) {
+        match self.rpc_on(on, "server/discover", json!({}), Some(limit)) {
             Ok(result) if started.is_err() || has_skills(&result) => {
                 record_caps(&result);
                 Ok(())
@@ -438,6 +334,40 @@ impl McpClient {
                 self.stateless.store(false, Ordering::Relaxed);
                 started.map(|_| ())
             }
+        }
+    }
+
+    fn shake_hands(&self, on: Option<&StdioSession>) -> Result<Value> {
+        let hello = json!({
+            "protocolVersion": HANDSHAKE_VERSION,
+            "capabilities": { "extensions": { SKILLS_EXTENSION: {} } },
+            "clientInfo": { "name": "kestrel", "version": env!("CARGO_PKG_VERSION") }
+        });
+        // The first start may download the server.
+        let result = self.rpc_on(on, "initialize", hello, Some(Duration::from_secs(180)))?;
+        let ready = json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized", "params": {},
+        });
+        match on {
+            Some(session) => session.write(&ready)?,
+            None => {
+                let _ = self.post(&ready, 30);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Gets a new copy of the server ready.
+    fn prepare(&self, session: &StdioSession) -> Result<()> {
+        match self.shake_hands(Some(session)) {
+            // A server that describes itself in each request may know no handshake.
+            Err(e) if self.stateless.load(Ordering::Relaxed) && session.is_alive() => {
+                if crate::turn::stopped() {
+                    return Err(e);
+                }
+                Ok(())
+            }
+            shaken => shaken.map(|_| ()),
         }
     }
 
@@ -595,23 +525,24 @@ impl McpClient {
         Ok(response)
     }
 
-    fn rpc_notify(&self, method: &str, params: Value) -> Result<()> {
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
+    /// Sends a request and waits for its answer, for as long as it takes if there is no limit.
+    fn rpc(&self, method: &str, params: Value, limit: Option<Duration>) -> Result<Value> {
         match &self.transport {
-            McpTransport::Stdio(session) => session.write(&msg),
-            McpTransport::Http { .. } => {
-                let _ = self.post(&msg, 30);
-                Ok(())
+            McpTransport::Stdio(server) => {
+                let session = server.session(|new| self.prepare(new))?;
+                self.rpc_on(Some(&session), method, params, limit)
             }
+            McpTransport::Http { .. } => self.rpc_on(None, method, params, limit),
         }
     }
 
-    /// Sends a request and waits for its answer, for as long as it takes if there is no limit.
-    fn rpc(&self, method: &str, mut params: Value, limit: Option<Duration>) -> Result<Value> {
+    fn rpc_on(
+        &self,
+        on: Option<&StdioSession>,
+        method: &str,
+        mut params: Value,
+        limit: Option<Duration>,
+    ) -> Result<Value> {
         if self.stateless.load(Ordering::Relaxed) {
             params["_meta"] = json!({
                 "io.modelcontextprotocol/protocolVersion": STATELESS_VERSION,
@@ -631,11 +562,11 @@ impl McpClient {
             "params": params,
         });
 
-        let resp: Value = match &self.transport {
-            McpTransport::Stdio(session) => session
+        let resp: Value = match on {
+            Some(session) => session
                 .ask(id, &req, limit)?
                 .with_context(|| format!("no answer to '{method}' from '{}'", self.server_name))?,
-            McpTransport::Http { .. } => {
+            None => {
                 let secs = limit.map_or(60, |limit| limit.as_secs());
                 let response = self.post(&req, secs)?;
                 read_http_answer(&response.body, id).with_context(|| {
