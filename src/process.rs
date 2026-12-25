@@ -115,15 +115,84 @@ pub(crate) fn kill_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// Ends a process with everything it started. Windows has no groups that a signal could reach.
+/// Ends a process with everything it started, if it was registered. Windows has no groups that a
+/// signal could reach.
 #[cfg(windows)]
 pub(crate) fn kill_descendants(pid: u32) {
+    if job::end(pid) {
+        return;
+    }
+    // Misses programs whose parent has ended, as happens within the shell of Git.
     let _ = Command::new("taskkill")
         .args(["/T", "/F", "/PID", &pid.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// A job holds a process and all that it starts, also after those in between have ended.
+#[cfg(windows)]
+mod job {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+    /// The job of each registered process. Handles are kept as numbers, as pointers cannot be shared.
+    static JOBS: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
+
+    /// Puts a process that has just been started into a job of its own.
+    pub fn hold(pid: u32) {
+        // SAFETY: plain system calls without pointers to our memory. Each handle is closed once:
+        // the process here, and the job here or in `release`.
+        unsafe {
+            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if process.is_null() {
+                return;
+            }
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if !job.is_null() {
+                if AssignProcessToJobObject(job, process) != 0 {
+                    let mut jobs = JOBS.lock().unwrap();
+                    let old = jobs.get_or_insert_default().insert(pid, job as usize);
+                    if let Some(old) = old {
+                        CloseHandle(old as *mut c_void);
+                    }
+                } else {
+                    CloseHandle(job);
+                }
+            }
+            CloseHandle(process);
+        }
+    }
+
+    /// Ends all that is in the job of this process. `false` if there is none.
+    pub fn end(pid: u32) -> bool {
+        let jobs = JOBS.lock().unwrap();
+        let job = jobs.as_ref().and_then(|jobs| jobs.get(&pid));
+        // SAFETY: the handle is open as long as it is in the list, which is locked.
+        job.is_some_and(|job| unsafe { TerminateJobObject(*job as *mut c_void, 1) != 0 })
+    }
+
+    /// Forgets the job. What is still in it goes on.
+    pub fn release(pid: u32) {
+        let mut jobs = JOBS.lock().unwrap();
+        if let Some(job) = jobs.as_mut().and_then(|jobs| jobs.remove(&pid)) {
+            // SAFETY: it was open, and nobody else can find it any more.
+            unsafe { CloseHandle(job as *mut c_void) };
+        }
+    }
 }
 
 /// The shell that runs commands. Windows has none that understands the same language, but Git
@@ -255,17 +324,24 @@ pub struct GroupRegistration(Option<usize>);
 impl Drop for GroupRegistration {
     fn drop(&mut self) {
         if let Some(slot) = self.0 {
-            ACTIVE_GROUPS[slot].store(0, Ordering::SeqCst);
+            let _pid = ACTIVE_GROUPS[slot].swap(0, Ordering::SeqCst);
+            #[cfg(windows)]
+            job::release(_pid as u32);
         }
     }
 }
 
-/// Records a child process group so `install_signal_forwarding` can stop it on Ctrl-C.
+/// Records a child process group so `install_signal_forwarding` can stop it on Ctrl-C, and so that
+/// Windows knows what belongs to it. Call it right after the child was started.
 pub fn register_group(pid: u32) -> GroupRegistration {
     let slot = ACTIVE_GROUPS.iter().position(|s| {
         s.compare_exchange(0, pid as i32, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     });
+    #[cfg(windows)]
+    if slot.is_some() {
+        job::hold(pid);
+    }
     GroupRegistration(slot)
 }
 

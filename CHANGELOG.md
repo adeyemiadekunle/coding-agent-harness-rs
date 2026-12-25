@@ -64,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A hook that fails is reported. It used to be skipped without a word.
 - `kestrel rules` recognizes more ways to write the same command.
 - More variables that hold keys and passwords are hidden from commands.
+- On Windows, stopping a command ends all that it started. Some programs went on.
 - `kestrel doctor` says if `curl` is missing.
 - In a program with several agents of the Rust SDK, each one uses the keys of its own project.
 - The search for tools finds words in all scripts, such as Cyrillic and Japanese. In the browser package, it also finds tools by name.

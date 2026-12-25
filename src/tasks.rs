@@ -63,7 +63,6 @@ struct ManagedTask {
     is_end_known: std::sync::atomic::AtomicBool,
     /// The command has ended, but not everything it started.
     #[cfg(unix)]
-    #[cfg_attr(not(unix), allow(dead_code))]
     left_running: std::sync::atomic::AtomicBool,
 }
 
