@@ -38,6 +38,8 @@ jobs:
           persist-credentials: false
           # A pull request is checked out as a merge commit, whose first parent is the base branch.
           fetch-depth: 2
+      - name: Check That the Changelog Is Grouped
+        run: scripts/release-notes.sh > /dev/null
       - id: jobs
         shell: bash
         run: |

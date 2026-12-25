@@ -38,6 +38,7 @@ jobs:
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             scripts/check-versions.sh "$GITHUB_REF_NAME"
+            scripts/release-notes.sh "$GITHUB_REF_NAME" > /dev/null
           else
             scripts/check-versions.sh
           fi
@@ -271,11 +272,16 @@ jobs:
         with:
           subject-path: release-assets/kestrel-*
 
+      # Grouped as in the changelog: what was added, changed, made safer and fixed.
+      - name: Take the Notes from the Changelog
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: scripts/release-notes.sh "$GITHUB_REF_NAME" > release-notes.md
+
       - name: Publish GitHub Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
-          generate_release_notes: true
+          body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |
             release-assets/kestrel-*
