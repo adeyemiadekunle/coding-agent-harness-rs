@@ -41,6 +41,7 @@ fn kestrel(home: &Path, project: &Path, args: &[&str]) -> (bool, String) {
         .env("KESTREL_CREDENTIAL_STORE", "file")
         .env("DB_PASS", "from-outside")
         .env("CACHE", "redis://me:from-outside@host")
+        .env("DATABASE_URL", "postgres://localhost/tests")
         .current_dir(project)
         .stdin(std::process::Stdio::null())
         .args(args)
@@ -48,6 +49,86 @@ fn kestrel(home: &Path, project: &Path, args: &[&str]) -> (bool, String) {
         .unwrap();
     let text = [run.stdout, run.stderr].concat();
     (run.status.success(), String::from_utf8_lossy(&text).into())
+}
+
+/// Whether this program is here. Python on a Mac may be a stand-in that only offers to install it.
+#[cfg(unix)]
+fn runs(program: &str, args: &[&str]) -> bool {
+    let run = std::process::Command::new(program).args(args).output();
+    run.is_ok_and(|out| out.status.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_model_is_told_what_the_sandbox_kept_from_a_command() {
+    if !kestrel::sandbox::os_sandbox_available() {
+        assert!(std::env::var_os("KESTREL_TEST_EXPECT_SANDBOX").is_none());
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let (home, project) = (dir.path().join("home"), dir.path().join("project"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let settings = dir.path().join("settings.toml");
+    let run = |config: &str, command: &str| {
+        std::fs::write(&settings, config).unwrap();
+        let args = json!({ "command": command });
+        let script = format!("const r = tools.bash({args}); r.content");
+        let config = settings.to_str().unwrap();
+        kestrel(&home, &project, &["--config", config, "exec-code", &script]).1
+    };
+
+    let needs_it = "test -n \"$DATABASE_URL\" || { echo 'DATABASE_URL is not set'; exit 1; }";
+    let hidden = run("", needs_it);
+    assert!(hidden.contains("hidden from commands"), "{hidden}");
+    assert!(hidden.contains("sandbox_passthrough_env"), "{hidden}");
+    assert!(!hidden.contains("postgres://"), "{hidden}");
+    let shown = run("sandbox_passthrough_env = [\"DATABASE_URL\"]", needs_it);
+    assert!(shown.contains("exit_code: 0"), "{shown}");
+    // Nothing is said about it to a command that works, or fails for another reason.
+    for command in ["true", "echo 'no such test'; exit 1"] {
+        let other = run("", command);
+        assert!(!other.contains("DATABASE_URL"), "{other}");
+    }
+
+    // There is nothing to try again without a network.
+    let settings = run("", "echo \"retries: $npm_config_fetch_retries\"");
+    assert!(settings.contains("retries: 0"), "{settings}");
+
+    if runs("npm", &["--version"]) {
+        let install = "echo '{}' > package.json; npm install left-pad 2>&1 | tail -4";
+        let refused = run("", install);
+        assert!(!refused.contains("timed out"), "{refused}");
+        assert!(refused.contains("`network: true`"), "{refused}");
+    }
+
+    if !runs("python3", &["-c", "pass"]) {
+        return;
+    }
+    let workers = "python3 -c \"import multiprocessing as m; \
+                   print('sum', sum(m.get_context('fork').Pool(2).map(abs, [-1, -2])))\"";
+    let workers = run("", workers);
+    assert!(workers.contains("sum 3"), "{workers}");
+    let shared = "python3 -c \"from multiprocessing import shared_memory as s; \
+                  m = s.SharedMemory(create=True, size=9); s.SharedMemory(name=m.name).close(); \
+                  m.close(); m.unlink(); print('shared', 1 + 1)\"";
+    let shared = run("", shared);
+    assert!(shared.contains("shared 2"), "{shared}");
+
+    if cfg!(target_os = "macos") {
+        let server = "python3 -c \"import socket; socket.create_server(('127.0.0.1', 0))\" 2>&1";
+        for command in [server.to_string(), format!("{server} | tail -3")] {
+            let refused = run("", &command);
+            assert!(refused.contains("`network: true`"), "{refused}");
+            assert!(refused.contains("sandbox_localhost"), "{refused}");
+            assert!(!refused.contains("sandbox_writable"), "{refused}");
+        }
+        let nested = run(
+            "",
+            "sandbox-exec -p '(version 1)(allow default)' true 2>&1 | tail -3",
+        );
+        assert!(nested.contains("--disable-sandbox"), "{nested}");
+    }
 }
 
 #[cfg(unix)]

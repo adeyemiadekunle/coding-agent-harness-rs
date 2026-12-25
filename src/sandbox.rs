@@ -321,6 +321,36 @@ fn programs_of(command: &str) -> Option<Vec<String>> {
     }
 }
 
+/// The variables with a password or key in them that a command did not get, and that it or its
+/// output names.
+pub(crate) fn hidden_variables(command: &str, output: &str, allowed: &[String]) -> Vec<String> {
+    let is_named = |text: &str, name: &str| {
+        text.match_indices(name).any(|(at, _)| {
+            let part = |c: char| c.is_alphanumeric() || c == '_';
+            !text[..at].ends_with(part) && !text[at + name.len()..].starts_with(part)
+        })
+    };
+    let for_github = mentions(command, &["gh"]);
+    std::env::vars()
+        .filter(|(name, value)| !value.is_empty() && is_secret_env(name, value))
+        .map(|(name, _)| name)
+        .filter(|name| !allowed.contains(name))
+        .filter(|name| !(for_github && GITHUB_TOKENS.contains(&name.as_str())))
+        .filter(|name| is_named(command, name) || is_named(output, name))
+        .take(5)
+        .collect()
+}
+
+/// Settings that keep programs from trying again and again to reach something without a network. npm
+/// would do so for minutes.
+const NO_RETRIES: &[(&str, &str)] = &[
+    ("npm_config_fetch_retries", "0"),
+    ("PIP_RETRIES", "0"),
+    ("UV_HTTP_RETRIES", "0"),
+    ("CARGO_NET_RETRY", "0"),
+    ("BUNDLE_RETRY", "0"),
+];
+
 /// The places in the home folder where keys are kept that commands have no reason to read, and what
 /// may be read there nevertheless. A command that the user let use the network can read those of the
 /// programs it names, such as Git, which needs `~/.ssh` to push.
@@ -584,6 +614,8 @@ pub(crate) struct Access {
     pub private: Private,
 }
 
+/// Programs with several processes, such as Python's `multiprocessing`, need semaphores. Of the memory
+/// that programs can share, only that of Python and of OpenMP, which NumPy and others use, is open.
 #[cfg(target_os = "macos")]
 fn seatbelt_profile(root: &Path, access: &Access) -> String {
     let quoted = |path: &Path| {
@@ -675,6 +707,8 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
          (allow process*)\n\
          (allow sysctl-read)\n\
          (allow mach-lookup)\n\
+         (allow ipc-posix-sem)\n\
+         (allow ipc-posix-shm* (ipc-posix-name-regex #\"^/(psm_|__KMP_REGISTERED_LIB_)\"))\n\
          (deny mach-lookup (global-name \"com.apple.pasteboard.1\"))\n\
          {keychain}\
          (allow file-read*)\n\
@@ -998,6 +1032,9 @@ pub(crate) fn build_command(
             if is_wanted || !is_secret_env(&k, &v) || passthrough_env.iter().any(|p| p == &k) {
                 cmd.env(k, v);
             }
+        }
+        if enforced && !network {
+            cmd.envs(NO_RETRIES.iter().copied());
         }
     }
 
