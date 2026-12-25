@@ -295,6 +295,7 @@ fn handle_slash_command(
                  /tasks                List background tasks; /tasks stop <number> ends one\n\
                  /plan                 Show current task plan\n\
                  /diff                 Show file changes from last turn\n\
+                 /copy                 Copy the last reply; /copy code copies its last code\n\
                  /undo                 Revert file edits from last turn\n\
                  /redo                 Bring back what was undone last\n\
                  /compact              Compact conversation history\n\
@@ -311,6 +312,16 @@ fn handle_slash_command(
             );
         }
         "/quit" | "/exit" => return Ok(SlashOutcome::Quit),
+        "/copy" => {
+            let said = harness.session.transcript().into_iter().rev();
+            let last = said.filter_map(|said| match said {
+                crate::session::Said::Assistant(text) => Some(text),
+                _ => None,
+            });
+            let last = last.take(1).next();
+            let copied = crate::clipboard::copy_reply(last.as_deref(), arg, crate::clipboard::copy);
+            println!("{}", copied.map_err(anyhow::Error::msg)?);
+        }
         "/model" => {
             if arg.is_empty() {
                 println!("Active model: {}", harness.client.spec.canonical_id());

@@ -46,6 +46,11 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: echo "KESTREL_TEST_EXPECT_SANDBOX=1" >> "$GITHUB_ENV"
+      # This test replaces what is in the clipboard. On Linux there is none here.
+      - name: Test the clipboard
+        if: runner.os != 'Linux'
+        shell: bash
+        run: echo "KESTREL_TEST_CLIPBOARD=1" >> "$GITHUB_ENV"
       - name: Workspace Test Suite
         run: cargo test --workspace --no-fail-fast
 

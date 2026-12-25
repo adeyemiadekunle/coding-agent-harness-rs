@@ -282,6 +282,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/models", "List, add or remove models"),
     ("/mode", "read-only, interactive or workspace-write"),
     ("/diff", "Show what the last turn changed"),
+    (
+        "/copy",
+        "Copy the last reply; /copy code copies its last code",
+    ),
     ("/undo", "Take back the file changes of the last turn"),
     ("/redo", "Bring back what was undone last"),
     ("/compact", "Shorten the conversation for the model"),
@@ -341,8 +345,17 @@ impl WrappedChat {
         let known = known.count();
         self.entries.truncate(known);
         for entry in &chat[known..] {
-            let rows = entry.lines(shown).into_iter();
-            let rows = rows.flat_map(|line| wrap_line(line, width)).collect();
+            let rows = match entry {
+                ChatEntry::Assistant(text) => {
+                    let mut rows = crate::markdown::rows(text, width, Style::default());
+                    rows.push(Line::raw(""));
+                    rows
+                }
+                _ => {
+                    let rows = entry.lines(shown).into_iter();
+                    rows.flat_map(|line| wrap_line(line, width)).collect()
+                }
+            };
             self.entries.push((place(entry), rows));
         }
     }
@@ -385,6 +398,8 @@ pub struct TuiApp {
     total_cached_tokens: u64,
     pub total_cost_usd: f64,
     no_color: bool,
+    /// Puts a text into the clipboard. Tests must not use the real one.
+    copy: fn(&str) -> Result<Option<&'static str>, String>,
     watch: Watch,
     pub running_bg_tasks: usize,
     pub status_message: String,
@@ -847,6 +862,7 @@ impl TuiApp {
             total_cached_tokens: harness.session.total_usage.cached_tokens,
             total_cost_usd: harness.session.total_cost_usd,
             no_color: crate::status::no_color(),
+            copy: crate::clipboard::copy,
             watch: Watch::new(harness),
             running_bg_tasks: harness.tasks.running_count(),
             activity: None,
@@ -1423,13 +1439,12 @@ impl TuiApp {
         if self.show_thinking {
             coming = thinking_lines(&self.streaming_thinking, false);
         }
-        let style = Style::default().fg(Color::Green);
-        let text = self.streaming_text.lines();
-        coming.extend(text.map(|line| Line::styled(line.to_string(), style)));
-        let coming: Vec<Line> = coming
+        let mut coming: Vec<Line> = coming
             .into_iter()
             .flat_map(|line| wrap_line(line, inner_w))
             .collect();
+        let style = Style::default().fg(Color::Green);
+        coming.extend(crate::markdown::rows(&self.streaming_text, inner_w, style));
         let count = wrapped.rows().count() + coming.len();
         let max_scroll = count.saturating_sub(visible_h);
         self.max_scroll.set(max_scroll);
@@ -2462,7 +2477,7 @@ fn handle_key(
             match line.split_whitespace().next().unwrap_or("") {
                 "/quit" | "/exit" => app.should_quit = true,
                 "/stop" => app.stop_turn(),
-                "/model" | "/help" | "/image" => {
+                "/model" | "/help" | "/image" | "/copy" => {
                     handle_tui_slash(app, &line, harness_slot, config);
                 }
                 command @ ("/plan" | "/diff" | "/tokens" | "/tasks" | "/mode") => {
@@ -2599,6 +2614,18 @@ fn handle_tui_slash(
                 "Keys: Ctrl+J or Alt+Enter (new line), Tab (complete a /command or @file), Up/Down (earlier messages), Ctrl+V (image from the clipboard), F2/Ctrl+P (models), F3/Ctrl+K (skills and commands), F4 (thinking), Ctrl+O (commands and their output in full), Ctrl+C (stop, clear, then quit).\nWhile the model works: Enter (steer), Tab (queue), Esc (stop).",
             );
             app.chat.push(ChatEntry::System(help));
+        }
+        "/copy" => {
+            let replies = app.chat.iter().rev();
+            let last = replies.filter_map(|entry| match entry {
+                ChatEntry::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            });
+            let said = crate::clipboard::copy_reply(last.take(1).next(), arg, app.copy);
+            app.chat.push(match said {
+                Ok(said) => ChatEntry::System(said),
+                Err(e) => ChatEntry::Error(e),
+            });
         }
         "/compact" => return true,
         "/resume" => {
@@ -3184,6 +3211,35 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
         terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn replies_are_laid_out_and_can_be_copied() {
+        let tmp = TempDir::new().unwrap();
+        let (mut app, mut slot, mut config) = idle_app(&tmp);
+        app.copy = |text| match text {
+            "Run **this**:\n```sh\nmake\n```" | "make" => Ok(None),
+            other => Err(format!("wrong: {other}")),
+        };
+        let mut run = |app: &mut TuiApp, line| {
+            handle_tui_slash(app, line, &mut slot, &mut config);
+            screen(app)
+        };
+        assert!(run(&mut app, "/copy").contains("[err] there is no reply"));
+        app.chat.push(ChatEntry::Assistant("Before".into()));
+        app.streaming_text = "Run **this**:\n```sh\nmake\n```".into();
+        let coming = screen(&app);
+        app.finish_streaming();
+        let done = run(&mut app, "/copy");
+        for shown in [coming, done.clone()] {
+            assert!(shown.contains("Run this:") && !shown.contains("```"));
+        }
+        assert!(
+            done.contains("[sys] Copied the last reply (4 lines)."),
+            "{done}"
+        );
+        assert!(run(&mut app, "/copy code").contains("Copied the last code (1 line)."));
+        assert!(run(&mut app, "/copy x").contains("[err] use /copy"));
     }
 
     #[test]

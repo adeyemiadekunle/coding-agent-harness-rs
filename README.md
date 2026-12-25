@@ -61,6 +61,7 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `Ctrl+C` | Stop, then clear the input, then quit |
 | `Ctrl+O` | Show the commands that ran, and their output, in full |
 | `Ctrl+V` | Attach the image in the clipboard. You can also drop an image file on the terminal, or use `/image <file>` |
+| `/copy` | Copy the last reply to the clipboard, or only its last block of code with `/copy code` |
 | `/diff`, `/undo`, `/redo` | Show the file changes of the last turn, take them back, or bring them back again |
 | `/sessions`, `/resume <number>` | List earlier sessions, and go on with one |
 | `/model <model> --default` | Change the model, and keep it for the next start |
