@@ -181,13 +181,13 @@ fn preferences_reach_the_model_whatever_the_user_asks() {
     s.turn("install packages", Vec::new());
     let sent = s.last_user_message();
     assert!(sent.contains("- [language] Answer in German"), "{sent}");
-    assert!(!sent.contains("Fridays"), "{sent}");
+    // A fact of the project comes too, although it shares no word with the request.
+    assert!(sent.contains("Deploys run on Fridays"), "{sent}");
 
-    // It has them already. What fits the question comes with it, and only once.
+    // It has the preferences already, and does not get them again.
     s.turn("which language for the deploys?", Vec::new());
     let sent = s.last_user_message();
     assert!(!sent.contains("Answer in German"), "{sent}");
-    assert!(sent.contains("Deploys run on Fridays"), "{sent}");
 
     save("Answer in English", "language", MemoryScope::Global);
     s.turn("go on", Vec::new());

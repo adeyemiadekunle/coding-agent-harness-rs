@@ -5,14 +5,17 @@ use crate::context::estimate_messages_tokens;
 use crate::llm::transport::LlmError;
 use crate::llm::types::Role;
 use crate::llm::LlmClient;
+use crate::memory::MemoryStore;
 use crate::policy::{PermissionMode, WorkspacePolicy};
 use crate::sandbox::build_sandboxed_command;
+use crate::session::Session;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +38,37 @@ pub struct EvalTask {
     /// Command that succeeds where the task can run. Elsewhere the task is skipped.
     #[serde(default)]
     pub requires: Option<String>,
+    /// Runs before the agent starts, to write files that are too long to list. It can use what
+    /// `files` puts into the folder `.eval`, which is gone when the agent starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_cmd: Option<String>,
+    /// What the user says after the first prompt is done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub then: Vec<EvalTurn>,
+    /// The size of the context at which to compact, for tasks about long conversations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_at_tokens: Option<usize>,
+}
+
+/// A further message of the user in a task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalTurn {
+    pub prompt: String,
+    #[serde(default)]
+    pub session: EvalSession,
+}
+
+/// The session in which a further message is sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalSession {
+    /// The conversation goes on.
+    #[default]
+    Same,
+    /// Kestrel was closed, and goes on with the saved session.
+    Resumed,
+    /// A new session in the same project, which only knows what was remembered.
+    New,
 }
 
 /// One run of a task.
@@ -49,6 +83,29 @@ pub struct EvalTry {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub error: Option<String>,
+    /// The share of the checks that passed, from 0 to 1. `None` in reports of older versions.
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub cost_usd: f64,
+    /// The part of the input that the provider had in its cache.
+    #[serde(default)]
+    pub cached_tokens: u64,
+    /// Calls of tools, also by subagents, and how many of them failed.
+    #[serde(default)]
+    pub tool_calls: usize,
+    #[serde(default)]
+    pub failed_calls: usize,
+    #[serde(default)]
+    pub compactions: usize,
+    #[serde(default)]
+    pub subagents: usize,
+    /// How often Kestrel's own check of the edits found a problem.
+    #[serde(default)]
+    pub checks_failed: usize,
+    /// The end of what the hidden checks printed, if they failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_output: Option<String>,
 }
 
 /// How often each task runs.
@@ -88,6 +145,7 @@ pub struct EvalRunRow {
     pub tasks_total: usize,
     pub pass_rate_pct: f64,
     pub attempts_k: usize,
+    /// The average time of a step. The name is from an earlier version.
     pub avg_ttft_ms: f64,
     pub total_wall_ms: f64,
     pub tokens_per_sec: f64,
@@ -99,6 +157,9 @@ pub struct EvalRunRow {
     pub task_outcomes: Vec<EvalTaskOutcome>,
     /// Tasks left out because this machine lacks what they need.
     pub skipped: Vec<String>,
+    /// In percent: how many of the hidden checks passed, on average over the runs.
+    #[serde(default)]
+    pub score_pct: f64,
     /// Whether each task ran `attempts_k` times, also after it had passed.
     #[serde(default)]
     pub repeated: bool,
@@ -124,6 +185,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
             requires: None,
+            setup_cmd: None,
+            then: Vec::new(),
+            compact_at_tokens: None,
         },
         EvalTask {
             id: "multi_module_api_v2".into(),
@@ -148,6 +212,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
             requires: None,
+            setup_cmd: None,
+            then: Vec::new(),
+            compact_at_tokens: None,
         },
         EvalTask {
             id: "kv_parser_escape_bug".into(),
@@ -162,6 +229,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
             requires: None,
+            setup_cmd: None,
+            then: Vec::new(),
+            compact_at_tokens: None,
         },
         EvalTask {
             id: "incident_json_rollup".into(),
@@ -177,6 +247,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
             requires: None,
+            setup_cmd: None,
+            then: Vec::new(),
+            compact_at_tokens: None,
         },
         EvalTask {
             id: "dag_cycle_detector".into(),
@@ -191,6 +264,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
             requires: None,
+            setup_cmd: None,
+            then: Vec::new(),
+            compact_at_tokens: None,
         },
         EvalTask {
             id: "env_template_expander".into(),
@@ -205,6 +281,9 @@ pub fn builtin_eval_tasks() -> Vec<EvalTask> {
             hidden_files: BTreeMap::new(),
             hidden_verify_cmd: None,
             requires: None,
+            setup_cmd: None,
+            then: Vec::new(),
+            compact_at_tokens: None,
         },
     ]
 }
@@ -230,6 +309,9 @@ pub fn builtin_real_repo_eval_tasks() -> Vec<EvalTask> {
             verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
             hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
             requires: None,
+            setup_cmd: None,
+            then: Vec::new(),
+            compact_at_tokens: None,
         },
         EvalTask {
             id: "repo_http_router_params".into(),
@@ -248,6 +330,9 @@ pub fn builtin_real_repo_eval_tasks() -> Vec<EvalTask> {
             verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
             hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
             requires: None,
+            setup_cmd: None,
+            then: Vec::new(),
+            compact_at_tokens: None,
         },
         EvalTask {
             id: "repo_config_overlay_merge".into(),
@@ -266,6 +351,9 @@ pub fn builtin_real_repo_eval_tasks() -> Vec<EvalTask> {
             verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
             hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
             requires: None,
+            setup_cmd: None,
+            then: Vec::new(),
+            compact_at_tokens: None,
         },
         EvalTask {
             id: "repo_semver_range_matcher".into(),
@@ -284,6 +372,9 @@ pub fn builtin_real_repo_eval_tasks() -> Vec<EvalTask> {
             verify_cmd: "rustc --edition 2021 --test src/lib.rs -o eval_t && ./eval_t".into(),
             hidden_verify_cmd: Some("printf '\\n#[path = \"hidden_grade.rs\"] mod hidden_grade;\\n' >> src/lib.rs && rustc --edition 2021 --test src/lib.rs -o eval_h && ./eval_h".into()),
             requires: None,
+            setup_cmd: None,
+            then: Vec::new(),
+            compact_at_tokens: None,
         },
     ]
 }
@@ -310,6 +401,9 @@ pub fn builtin_polyglot_eval_tasks() -> Vec<EvalTask> {
                 hidden_verify_cmd: None,
                 init_git: true,
                 requires: Some($requires.into()),
+                setup_cmd: None,
+                then: Vec::new(),
+                compact_at_tokens: None,
             }
         };
     }
@@ -361,9 +455,128 @@ pub fn builtin_polyglot_eval_tasks() -> Vec<EvalTask> {
             "Fix a parallel map and retries that respect cancellation",
             "go version",
             // The usual cache can be outside what the sandbox may write.
-            "GOCACHE=\"$PWD/.gocache\" go test ./...",
+            "GOCACHE=\"$PWD/.gocache\" go test -v ./...",
             ["go.mod", "pool.go", "pool_test.go", "retry.go"],
             ["hidden_test.go"]
+        ),
+    ]
+}
+
+/// Tasks for what the others leave out: a question that needs no change, a session that goes on
+/// after a restart, a rule from an earlier session, a long conversation that is compacted, many
+/// small bugs that subagents can share, a very long file, and a program in the background.
+/// `evals/long` also holds a solution to each.
+pub fn builtin_long_eval_tasks() -> Vec<EvalTask> {
+    use EvalSession::{New, Resumed, Same};
+    macro_rules! text {
+        ($id:literal, $file:expr) => {
+            include_str!(concat!("../evals/long/", $id, "/", $file)).to_string()
+        };
+    }
+    macro_rules! task {
+        ($id:literal, $title:literal, [$($file:literal),*], [$(($turn:literal, $session:expr)),*]) => {
+            EvalTask {
+                id: $id.into(),
+                title: $title.into(),
+                prompt: text!($id, "prompt.md"),
+                files: BTreeMap::from([$((
+                    $file.into(),
+                    text!($id, concat!("files/", $file)),
+                )),*]),
+                hidden_files: BTreeMap::from([
+                    (".eval/check.py".into(), text!($id, "check.py")),
+                    (".eval/grade.py".into(), include_str!("../evals/long/grade.py").into()),
+                ]),
+                verify_cmd: "python3 .eval/check.py".into(),
+                hidden_verify_cmd: None,
+                init_git: true,
+                requires: Some("python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))'".into()),
+                setup_cmd: None,
+                then: vec![$(EvalTurn {
+                    prompt: text!($id, $turn),
+                    session: $session,
+                }),*],
+                compact_at_tokens: None,
+            }
+        };
+    }
+    // Its files are written by a script, which the checks can use as well.
+    let written = |mut task: EvalTask, setup: String| {
+        task.files.insert(".eval/setup.py".into(), setup.clone());
+        task.hidden_files.insert(".eval/setup.py".into(), setup);
+        task.setup_cmd = Some("python3 .eval/setup.py".into());
+        task
+    };
+    let mut refactor = task!(
+        "long_refactor",
+        "Six tickets in one conversation, with rules for all of them",
+        [],
+        [
+            ("then-1.md", Same),
+            ("then-2.md", Same),
+            ("then-3.md", Same),
+            ("then-4.md", Same),
+            ("then-5.md", Same)
+        ]
+    );
+    refactor.compact_at_tokens = Some(12_000);
+    vec![
+        task!(
+            "answer_only",
+            "Explain a result without changing anything",
+            [
+                "pricing/__init__.py",
+                "pricing/discount.py",
+                "pricing/invoice.py",
+                "pricing/money.py"
+            ],
+            []
+        ),
+        task!(
+            "resume_decision",
+            "Do after a restart what was decided before it",
+            ["fetch.py", "retry.py"],
+            [("then-1.md", Resumed)]
+        ),
+        task!(
+            "learned_rule",
+            "Follow a rule from an earlier session",
+            ["mathx.py"],
+            [("then-1.md", New)]
+        ),
+        written(refactor, text!("long_refactor", "setup.py")),
+        task!(
+            "many_bugs",
+            "Fix ten small bugs that have nothing to do with each other",
+            [
+                "lib/__init__.py",
+                "lib/cache.py",
+                "lib/chunks.py",
+                "lib/dates.py",
+                "lib/dedupe.py",
+                "lib/duration.py",
+                "lib/merge.py",
+                "lib/pages.py",
+                "lib/ranges.py",
+                "lib/slug.py",
+                "lib/split_bill.py"
+            ],
+            []
+        ),
+        written(
+            task!(
+                "large_file",
+                "Five exact changes in a file of 3,000 similar lines",
+                [],
+                []
+            ),
+            text!("large_file", "setup.py"),
+        ),
+        task!(
+            "background_worker",
+            "Work with a program that runs until it is stopped",
+            ["worker.py"],
+            []
         ),
     ]
 }
@@ -379,8 +592,8 @@ fn can_run(task: &EvalTask) -> bool {
     crate::process::run_captured(cmd, None, Duration::from_secs(30)).is_ok_and(|out| out.success())
 }
 
-/// Loads an evaluation suite by name (`default`, `real-repo`, `polyglot`, `all`), or from a `.toml`
-/// or `.jsonl` file with `EvalTask` or SWE-bench records.
+/// Loads an evaluation suite by name (`default`, `real-repo`, `polyglot`, `long`, `all`), or from
+/// a `.toml` or `.jsonl` file with `EvalTask` or SWE-bench records.
 pub fn load_eval_suite(path: Option<&Path>) -> Result<Vec<EvalTask>> {
     match path {
         None => Ok(builtin_eval_tasks()),
@@ -390,10 +603,12 @@ pub fn load_eval_suite(path: Option<&Path>) -> Result<Vec<EvalTask>> {
                     "default" | "fast" => return Ok(builtin_eval_tasks()),
                     "real-repo" | "real_repo" | "repo" => return Ok(builtin_real_repo_eval_tasks()),
                     "polyglot" | "hard" => return Ok(builtin_polyglot_eval_tasks()),
+                    "long" => return Ok(builtin_long_eval_tasks()),
                     "all" => {
                         let mut all = builtin_eval_tasks();
                         all.extend(builtin_real_repo_eval_tasks());
                         all.extend(builtin_polyglot_eval_tasks());
+                        all.extend(builtin_long_eval_tasks());
                         return Ok(all);
                     }
                     _ => {}
@@ -492,6 +707,9 @@ pub fn load_eval_suite(path: Option<&Path>) -> Result<Vec<EvalTask>> {
                                 .get("requires")
                                 .and_then(|v| v.as_str())
                                 .map(ToString::to_string),
+                            setup_cmd: None,
+                            then: Vec::new(),
+                            compact_at_tokens: None,
                         });
                     }
                 }
@@ -552,7 +770,19 @@ pub fn run_eval_suite_with(
     tasks: &[EvalTask],
     config: &HarnessConfig,
     runs: EvalRuns,
-    progress: &dyn Fn(&str),
+    progress: &(dyn Fn(&str) + Sync),
+) -> EvalSuiteReport {
+    run_eval_suite_jobs(models, tasks, config, runs, 1, progress)
+}
+
+/// The same, with up to `jobs` runs at a time.
+pub fn run_eval_suite_jobs(
+    models: &[String],
+    tasks: &[EvalTask],
+    config: &HarnessConfig,
+    runs: EvalRuns,
+    jobs: usize,
+    progress: &(dyn Fn(&str) + Sync),
 ) -> EvalSuiteReport {
     let (attempts_k, repeated) = match runs {
         EvalRuns::UntilPassed(n) => (n.max(1), false),
@@ -561,247 +791,392 @@ pub fn run_eval_suite_with(
     let (tasks, skipped): (Vec<&EvalTask>, Vec<&EvalTask>) =
         tasks.iter().partition(|task| can_run(task));
     let skipped: Vec<String> = skipped.into_iter().map(|task| task.id.clone()).collect();
+    // What can run at the same time: each run of a task, unless a later one waits for an earlier.
+    let units: Vec<(usize, std::ops::RangeInclusive<usize>)> = match repeated {
+        // All tasks once, then all again, so that a report that is stopped early has some of each.
+        true => (1..=attempts_k)
+            .flat_map(|run| (0..tasks.len()).map(move |task| (task, run..=run)))
+            .collect(),
+        false => (0..tasks.len())
+            .map(|task| (task, 1..=attempts_k))
+            .collect(),
+    };
     let mut rows = Vec::new();
-
-    for model_req in models {
-        let mut passed = 0usize;
-        let mut total_wall_ms = 0.0f64;
-        let mut total_in = 0u64;
-        let mut total_out = 0u64;
-        let mut total_cost = 0.0f64;
-        let mut ttfts = Vec::new();
-        let mut outcomes = Vec::with_capacity(tasks.len());
-
-        for task in &tasks {
-            let mut task_passed = false;
-            let mut attempts_used = 0usize;
-            let mut task_wall_ms = 0.0f64;
-            let mut task_steps = 0usize;
-            let mut task_in_total = 0u64;
-            let mut task_out_total = 0u64;
-            let mut task_cost_total = 0.0f64;
-            let mut checks_failed = 0usize;
-            let mut error = None;
-            let mut tries = Vec::new();
-
-            for attempt in 1..=attempts_k {
-                attempts_used = attempt;
-                let dir = std::env::temp_dir().join(format!(
-                    "harness-eval-{}-{}-a{}",
-                    std::process::id(),
-                    task.id,
-                    attempt
-                ));
-                let _ = std::fs::remove_dir_all(&dir);
-                let _ = std::fs::create_dir_all(&dir);
-                for (rel, content) in &task.files {
-                    let full = dir.join(rel);
-                    if let Some(parent) = full.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+    for model in models {
+        let next = AtomicUsize::new(0);
+        let done = Mutex::new(Vec::new());
+        let work = || {
+            while let Some((index, attempts)) = units.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let task = tasks[*index];
+                for attempt in attempts.clone() {
+                    let one = run_once(model, task, config, attempt);
+                    let score = 100.0 * one.score.unwrap_or_default();
+                    let result = match (one.passed, one.unavailable) {
+                        (true, _) => "passed".to_string(),
+                        (_, true) => "not counted, the provider was not available".to_string(),
+                        _ if one.error.is_some() => "broke off".to_string(),
+                        _ => format!("failed, with {score:.0}% of the checks"),
+                    };
+                    let seconds = one.wall_ms / 1000.0;
+                    progress(&format!(
+                        "{model}, {}, run {attempt} of {attempts_k}: {result} ({seconds:.0}s)",
+                        task.id
+                    ));
+                    let passed = one.passed;
+                    done.lock().unwrap().push((*index, attempt, one));
+                    if passed && !repeated {
+                        break;
                     }
-                    let _ = std::fs::write(&full, content);
-                }
-                if task.init_git {
-                    init_eval_git_repo(&dir);
-                }
-
-                let (resolved_spec, client_opts) =
-                    config.resolve_model_and_options(model_req, None, None, None);
-                let client = Arc::new(LlmClient::from_spec(&resolved_spec, client_opts));
-                let Ok(policy) = WorkspacePolicy::new(dir.clone(), PermissionMode::WorkspaceWrite)
-                else {
-                    continue;
-                };
-                let cfg = AgentConfig {
-                    stream: false,
-                    max_steps: config.max_steps,
-                    verify: config.verify,
-                    verify_command: config.verify_command.clone(),
-                    ..Default::default()
-                };
-                let mut harness = AgentHarness::new(client.clone(), policy.clone(), cfg);
-                let sink = CollectingEventSink::default();
-
-                let t0 = Instant::now();
-                let run = harness.run_prompt(&task.prompt, Vec::new(), &sink);
-                let run_ok = run.is_ok();
-                let failure = run.err();
-                let unavailable = failure.as_ref().is_some_and(|e| {
-                    let mut causes = e.chain().filter_map(|c| c.downcast_ref::<LlmError>());
-                    causes.any(LlmError::is_unavailable)
-                });
-                error = failure.map(|e| format!("{e:#}"));
-                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                task_wall_ms += elapsed_ms;
-
-                // Measure effective input tokens if mock didn't populate usage.
-                let mut task_in = harness.session.total_usage.input_tokens;
-                if task_in == 0 {
-                    let schema_tok =
-                        crate::bench::estimate_tools_schema_tokens(&harness.tools.definitions());
-                    let mut est = 0usize;
-                    for idx in 0..harness.session.messages.len() {
-                        if harness.session.messages[idx].role == Role::Assistant {
-                            est += estimate_messages_tokens(&harness.session.messages[..idx])
-                                + schema_tok;
-                        }
-                    }
-                    task_in = est as u64;
-                }
-                let mut task_out = harness.session.total_usage.output_tokens;
-                if task_out == 0 {
-                    task_out = 60;
-                }
-                task_in_total += task_in;
-                task_out_total += task_out;
-
-                let mut usage_for_cost = harness.session.total_usage;
-                usage_for_cost.input_tokens = task_in;
-                usage_for_cost.output_tokens = task_out;
-                // The session adds up its requests, some of which may have had another price.
-                let attempt_cost = match harness.session.total_cost_usd {
-                    cost if cost > 0.0 => cost,
-                    _ => client.estimate_cost_usd(&usage_for_cost),
-                };
-                task_cost_total += attempt_cost;
-
-                let step_count = sink
-                    .events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|e| matches!(e, HarnessEvent::StepStarted { .. }))
-                    .count()
-                    .max(1);
-                task_steps += step_count;
-                checks_failed += sink
-                    .events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|e| matches!(e, HarnessEvent::EditsChecked { passed: false, .. }))
-                    .count();
-                ttfts.push(elapsed_ms / step_count as f64);
-
-                // Apply hidden post-run grading files ONLY AFTER the agent finishes!
-                for (rel, content) in &task.hidden_files {
-                    let full = dir.join(rel);
-                    if let Some(parent) = full.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&full, content);
-                }
-
-                let verify_cmd = task
-                    .hidden_verify_cmd
-                    .as_deref()
-                    .unwrap_or(&task.verify_cmd);
-                let verify_ok = if run_ok {
-                    build_sandboxed_command(
-                        verify_cmd,
-                        &dir,
-                        &dir,
-                        policy.sandbox_mode,
-                        &policy.sandbox_passthrough_env,
-                    )
-                    .and_then(|c| {
-                        let limit = Duration::from_secs(300);
-                        Ok(crate::process::run_captured(c, None, limit)?.success())
-                    })
-                    .unwrap_or(false)
-                } else {
-                    false
-                };
-
-                let _ = std::fs::remove_dir_all(&dir);
-                progress(&format!(
-                    "{model_req}, {}, run {attempt} of {attempts_k}: {} ({:.0}s)",
-                    task.id,
-                    match (verify_ok, unavailable) {
-                        (true, _) => "passed",
-                        (_, true) => "not counted, the provider was not available",
-                        _ => "failed",
-                    },
-                    elapsed_ms / 1000.0
-                ));
-                tries.push(EvalTry {
-                    passed: verify_ok,
-                    unavailable,
-                    wall_ms: elapsed_ms,
-                    steps: step_count,
-                    input_tokens: task_in,
-                    output_tokens: task_out,
-                    error: error.clone(),
-                });
-                if verify_ok && !repeated {
-                    break;
                 }
             }
-            let mut counted = tries.iter().filter(|t| !t.unavailable).peekable();
-            if repeated {
-                // Reliable means every time.
-                task_passed = counted.peek().is_some() && counted.all(|t| t.passed);
-            } else {
-                task_passed |= tries.iter().any(|t| t.passed);
-            }
-
-            if task_passed {
-                passed += 1;
-            }
-            total_wall_ms += task_wall_ms;
-            total_in += task_in_total;
-            total_out += task_out_total;
-            total_cost += task_cost_total;
-
-            outcomes.push(EvalTaskOutcome {
-                id: task.id.clone(),
-                passed: task_passed,
-                attempts_used,
-                wall_ms: task_wall_ms,
-                steps: task_steps,
-                input_tokens: task_in_total,
-                output_tokens: task_out_total,
-                est_cost_usd: task_cost_total,
-                checks_failed,
-                error,
-                tries,
-                digest: digest(task),
-            });
-        }
-
-        let tasks_total = tasks.len().max(1);
-        let avg_ttft_ms = if ttfts.is_empty() {
-            0.0
-        } else {
-            ttfts.iter().sum::<f64>() / ttfts.len() as f64
         };
-        let tokens_per_sec = if total_wall_ms > 0.0 {
-            (total_out as f64) / (total_wall_ms / 1000.0)
-        } else {
-            0.0
-        };
-
-        rows.push(EvalRunRow {
-            model: model_req.clone(),
-            tasks_passed: passed,
-            tasks_total,
-            pass_rate_pct: pass_rate(&outcomes, repeated),
-            attempts_k,
-            avg_ttft_ms,
-            total_wall_ms,
-            tokens_per_sec,
-            input_tokens: total_in,
-            output_tokens: total_out,
-            est_cost_usd: total_cost,
-            peak_rss_mb: current_peak_rss_mb(),
-            steps: outcomes.iter().map(|o| o.steps).sum(),
-            task_outcomes: outcomes,
-            skipped: skipped.clone(),
-            repeated,
+        std::thread::scope(|scope| {
+            for _ in 0..jobs.clamp(1, units.len().max(1)) {
+                scope.spawn(work);
+            }
         });
+        let mut done = done.into_inner().unwrap();
+        done.sort_by_key(|(task, attempt, _)| (*task, *attempt));
+        let mut tries = vec![Vec::new(); tasks.len()];
+        for (task, _, one) in done {
+            tries[task].push(one);
+        }
+        let outcomes = tasks.iter().zip(tries);
+        let outcomes = outcomes.map(|(task, tries)| outcome(task, tries, repeated));
+        let outcomes: Vec<EvalTaskOutcome> = outcomes.collect();
+        rows.push(row(model, outcomes, &skipped, attempts_k, repeated));
+    }
+    EvalSuiteReport { rows }
+}
+
+fn outcome(task: &EvalTask, tries: Vec<EvalTry>, repeated: bool) -> EvalTaskOutcome {
+    let mut counted = tries.iter().filter(|t| !t.unavailable).peekable();
+    let passed = match repeated {
+        // Reliable means every time.
+        true => counted.peek().is_some() && counted.all(|t| t.passed),
+        false => tries.iter().any(|t| t.passed),
+    };
+    EvalTaskOutcome {
+        id: task.id.clone(),
+        passed,
+        attempts_used: tries.len(),
+        wall_ms: tries.iter().map(|t| t.wall_ms).sum(),
+        steps: tries.iter().map(|t| t.steps).sum(),
+        input_tokens: tries.iter().map(|t| t.input_tokens).sum(),
+        output_tokens: tries.iter().map(|t| t.output_tokens).sum(),
+        est_cost_usd: tries.iter().map(|t| t.cost_usd).sum(),
+        checks_failed: tries.iter().map(|t| t.checks_failed).sum(),
+        error: tries.last().and_then(|t| t.error.clone()),
+        tries,
+        digest: digest(task),
+    }
+}
+
+fn row(
+    model: &str,
+    outcomes: Vec<EvalTaskOutcome>,
+    skipped: &[String],
+    attempts_k: usize,
+    repeated: bool,
+) -> EvalRunRow {
+    let total_wall_ms: f64 = outcomes.iter().map(|o| o.wall_ms).sum();
+    let output_tokens = outcomes.iter().map(|o| o.output_tokens).sum();
+    let steps: usize = outcomes.iter().map(|o| o.steps).sum();
+    let counted = outcomes.iter().flat_map(|o| &o.tries);
+    let scores = counted.filter(|t| !t.unavailable).filter_map(|t| t.score);
+    let scores: Vec<f64> = scores.collect();
+    EvalRunRow {
+        model: model.to_string(),
+        tasks_passed: outcomes.iter().filter(|o| o.passed).count(),
+        tasks_total: outcomes.len().max(1),
+        pass_rate_pct: pass_rate(&outcomes, repeated),
+        score_pct: 100.0 * scores.iter().sum::<f64>() / scores.len().max(1) as f64,
+        attempts_k,
+        avg_ttft_ms: total_wall_ms / steps.max(1) as f64,
+        total_wall_ms,
+        tokens_per_sec: match total_wall_ms > 0.0 {
+            true => output_tokens as f64 / (total_wall_ms / 1000.0),
+            false => 0.0,
+        },
+        input_tokens: outcomes.iter().map(|o| o.input_tokens).sum(),
+        output_tokens,
+        est_cost_usd: outcomes.iter().map(|o| o.est_cost_usd).sum(),
+        peak_rss_mb: current_peak_rss_mb(),
+        steps,
+        task_outcomes: outcomes,
+        skipped: skipped.to_vec(),
+        repeated,
+    }
+}
+
+/// A folder that is gone at the end of a run, whatever happens in it.
+struct Workplace(PathBuf);
+
+impl Workplace {
+    fn new(task: &EvalTask, attempt: usize) -> Result<Self> {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let place = std::env::temp_dir().join(format!(
+            "harness-eval-{}-{}-{}-a{attempt}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            task.id,
+        ));
+        let _ = std::fs::remove_dir_all(&place);
+        std::fs::create_dir_all(place.join("project"))?;
+        Ok(Self(place))
     }
 
-    EvalSuiteReport { rows }
+    fn project(&self) -> PathBuf {
+        self.0.join("project")
+    }
+
+    fn write(&self, files: &BTreeMap<String, String>) -> Result<()> {
+        for (path, text) in files {
+            let path = self.project().join(path);
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            std::fs::write(path, text)?;
+        }
+        Ok(())
+    }
+
+    /// Runs a command of the task. Returns whether it succeeded, and what it printed.
+    fn run(&self, command: &str, policy: &WorkspacePolicy) -> Result<(bool, String)> {
+        let dir = self.project();
+        let (mode, env) = (policy.sandbox_mode, &policy.sandbox_passthrough_env);
+        let command = build_sandboxed_command(command, &dir, &dir, mode, env)?;
+        let out = crate::process::run_captured(command, None, Duration::from_secs(300))?;
+        Ok((out.success(), format!("{}\n{}", out.stdout, out.stderr)))
+    }
+}
+
+impl Drop for Workplace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Lets the agent do a task once, and checks what it did.
+fn run_once(model: &str, task: &EvalTask, config: &HarnessConfig, attempt: usize) -> EvalTry {
+    let mut one = EvalTry {
+        passed: false,
+        unavailable: false,
+        wall_ms: 0.0,
+        steps: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        error: None,
+        score: Some(0.0),
+        cost_usd: 0.0,
+        cached_tokens: 0,
+        tool_calls: 0,
+        failed_calls: 0,
+        compactions: 0,
+        subagents: 0,
+        checks_failed: 0,
+        check_output: None,
+    };
+    let sink = CollectingEventSink::default();
+    let result = Workplace::new(task, attempt).and_then(|place| {
+        let policy = WorkspacePolicy::new(place.project(), PermissionMode::WorkspaceWrite)?;
+        place.write(&task.files)?;
+        if let Some(setup) = &task.setup_cmd {
+            let (is_ok, output) = place.run(setup, &policy)?;
+            anyhow::ensure!(is_ok, "the task could not be set up: {output}");
+        }
+        let _ = std::fs::remove_dir_all(place.project().join(".eval"));
+        if task.init_git {
+            init_eval_git_repo(&place.project());
+        }
+        let start = Instant::now();
+        let replies = talk(model, task, config, &place, &policy, &sink, &mut one);
+        one.wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        // Only now, so that the agent cannot fit its work to the checks.
+        let mut hidden = task.hidden_files.clone();
+        for (i, reply) in replies?.into_iter().enumerate() {
+            hidden.insert(format!(".eval/reply-{}.txt", i + 1), reply);
+        }
+        place.write(&hidden)?;
+        let verify = task.hidden_verify_cmd.as_deref();
+        place.run(verify.unwrap_or(&task.verify_cmd), &policy)
+    });
+    match result {
+        Ok((passed, output)) => {
+            one.passed = passed;
+            // Checks that broke off have not all passed.
+            let part = score_in(&output).unwrap_or_default().min(0.99);
+            one.score = Some(if passed { 1.0 } else { part });
+            if !passed {
+                let output = output.trim();
+                let start = output.char_indices().rev().nth(1_999).map_or(0, |(i, _)| i);
+                one.check_output = Some(output[start..].to_string());
+            }
+        }
+        Err(e) => {
+            let mut causes = e.chain().filter_map(|c| c.downcast_ref::<LlmError>());
+            one.unavailable = causes.any(LlmError::is_unavailable);
+            one.error = Some(format!("{e:#}"));
+        }
+    }
+    let events = sink.events.lock().unwrap();
+    let mut subagents = std::collections::BTreeSet::new();
+    for event in events.iter() {
+        let event = match event {
+            HarnessEvent::Subagent { id, event, .. } => {
+                subagents.insert(*id);
+                event
+            }
+            HarnessEvent::StepStarted { .. } => {
+                one.steps += 1;
+                continue;
+            }
+            event => event,
+        };
+        match event {
+            HarnessEvent::ToolCallCompleted { is_error, .. } => {
+                one.tool_calls += 1;
+                one.failed_calls += usize::from(*is_error);
+            }
+            HarnessEvent::ContextCompacted { .. } => one.compactions += 1,
+            HarnessEvent::EditsChecked { passed: false, .. } => one.checks_failed += 1,
+            _ => {}
+        }
+    }
+    one.steps = one.steps.max(1);
+    one.subagents = subagents.len();
+    one
+}
+
+/// Sends the messages of the user, and returns the replies.
+fn talk(
+    model: &str,
+    task: &EvalTask,
+    config: &HarnessConfig,
+    place: &Workplace,
+    policy: &WorkspacePolicy,
+    sink: &CollectingEventSink,
+    one: &mut EvalTry,
+) -> Result<Vec<String>> {
+    // Not the user's own memories, which would change the result, and be changed by the tasks.
+    let memory = Arc::new(MemoryStore::with_paths(
+        place.project().join(".kestrel").join("memory.json"),
+        Some(place.0.join("memory.json")),
+    ));
+    let start = || {
+        let (spec, options) = config.resolve_model_and_options(model, None, None, None);
+        let client = Arc::new(LlmClient::from_spec(&spec, options));
+        let settings = AgentConfig {
+            stream: false,
+            max_steps: config.max_steps,
+            verify: config.verify,
+            verify_command: config.verify_command.clone(),
+            thinking_budget_tokens: config.thinking_budget_tokens,
+            compact_at_tokens: task.compact_at_tokens.or(config.compact_at_tokens),
+            ..Default::default()
+        };
+        let mut harness = AgentHarness::new(client, policy.clone(), settings);
+        harness.memory = memory.clone();
+        harness
+    };
+    let mut harness = start();
+    let mut replies = Vec::new();
+    let first = EvalTurn {
+        prompt: task.prompt.clone(),
+        session: EvalSession::Same,
+    };
+    for turn in std::iter::once(&first).chain(&task.then) {
+        match turn.session {
+            EvalSession::Same => {}
+            EvalSession::Resumed => {
+                harness.session.save()?;
+                let id = harness.session.id.clone();
+                // The old one has to let go of the session first.
+                drop(harness);
+                harness = start();
+                harness.resume(Session::load(&policy.workspace_root, &id)?);
+            }
+            EvalSession::New => {
+                count_usage(&harness, one);
+                harness = start();
+            }
+        }
+        match harness.run_prompt(&turn.prompt, Vec::new(), sink) {
+            Ok(reply) => replies.push(reply),
+            Err(e) => {
+                count_usage(&harness, one);
+                return Err(e);
+            }
+        }
+    }
+    count_usage(&harness, one);
+    Ok(replies)
+}
+
+/// Adds what a session used.
+fn count_usage(harness: &AgentHarness, one: &mut EvalTry) {
+    let mut usage = harness.session.total_usage;
+    if usage.input_tokens == 0 {
+        // The mock does not say.
+        let tools = crate::bench::estimate_tools_schema_tokens(&harness.tools.definitions());
+        let messages = &harness.session.messages;
+        let asked = (0..messages.len()).filter(|i| messages[*i].role == Role::Assistant);
+        let asked = asked.map(|i| estimate_messages_tokens(&messages[..i]) + tools);
+        usage.input_tokens = asked.sum::<usize>() as u64;
+    }
+    one.input_tokens += usage.input_tokens;
+    one.output_tokens += usage.output_tokens;
+    one.cached_tokens += usage.cached_tokens;
+    // The session adds up its requests, some of which may have had another price.
+    one.cost_usd += match harness.session.total_cost_usd {
+        cost if cost > 0.0 => cost,
+        _ => harness.client.estimate_cost_usd(&usage),
+    };
+}
+
+/// The share of checks that passed, as the output of the checks says it: `score: 3/7`, or what the
+/// test programs of Python, Node.js and Go print. `None` if it does not say.
+fn score_in(output: &str) -> Option<f64> {
+    let share = |passed: f64, all: f64| (all > 0.0).then(|| (passed / all).clamp(0.0, 1.0));
+    let mut lines = output.lines().rev().map(str::trim);
+    if let Some(score) = lines.find_map(|line| line.strip_prefix("score: ")) {
+        let (passed, all) = score.split_once('/')?;
+        return share(passed.parse().ok()?, all.parse().ok()?);
+    }
+    // Python: "Ran 9 tests in 0.1s", then "OK" or "FAILED (failures=2, errors=1)".
+    let ran = output.lines().find_map(|line| {
+        let count = line.strip_prefix("Ran ")?.split_once(" test")?.0;
+        count.parse::<f64>().ok()
+    });
+    if let Some(all) = ran {
+        let failed = output
+            .lines()
+            .find_map(|line| line.strip_prefix("FAILED ("));
+        let counts = failed.unwrap_or_default().trim_end_matches(')').split(", ");
+        let counts = counts.filter_map(|part| {
+            let (what, count) = part.split_once('=')?;
+            let is_bad = matches!(what, "failures" | "errors");
+            is_bad.then(|| count.parse::<f64>().ok()).flatten()
+        });
+        return share(all - counts.sum::<f64>(), all);
+    }
+    // Node.js: "# pass 5" and "# fail 2", or the same with another mark.
+    let node = |what: &str| {
+        let mut counts = output.lines().filter_map(|line| {
+            let line = line.strip_prefix(['#', 'ℹ'])?.trim();
+            line.strip_prefix(what)?.trim().parse::<f64>().ok()
+        });
+        counts.next()
+    };
+    if let (Some(all), Some(passed)) = (node("tests "), node("pass ")) {
+        return share(passed, all);
+    }
+    // Go with -v: "=== RUN   TestName" and "--- PASS: TestName (0.00s)". Parts have a slash.
+    let go = |start: &str| {
+        let lines = output.lines().filter_map(|line| line.strip_prefix(start));
+        lines.filter(|name| !name.contains('/')).count() as f64
+    };
+    share(go("--- PASS: "), go("=== RUN "))
 }
 
 /// In percent: of the tasks, or of the runs if each task ran several times.
@@ -823,7 +1198,7 @@ fn digest(task: &EvalTask) -> String {
 
 pub fn format_eval_report(report: &EvalSuiteReport) -> String {
     let mut out = String::from("Multi-Model Executable Coding Eval Leaderboard\n");
-    out.push_str(&format!("{}\n", "=".repeat(110)));
+    out.push_str(&format!("{}\n", "=".repeat(118)));
     let k_label = report
         .rows
         .first()
@@ -833,26 +1208,28 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
         })
         .unwrap_or_else(|| "PASS@1".into());
     out.push_str(&format!(
-        "{:<22} {:>7} {:>8} {:>9} {:>9} {:>10} {:>8} {:>9} {:>6} {:>8}\n",
+        "{:<22} {:>7} {:>8} {:>7} {:>9} {:>9} {:>10} {:>8} {:>9} {:>6} {:>8}\n",
         "MODEL",
         k_label,
         "RATE%",
+        "SCORE%",
         "WALL_MS",
-        "TTFT_MS",
+        "STEP_MS",
         "IN_TOK",
         "OUT_TOK",
         "COST_USD",
         "STEPS",
         "RSS_MB"
     ));
-    out.push_str(&format!("{}\n", "-".repeat(110)));
+    out.push_str(&format!("{}\n", "-".repeat(118)));
     for r in &report.rows {
         out.push_str(&format!(
-            "{:<22} {:>4}/{:<2} {:>7.1}% {:>9.1} {:>9.1} {:>10} {:>8} {:>9.4} {:>6} {:>8.2}\n",
+            "{:<22} {:>4}/{:<2} {:>7.1}% {:>6.1}% {:>9.1} {:>9.1} {:>10} {:>8} {:>9.4} {:>6} {:>8.2}\n",
             r.model,
             r.tasks_passed,
             r.tasks_total,
             r.pass_rate_pct,
+            r.score_pct,
             r.total_wall_ms,
             r.avg_ttft_ms,
             r.input_tokens,
@@ -862,21 +1239,40 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
             r.peak_rss_mb
         ));
     }
-    for r in report.rows.iter().filter(|r| r.repeated) {
-        out.push_str(&format!(
-            "{} passed, of {} runs each:\n",
-            r.model, r.attempts_k
-        ));
+    for r in &report.rows {
+        out.push_str(&format!("{}, by task:\n", r.model));
         for t in &r.task_outcomes {
-            let passed = t.tries.iter().filter(|t| t.passed).count();
-            let unavailable = t.tries.iter().filter(|t| t.unavailable).count();
-            out.push_str(&format!("  {:<28} {passed}", t.id));
-            if unavailable > 0 {
-                out.push_str(&format!(
-                    " ({unavailable} not counted, the provider was not available)"
+            let counted: Vec<&EvalTry> = t.tries.iter().filter(|t| !t.unavailable).collect();
+            let passed = counted.iter().filter(|t| t.passed).count();
+            let scores: f64 = counted.iter().filter_map(|t| t.score).sum();
+            let sum = |of: fn(&EvalTry) -> usize| t.tries.iter().map(of).sum::<usize>();
+            let mut notes = Vec::new();
+            for (count, what) in [
+                (sum(|t| t.failed_calls), "failed calls"),
+                (sum(|t| t.compactions), "compactions"),
+                (sum(|t| t.subagents), "subagents"),
+                (t.checks_failed, "failed checks of edits"),
+            ] {
+                if count > 0 {
+                    notes.push(format!("{count} {what}"));
+                }
+            }
+            let left_out = t.tries.len() - counted.len();
+            if left_out > 0 {
+                notes.push(format!(
+                    "{left_out} not counted, the provider was not available"
                 ));
             }
-            out.push('\n');
+            out.push_str(&format!(
+                "  {:<28} passed {passed}/{}, score {:>3.0}%, {} steps, {} calls{}{}\n",
+                t.id,
+                counted.len(),
+                100.0 * scores / counted.len().max(1) as f64,
+                t.steps,
+                sum(|t| t.tool_calls),
+                if notes.is_empty() { "" } else { ", " },
+                notes.join(", ")
+            ));
         }
     }
     for r in &report.rows {
@@ -898,16 +1294,17 @@ pub fn format_eval_report(report: &EvalSuiteReport) -> String {
 /// Renders the eval leaderboard + per-task breakdown as GitHub-Flavored Markdown (`--report-md`).
 pub fn format_eval_markdown(report: &EvalSuiteReport) -> String {
     let mut out = String::from("# Coding Agent Harness Eval Leaderboard\n\n");
-    out.push_str("| Model | Pass | Rate | Wall (ms) | Avg TTFT (ms) | Input Tok | Output Tok | Est. Cost (USD) | Peak RSS (MiB) |\n");
-    out.push_str("| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    out.push_str("| Model | Pass | Rate | Score | Wall (ms) | Avg Step (ms) | Input Tok | Output Tok | Est. Cost (USD) | Peak RSS (MiB) |\n");
+    out.push_str("| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for r in &report.rows {
         out.push_str(&format!(
-            "| `{}` | {}/{} (k={}) | {:.1}% | {:.1} | {:.1} | {} | {} | ${:.4} | {:.2} |\n",
+            "| `{}` | {}/{} (k={}) | {:.1}% | {:.1}% | {:.1} | {:.1} | {} | {} | ${:.4} | {:.2} |\n",
             r.model,
             r.tasks_passed,
             r.tasks_total,
             r.attempts_k,
             r.pass_rate_pct,
+            r.score_pct,
             r.total_wall_ms,
             r.avg_ttft_ms,
             r.input_tokens,
@@ -958,4 +1355,29 @@ pub fn assert_eval_passed(report: &EvalSuiteReport) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scores_are_read_from_what_tests_print() {
+        for (output, score) in [
+            ("a: wrong\nscore: 3/4\n", Some(0.75)),
+            ("score: 0/0", None),
+            ("Ran 8 tests in 0.1s\n\nFAILED (failures=1, errors=1, skipped=3)", Some(0.75)),
+            ("Ran 1 test in 0.1s\n\nOK", Some(1.0)),
+            ("ℹ tests 5\nℹ suites 0\nℹ pass 4\nℹ fail 1", Some(0.8)),
+            ("# tests 5\n# pass 0\n# fail 5", Some(0.0)),
+            (
+                "=== RUN   TestA\n=== RUN   TestA/one\n--- PASS: TestA (0.00s)\n=== RUN   TestB\npanic: x",
+                Some(0.5),
+            ),
+            ("syntax error", None),
+            ("", None),
+        ] {
+            assert_eq!(score_in(output), score, "{output}");
+        }
+    }
 }

@@ -1,0 +1,1 @@
+Each of the ten modules in `lib` breaks one promise of its docstring. Find and fix all ten. They have nothing to do with each other, so you can give them to subagents that work at the same time, or do them yourself. Do not change what the docstrings promise.

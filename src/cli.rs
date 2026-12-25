@@ -261,7 +261,7 @@ pub enum Commands {
         #[arg(long, hide = true)]
         modes: Option<String>,
 
-        /// Built-in suite name (`default`, `real-repo`, `polyglot`, `all`) or path to a `.toml`/`.jsonl` eval suite
+        /// Built-in suite name (`default`, `real-repo`, `polyglot`, `long`, `all`) or path to a `.toml`/`.jsonl` eval suite
         #[arg(long)]
         suite: Option<PathBuf>,
 
@@ -272,6 +272,14 @@ pub enum Commands {
         /// Run each task this many times, also after it passed, to see how reliably it passes
         #[arg(long, conflicts_with = "attempts")]
         repeat: Option<usize>,
+
+        /// Only these tasks of the suite, separated by commas
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+
+        /// Runs at a time. More are faster, but a provider can refuse too many requests
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
 
         /// Compare with an earlier --json report, and say whether this version is better
         #[arg(long)]

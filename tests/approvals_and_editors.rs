@@ -800,6 +800,8 @@ fn evaluations_are_compared_by_all_their_runs() {
     let mut better = read();
     for one in &mut better.rows[0].task_outcomes[1].tries {
         one.passed = true;
+        one.score = Some(1.0);
+        one.input_tokens *= 2;
     }
     let found = &compare(&report, &better).unwrap()[0];
     assert_eq!(found.verdict, Verdict::Better);
@@ -812,6 +814,26 @@ fn evaluations_are_compared_by_all_their_runs() {
         compare(&better, &report).unwrap()[0].verdict,
         Verdict::Worse
     );
+
+    let tokens = found.efforts.iter().find(|e| e.name == "Tokens").unwrap();
+    assert!(tokens.change_pct > 10.0 && tokens.is_clear(), "{tokens:?}");
+    // Work that got better without being right in the end counts too, unless one of the reports is
+    // from a version that did not know the scores.
+    let mut closer = read();
+    for one in &mut closer.rows[0].task_outcomes[1].tries {
+        one.score = Some(0.8);
+    }
+    let found = &compare(&report, &closer).unwrap()[0];
+    assert_eq!(found.verdict, Verdict::Better);
+    assert!(
+        format(found).contains("score   0% -> 80%"),
+        "{}",
+        format(found)
+    );
+    let mut old = read();
+    old.rows[0].task_outcomes[0].tries[0].score = None;
+    let found = &compare(&old, &closer).unwrap()[0];
+    assert_eq!(found.verdict, Verdict::NoClearDifference);
 
     // Runs for which the provider was down do not count.
     for one in &mut better.rows[0].task_outcomes[1].tries[1..] {
