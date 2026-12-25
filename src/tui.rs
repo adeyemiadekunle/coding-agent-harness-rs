@@ -2252,7 +2252,15 @@ fn switch_model(
 fn offer_key_prompt(app: &mut TuiApp, client: &LlmClient) {
     let opts = client.options();
     if is_key_missing(&client.spec.canonical_id(), &opts) {
-        app.open_key_prompt(client.spec.provider, opts.base_url.as_deref());
+        let provider = client.spec.provider;
+        if let Err(why) = crate::auth::check_address(
+            provider,
+            &effective_base_url(provider, opts.base_url.as_deref()),
+        ) {
+            app.chat.push(ChatEntry::Error(why.to_string()));
+            return;
+        }
+        app.open_key_prompt(provider, opts.base_url.as_deref());
     }
 }
 

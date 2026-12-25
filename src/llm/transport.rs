@@ -78,7 +78,14 @@ impl LlmError {
     /// True when the provider did not accept the API key.
     pub fn is_key_refused(&self) -> bool {
         let is_refused = matches!(self, Self::HttpStatus { status: 401, .. });
-        is_refused || self.mentions(&["api key not valid", "invalid api key", "invalid x-api-key"])
+        is_refused
+            || self.mentions(&[
+                "api key not valid",
+                "invalid api key",
+                "invalid x-api-key",
+                "your api key is valid",       // Bedrock
+                "the security token included", // Bedrock, for a sign-in that has ended
+            ])
     }
 
     /// True when the user's account has nothing left to pay with.

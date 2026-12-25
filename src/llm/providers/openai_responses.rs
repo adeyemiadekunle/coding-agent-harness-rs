@@ -20,6 +20,8 @@ pub struct OpenAiResponsesProvider {
     pub base_url: String,
     pub api_key: Option<String>,
     pub transport: Arc<dyn HttpTransport>,
+    /// The name to send, if the user's cloud has another one for the model.
+    pub deployment: Option<String>,
 }
 
 impl OpenAiResponsesProvider {
@@ -32,6 +34,7 @@ impl OpenAiResponsesProvider {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             transport,
+            deployment: None,
         }
     }
 
@@ -109,14 +112,19 @@ impl OpenAiResponsesProvider {
         }
 
         let mut body = serde_json::Map::new();
-        body.insert("model".into(), json!(req.model));
+        let model = self.deployment.as_ref().unwrap_or(&req.model);
+        body.insert("model".into(), json!(model));
         body.insert("input".into(), Value::Array(input_items));
         body.insert("stream".into(), json!(req.stream));
-        if self.base_url.contains("//api.openai.com") {
+        let is_at = |place: &str| self.base_url.contains(place);
+        let takes_cache_key = is_at("//api.openai.com") || is_at(".azure.com/");
+        if takes_cache_key {
             body.insert(
                 "prompt_cache_key".into(),
                 json!(super::openai::cache_key(req)),
             );
+        }
+        if takes_cache_key || is_at("//bedrock-") {
             // The reply then holds the model's reasoning, encrypted, for us to send back.
             body.insert("store".into(), json!(false));
         }

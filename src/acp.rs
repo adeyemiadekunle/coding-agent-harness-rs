@@ -1069,7 +1069,7 @@ fn block(text: &str, language: &str) -> Value {
 }
 
 /// Seconds since 1970 as `2026-12-24T18:30:00Z`.
-fn iso_time(seconds: u64) -> String {
+pub(crate) fn iso_time(seconds: u64) -> String {
     let (day, time) = ((seconds / 86_400) as i64, seconds % 86_400);
     // Counted from 1 March of year 0, so that the leap day is the last day of a year.
     let day = day + 719_468;

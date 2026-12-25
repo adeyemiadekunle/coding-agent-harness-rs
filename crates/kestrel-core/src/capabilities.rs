@@ -5,7 +5,8 @@ use std::fmt;
 /// Supported LLM wire protocols and provider backends.
 ///
 /// Seven companies' own APIs (Gemini, OpenAI, Anthropic, Grok/xAI, NVIDIA NIM, Meta Llama API,
-/// DeepSeek), OpenRouter, which offers models from most of them and many others, plus local/custom backends (`Ollama`,
+/// DeepSeek), OpenRouter, which offers models from most of them and many others, the clouds of
+/// Amazon, Google and Microsoft (`Bedrock`, `Vertex`, `Azure`), plus local/custom backends (`Ollama`,
 /// `OpenAiCompatible`, `Command`, `Mock`) for user-added models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -21,6 +22,12 @@ pub enum ProviderKind {
     DeepSeek,
     #[serde(rename = "openrouter")]
     OpenRouter,
+    /// Models of several companies in the user's account at Amazon Web Services.
+    Bedrock,
+    /// Gemini, Claude and others in the user's project at Google Cloud.
+    Vertex,
+    /// Models that the user has deployed at Microsoft Azure.
+    Azure,
     Ollama,
     OpenAiCompatible,
     Command,
@@ -39,6 +46,9 @@ impl ProviderKind {
             Self::Meta,
             Self::DeepSeek,
             Self::OpenRouter,
+            Self::Bedrock,
+            Self::Vertex,
+            Self::Azure,
             Self::Ollama,
             Self::OpenAiCompatible,
             Self::Command,
@@ -57,6 +67,9 @@ impl ProviderKind {
             Self::Meta => "meta",
             Self::DeepSeek => "deepseek",
             Self::OpenRouter => "openrouter",
+            Self::Bedrock => "bedrock",
+            Self::Vertex => "vertex",
+            Self::Azure => "azure",
             Self::Ollama => "ollama",
             Self::OpenAiCompatible => "compatible",
             Self::Command => "cmd",
@@ -76,8 +89,15 @@ impl ProviderKind {
             Self::OpenRouter => Some("https://openrouter.ai/api/v1"),
             Self::Ollama => Some("http://127.0.0.1:11434"),
             Self::OpenAiCompatible => Some("http://127.0.0.1:8080/v1"),
+            // It depends on the user's region, project or resource.
+            Self::Bedrock | Self::Vertex | Self::Azure => None,
             Self::Command | Self::Mock => None,
         }
+    }
+
+    /// Whether it is a cloud where companies use models of others in their own account.
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, Self::Bedrock | Self::Vertex | Self::Azure)
     }
 
     pub fn env_api_key_vars(&self) -> &'static [&'static str] {
@@ -90,6 +110,13 @@ impl ProviderKind {
             Self::Meta => &["META_API_KEY", "MODEL_API_KEY"],
             Self::DeepSeek => &["DEEPSEEK_API_KEY"],
             Self::OpenRouter => &["OPENROUTER_API_KEY"],
+            Self::Bedrock => &["AWS_BEARER_TOKEN_BEDROCK"],
+            Self::Vertex => &["VERTEX_API_KEY"],
+            Self::Azure => &[
+                "AZURE_OPENAI_API_KEY",
+                "AZURE_API_KEY",
+                "ANTHROPIC_FOUNDRY_API_KEY",
+            ],
             Self::Ollama => &[],
             // Not `OPENAI_API_KEY`: these endpoints can be anyone's server.
             Self::OpenAiCompatible => &["LLM_API_KEY", "API_KEY"],
@@ -108,6 +135,9 @@ impl ProviderKind {
             "meta" | "llama" => Some(Self::Meta),
             "deepseek" | "openseek" => Some(Self::DeepSeek),
             "openrouter" => Some(Self::OpenRouter),
+            "bedrock" | "aws" => Some(Self::Bedrock),
+            "vertex" | "vertex-ai" => Some(Self::Vertex),
+            "azure" | "foundry" => Some(Self::Azure),
             "ollama" => Some(Self::Ollama),
             "compatible" | "custom" | "local" | "vllm" | "lmstudio" | "llamacpp" => {
                 Some(Self::OpenAiCompatible)
@@ -236,6 +266,55 @@ impl ModelSpec {
         }
     }
 
+    /// The model as the company that made it offers it. A cloud has its own names for models, such
+    /// as `bedrock/global.anthropic.claude-opus-5-6`, and at Azure users choose them. For others
+    /// this is the same as `self`.
+    ///
+    /// ```rust
+    /// use kestrel_core::capabilities::{ModelSpec, ProviderKind};
+    ///
+    /// let spec = ModelSpec::parse("azure/gpt-6.2-sol@our-deployment");
+    /// assert_eq!(spec.original().model, "gpt-6.2-sol");
+    /// assert_eq!(spec.deployment(), Some("our-deployment"));
+    /// ```
+    pub fn original(&self) -> Self {
+        if !self.provider.is_cloud() {
+            return self.clone();
+        }
+        let name = match self.deployment() {
+            Some(deployment) => &self.model[..self.model.len() - deployment.len() - 1],
+            None => &self.model,
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_reasoning = ["o1", "o3", "o4"].iter().any(|m| lower.starts_with(m));
+        let found = [
+            ("claude", ProviderKind::Anthropic),
+            ("gemini-", ProviderKind::Gemini),
+            ("grok-", ProviderKind::Xai),
+            ("gpt-oss", ProviderKind::OpenAiCompatible),
+            ("gpt-", ProviderKind::OpenAiResponses),
+        ]
+        .into_iter()
+        .find_map(|(start, provider)| Some((lower.find(start)?, provider)));
+        let (start, provider) = match found {
+            Some(found) => found,
+            None if is_reasoning => (0, ProviderKind::OpenAiResponses),
+            None => (0, ProviderKind::OpenAiCompatible),
+        };
+        Self {
+            provider,
+            model: name[start..].to_string(),
+        }
+    }
+
+    /// What the user called the model at Azure, if that is written after its real name, as in
+    /// `azure/gpt-6.2-sol@our-deployment`.
+    pub fn deployment(&self) -> Option<&str> {
+        let is_azure = self.provider == ProviderKind::Azure;
+        let (_, deployment) = self.model.split_once('@').filter(|_| is_azure)?;
+        (!deployment.is_empty()).then_some(deployment)
+    }
+
     pub fn canonical_id(&self) -> String {
         match self.provider {
             ProviderKind::Command => format!("cmd://{}", self.model),
@@ -265,6 +344,12 @@ pub struct ModelCapabilities {
 
 impl ModelCapabilities {
     pub fn infer(spec: &ModelSpec) -> Self {
+        if spec.provider.is_cloud() {
+            return Self {
+                provider: spec.provider,
+                ..Self::infer(&spec.original())
+            };
+        }
         let m = spec.model.to_ascii_lowercase();
         let is_gemma = m.contains("gemma");
         let is_openai_reasoning = m.starts_with("o1")
@@ -381,6 +466,9 @@ impl ModelCapabilities {
             | ProviderKind::Nvidia
             | ProviderKind::Meta
             | ProviderKind::OpenRouter
+            | ProviderKind::Bedrock
+            | ProviderKind::Vertex
+            | ProviderKind::Azure
             | ProviderKind::OpenAiCompatible => Self {
                 provider: spec.provider,
                 tool_call_mode: ToolCallMode::Auto,
@@ -794,6 +882,62 @@ pub fn builtin_model_catalog() -> Vec<CatalogEntry> {
             "GPT without an OpenAI account",
         ),
         entry(
+            "bedrock/global.anthropic.claude-opus-5-6",
+            ProviderKind::Bedrock,
+            "Amazon Bedrock",
+            1_000_000,
+            "Claude in your AWS account",
+        ),
+        entry(
+            "bedrock/global.anthropic.claude-sonnet-5-6",
+            ProviderKind::Bedrock,
+            "Amazon Bedrock",
+            1_000_000,
+            "Best mix of speed and intelligence",
+        ),
+        entry(
+            "bedrock/global.openai.gpt-6.2-sol",
+            ProviderKind::Bedrock,
+            "Amazon Bedrock",
+            922_000,
+            "GPT in your AWS account",
+        ),
+        entry(
+            "vertex/gemini-4-neon",
+            ProviderKind::Vertex,
+            "Google Vertex AI",
+            1_048_576,
+            "Gemini in your Google Cloud project",
+        ),
+        entry(
+            "vertex/claude-opus-5-6",
+            ProviderKind::Vertex,
+            "Google Vertex AI",
+            1_000_000,
+            "Claude in your Google Cloud project",
+        ),
+        entry(
+            "vertex/claude-sonnet-5-6",
+            ProviderKind::Vertex,
+            "Google Vertex AI",
+            1_000_000,
+            "Best mix of speed and intelligence",
+        ),
+        entry(
+            "azure/gpt-6.2-sol",
+            ProviderKind::Azure,
+            "Microsoft Azure",
+            922_000,
+            "GPT in your Azure account, once you have deployed it",
+        ),
+        entry(
+            "azure/claude-opus-5-6",
+            ProviderKind::Azure,
+            "Microsoft Azure",
+            1_000_000,
+            "Claude in your Azure account, once you have deployed it",
+        ),
+        entry(
             "ollama/qwen4:35b-a3b",
             ProviderKind::Ollama,
             "Ollama Local",
@@ -876,6 +1020,17 @@ struct Rates {
 /// List prices. Where a provider's cache price is not known, such input counts in full, so that
 /// the result is not too low.
 fn rates(spec: &ModelSpec, prompt_tokens: u64) -> Rates {
+    if spec.provider.is_cloud() {
+        let mut rates = rates(&spec.original(), prompt_tokens);
+        // Claude costs a tenth more if requests stay in one part of the world.
+        let is_newer = claude_version(&spec.model).is_some_and(|(_, a, b)| (a, b) >= (4, 5));
+        if spec.provider == ProviderKind::Bedrock && is_newer && !spec.model.starts_with("global.")
+        {
+            rates.input *= 1.1;
+            rates.output *= 1.1;
+        }
+        return rates;
+    }
     let m = spec.model.to_ascii_lowercase();
     // Providers' own price pages, checked 2026-12-25. The last rate of each is for the models not
     // named, and only a rough guide for older ones.

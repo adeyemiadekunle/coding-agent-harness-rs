@@ -352,6 +352,7 @@ fn has_own_key_for(variable: &str) -> bool {
         .any(|p| {
             let base_url = crate::llm::effective_base_url(*p, None);
             crate::credentials::find(*p, &base_url).is_some()
+                || crate::llm::clouds::sign_in(*p, &base_url).is_some()
         })
 }
 

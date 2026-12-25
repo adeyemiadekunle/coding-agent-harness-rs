@@ -132,6 +132,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 ```
 
+To use [your company's cloud](../docs/#models-in-your-companys-cloud), sign in with the cloud's own action before this step, such as `aws-actions/configure-aws-credentials`, `google-github-actions/auth` with `setup-gcloud`, or `azure/login`. Kestrel then needs no key, only the variable that says where your models are.
+
 | Input | | Default |
 |---|---|---|
 | `prompt` | What to do | |

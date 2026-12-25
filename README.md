@@ -119,6 +119,9 @@ Use `--model`, `/model`, or `default_model` in the settings:
 | Meta | `meta/muse-spark-1.3` | `META_API_KEY` |
 | NVIDIA | `nvidia/nemotron-3.5-super-vl-120b-a12b` | `NVIDIA_API_KEY` |
 | OpenRouter | `openrouter/z-ai/glm-5.4` | `OPENROUTER_API_KEY` |
+| Amazon Bedrock | `bedrock/global.anthropic.claude-sonnet-5-6` | [your AWS account](#models-in-your-companys-cloud) |
+| Google Vertex AI | `vertex/gemini-4-neon` | [your Google Cloud project](#models-in-your-companys-cloud) |
+| Microsoft Azure | `azure/gpt-6.2-sol` | [your Azure resource](#models-in-your-companys-cloud) |
 | Ollama | `ollama/qwen4:35b-a3b` | none |
 
 `kestrel models` lists more.
@@ -132,6 +135,26 @@ kestrel models add my-model --spec compatible/<model> --base-url https://my.host
 ```
 
 You can also set a `--fast-model` for summaries and searches, a `--planner-model`, and a `--fallback-model` for when the main one fails.
+
+### Models in your company's cloud
+
+From version 0.10.0 on, Kestrel can use Claude, GPT, Gemini and others through your account at Amazon, Google or Microsoft. Say where your models are, and sign in with the cloud's own program, or set a key:
+
+| | Where | Sign-in | Or a key |
+|---|---|---|---|
+| Amazon Bedrock | `AWS_REGION` | `aws sso login`, or the usual AWS keys | `AWS_BEARER_TOKEN_BEDROCK` |
+| Google Vertex AI | `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION` if it is not `global` | `gcloud auth login` | `VERTEX_API_KEY`, only for Gemini |
+| Microsoft Azure | `AZURE_OPENAI_ENDPOINT` | `az login` | `AZURE_OPENAI_API_KEY` |
+
+```bash
+export AWS_REGION=us-east-1
+kestrel models --live bedrock
+kestrel --model bedrock/global.anthropic.claude-sonnet-5-6
+```
+
+- **Bedrock** needs the full ID from that list. Its start says where requests may go: `global.` anywhere, `us.` or `eu.` only there, which costs 10% more for Claude.
+- **Azure** needs a deployment of the model. If you gave it another name, write both: `azure/gpt-6.2-sol@our-deployment`.
+- Your sign-in is only sent to the cloud it belongs to. For a gateway of your company, set `BEDROCK_BASE_URL`, `VERTEX_BASE_URL` or `AZURE_OPENAI_BASE_URL`, and a key.
 
 ### API keys
 
