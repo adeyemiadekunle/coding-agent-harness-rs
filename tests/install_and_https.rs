@@ -24,8 +24,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with open("asked.json", "w") as f:
             json.dump({"key": self.headers["Authorization"], "body": json.loads(body)}, f)
         if self.headers["Authorization"] != "Bearer key-\"1\"\\2":
-            self.send_response(401); self.end_headers()
-            self.wfile.write(b'{"error":{"message":"wrong key"}}')
+            reply = b'{"error":{"message":"wrong key"}}'
+            self.send_response(401)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

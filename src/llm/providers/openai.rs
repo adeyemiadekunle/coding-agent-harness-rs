@@ -526,7 +526,7 @@ impl OpenAiChatProvider {
         let mut reasoning_details: Vec<Value> = Vec::new();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
-        let mut is_done = false;
+        let is_done = std::cell::Cell::new(false);
         let mut usage = TokenUsage::default();
         let mut resp_model = prep.request.model.clone();
         let mut cb = on_event.as_deref_mut();
@@ -534,7 +534,7 @@ impl OpenAiChatProvider {
         let mut process_data = |data: &str| -> Result<(), LlmError> {
             let trimmed = data.trim();
             if trimmed.is_empty() || trimmed == "[DONE]" {
-                is_done |= !trimmed.is_empty();
+                is_done.set(is_done.get() || !trimmed.is_empty());
                 return Ok(());
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
@@ -635,7 +635,7 @@ impl OpenAiChatProvider {
             Ok(())
         };
 
-        self.transport.send_stream(
+        let sent = self.transport.send_stream(
             "POST",
             &url,
             &header_refs,
@@ -647,14 +647,21 @@ impl OpenAiChatProvider {
                 }
                 Ok(())
             },
-        )?;
-        for (_, data) in sse.finish() {
-            process_data(&data)?;
+        );
+        match sent {
+            // The reply is complete: some servers just hang up after it, which is an error over TLS.
+            Err(LlmError::Transport(_)) if is_done.get() => {}
+            sent => {
+                sent?;
+                for (_, data) in sse.finish() {
+                    process_data(&data)?;
+                }
+            }
         }
         // A connection that breaks can look like the regular end. Unknown servers may leave out
         // both signs of it.
         if finish_reason.is_none()
-            && !is_done
+            && !is_done.get()
             && self.provider_kind != ProviderKind::OpenAiCompatible
         {
             return Err(LlmError::Transport(

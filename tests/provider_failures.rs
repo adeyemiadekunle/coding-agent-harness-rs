@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+/// At the end of a reply: the server hangs up without a proper end.
+const CUT: &str = "<cut>";
+
 struct Fake {
     replies: Mutex<VecDeque<(u16, &'static str, String)>>,
     bodies: Mutex<Vec<Value>>,
@@ -30,8 +33,15 @@ impl HttpTransport for Fake {
         if status >= 400 {
             return Err(LlmError::HttpStatus { status, body: text });
         }
-        for chunk in text.as_bytes().chunks(11) {
+        let (sent, is_cut) = match text.strip_suffix(CUT) {
+            Some(sent) => (sent, true),
+            None => (text.as_str(), false),
+        };
+        for chunk in sent.as_bytes().chunks(11) {
             on_chunk(chunk)?;
+        }
+        if is_cut {
+            return Err(LlmError::Transport("hung up".into()));
         }
         Ok((status, vec![("content-type".into(), content_type.into())]))
     }
@@ -214,7 +224,13 @@ fn a_reply_that_breaks_off_is_not_taken_for_a_whole_one() {
         ("openai/gpt-4o", format!("data: {part}\n\ndata: {end}\n\n")),
         ("openai/gpt-4o", format!("data: {part}\n\ndata: [DONE]\n\n")),
         ("openai-compatible/x", format!("data: {part}\n\n")),
+        (
+            "openai/gpt-4o",
+            format!("data: {part}\n\ndata: [DONE]\n\n{CUT}"),
+        ),
     ] {
         go(model, body).unwrap();
     }
+    let cut = go("openai/gpt-4o", format!("data: {part}\n\n{CUT}"));
+    assert!(cut.unwrap_err().to_string().contains("hung up"));
 }

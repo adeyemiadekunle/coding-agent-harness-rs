@@ -260,6 +260,8 @@ class TestPythonKestrelSdk(unittest.TestCase):
             with tempfile.TemporaryDirectory() as ws, ThreadPoolExecutor() as pool:
                 client = KestrelClient(
                     workspace=ws,
+                    # In the sandbox of Linux, the command would only know its number in there.
+                    sandbox="env-scrub",
                     model="openai/a",
                     base_url=f"http://127.0.0.1:{server.server_port}",
                     api_key="test-key",

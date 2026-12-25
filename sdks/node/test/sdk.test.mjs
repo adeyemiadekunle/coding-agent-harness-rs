@@ -244,6 +244,8 @@ test("closing during a turn also ends the command that it runs", async () => {
   await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
   const client = await KestrelClient.connect({
     workspace,
+    // In the sandbox of Linux, the command would only know its number in there.
+    sandbox: "env-scrub",
     model: "openai/a",
     baseUrl: `http://127.0.0.1:${server.address().port}`,
     apiKey: "test-key",

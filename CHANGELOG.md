@@ -56,6 +56,7 @@ Commands can use the network when you allow it, Kestrel works inside your editor
 - Background tasks keep running when they print something other than text, and what a finished task left running is stopped with Kestrel.
 - `kestrel serve --stdio` stops working when the program that uses it is gone. It could go on for as long as the turn took. The Node.js and Python packages end it cleanly.
 - An answer that breaks off without an error is asked for again. The part that had arrived used to pass as the whole answer.
+- A complete answer counts even if the server hangs up right after it. On Linux, Kestrel used to ask for it again.
 - On Windows, stopping a command also stops the programs it started, and Kestrel says so when Git for Windows, whose shell it needs, is missing.
 - A search that finds nothing no longer reads the whole project twice.
 - Commands such as `rm -rf /tmp/build` are no longer mistaken for `rm -rf /`.
