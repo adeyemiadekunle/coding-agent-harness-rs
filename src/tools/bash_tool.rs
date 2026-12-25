@@ -37,7 +37,7 @@ fn lacked_network(output: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)could not resolve|couldn't resolve|name resolution|ENOTFOUND|EAI_AGAIN|getaddrinfo|nodename nor servname|network is unreachable|failed to lookup address|no such host|(connect|listen|bind|socket)\S* E(PERM|ACCES)|(connect|bind|listen|socket)[^\n]*operation not permitted|error sending request|failed to establish a new connection",
+            r"(?i)could not resolve|couldn't resolve|name resolution|ENOTFOUND|EAI_AGAIN|getaddrinfo|nodename nor servname|network is unreachable|failed to lookup address|no such host|(connect|listen|bind|socket)\S* E(PERM|ACCES)|(connect|bind|listen|socket)[^\n]*operation not permitted|error sending request|failed to establish a new connection|error connecting to|gh auth login",
         )
         .expect("valid")
     })
@@ -54,7 +54,8 @@ fn wants_network(command: &str) -> bool {
                  \s+([^;&|\n]*\s)?(i|ci|install|add|update|upgrade|get|fetch|download|sync|audit|publish)\b
              | \byarn\s*($|[;&|])
              | \b(npx|bunx|uvx|curl|wget|ssh|scp|rsync)\s
-             | \bgit\s+([^;&|\n]*\s)?(clone|fetch|pull|push|ls-remote)\b",
+             | \bgit\s+([^;&|\n]*\s)?(clone|fetch|pull|push|ls-remote)\b
+             | \bgh\s+(api|issue|pr|release|repo|run|search|workflow)\b",
         )
         .expect("valid")
     })
@@ -96,7 +97,7 @@ impl Tool for BashTool {
                     "command": { "type": "string", "description": "Shell command to run via sh -c" },
                     "timeout_secs": { "type": "integer", "description": "Time limit in seconds (default 120, at most 600). Set it for long builds and tests." },
                     "working_dir": { "type": "string", "description": "Optional subdirectory inside workspace" },
-                    "network": { "type": "boolean", "description": "Set to true for a command that needs the network, such as installing packages, or that opens a port. The user may be asked. Without it there is no network." }
+                    "network": { "type": "boolean", "description": "Set to true for a command that needs the network, such as installing packages, `git push` or `gh`, or that opens a port. The user may be asked. Without it there is no network." }
                 },
                 "required": ["command"]
             }),
@@ -204,6 +205,12 @@ impl Tool for BashTool {
                  `network: true`; the user may be asked.]",
             );
         }
+        if network && !run.success() && crate::sandbox::lacked_github_token(cmd, &combined) {
+            content.push_str(
+                "\n[There is a token for GitHub, but only a command that runs `gh` and no other program of its own \
+                 gets it. Run `gh` by itself, without variables or `$(…)`. For a long text, use `--body-file - <<'EOF'`.]",
+            );
+        }
         let is_refused = !run.success()
             && is_enforced(ctx.policy.sandbox_mode)
             && ["Operation not permitted", "Read-only file system"]
@@ -261,6 +268,9 @@ mod tests {
             "npm error code ENOTFOUND",
             "Error: listen EPERM: operation not permitted 127.0.0.1:3000",
             "[Errno 1] bind: Operation not permitted",
+            "error connecting to api.github.com",
+            // It could not read the Keychain either.
+            "To get started with GitHub CLI, please run:  gh auth login",
         ] {
             assert!(lacked_network(output), "{output}");
         }
@@ -277,6 +287,7 @@ mod tests {
             "git -C sub fetch origin",
             "npx create-app",
             "cargo add serde",
+            "gh pr create --fill",
         ] {
             assert!(wants_network(command), "{command}");
         }

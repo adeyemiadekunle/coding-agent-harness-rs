@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/skills`, `/plugins`, `/undo`, `/save` and `/sessions` say the same in the terminal app and in `kestrel repl`.
 
 ### Fixed
+- **`gh`, GitHub's own program, works better in the sandbox.** If it has no network, the model is told to ask you for it. If you sign in with `GH_TOKEN` or `GITHUB_TOKEN`, a command that only runs `gh` gets that token once you allow it to use the network. Other commands still do not see it.
 - `kestrel eval` no longer reads or changes what Kestrel remembers about you, and uses your settings for thinking and compaction.
 - Costs of Meta models count cached text at its lower price, and those of older OpenAI models use their own prices.
 - Kestrel no longer sends NVIDIA's Nemotron 3.5 models more than they accept, if you set a very high limit for compaction.

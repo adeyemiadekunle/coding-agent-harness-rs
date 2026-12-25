@@ -13,6 +13,6 @@ Do only what was asked: a request to commit is not a request to push. It is a de
 4. **Stay on the current branch** for a commit. A pull request needs its own: create one if you are on the main branch.
 5. **Add files by name**, not with `git add -A`, and make one commit for each separate change.
 6. **Write the message:** a first line under 72 characters that says what the change does, a blank line, and then why it was needed, if that is not obvious. For several lines, use `git commit -F - <<'EOF'`.
-7. **Pull request**, when asked for: push with `git push -u origin <branch>`, and use `gh pr create` if it is installed. Say what changed and why, how you tested it, and what a reviewer should look at. Use the project's template if there is one.
+7. **Pull request**, when asked for: push with `git push -u origin <branch>`, and use `gh pr create` if it is installed. Both need the network. Run `gh` in a command of its own, with the text as `--body-file - <<'EOF'`. Say what changed and why, how you tested it, and what a reviewer should look at. Use the project's template if there is one.
 
 Never rewrite history that was pushed, force-push, skip hooks (`--no-verify`) or change git settings unless the user asks for exactly that. If a hook fails, fix the cause and commit again.

@@ -199,6 +199,128 @@ fn mentions(command: &str, names: &[&str]) -> bool {
     words.any(|w| names.contains(&w))
 }
 
+/// The variables that sign `gh`, GitHub's own program, in.
+const GITHUB_TOKENS: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
+/// Whether a command gets the tokens for GitHub: it runs `gh`, and otherwise at most programs that
+/// neither use the network nor run anything of the project.
+fn is_for_github(command: &str) -> bool {
+    const HARMLESS: &[&str] = &["cd", "echo", "printf", "cat", "head", "tail", "grep", "wc"];
+    programs_of(command).is_some_and(|programs| {
+        programs.iter().any(|p| p == "gh")
+            && programs
+                .iter()
+                .all(|p| p == "gh" || HARMLESS.contains(&p.as_str()))
+    })
+}
+
+/// Whether this is a command for GitHub's program that did not get the tokens there are for it.
+pub(crate) fn lacked_github_token(command: &str, output: &str) -> bool {
+    mentions(command, &["gh"])
+        && output.contains("gh auth login")
+        && !is_for_github(command)
+        && GITHUB_TOKENS
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+}
+
+/// The programs that a shell command starts, by the names it has for them. `None` if that is not
+/// certain, as with variables, substitutions and subshells.
+fn programs_of(command: &str) -> Option<Vec<String>> {
+    let mut programs = Vec::new();
+    let mut chars = command.chars().peekable();
+    // The first word of the current part, and whether it is complete.
+    let (mut word, mut is_complete) = (String::new(), false);
+    // The ends of the texts that follow after this line.
+    let mut ends: Vec<String> = Vec::new();
+    loop {
+        let next = chars.next();
+        match next {
+            None | Some(';' | '&' | '|' | '\n') => {
+                if !word.is_empty() {
+                    programs.push(std::mem::take(&mut word));
+                }
+                is_complete = false;
+                if next.is_none() {
+                    return ends.is_empty().then_some(programs);
+                }
+                if next == Some('\n') {
+                    for end in ends.drain(..) {
+                        loop {
+                            let line: String = chars.by_ref().take_while(|c| *c != '\n').collect();
+                            if line == end {
+                                break;
+                            }
+                            chars.peek()?;
+                        }
+                    }
+                }
+            }
+            // What follows a `#` may be a comment, in which quotes mean nothing.
+            Some('$' | '`' | '(' | ')' | '#') => return None,
+            Some('<') if chars.peek() == Some(&'<') => {
+                // Only with quotes is the text after it left as it is.
+                let rest: String = chars.clone().skip(1).collect();
+                let quoted = rest.trim_start_matches(' ').strip_prefix('\'')?;
+                let (end, after) = quoted.split_once('\'')?;
+                let is_whole = after.is_empty() || after.starts_with([' ', '\n', ';', '|', '&']);
+                let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                if !is_whole || end.is_empty() || !end.chars().all(is_plain) {
+                    return None;
+                }
+                let skipped = 1 + (rest.len() - quoted.len()) + end.len() + 1;
+                chars.nth(skipped - 1);
+                ends.push(end.into());
+                is_complete = !word.is_empty();
+            }
+            Some('<' | '>') => {
+                // `2>&1` does not end the command.
+                if matches!(chars.peek(), Some('&' | '|')) {
+                    chars.next();
+                }
+                if word.is_empty() {
+                    return None;
+                }
+            }
+            Some(' ' | '\t') => is_complete = !word.is_empty(),
+            Some(c) => {
+                let mut text = String::new();
+                match c {
+                    '\'' => loop {
+                        match chars.next()? {
+                            '\'' => break,
+                            '\n' if !ends.is_empty() => return None,
+                            c => text.push(c),
+                        }
+                    },
+                    '"' => loop {
+                        match chars.next()? {
+                            '"' => break,
+                            '$' | '`' => return None,
+                            '\n' if !ends.is_empty() => return None,
+                            '\\' => text.push(chars.next()?),
+                            c => text.push(c),
+                        }
+                    },
+                    '\\' => match chars.next()? {
+                        '\n' => {}
+                        c => text.push(c),
+                    },
+                    c => text.push(c),
+                }
+                if !is_complete {
+                    word.push_str(&text);
+                }
+            }
+        }
+    }
+}
+
 /// The places in the home folder where keys are kept that commands have no reason to read, and what
 /// may be read there nevertheless. A command that the user let use the network can read those of the
 /// programs it names, such as Git, which needs `~/.ssh` to push.
@@ -866,8 +988,14 @@ pub(crate) fn build_command(
 
     if mode != SandboxMode::None {
         cmd.env_clear();
+        // Without a sandbox, nobody was asked about the network.
+        let for_github = enforced && network && is_for_github(shell_cmd);
         for (k, v) in std::env::vars() {
-            if !is_secret_env(&k, &v) || passthrough_env.iter().any(|p| p == &k) {
+            let is_wanted = for_github && GITHUB_TOKENS.contains(&k.as_str());
+            if is_wanted {
+                crate::secrets::register(&v);
+            }
+            if is_wanted || !is_secret_env(&k, &v) || passthrough_env.iter().any(|p| p == &k) {
                 cmd.env(k, v);
             }
         }
@@ -1003,6 +1131,49 @@ mod tests {
         );
         let allowed = [".ssh", ".aws", KEYCHAINS].map(|name| home.join(name));
         assert_eq!(of("make", false, &allowed), (".kube".into(), String::new()));
+    }
+
+    #[test]
+    fn only_commands_for_github_get_its_token() {
+        for command in [
+            "gh pr list",
+            "  gh issue view 12 2>&1 | head -40",
+            "cd web && gh pr create --title \"Fix; it\" --body 'Costs $5 (or `less`)'",
+            "gh pr create --title x \\\n  --body-file - <<'EOF'\nRun $(this) && `that`\nEOF",
+            "gh pr checks 3 > /tmp/checks.txt; cat /tmp/checks.txt",
+            "gh api repos/{owner}/{repo}/pulls --jq '.[] | .title'",
+        ] {
+            assert!(is_for_github(command), "{command}");
+        }
+        for command in [
+            "npm install gh",
+            "npm test && gh pr create",
+            "git push && gh pr create",
+            "gh pr list | sh",
+            "gh pr list & ./script.sh",
+            "gh pr list\n./script.sh",
+            "gh pr view $(./script.sh)",
+            "gh pr view \"`./script.sh`\"",
+            "gh pr comment --body \"$GH_TOKEN\"",
+            "PATH=. gh pr list",
+            "./gh pr list",
+            "env gh pr list",
+            "(gh pr list)",
+            "gh pr create --body-file - <<EOF\n$(./script.sh)\nEOF",
+            "gh pr create --body-file - <<'EOF'\ntext\nEOF\n./script.sh",
+            "gh pr create --body-file - <<'EOF'\ntext",
+            "gh pr view 'unfinished",
+            // A shell sees the script in each of these.
+            "gh pr list # <<'EOF'\n./script.sh\nEOF",
+            "gh pr list # it's\n./script.sh # it's",
+            "gh pr create --body-file - <<'EOF'X\ntext\nEOFX\n./script.sh\nEOF",
+            "gh pr create --body-file - <<'EOF' 'a\nb'\ntext\nEOF",
+            "> out gh pr list",
+            "echo gh",
+            "",
+        ] {
+            assert!(!is_for_github(command), "{command}");
+        }
     }
 
     #[test]
