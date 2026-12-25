@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `handle_jsonrpc_line` of the Rust SDK answers the same requests as `kestrel serve`, except `tools.register`, `session.stop` and `session.steer`. It knew only four of them, and did not expand `/commands`.
 
 ### Changed
+- The list of suggested models is up to date: new are Gemini 4 Hydrogen, Nemotron 3.5 Lightning, and, with OpenRouter, GLM 5.4, a free GLM 5.3, Kimi K3.1 Pro, Qwen4 Max, MiniMax M4 and Mistral Large 4.
+- When a long conversation has to be summarized, Kestrel asks for the summary inside of it if that is cheaper, as most providers charge much less for what they have in their cache. The model then also sees all of the conversation, not a shortened text. `cached_summaries = false` turns it off.
 - **Instructions for the model count from the whole repository**: if you start in a subfolder, `AGENTS.md` and the like in the folders above are read too. Up to 32,000 bytes are used, not 8,000, and Kestrel tells you if there is more. The same text in two files is sent once.
 - **Kestrel asks before it opens a website** if you use `web = true`. You can allow it once, for this session or from now on. **Scripts that nobody watches need `web_hosts = ["docs.rs"]`** with the websites they use, or `["*"]` for all.
 - **Commands in the sandbox cannot use the macOS Keychain.** `git`, `gh`, `docker` and the signing tools still can once you allow the network. To sign Mac apps without that, set `sandbox_readable = ["~/Library/Keychains"]`.
@@ -64,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `kestrel eval` no longer reads or changes what Kestrel remembers about you, and uses your settings for thinking and compaction.
+- Costs of Meta models count cached text at its lower price, and those of older OpenAI models use their own prices.
+- Kestrel no longer sends NVIDIA's Nemotron 3.5 models more than they accept, if you set a very high limit for compaction.
 - **Costs of OpenAI, Gemini and DeepSeek models are right.** The cheaper price of cached text was not known, so they were shown several times too high. Summaries count now too.
 - **The answers of a provider's errors are readable**, and say what to do: a wrong key, no credit left, or a model that does not exist. They were shown as raw JSON.
 - A file is replaced in one step, so that a full disk or a crash cannot leave it half written. `apply_patch` keeps the line endings of each line.

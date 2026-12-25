@@ -144,6 +144,9 @@ pub struct HarnessConfig {
     /// How `read_file` shows the numbers of lines.
     #[serde(default)]
     pub line_numbers: LineNumbers,
+    /// Let the model summarize a long conversation inside of it if that is cheaper.
+    #[serde(default = "default_cached_summaries")]
+    pub cached_summaries: bool,
     #[serde(default)]
     pub router: RouterConfig,
     #[serde(default)]
@@ -180,6 +183,10 @@ fn default_max_steps() -> usize {
     50
 }
 
+fn default_cached_summaries() -> bool {
+    true
+}
+
 fn default_verify() -> bool {
     true
 }
@@ -214,6 +221,7 @@ impl Default for HarnessConfig {
             thinking_budget_tokens: None,
             long_cache: false,
             line_numbers: LineNumbers::default(),
+            cached_summaries: true,
             router: RouterConfig::default(),
             mcp_servers: Vec::new(),
             custom_tools: Vec::new(),
@@ -256,6 +264,7 @@ struct PartialHarnessConfig {
     thinking_budget_tokens: Option<u32>,
     long_cache: Option<bool>,
     line_numbers: Option<LineNumbers>,
+    cached_summaries: Option<bool>,
     #[serde(default)]
     router: RouterConfig,
     #[serde(default)]
@@ -383,6 +392,7 @@ impl PartialHarnessConfig {
             thinking_budget_tokens: _,
             long_cache: _,
             line_numbers: _,
+            cached_summaries: _,
         } = &*self;
 
         if let Some(m) = self.default_model.take_if(|m| is_refused(m)) {
@@ -674,6 +684,9 @@ impl HarnessConfig {
         }
         if let Some(line_numbers) = parsed.line_numbers {
             self.line_numbers = line_numbers;
+        }
+        if let Some(cached) = parsed.cached_summaries {
+            self.cached_summaries = cached;
         }
         if let Some(st) = parsed.stream {
             self.stream = st;

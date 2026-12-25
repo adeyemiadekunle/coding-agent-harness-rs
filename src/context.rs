@@ -459,17 +459,18 @@ pub fn compact_conversation(
     keep_recent: usize,
     user_budget: usize,
 ) -> Result<Vec<Message>> {
-    let used = &mut TokenUsage::default();
-    compact_counting(client, messages, keep_recent, user_budget, used)
+    compact_with(messages, keep_recent, user_budget, |old| match client {
+        Some(client) => summarize_with_llm(client, old, &mut TokenUsage::default()),
+        None => Ok(deterministic_summary(old)),
+    })
 }
 
-/// The same. Adds what the summary took to `used`, also if it is of no use.
-pub(crate) fn compact_counting(
-    client: Option<&LlmClient>,
+/// The same with any summary of the older messages. It is only asked for if there are enough.
+pub(crate) fn compact_with(
     messages: &[Message],
     keep_recent: usize,
     user_budget: usize,
-    used: &mut TokenUsage,
+    summarize: impl FnOnce(&[Message]) -> Result<String>,
 ) -> Result<Vec<Message>> {
     if messages.len() <= keep_recent + 2 {
         return Ok(messages.to_vec());
@@ -503,10 +504,7 @@ pub(crate) fn compact_counting(
     let old_slice = &messages[start_idx..split_idx];
     let recent_slice = &messages[split_idx..];
 
-    let summary_text = match client {
-        Some(c) => summarize_with_llm(c, old_slice, used)?,
-        None => deterministic_summary(old_slice),
-    };
+    let summary_text = summarize(old_slice)?;
 
     let mut compacted = Vec::new();
     if start_idx == 1 {
@@ -532,11 +530,24 @@ pub(crate) fn compact_counting(
     Ok(compacted)
 }
 
-fn summarize_with_llm(
-    client: &LlmClient,
-    old_messages: &[Message],
-    used: &mut TokenUsage,
-) -> Result<String> {
+/// What a summary has to tell.
+const SUMMARY_SECTIONS: &str =
+    "Use these sections: Goal; Completed Work & Modified Files; Decisions & Key Findings; Open \
+     Problems; Next Steps. Quote exactly what must not be guessed later: file paths, names, \
+     commands, and errors that are not fixed yet. Leave out what no longer matters.";
+
+/// Asks for a summary at the end of the conversation itself. The provider has all of it in its cache
+/// but for this message.
+pub(crate) fn request_for_summary() -> Message {
+    Message::user(format!(
+        "[harness] This conversation is getting too long, so its older part will be replaced by a \
+         summary. Write it now, as your whole reply, and do not call any tools. Another engineer has \
+         to be able to go on with it, without seeing the conversation. {SUMMARY_SECTIONS}"
+    ))
+}
+
+/// The older messages as a text to summarize, with long results cut.
+pub(crate) fn transcript(old_messages: &[Message], max_chars: usize) -> String {
     let mut transcript = String::new();
     for msg in old_messages {
         let role = match msg.role {
@@ -562,9 +573,7 @@ fn summarize_with_llm(
         }
     }
 
-    // The summarizer is often a smaller model. Two characters per token is a cautious reading, and
-    // half its window is left free. The start holds the goal, the end the current state.
-    let max_chars = client.capabilities.context_window;
+    // The start holds the goal, the end the current state.
     if transcript.len() > max_chars {
         let head = crate::tools::floor_char_boundary(&transcript, max_chars / 4);
         let tail =
@@ -575,17 +584,24 @@ fn summarize_with_llm(
             &transcript[tail..]
         );
     }
+    transcript
+}
 
+pub(crate) fn summarize_with_llm(
+    client: &LlmClient,
+    old_messages: &[Message],
+    used: &mut TokenUsage,
+) -> Result<String> {
+    // The summarizer is often a smaller model. Two characters per token is a cautious reading, and
+    // half its window is left free.
+    let transcript = transcript(old_messages, client.capabilities.context_window);
     let mut req = CompletionRequest::new(
         client.spec.model.clone(),
         vec![
-            Message::system(
-                "Summarize the following coding session so that another engineer can continue it without \
-                 seeing it. Use these sections: Goal; Completed Work & Modified Files; Decisions & Key \
-                 Findings; Open Problems; Next Steps. Quote exactly what must not be guessed later: \
-                 file paths, names, commands, and errors that are not fixed yet. Leave out what no \
-                 longer matters.",
-            ),
+            Message::system(format!(
+                "Summarize the following coding session so that another engineer can continue it \
+                 without seeing it. {SUMMARY_SECTIONS}"
+            )),
             Message::user(transcript),
         ],
     );
@@ -606,7 +622,7 @@ fn summarize_with_llm(
     Ok(out)
 }
 
-fn deterministic_summary(old_messages: &[Message]) -> String {
+pub(crate) fn deterministic_summary(old_messages: &[Message]) -> String {
     let mut goals = Vec::new();
     let mut actions = Vec::new();
     for msg in old_messages {
