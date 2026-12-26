@@ -254,6 +254,7 @@ fn ci_runs_what_a_change_can_affect() {
     assert_eq!(jobs("examples/wasm-vite/site/mcp.md"), "wasm");
     assert_eq!(jobs("examples/wasm-vite/site/api.md"), "integration wasm");
     assert_eq!(jobs("sdks/node/src/index.d.ts"), "integration sdk");
+    assert_eq!(jobs("editors/vscode/src/chat.js"), "sdk");
     assert_eq!(jobs("src/tui.rs"), "lint unit integration bench sdk");
     assert_eq!(
         jobs("something/new"),

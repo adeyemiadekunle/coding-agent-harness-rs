@@ -1,0 +1,286 @@
+"use strict";
+
+const { EventEmitter } = require("node:events");
+const { pathToFileURL } = require("node:url");
+const { changedLines } = require("./changes.js");
+
+const ENDED = new Set(["completed", "failed", "cancelled"]);
+
+/**
+ * A conversation in one project, as the view shows it. `items` are what was said and done, in order.
+ *
+ * Events: `item` with the number of an item that is new or different, and `state` when something
+ * else has changed.
+ */
+class Chat extends EventEmitter {
+  constructor(connection, cwd) {
+    super();
+    this.connection = connection;
+    this.cwd = cwd;
+    this.id = undefined;
+    this.items = [];
+    this.plan = [];
+    this.options = [];
+    this.commands = [];
+    this.title = "";
+    this.isBusy = false;
+    /** Messages that are sent when the turn ends. */
+    this.queue = [];
+    this._isLoading = false;
+    this._calls = new Map();
+    this._asks = new Map();
+    this._onUpdate = (id, update) => {
+      if (id === this.id) this._update(update);
+    };
+    connection.on("update", this._onUpdate);
+  }
+
+  async start() {
+    const answer = await this.connection.request("session/new", { cwd: this.cwd, mcpServers: [] });
+    this.id = answer.sessionId;
+    this._setOptions(answer.configOptions);
+  }
+
+  /** Goes on with a saved session. */
+  async load(id, title = "") {
+    // What was said comes before the answer.
+    this.id = id;
+    this.title = title;
+    this._isLoading = true;
+    try {
+      const params = { sessionId: id, cwd: this.cwd, mcpServers: [] };
+      const answer = await this.connection.request("session/load", params);
+      this._setOptions(answer.configOptions);
+    } finally {
+      this._isLoading = false;
+    }
+  }
+
+  close() {
+    this.connection.off("update", this._onUpdate);
+    this._forgetAsks();
+    if (this.id) this.connection.request("session/close", { sessionId: this.id }).catch(() => {});
+  }
+
+  /**
+   * Sends a message, or keeps it for after the running turn. `attached` are files, as
+   * `{ path }`, parts of files, as `{ path, lines, text }`, and images, as `{ image, type }`.
+   */
+  async send(text, attached = []) {
+    const message = { text, attached };
+    if (this.isBusy) {
+      this.queue.push(message);
+      this.emit("state");
+      return;
+    }
+    this._add({ kind: "user", text, attached: attached.map(nameOf) });
+    if (!this.title) this.title = text.trim().split("\n")[0].slice(0, 80);
+    this.isBusy = true;
+    this.emit("state");
+    let isStopped = false;
+    try {
+      const params = { sessionId: this.id, prompt: blocksOf(message) };
+      const { stopReason } = await this.connection.request("session/prompt", params);
+      isStopped = stopReason === "cancelled";
+      if (isStopped) this._add({ kind: "note", text: "Stopped" });
+      if (stopReason === "max_turn_requests") {
+        this._add({ kind: "note", text: "Kestrel reached a limit for this turn. Send a message to go on" });
+      }
+    } catch (error) {
+      isStopped = true;
+      this._add({ kind: "error", text: error.message });
+    }
+    this._endTurn();
+    const next = isStopped ? undefined : this.queue.shift();
+    this.emit("state");
+    this.emit("done");
+    if (next) await this.send(next.text, next.attached);
+  }
+
+  /** Stops the turn, and returns the messages that waited for its end. */
+  stop() {
+    const waited = this.queue.splice(0);
+    if (this.isBusy) this.connection.notify("session/cancel", { sessionId: this.id });
+    this.emit("state");
+    return waited;
+  }
+
+  dropQueued(number) {
+    this.queue.splice(number, 1);
+    this.emit("state");
+  }
+
+  /** Changes the mode, the model or how much it thinks. */
+  async setOption(configId, value) {
+    try {
+      const params = { sessionId: this.id, configId, value };
+      const answer = await this.connection.request("session/set_config_option", params);
+      this._setOptions(answer.configOptions);
+    } catch (error) {
+      this._add({ kind: "error", text: error.message });
+      // So that the view shows the old value again.
+      this.emit("state");
+    }
+  }
+
+  /** Shows a question at the call that it is about, and promises the id of the answer. */
+  ask({ toolCall: { toolCallId, title, content }, options }) {
+    if (!this._calls.has(toolCallId)) this._changeCall({ toolCallId, title });
+    const number = this._calls.get(toolCallId);
+    const text = content?.[0]?.content?.text ?? "";
+    const choices = options.map(({ optionId, name, kind }) => ({ id: optionId, name, kind }));
+    this._change(number, { question: { title, text, choices } });
+    this.emit("ask", title);
+    return new Promise((resolve) => this._asks.set(number, resolve));
+  }
+
+  answer(number, optionId) {
+    const resolve = this._asks.get(number);
+    if (!resolve) return;
+    this._asks.delete(number);
+    this._change(number, { question: undefined });
+    this.emit("state");
+    resolve(optionId);
+  }
+
+  get isAsking() {
+    return this._asks.size > 0;
+  }
+
+  /** The texts of a change, to compare them. */
+  change(number) {
+    return this.items[number]?.change;
+  }
+
+  _forgetAsks() {
+    for (const number of [...this._asks.keys()]) this.answer(number, undefined);
+  }
+
+  _endTurn() {
+    this.isBusy = false;
+    this._forgetAsks();
+    for (const number of this._calls.values()) {
+      if (!ENDED.has(this.items[number].status)) this._change(number, { status: "cancelled" });
+    }
+    this._calls.clear();
+  }
+
+  _update(update) {
+    const text = update.content?.text ?? "";
+    switch (update.sessionUpdate) {
+      case "user_message_chunk":
+        this._add({ kind: "user", text, attached: [] });
+        break;
+      case "agent_message_chunk":
+        this._say("agent", text);
+        break;
+      case "agent_thought_chunk":
+        this._say("thought", text);
+        break;
+      case "tool_call":
+      case "tool_call_update":
+        this._changeCall(update);
+        break;
+      case "plan":
+        this.plan = update.entries.map(({ content, status }) => ({ text: content, status }));
+        this.emit("state");
+        break;
+      case "available_commands_update":
+        this.commands = update.availableCommands.map(({ name, description, input }) => ({
+          name,
+          description,
+          hint: input?.hint ?? "",
+        }));
+        this.emit("state");
+        break;
+      case "config_option_update":
+        this._setOptions(update.configOptions);
+        break;
+      case "session_info_update":
+        this.title = update.title ?? this.title;
+        this.emit("state");
+        break;
+    }
+  }
+
+  _setOptions(options = []) {
+    this.options = options.map(({ id, name, currentValue, options }) => ({
+      id,
+      name,
+      value: currentValue,
+      choices: options.map(({ value, name, description }) => ({ value, name, description })),
+    }));
+    this.emit("state");
+  }
+
+  /** Text comes in pieces, but each message of a saved session at once. */
+  _say(kind, text) {
+    const last = this.items.length - 1;
+    if (!this._isLoading && this.items[last]?.kind === kind) {
+      this._change(last, { text: this.items[last].text + text });
+    } else {
+      this._add({ kind, text });
+    }
+  }
+
+  _add(item) {
+    this.items.push(item);
+    this.emit("item", this.items.length - 1);
+    return this.items.length - 1;
+  }
+
+  _change(number, changes) {
+    this.items[number] = { ...this.items[number], ...changes };
+    this.emit("item", number);
+  }
+
+  _changeCall({ toolCallId, title, kind, status, locations, content }) {
+    let number = this._calls.get(toolCallId);
+    if (number === undefined) {
+      number = this._add({ kind: "tool", title: "", tool: "other", status: "pending", text: "" });
+      this._calls.set(toolCallId, number);
+    }
+    const changes = {};
+    if (title) changes.title = title;
+    if (kind) changes.tool = kind;
+    if (status) changes.status = status;
+    if (locations?.[0]) changes.path = locations[0].path;
+    for (const part of content ?? []) {
+      if (part.type === "diff") {
+        const { path, oldText, newText } = part;
+        changes.path = path;
+        changes.change = { path, before: oldText ?? "", after: newText, isNew: oldText == null };
+        changes.lines = changedLines(oldText, newText);
+      } else if (part.content?.text) {
+        changes.text = part.content.text;
+      }
+    }
+    this._change(number, changes);
+  }
+}
+
+const fileUrl = (path) => pathToFileURL(path).href;
+
+function nameOf({ path, lines, image }) {
+  if (image) return { name: "Image" };
+  const name = path.split(/[\\/]/).pop();
+  return { name: lines ? `${name}:${lines}` : name };
+}
+
+function blocksOf({ text, attached }) {
+  const blocks = [{ type: "text", text }];
+  for (const { path, lines, text, image, type } of attached) {
+    if (image) {
+      blocks.push({ type: "image", data: image, mimeType: type });
+    } else if (lines) {
+      blocks.push({ type: "text", text: `\n\nSee lines ${lines} of ` });
+      blocks.push({ type: "resource", resource: { uri: fileUrl(path), text } });
+    } else {
+      blocks.push({ type: "text", text: "\n\nSee " });
+      blocks.push({ type: "resource_link", uri: fileUrl(path), name: nameOf({ path }).name });
+    }
+  }
+  return blocks;
+}
+
+module.exports = { Chat };

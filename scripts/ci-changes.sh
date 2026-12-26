@@ -19,6 +19,8 @@ else
       # Read by tests/everyday_use.rs.
       sdks/node/src/index.d.ts) sdk=true integration=true ;;
       sdks/*) sdk=true ;;
+      # Its README is in the package.
+      editors/*) sdk=true ;;
       src/*) lint=true unit=true integration=true bench=true sdk=true ;;
       tests/*) lint=true integration=true ;;
       crates/kestrel-sdk/*) lint=true unit=true integration=true ;;

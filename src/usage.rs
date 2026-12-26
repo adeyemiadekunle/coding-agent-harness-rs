@@ -91,7 +91,11 @@ pub fn default_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("KESTREL_TEST_USAGE_DIR") {
         return Some(dir.into());
     }
-    Some(dirs::data_local_dir()?.join("kestrel").join("usage"))
+    Some(
+        crate::config::local_data_dir()?
+            .join("kestrel")
+            .join("usage"),
+    )
 }
 
 fn now() -> u64 {

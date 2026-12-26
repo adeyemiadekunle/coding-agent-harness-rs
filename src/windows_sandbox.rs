@@ -520,11 +520,7 @@ fn git_home() -> Option<PathBuf> {
 
 /// Where the sandbox keeps what it needs itself.
 fn own_dir() -> Result<PathBuf> {
-    // Windows does not name it if the home folder is a new one.
-    let dir = dirs::data_local_dir()
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .or_else(|| Some(dirs::home_dir()?.join("AppData").join("Local")))
-        .context("there is no folder for local data")?;
+    let dir = crate::config::local_data_dir().context("there is no folder for local data")?;
     let dir = dir.join("kestrel").join("sandbox");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)

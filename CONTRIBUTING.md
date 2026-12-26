@@ -9,9 +9,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 node --test sdks/node/test/sdk.test.mjs
 PYTHONPATH=sdks/python/src python3 -m unittest discover -s sdks/python/tests
+node --test editors/vscode/test/chat.test.js
 ```
 
-Kestrel compiles with Rust 1.91 or newer. The SDK tests use the program in `target`, so build it first. `kestrel demo` shows a whole turn without a model.
+Kestrel compiles with Rust 1.91 or newer. The tests of the SDKs and the VS Code extension use the program in `target`, so build it first. `kestrel demo` shows a whole turn without a model.
 
 ## Where things are
 
@@ -28,6 +29,7 @@ Kestrel compiles with Rust 1.91 or newer. The SDK tests use the program in `targ
 | [crates/](crates) | The portable core, the Rust SDK and WebAssembly |
 | [examples/wasm-vite/](examples/wasm-vite) | Kestrel as a page in the browser |
 | [sdks/](sdks) | The Node.js and Python SDKs |
+| [editors/vscode/](editors/vscode) | The extension for VS Code. [test/editor.js](editors/vscode/test/editor.js) tries it in a real one |
 
 ## Measure
 

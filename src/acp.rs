@@ -1098,10 +1098,12 @@ fn mcp_server(server: &Value) -> Option<McpServerConfig> {
 /// the editor sends of them comes after the text.
 fn read_prompt(blocks: &Value, root: &Path) -> (String, Vec<ContentPart>) {
     let place = |uri: &str| match crate::paths::from_file_url(uri) {
-        Some(path) => path
-            .strip_prefix(root)
-            .map(PathExt::slashed)
-            .unwrap_or_else(|_| path.slashed()),
+        Some(path) => {
+            // The editor may know the folder by another name, such as a link to it.
+            let real = path.canonical().unwrap_or_else(|_| path.clone());
+            let inside = path.strip_prefix(root).or(real.strip_prefix(root));
+            inside.map_or_else(|_| path.slashed(), PathExt::slashed)
+        }
         None => uri.to_string(),
     };
     let (mut text, mut files, mut images) = (String::new(), String::new(), Vec::new());

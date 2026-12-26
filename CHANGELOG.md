@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **An extension for VS Code**, and editors made from it, with a chat beside your code: approvals, changes that you can compare, selections, files and images, the model and the mode, and earlier chats. [How to install it](README.md#in-your-editor).
+  - It uses the Kestrel on your computer, so all of your settings, rules and sessions count there too.
+  - It is a package of its own. The terminal, the SDKs, WebAssembly and the demo on the website stay as they are.
 - **Rules for everyone on a computer.** An administrator can limit the mode, the sandbox, the cost of a session, models and their addresses, commands, websites, the browser, MCP servers and plugins, in a file that users cannot change. The rules can only make things stricter, and `kestrel doctor` shows them. [How it works](README.md#rules-for-everyone-on-a-computer).
   - They hold wherever Kestrel runs: in the terminal, editors, `kestrel serve`, the GitHub Action, and programs with the Python, Node.js and Rust SDKs. `harness.info` lists them as `administrator_rules`, and so does `administrator_rules()` in Rust.
   - WebAssembly and the demo on the website cannot read files on the computer, so there are none.

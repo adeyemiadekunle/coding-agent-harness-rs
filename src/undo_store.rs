@@ -84,7 +84,11 @@ fn permissions_of(_: Option<u32>) -> Option<Permissions> {
 
 /// The folder for all of this. `None` if the user has no place for such files.
 pub fn default_dir() -> Option<PathBuf> {
-    Some(dirs::data_local_dir()?.join("kestrel").join("undo"))
+    Some(
+        crate::config::local_data_dir()?
+            .join("kestrel")
+            .join("undo"),
+    )
 }
 
 /// The folder for a session of a project.
