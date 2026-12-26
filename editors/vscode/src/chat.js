@@ -31,8 +31,11 @@ class Chat extends EventEmitter {
     this._isLoading = false;
     this._calls = new Map();
     this._asks = new Map();
+    /** What came before the id of a new chat was known. It can be for this chat. */
+    this._early = [];
     this._onUpdate = (id, update) => {
-      if (id === this.id) this._update(update);
+      if (!this.id) this._early.push([id, update]);
+      else if (id === this.id) this._update(update);
     };
     connection.on("update", this._onUpdate);
   }
@@ -41,6 +44,7 @@ class Chat extends EventEmitter {
     const answer = await this.connection.request("session/new", { cwd: this.cwd, mcpServers: [] });
     this.id = answer.sessionId;
     this._open(answer);
+    for (const [id, update] of this._early.splice(0)) this._onUpdate(id, update);
   }
 
   /** Goes on with a saved session. */

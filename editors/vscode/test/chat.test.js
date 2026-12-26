@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -298,4 +299,21 @@ test("a change is shown with the lines around it", () => {
   assert.deepEqual(changedLines("a\na\n", "a\n").lines, [[" ", "a"], ["-", "a"]]);
   const long = changedLines(null, "x\n".repeat(5000));
   assert.deepEqual([long.lines.length, long.added, long.isAll], [200, 5000, false]);
+});
+
+test("what comes together with the id of a new chat is not lost", async () => {
+  const connection = new EventEmitter();
+  const commands = (name) => ({
+    sessionUpdate: "available_commands_update",
+    availableCommands: [{ name, description: "" }],
+  });
+  connection.request = () => {
+    const answer = Promise.resolve({ sessionId: "this" });
+    connection.emit("update", "this", commands("review"));
+    connection.emit("update", "another", commands("wrong"));
+    return answer;
+  };
+  const chat = new Chat(connection, "/project");
+  await chat.start();
+  assert.deepEqual(chat.commands.map(({ name }) => name), ["review"]);
 });
