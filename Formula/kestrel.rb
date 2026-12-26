@@ -1,7 +1,7 @@
 class Kestrel < Formula
   desc "Universal Rust coding agent harness with Code Mode, TUI, WASM, and Headless SDK"
   homepage "https://github.com/adeyemiadekunle/kestrel"
-  version "0.9.2"
+  version "0.10.0"
   license "MIT"
 
   head do
@@ -12,22 +12,22 @@ class Kestrel < Formula
   on_macos do
     on_arm do
       url "https://github.com/adeyemiadekunle/kestrel/releases/download/v#{version}/kestrel-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "9787fa71a520122a63f3f347a48cf7329571a62c24aaf72edeedf91828d59fbe"
+      sha256 "90c204fb22e8f88ae02d6cc76273ba5cac54ef53e3db1c0596ae1651987f9e34"
     end
     on_intel do
       url "https://github.com/adeyemiadekunle/kestrel/releases/download/v#{version}/kestrel-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "c8a8f3d63b71e4a43d6c53a508b3625efeb9afcbaf792bc66fcbe418f9cf356b"
+      sha256 "ac866c8ef1271fb07a603b9422679c6952f03d11b8e452a99ec0a0a0c4d80e67"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/adeyemiadekunle/kestrel/releases/download/v#{version}/kestrel-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "47952e1f6cb44807cfd564ffe8d8274707849a1c5aa5c13029f04f5470b092f0"
+      sha256 "d690e1c55c8ea8b55a5dcadf7b610ff2272a59ac5f3f01b434377618ccc1906c"
     end
     on_arm do
       url "https://github.com/adeyemiadekunle/kestrel/releases/download/v#{version}/kestrel-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "25ab747c28a959c9e1a75d27ff76caebef70105d8268923f1739602fbb53d62e"
+      sha256 "d2cdd596e3e90926d9fc1ad5b3cc006d7285280bf5ff80047490c2c27008b5e4"
     end
   end
 
