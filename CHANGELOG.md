@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - A `thinking_budget_tokens` of 0 asks GPT, Grok and models with the same kind of API not to think at all. It used to ask for a little.
+- **The chat in VS Code has a new design.** The message, its files, the mode, the model and the send button are in one box that also fits a narrow panel. Steps take less room, each change is a card with its file, and you allow or deny with two buttons next to each other. An empty chat offers ways to start.
+  - It follows the colours of your theme, as before. Other editors have a chat of their own, so nothing changes in Zed and JetBrains IDEs, and neither in the other packages.
+
+### Fixed
+- In VS Code, the number on Kestrel's icon stayed there after you had answered its question.
+- In VS Code, a new chat sometimes offered no commands after `/`.
 
 ## [0.10.0] - 2026-12-26
 

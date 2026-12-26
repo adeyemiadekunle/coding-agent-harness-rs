@@ -618,6 +618,17 @@ impl PartialHarnessConfig {
     }
 }
 
+/// The user's folder for data that belongs on this computer.
+pub(crate) fn local_data_dir() -> Option<PathBuf> {
+    let found = dirs::data_local_dir();
+    // Windows does not name it if the home folder is a new one.
+    #[cfg(windows)]
+    let found = found
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .or_else(|| Some(dirs::home_dir()?.join("AppData").join("Local")));
+    found
+}
+
 /// Returns the active Kestrel workspace data directory (`.kestrel`),
 /// automatically falling back to legacy `.harness` if `.kestrel` does not
 /// exist yet and `.harness` is already present.

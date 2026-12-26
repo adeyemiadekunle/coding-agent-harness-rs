@@ -82,7 +82,7 @@ exports.run = async () => {
   await view.receive({ type: "answer", number: asked, choice: "once" });
   await turn;
   assert.equal(chat.items[asked].status, "completed");
-  await until("no mark", () => !view.view.badge);
+  await until("no mark", () => !view.view.badge?.value);
 
   // It goes on with the same chat after a restart, and a new one is empty.
   await vscode.commands.executeCommand("kestrel.restart");
