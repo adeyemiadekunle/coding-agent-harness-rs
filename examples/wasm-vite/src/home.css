@@ -21,6 +21,10 @@ h1 { max-width: 11ch; font-size: clamp(40px, 6.2vw, 68px); font-weight: 750; lin
 /* A kestrel hangs in the wind: a few quick beats, a glide, and a head that stays where it is.
    While Kestrel works, the wings beat all the time. */
 #bird { width: 118%; margin-inline: -9%; overflow: visible; }
+@media (max-width: 1240px) {
+  /* Only as far as the edge of the window. */
+  #bird { width: calc(100% + 40px); margin-inline: -20px; }
+}
 .wing { transform-origin: 14px -8px; animation: hover 5s ease-in-out infinite; }
 .fan { transform-origin: 0 60px; animation: steer 5s ease-in-out infinite; }
 :is(.eye, .glint) { transform-box: fill-box; transform-origin: center; animation: blink-eye 6.5s infinite; }

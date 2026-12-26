@@ -30,6 +30,8 @@
 
 * { box-sizing: border-box; margin: 0; }
 body {
+  /* The wings of the kestrel may reach past the edge. */
+  overflow-x: clip;
   display: flex;
   flex-direction: column;
   min-height: 100dvh;
