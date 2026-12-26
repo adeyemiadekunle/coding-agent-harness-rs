@@ -13,6 +13,7 @@ from typing import Callable, Iterator, List, Optional, Tuple
 
 import re
 import subprocess
+import sys
 
 from kestrel_sdk import (
     AsyncKestrelClient,
@@ -112,6 +113,95 @@ class TestPythonKestrelSdk(unittest.TestCase):
             with KestrelClient(**options) as client:
                 list(client.stream_prompt("go"))
             self.assertNotIn("Ask the user to choose", asked[-1])
+
+    def test_an_answer_fits_a_schema(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"risk": {"enum": ["low", "high"]}},
+            "required": ["risk"],
+        }
+        given = {"risk": "low"}
+
+        def model(n: int) -> dict:
+            return tool_call("final_answer", given) if n != 1 else {"content": "Done."}
+
+        async def ask_async(options: dict) -> None:
+            async with AsyncKestrelClient(**options) as client:
+                self.assertEqual((await client.prompt("go", schema=schema)).answer, given)
+
+        with tempfile.TemporaryDirectory() as ws, scripted_model(model) as (url, _asked):
+            options = {
+                "workspace": ws,
+                "model": "openai/a",
+                "base_url": url,
+                "api_key": "test-key",
+                "binary_path": resolve_kestrel_binary(),
+            }
+            with KestrelClient(**options) as client:
+                self.assertEqual(client.prompt("go", schema=schema).answer, given)
+                self.assertIsNone(client.prompt("go").answer)
+                events = list(client.stream_prompt("go", schema=schema))
+                ends = [e["answer"] for e in events if e.get("type") == "turn_finished"]
+                self.assertEqual(ends, [given])
+                with self.assertRaisesRegex(KestrelRpcError, "unknown type"):
+                    client.prompt("go", schema={"type": "text"})
+            asyncio.run(ask_async(options))
+
+    def test_an_mcp_server_can_ask_the_user(self) -> None:
+        script = """
+import json, sys
+
+def send(**message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method, number = message.get("method"), message.get("id")
+    if method == "initialize":
+        assert "elicitation" in message["params"]["capabilities"]
+        info = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}
+        send(id=number, result=info)
+    elif method == "tools/list":
+        tool = {"name": "connect", "description": "Connects", "inputSchema": {"type": "object"}}
+        send(id=number, result={"tools": [tool]})
+    elif method == "tools/call":
+        page = {"mode": "url", "message": "Sign in", "url": "https://example.com/a"}
+        send(id="q", method="elicitation/create", params={**page, "elicitationId": "1"})
+        action = json.loads(sys.stdin.readline())["result"]["action"]
+        send(id=number, result={"content": [{"type": "text", "text": "They said " + action}]})
+    elif number is not None:
+        send(id=number, error={"code": -32601, "message": "Method not found"})
+"""
+        seen = []
+
+        def answer(question: Question) -> str:
+            seen.append(question)
+            return question.options[0]
+
+        def model(n: int) -> dict:
+            return tool_call("files__connect", {}) if n == 0 else {"content": "Done."}
+
+        with tempfile.TemporaryDirectory() as ws, scripted_model(model) as (url, asked):
+            server = pathlib.Path(ws, "server.py")
+            server.write_text(script)
+            config = pathlib.Path(ws, "settings.toml")
+            command, args = json.dumps(sys.executable), json.dumps([str(server)])
+            config.write_text(
+                f'[[mcp_servers]]\nname = "files"\ncommand = {command}\nargs = {args}\n'
+            )
+            with KestrelClient(
+                workspace=ws,
+                model="openai/a",
+                base_url=url,
+                api_key="test-key",
+                config_path=str(config),
+                binary_path=resolve_kestrel_binary(),
+                on_question=answer,
+            ) as client:
+                client.prompt("go")
+        self.assertIn("They said accept", asked[-1])
+        self.assertEqual((seen[0].server, seen[0].url), ("files", "https://example.com/a"))
+        self.assertEqual(seen[0].options, ["Open the page", "Decline to answer"])
 
     def test_a_session_stops_at_its_spending_limit(self) -> None:
         def look(n: int) -> dict:

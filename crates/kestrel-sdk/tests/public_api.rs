@@ -131,6 +131,39 @@ fn each_agent_uses_the_keys_of_its_own_project() {
 }
 
 #[test]
+fn an_answer_can_have_to_fit_a_schema() {
+    use std::io::{Read, Write};
+    let dir = tempfile::TempDir::new().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    // A model that always says the same.
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut asked = String::new();
+            while !asked.trim_end().ends_with('}') {
+                let mut part = [0; 65536];
+                let n = stream.read(&mut part).unwrap();
+                asked.push_str(&String::from_utf8_lossy(&part[..n]));
+            }
+            let choice = r#"{"choices":[{"message":{"content":"[1, 2]"},"finish_reason":"stop"}]}"#;
+            let length = choice.len();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+            stream.write_all((head + choice).as_bytes()).unwrap();
+        }
+    });
+    let harness = HeadlessHarness::builder(dir.path()).model("openai/some-model");
+    let harness = harness.base_url(url).api_key("made-up").stream(false);
+    let mut harness = harness.build().unwrap();
+    let schema = serde_json::json!({ "type": "array", "items": { "type": "integer" } });
+    let turn = harness.prompt_for_json("Which?", &schema).unwrap();
+    assert_eq!(turn.answer, Some(serde_json::json!([1, 2])));
+    assert_eq!(harness.prompt("Which?").unwrap().answer, None);
+    let bad = serde_json::json!({ "type": "text" });
+    assert!(harness.prompt_for_json("hi", &bad).is_err());
+}
+
+#[test]
 fn a_program_can_answer_questions_and_limit_the_cost() {
     use kestrel_sdk::{Question, TurnOutcome};
     let dir = tempfile::TempDir::new().unwrap();

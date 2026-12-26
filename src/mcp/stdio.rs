@@ -1,6 +1,7 @@
 //! MCP servers that run on this computer: starting them, talking to them, and replacing one that
 //! has stopped or is stuck.
 
+use super::ask::Inbox;
 use super::{read_jsonrpc_message, write_in_background, write_jsonrpc_message, NotJson};
 use crate::sandbox::is_secret_env_var;
 use anyhow::{bail, Context, Result};
@@ -25,6 +26,7 @@ pub(super) struct Launch {
     args: Vec<String>,
     env: BTreeMap<String, String>,
     passthrough_env: Vec<String>,
+    pub inbox: Arc<Inbox>,
 }
 
 impl Launch {
@@ -34,6 +36,7 @@ impl Launch {
         args: &[String],
         env: &BTreeMap<String, String>,
         passthrough_env: &[String],
+        inbox: Arc<Inbox>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -41,6 +44,7 @@ impl Launch {
             args: args.to_vec(),
             env: env.clone(),
             passthrough_env: passthrough_env.to_vec(),
+            inbox,
         }
     }
 
@@ -75,6 +79,7 @@ impl Launch {
         let stdin = write_in_background(stdin, move || *closed.lock().unwrap() = None);
         let (open, saw_length) = (requests.clone(), use_content_length.clone());
         let first_stray = stray.clone();
+        let (inbox, back) = (self.inbox.clone(), stdin.clone());
         std::thread::spawn(move || {
             loop {
                 let (message, length) = match read_jsonrpc_message(&mut stdout) {
@@ -91,8 +96,24 @@ impl Launch {
                     saw_length.store(true, Ordering::Relaxed);
                 }
                 // A request of the server can have the same number as one of ours.
+                if let Some(method) = message["method"].as_str() {
+                    match message.get("id") {
+                        None => inbox.notice(method),
+                        Some(_) => {
+                            let (inbox, back) = (inbox.clone(), back.clone());
+                            // The user may take a while.
+                            std::thread::spawn(move || {
+                                let mut bytes = Vec::new();
+                                let answer = inbox.answer(&message);
+                                if write_jsonrpc_message(&mut bytes, &answer, length).is_ok() {
+                                    let _ = back.send(bytes);
+                                }
+                            });
+                        }
+                    }
+                    continue;
+                }
                 let id = message.get("id").and_then(Value::as_u64);
-                let id = id.filter(|_| message.get("method").is_none());
                 let mut open = open.lock().unwrap();
                 if let Some(Request::Waiting(sender)) = id.and_then(|id| open.as_mut()?.remove(&id))
                 {
@@ -108,6 +129,7 @@ impl Launch {
             stray,
             requests,
             use_content_length,
+            inbox: self.inbox.clone(),
         })
     }
 }
@@ -128,6 +150,7 @@ pub(super) struct StdioSession {
     /// `None` once the server has stopped.
     requests: Arc<Mutex<Option<HashMap<u64, Request>>>>,
     use_content_length: Arc<AtomicBool>,
+    inbox: Arc<Inbox>,
     _group: crate::process::GroupRegistration,
 }
 
@@ -199,7 +222,10 @@ impl StdioSession {
         };
         let sent = self.write(request);
         let answer = match sent {
-            Ok(()) => crate::turn::receive(&answer, limit),
+            Ok(()) => {
+                // A tool cannot get on while the user thinks about a question of it.
+                crate::turn::receive_unless(&answer, limit, || self.inbox.is_asking())
+            }
             Err(_) => None,
         };
         if sent.is_ok() && answer.is_some() {

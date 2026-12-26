@@ -80,7 +80,24 @@ if (outcome === "spending_limit") {
 
 `showDialog` stands for your own code. The turn waits for the answer as long as it takes. Without `onQuestion`, the model decides by itself.
 
+MCP servers can ask too. The question then has the name of the `server`. With a `url`, it wants the user to open that page: open it only if they choose the first option, and return that option.
+
 `outcome` is `finished`, `step_limit`, `spending_limit`, `checks_failed` or `stopped`. Costs are estimated from list prices.
+
+## Answers as JSON
+
+With a JSON Schema, the result has an `answer` that fits it. This needs Kestrel 0.10.0:
+
+```ts
+const schema = {
+  type: "object",
+  properties: { risk: { enum: ["low", "medium", "high"] } },
+  required: ["risk"],
+};
+const { answer } = await client.prompt("How risky are my changes?", { schema });
+```
+
+`answer` is null if there is none, for example because the turn was stopped. `streamPrompt` takes `schema` too, and gives the `answer` in the event `turn_finished`. So does `prompt` of the HTTP client.
 
 ## How much the model thinks
 

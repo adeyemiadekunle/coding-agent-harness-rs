@@ -340,6 +340,21 @@ fn http_daemon_handler_json_and_sse_modes() {
     assert_eq!(ct3, "text/event-stream");
     assert!(sse.contains("event: done"));
     assert!(sse.contains("Echo: Hello daemon"));
+
+    let mut prompt = |body: Value| {
+        let body = body.to_string();
+        let path = "/v1/prompt";
+        let (status, _, answer) =
+            handle_http_daemon_request(&mut harness, "POST", path, false, body.as_bytes());
+        (status, serde_json::from_str::<Value>(&answer).unwrap())
+    };
+    let (status, none) = prompt(json!({ "prompt": "hi", "schema": { "type": "integer" } }));
+    assert_eq!((status, &none["answer"]), (200, &Value::Null));
+    let (status, wrong) = prompt(json!({ "prompt": "hi", "schema": { "type": "text" } }));
+    assert!(
+        status == 400 && wrong.to_string().contains("unknown type"),
+        "{wrong}"
+    );
 }
 
 #[test]

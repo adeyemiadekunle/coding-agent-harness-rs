@@ -240,6 +240,11 @@ fn ensure_private_url(url: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether an address that a server chose is fit to be shown and opened.
+pub(crate) fn is_private_url(url: &str) -> bool {
+    ensure_private_url(url, "it").is_ok()
+}
+
 /// The start of an error text from a server, fit to print.
 fn excerpt(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(&body[..body.len().min(2000)]).into_owned();

@@ -75,6 +75,8 @@ else
   printf '%s\n' "$INPUT_PROMPT" > "$input"
 fi
 cd "$INPUT_DIRECTORY"
+run=(run --json-events)
+[ -z "${INPUT_SCHEMA:-}" ] || run+=(--schema "$INPUT_SCHEMA")
 
 # One line for each thing that happens. What the model writes is cut to one line each.
 show='
@@ -102,7 +104,7 @@ echo "::stop-commands::$pause"
 set +e
 # The program does not learn of the files that change later steps, and the sandbox protects them.
 env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY \
-  "$kestrel" "${args[@]}" run --json-events - < "$input" |
+  "$kestrel" "${args[@]}" "${run[@]}" - < "$input" |
   tee "$work/events.jsonl" |
   jq -Rr --unbuffered "$show"
 code="${PIPESTATUS[0]}"
@@ -110,7 +112,12 @@ set -e
 printf '\n::%s::\n' "$pause"
 
 # --- What came of it ---
-jq -nRr "$answer" < "$work/events.jsonl" > "$work/answer.md"
+answer_file="$work/answer.md"
+if [ -n "${INPUT_SCHEMA:-}" ]; then
+  answer_file="$work/answer.json"
+  answer='[inputs | fromjson? // empty | select(.type == "turn_finished") | .answer | select(. != null)] | last // empty'
+fi
+jq -nRr "$answer" < "$work/events.jsonl" > "$answer_file"
 ended='[inputs | fromjson? // empty | select(.type == "turn_finished")] | last // {}'
 outcome="$(jq -nRr "$ended | .outcome // \"\"" < "$work/events.jsonl")"
 cost="$(jq -nRr "$ended | .cost_usd // \"\"" < "$work/events.jsonl")"
@@ -120,15 +127,16 @@ case "$code" in
   *) outcome=failed ;;
 esac
 # GitHub takes up to 1 MB.
-short="$(head -c 900000 "$work/answer.md")"
+short="$(head -c 900000 "$answer_file")"
 end="$(random)"
 {
-  echo "answer-file=$work/answer.md"
+  echo "answer-file=$answer_file"
   echo "outcome=$outcome"
   echo "cost-usd=$cost"
   printf 'answer<<%s\n%s\n%s\n' "$end" "$short" "$end"
 } >> "$GITHUB_OUTPUT"
 if [ "$INPUT_SUMMARY" = true ] && [ -n "$short" ]; then
+  [ -z "${INPUT_SCHEMA:-}" ] || short="$(printf '```json\n%s\n```' "$short")"
   printf '## Kestrel\n\n%s\n' "$short" >> "$GITHUB_STEP_SUMMARY"
 fi
 

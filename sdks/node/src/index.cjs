@@ -296,6 +296,7 @@ class KestrelClient {
         expand_commands: opts.expandCommands ?? true,
         queue: opts.queue ?? false,
         questions: this._takesQuestions(),
+        schema: opts.schema,
       });
     } finally {
       if (off) off();
@@ -339,6 +340,7 @@ class KestrelClient {
       prompt: promptText,
       expand_commands: opts.expandCommands ?? true,
       questions: this._takesQuestions(),
+      schema: opts.schema,
     }).then(
       (res) => {
         finalResult = res;
@@ -578,6 +580,7 @@ class KestrelHttpClient {
     return this._json("POST", "/v1/prompt", {
       prompt: promptText,
       expand_commands: opts.expandCommands ?? true,
+      schema: opts.schema,
     });
   }
 

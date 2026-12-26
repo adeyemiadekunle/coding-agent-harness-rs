@@ -7,8 +7,11 @@ With MCP, Kestrel can use other services while it works: find a page in Notion, 
 | Resources * | The model can list and read them, such as files or records |
 | Prompts * | They become commands: `/mcp:<server>:<prompt>` |
 | Images * | The model sees the images in a server's answers |
+| Questions ** | A server can [ask you something](#when-a-server-asks-you) while it works |
+| Changing tools ** | Kestrel uses new tools at once, and tells you and the model |
 
-\* Needs version 0.9.1 or newer, and so does [signing in with your browser](#sign-in).
+\* Needs version 0.9.1 or newer, and so does [signing in with your browser](#sign-in).\
+\*\* Needs version 0.10.0 or newer.
 
 The [demo on this site](../) runs in your browser and does not connect to MCP servers. [Install Kestrel](../docs/#install) to use them.
 
@@ -96,6 +99,17 @@ kestrel run "Find the page about our release steps in Notion, and update RELEASI
 ```
 
 In the terminal app, type `/mcp:` to find the prompts of your servers.
+
+## When a server asks you
+
+A server can need something from you while one of its tools runs: which account to use, how many copies to make, or that you sign in on a page of its service. Kestrel shows you the question and the name of the server. You can always decline.
+
+- What you answer goes to the server, not to the model. The model only sees what the tool answers.
+- Kestrel shows the whole address of a page before you open it, and only opens it if you say so.
+- Do not type passwords or keys into such a question. Kestrel warns you if a server seems to want one.
+- The time you take does not count against `timeout_secs`.
+
+This works in the terminal app, `kestrel repl`, `kestrel run` in a terminal, and in [your own programs](../api/#questions). Editors can only show choices, so a server cannot ask you to type something there. In scripts nobody can answer, and the server is told so.
 
 ## What a server may do
 

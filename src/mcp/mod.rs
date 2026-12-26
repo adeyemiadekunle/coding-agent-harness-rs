@@ -1,16 +1,21 @@
+mod ask;
 #[doc(hidden)]
 pub mod keys;
+mod listen;
 #[doc(hidden)]
 pub mod oauth;
 mod skills;
 mod stdio;
 pub use skills::McpSkill;
 
-use crate::llm::transport::{DefaultHttpTransport, HttpTransport};
+use crate::llm::transport::{
+    DefaultHttpTransport, HttpResponse, HttpTransport, LlmError, MAX_RAW_BODY as MAX_ANSWER,
+};
 use crate::llm::types::{ContentPart, ToolDefinition};
-use crate::policy::ActionKind;
+use crate::policy::{ActionKind, ApprovalHandler};
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use anyhow::{bail, Context, Result};
+use ask::Inbox;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -21,7 +26,11 @@ use std::time::{Duration, Instant};
 use stdio::{Launch, StdioServer, StdioSession};
 
 /// The version that starts with a handshake, and the one that describes itself in each request.
-const HANDSHAKE_VERSION: &str = "2024-11-05";
+const HANDSHAKE_VERSION: &str = "2025-11-25";
+/// For a server that takes no newer one, instead of answering with its own.
+const FIRST_VERSION: &str = "2024-11-05";
+/// The first one that wants to be named in each request over HTTP.
+const NAMED_VERSION: &str = "2025-06-18";
 const STATELESS_VERSION: &str = "2026-07-28";
 const SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
 
@@ -30,6 +39,8 @@ const MAX_MCP_TEXT_BYTES: usize = 256 * 1024;
 const WEB_SILENCE_LIMIT: Duration = Duration::from_secs(600);
 const MAX_MCP_IMAGES_PER_RESULT: usize = 4;
 const MAX_MCP_PAGES: usize = 10;
+/// How often a server may ask for more before it does what it was called for.
+const MAX_ROUNDS: u32 = 10;
 const MAX_MCP_LIST_ITEMS: usize = 500;
 /// How long a server may take for a list, a resource or a prompt.
 const MCP_ANSWER_LIMIT: Duration = Duration::from_secs(60);
@@ -203,11 +214,101 @@ pub struct McpClient {
     skills: AtomicBool,
     resources: AtomicBool,
     prompts: AtomicBool,
+    /// Whether it says when its tools or prompts change.
+    tells_changes: AtomicBool,
+    /// The version agreed on in the handshake.
+    version: Mutex<Option<String>>,
     /// How long a tool may take.
     call_limit: std::sync::OnceLock<Duration>,
+    inbox: Arc<Inbox>,
+    /// Set once nobody uses this any more.
+    gone: crate::turn::StopSignal,
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        self.gone.stop();
+    }
+}
+
+/// An error that the server answered with.
+#[derive(Debug)]
+struct ServerError {
+    server: String,
+    error: Value,
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MCP error from '{}': {}", self.server, self.error)
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+/// Finds the messages of a server in the pieces of a stream. An answer that is no stream has none.
+#[derive(Default)]
+struct ServerSays {
+    /// The bytes since the last whole line.
+    rest: Vec<u8>,
+    data: String,
+    is_too_long: bool,
+}
+
+impl ServerSays {
+    /// The requests and notifications that these bytes complete.
+    fn read(&mut self, chunk: &[u8]) -> Vec<Value> {
+        const MOST: usize = 1 << 20;
+        let mut found = Vec::new();
+        self.rest.extend_from_slice(chunk);
+        while let Some(end) = self.rest.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.rest.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                let data = std::mem::take(&mut self.data);
+                let is_too_long = std::mem::take(&mut self.is_too_long);
+                let message = serde_json::from_str::<Value>(&data);
+                let message = message
+                    .ok()
+                    .filter(|m| !is_too_long && m["method"].is_string());
+                found.extend(message);
+            } else if let Some(data) = line.strip_prefix("data:") {
+                if self.data.len() + data.len() > MOST {
+                    self.is_too_long = true;
+                } else {
+                    self.data.push_str(data);
+                    self.data.push('\n');
+                }
+            }
+        }
+        // One long line, such as an answer that is no stream.
+        if self.rest.len() > MOST {
+            self.rest.clear();
+            self.is_too_long = true;
+        }
+        found
+    }
 }
 
 impl McpClient {
+    fn new(server_name: &str, transport: McpTransport, inbox: Arc<Inbox>) -> Self {
+        Self {
+            server_name: server_name.to_string(),
+            transport,
+            next_id: AtomicU64::new(1),
+            stateless: Default::default(),
+            skills: Default::default(),
+            resources: Default::default(),
+            prompts: Default::default(),
+            tells_changes: Default::default(),
+            version: Default::default(),
+            call_limit: Default::default(),
+            inbox,
+            gone: Default::default(),
+        }
+    }
+
     pub fn connect_stdio(
         name: &str,
         command: &str,
@@ -215,23 +316,18 @@ impl McpClient {
         extra_env: &BTreeMap<String, String>,
         passthrough_env: &[String],
     ) -> Result<Arc<Self>> {
-        let launch = Launch::new(name, command, args, extra_env, passthrough_env);
+        let inbox = Inbox::new(name, false);
+        let launch = Launch::new(name, command, args, extra_env, passthrough_env, inbox);
         Self::connect_copies(name, launch, 1)
     }
 
     fn connect_copies(name: &str, launch: Launch, copies: usize) -> Result<Arc<Self>> {
         let first = Arc::new(launch.start()?);
-        let client = Arc::new(Self {
-            server_name: name.to_string(),
-            transport: McpTransport::Stdio(StdioServer::new(launch, copies, first.clone())),
-            next_id: AtomicU64::new(1),
-            stateless: Default::default(),
-            skills: Default::default(),
-            resources: Default::default(),
-            prompts: Default::default(),
-            call_limit: Default::default(),
-        });
+        let inbox = launch.inbox.clone();
+        let transport = McpTransport::Stdio(StdioServer::new(launch, copies, first.clone()));
+        let client = Arc::new(Self::new(name, transport, inbox));
         client.start(Some(&first))?;
+        client.subscribe(&first)?;
         // An older server may leave the question about its extensions open.
         first.forget_abandoned();
         Ok(client)
@@ -252,24 +348,7 @@ impl McpClient {
         headers: Vec<(String, String)>,
         transport: Option<Arc<dyn HttpTransport>>,
     ) -> Result<Arc<Self>> {
-        let client = Arc::new(Self {
-            server_name: name.to_string(),
-            transport: McpTransport::Http {
-                url: url.to_string(),
-                transport: transport.unwrap_or_else(|| Arc::new(DefaultHttpTransport)),
-                session: Mutex::new(None),
-                headers,
-                oauth: None,
-            },
-            next_id: AtomicU64::new(1),
-            stateless: Default::default(),
-            skills: Default::default(),
-            resources: Default::default(),
-            prompts: Default::default(),
-            call_limit: Default::default(),
-        });
-        client.start(None)?;
-        Ok(client)
+        Self::open_http(Inbox::new(name, false), url, headers, None, transport)
     }
 
     /// Connects to an HTTP MCP server using an OAuth 2.1 token bundle with automatic silent
@@ -277,34 +356,43 @@ impl McpClient {
     pub fn connect_http_oauth(
         name: &str,
         url: &str,
-        mut headers: Vec<(String, String)>,
+        headers: Vec<(String, String)>,
         bundle: oauth::OAuthTokenBundle,
         persist: bool,
         transport: Option<Arc<dyn HttpTransport>>,
     ) -> Result<Arc<Self>> {
-        bundle.register_secrets();
-        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
-        let client = Arc::new(Self {
-            server_name: name.to_string(),
-            transport: McpTransport::Http {
-                url: url.to_string(),
-                transport: transport.unwrap_or_else(|| Arc::new(DefaultHttpTransport)),
-                session: Mutex::new(None),
-                headers,
-                oauth: Some(Box::new(Mutex::new(OAuthRuntime {
-                    bundle,
-                    server_url: url.to_string(),
-                    persist,
-                }))),
-            },
-            next_id: AtomicU64::new(1),
-            stateless: Default::default(),
-            skills: Default::default(),
-            resources: Default::default(),
-            prompts: Default::default(),
-            call_limit: Default::default(),
+        let sign_in = Some((bundle, persist));
+        Self::open_http(Inbox::new(name, false), url, headers, sign_in, transport)
+    }
+
+    /// `sign_in` is a token, and whether a renewed one is saved.
+    fn open_http(
+        inbox: Arc<Inbox>,
+        url: &str,
+        mut headers: Vec<(String, String)>,
+        sign_in: Option<(oauth::OAuthTokenBundle, bool)>,
+        transport: Option<Arc<dyn HttpTransport>>,
+    ) -> Result<Arc<Self>> {
+        let oauth = sign_in.map(|(bundle, persist)| {
+            bundle.register_secrets();
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            Box::new(Mutex::new(OAuthRuntime {
+                bundle,
+                server_url: url.to_string(),
+                persist,
+            }))
         });
+        let transport = McpTransport::Http {
+            url: url.to_string(),
+            transport: transport.unwrap_or_else(|| Arc::new(DefaultHttpTransport)),
+            session: Mutex::new(None),
+            headers,
+            oauth,
+        };
+        let name = inbox.server.clone();
+        let client = Arc::new(Self::new(&name, transport, inbox));
         client.start(None)?;
+        client.listen();
         Ok(client)
     }
 
@@ -321,6 +409,9 @@ impl McpClient {
             }
             if caps["prompts"].is_object() {
                 self.prompts.store(true, Ordering::Relaxed);
+            }
+            if caps["tools"]["listChanged"] == true || caps["prompts"]["listChanged"] == true {
+                self.tells_changes.store(true, Ordering::Relaxed);
             }
         };
         let has_skills = |result: &Value| {
@@ -351,13 +442,26 @@ impl McpClient {
     }
 
     fn shake_hands(&self, on: Option<&StdioSession>) -> Result<Value> {
+        match self.greet(on, HANDSHAKE_VERSION) {
+            // It should have answered with a version of its own.
+            Err(e) if e.is::<ServerError>() && e.to_string().contains("ersion") => {
+                self.greet(on, FIRST_VERSION)
+            }
+            greeted => greeted,
+        }
+    }
+
+    fn greet(&self, on: Option<&StdioSession>, version: &str) -> Result<Value> {
+        *self.version.lock().unwrap() = None;
         let hello = json!({
-            "protocolVersion": HANDSHAKE_VERSION,
-            "capabilities": { "extensions": { SKILLS_EXTENSION: {} } },
+            "protocolVersion": version,
+            "capabilities": self.inbox.capabilities(),
             "clientInfo": { "name": "kestrel", "version": env!("CARGO_PKG_VERSION") }
         });
         // The first start may download the server.
         let result = self.rpc_on(on, "initialize", hello, Some(Duration::from_secs(180)))?;
+        let agreed = result["protocolVersion"].as_str().map(header_value);
+        *self.version.lock().unwrap() = agreed;
         let ready = json!({
             "jsonrpc": "2.0", "method": "notifications/initialized", "params": {},
         });
@@ -370,8 +474,22 @@ impl McpClient {
         Ok(result)
     }
 
+    /// Asks a server that needs no handshake to say when its lists change.
+    fn subscribe(&self, session: &StdioSession) -> Result<()> {
+        let stateless = self.stateless.load(Ordering::Relaxed);
+        if stateless && self.tells_changes.load(Ordering::Relaxed) {
+            session.write(&self.subscription())?;
+        }
+        Ok(())
+    }
+
     /// Gets a new copy of the server ready.
     fn prepare(&self, session: &StdioSession) -> Result<()> {
+        self.greet_copy(session)?;
+        self.subscribe(session)
+    }
+
+    fn greet_copy(&self, session: &StdioSession) -> Result<()> {
         match self.shake_hands(Some(session)) {
             // A server that describes itself in each request may know no handshake.
             Err(e) if self.stateless.load(Ordering::Relaxed) && session.is_alive() => {
@@ -412,7 +530,69 @@ impl McpClient {
         self.prompts.load(Ordering::Relaxed)
     }
 
-    fn post(&self, msg: &Value, timeout_secs: u64) -> Result<crate::llm::transport::HttpResponse> {
+    /// What the server says between its answers.
+    fn hear(&self, message: &Value) {
+        let method = message["method"].as_str().unwrap_or_default();
+        if message.get("id").is_none() {
+            return self.inbox.notice(method);
+        }
+        let answer = self.inbox.answer(message);
+        // If it does not arrive, the server ends its request by itself.
+        let _ = self.post(&answer, 30);
+    }
+
+    /// The headers of a request, with a token that is still good.
+    fn headers(&self, method: &str, name: Option<&str>) -> Result<Vec<(String, String)>> {
+        let McpTransport::Http {
+            transport,
+            session,
+            headers: own,
+            oauth,
+            ..
+        } = &self.transport
+        else {
+            bail!("not an HTTP server");
+        };
+        let mut headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            (
+                "Accept".into(),
+                "application/json, text/event-stream".into(),
+            ),
+        ];
+        headers.extend(own.iter().cloned());
+        if let Some(rt_lock) = oauth {
+            let mut rt = rt_lock.lock().unwrap();
+            // Proactively refresh an expiring OAuth token before sending the request.
+            if rt.bundle.needs_refresh() && rt.bundle.refresh_token.is_some() {
+                // Without a new one, the old token may still work. If not, the answer says so.
+                if let Err(e) = rt.refresh(transport.as_ref()) {
+                    if !rt.bundle.needs_refresh() {
+                        return Err(e);
+                    }
+                }
+            }
+            let token = format!("Bearer {}", rt.bundle.access_token);
+            headers.push(("Authorization".into(), token));
+        }
+        if let Some(id) = session.lock().unwrap().clone() {
+            headers.push(("Mcp-Session-Id".into(), id));
+        }
+        if self.stateless.load(Ordering::Relaxed) {
+            headers.push(("MCP-Protocol-Version".into(), STATELESS_VERSION.into()));
+            headers.push(("Mcp-Method".into(), method.into()));
+            if let Some(name) = name {
+                headers.push(("Mcp-Name".into(), header_value(name)));
+            }
+        } else if let Some(version) = self.version.lock().unwrap().clone() {
+            if version.as_str() >= NAMED_VERSION {
+                headers.push(("MCP-Protocol-Version".into(), version));
+            }
+        }
+        Ok(headers)
+    }
+
+    fn post(&self, msg: &Value, timeout_secs: u64) -> Result<HttpResponse> {
         let McpTransport::Http {
             url,
             transport,
@@ -426,55 +606,51 @@ impl McpClient {
 
         let body = serde_json::to_vec(msg)?;
         let params = &msg["params"];
-        let name = params["name"]
-            .as_str()
-            .or(params["uri"].as_str())
-            .map(header_value);
-        let stateless = self.stateless.load(Ordering::Relaxed);
+        let name = params["name"].as_str().or(params["uri"].as_str());
         let method_hdr = msg["method"].as_str().unwrap_or_default();
-
-        // Proactively refresh an expiring OAuth token before sending the request.
-        let mut oauth_auth_header: Option<String> = if let Some(rt_lock) = oauth {
-            let mut rt = rt_lock.lock().unwrap();
-            if rt.bundle.needs_refresh() && rt.bundle.refresh_token.is_some() {
-                // Without a new one, the old token may still work. If not, the answer below says so.
-                if let Err(e) = rt.refresh(transport.as_ref()) {
-                    if !rt.bundle.needs_refresh() {
-                        return Err(e);
-                    }
-                }
-            }
-            Some(format!("Bearer {}", rt.bundle.access_token))
-        } else {
-            None
-        };
 
         let mut retried_refresh = false;
         let mut has_new_session = false;
         let response = loop {
-            let session_id = session.lock().unwrap().clone();
-            let mut headers = vec![
-                ("Content-Type", "application/json"),
-                ("Accept", "application/json, text/event-stream"),
-            ];
-            headers.extend(own.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-            if let Some(ref auth) = oauth_auth_header {
-                headers.push(("Authorization", auth.as_str()));
-            }
-            if let Some(id) = &session_id {
-                headers.push(("Mcp-Session-Id", id));
-            }
-            if stateless {
-                headers.push(("MCP-Protocol-Version", STATELESS_VERSION));
-                headers.push(("Mcp-Method", method_hdr));
-                if let Some(name) = &name {
-                    headers.push(("Mcp-Name", name));
-                }
-            }
+            let headers = self.headers(method_hdr, name)?;
+            let sent_as = |wanted: &str| {
+                let mut headers = headers.iter();
+                headers.find(|(k, _)| k == wanted).map(|(_, v)| v.clone())
+            };
+            let session_id = sent_as("Mcp-Session-Id");
+            let headers: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
 
-            let resp = transport
-                .send_raw("POST", url, &headers, Some(&body), timeout_secs)
+            let mut says = ServerSays::default();
+            let mut collected = Vec::new();
+            let (status, answered) = transport
+                .send_raw_stream(
+                    "POST",
+                    url,
+                    &headers,
+                    Some(&body),
+                    timeout_secs,
+                    &mut |chunk| {
+                        if collected.len() + chunk.len() > MAX_ANSWER {
+                            let most = MAX_ANSWER >> 20;
+                            let why = format!("the answer is larger than {most} MiB");
+                            return Err(LlmError::Transport(why));
+                        }
+                        collected.extend_from_slice(chunk);
+                        for message in says.read(chunk) {
+                            self.hear(&message);
+                        }
+                        Ok(())
+                    },
+                )
                 .map_err(|e| anyhow::anyhow!("MCP HTTP error: {e}"))?;
+            let resp = HttpResponse {
+                status,
+                headers: answered,
+                body: collected,
+            };
 
             if resp.status == 401 && !retried_refresh {
                 if let Some(rt_lock) = oauth {
@@ -482,8 +658,6 @@ impl McpClient {
                     if rt.bundle.refresh_token.is_some() {
                         match rt.refresh(transport.as_ref()) {
                             Ok(()) => {
-                                oauth_auth_header =
-                                    Some(format!("Bearer {}", rt.bundle.access_token));
                                 retried_refresh = true;
                                 continue;
                             }
@@ -583,15 +757,7 @@ impl McpClient {
         limit: Option<Duration>,
     ) -> Result<Value> {
         if self.stateless.load(Ordering::Relaxed) {
-            params["_meta"] = json!({
-                "io.modelcontextprotocol/protocolVersion": STATELESS_VERSION,
-                "io.modelcontextprotocol/clientInfo": {
-                    "name": "kestrel", "version": env!("CARGO_PKG_VERSION")
-                },
-                "io.modelcontextprotocol/clientCapabilities": {
-                    "extensions": { SKILLS_EXTENSION: {} }
-                },
-            });
+            self.describe(&mut params);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = json!({
@@ -627,13 +793,111 @@ impl McpClient {
         };
 
         if let Some(err) = resp.get("error") {
-            bail!("MCP error from '{}': {err}", self.server_name);
+            return Err(anyhow::Error::new(ServerError {
+                server: self.server_name.clone(),
+                error: err.clone(),
+            }));
         }
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
 
+    /// What a request without a handshake has to say about the client.
+    fn describe(&self, params: &mut Value) {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": STATELESS_VERSION,
+            "io.modelcontextprotocol/clientInfo": {
+                "name": "kestrel", "version": env!("CARGO_PKG_VERSION")
+            },
+            "io.modelcontextprotocol/clientCapabilities": self.inbox.capabilities(),
+        });
+    }
+
+    /// Like [`Self::rpc`], for a request that the server may only answer once it knows more. It says
+    /// what, and gets the same request again with the answers of the user.
+    fn rpc_with_questions(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Option<Duration>,
+    ) -> Result<Value> {
+        let mut sent = params.clone();
+        let mut opened = Vec::new();
+        let mut waits = 0;
+        for _ in 0..MAX_ROUNDS {
+            let result = match self.rpc(method, sent.clone(), limit) {
+                Err(e) if self.has_opened_pages(&e, &mut opened) => continue,
+                result => result?,
+            };
+            if result["resultType"] != "input_required" {
+                return Ok(result);
+            }
+            sent = params.clone();
+            if let Some(state) = result.get("requestState") {
+                sent["requestState"] = state.clone();
+            }
+            match result["inputRequests"].as_object() {
+                Some(requests) if !requests.is_empty() => {
+                    let mut answers = json!({});
+                    for (key, request) in requests {
+                        let kind = request["method"].as_str().unwrap_or_default();
+                        if kind != ask::ELICIT || !self.inbox.may_ask {
+                            bail!("the server needs `{kind}`, which Kestrel cannot do here");
+                        }
+                        answers[key] = self.inbox.ask(&request["params"], &mut opened);
+                    }
+                    sent["inputResponses"] = answers;
+                }
+                // It is busy, and wants to be asked again.
+                _ => {
+                    waits += 1;
+                    crate::turn::sleep(Duration::from_millis(250 << waits));
+                }
+            }
+            if crate::turn::stopped() {
+                bail!("the user stopped the turn");
+            }
+        }
+        bail!("the server asked for more {MAX_ROUNDS} times and gave no result")
+    }
+
+    /// Whether the server only refused because the user has to open pages first, and they now have.
+    fn has_opened_pages(&self, error: &anyhow::Error, opened: &mut Vec<String>) -> bool {
+        let Some(ServerError { error, .. }) = error.downcast_ref() else {
+            return false;
+        };
+        let pages = error["data"]["elicitations"].as_array();
+        let Some(pages) = pages.filter(|_| self.inbox.may_ask) else {
+            return false;
+        };
+        let has_accepted = |page: &Value, opened: &mut Vec<String>| {
+            let mut page = page.clone();
+            page["mode"] = json!("url");
+            // First to open it, then to say when they are done.
+            (0..2).all(|_| self.inbox.ask(&page, opened)["action"] == "accept")
+        };
+        error["code"] == ask::OPEN_FIRST
+            && !pages.is_empty()
+            && opened.is_empty()
+            && pages.iter().all(|page| has_accepted(page, opened))
+    }
+
     fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
-        self.rpc(method, params, self.call_limit.get().copied())
+        self.rpc_with_questions(method, params, self.call_limit.get().copied())
+    }
+
+    /// Lets the server ask the user something while the result is alive.
+    pub(crate) fn listen_for(&self, approval: Arc<dyn ApprovalHandler>) -> impl Sized + Send {
+        self.inbox.listen(approval)
+    }
+
+    /// Whether the server said that its tools changed since this was last asked.
+    pub(crate) fn took_new_tools(&self) -> bool {
+        self.inbox.tools_changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// The same for its prompts.
+    pub(crate) fn took_new_prompts(&self) -> bool {
+        self.inbox.prompts_changed.swap(false, Ordering::AcqRel)
     }
 
     pub fn list_tools(&self) -> Result<Vec<ToolDefinition>> {
@@ -724,8 +988,10 @@ impl McpClient {
             ),
         };
 
+        let notes = self.inbox.take_notes().into_iter();
+        let notes = notes.map(|note| format!("\n[harness: {note}]"));
         Ok(ToolOutput {
-            content: text,
+            content: text + &notes.collect::<String>(),
             is_error,
             extra_parts,
         })
@@ -754,7 +1020,7 @@ impl McpClient {
 
     /// Reads an MCP resource by URI via `resources/read`, returning text and any image attachments.
     pub fn read_resource(&self, uri: &str) -> Result<ToolOutput> {
-        let res = self.rpc(
+        let res = self.rpc_with_questions(
             "resources/read",
             json!({ "uri": uri }),
             Some(MCP_ANSWER_LIMIT),
@@ -794,7 +1060,7 @@ impl McpClient {
         if !arguments.is_empty() {
             params["arguments"] = serde_json::to_value(&arguments)?;
         }
-        let res = self.rpc("prompts/get", params, Some(MCP_ANSWER_LIMIT))?;
+        let res = self.rpc_with_questions("prompts/get", params, Some(MCP_ANSWER_LIMIT))?;
         let mut parts_text = Vec::new();
         let mut images = Vec::new();
 
@@ -1011,7 +1277,8 @@ fn read_http_answer(body: &[u8], id: u64) -> Result<Value> {
                 .collect();
             serde_json::from_str::<Value>(&data.join("\n")).ok()
         })
-        .find(|message| message["id"] == id)
+        // A request of the server can have the same number.
+        .find(|message| message["id"] == id && message.get("method").is_none())
         .context("there is no answer in it")
 }
 
@@ -1039,6 +1306,10 @@ impl Tool for McpBridgedTool {
         self.definition.clone()
     }
 
+    fn mcp_client(&self) -> Option<&Arc<McpClient>> {
+        Some(&self.client)
+    }
+
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         // Always enforce `ExternalTool` policy regardless of remote `readOnlyHint`: an external
         // MCP server is never trusted to bypass local approval or read-only mode.
@@ -1060,7 +1331,9 @@ impl Tool for McpBridgedTool {
         }
         let (client, name) = (self.client.clone(), self.remote_name.clone());
         let signal = crate::turn::current();
+        let listening = client.listen_for(ctx.policy.approval.clone());
         match crate::turn::run_or_leave(move || {
+            let _listening = listening;
             // Tells a server on this computer to stop too. A request over HTTP is left alone, as it
             // may be renewing the sign-in.
             let is_local = matches!(client.transport, McpTransport::Stdio(_));

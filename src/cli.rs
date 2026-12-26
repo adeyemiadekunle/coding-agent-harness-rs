@@ -149,6 +149,11 @@ pub enum Commands {
         /// Emit structured JSONL events to stdout
         #[arg(long)]
         json_events: bool,
+
+        /// Answer with JSON that fits this JSON Schema, and write nothing else to stdout. Takes a
+        /// file, or the schema itself
+        #[arg(long, value_name = "FILE OR JSON")]
+        schema: Option<String>,
     },
 
     /// List curated & custom models, inspect capabilities, add/remove custom models, or query live /models API

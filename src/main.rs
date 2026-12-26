@@ -394,6 +394,14 @@ fn main() -> Result<()> {
     let can_ask = matches!(cli.command, None | Some(Commands::Tui | Commands::Repl))
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
+    // Before anything starts that a mistake in it would waste.
+    let schema = match &cli.command {
+        Some(Commands::Run {
+            schema: Some(schema),
+            ..
+        }) => Some(read_schema(schema)?),
+        _ => None,
+    };
     if requested_model == NO_MODEL && matches!(cli.command, Some(Commands::Run { .. })) {
         anyhow::bail!(kestrel::auth::no_model_message());
     }
@@ -465,14 +473,20 @@ fn main() -> Result<()> {
             prompt,
             images,
             json_events,
+            schema: _,
         }) => {
             let img_parts = load_image_parts(&images)?;
             let prompt = with_piped_text(prompt)?;
-            let result = if json_events {
-                harness.run_prompt(&prompt, img_parts, &JsonlEventSink)
-            } else {
-                let sink = TerminalEventSink::new(cli.show_thinking);
-                harness.run_prompt(&prompt, img_parts, &sink)
+            let terminal = TerminalEventSink::new(cli.show_thinking);
+            let result = match (&schema, json_events) {
+                (None, false) => harness.run_prompt(&prompt, img_parts, &terminal),
+                (None, true) => harness.run_prompt(&prompt, img_parts, &JsonlEventSink),
+                (Some(schema), false) => {
+                    harness.run_for_json(&prompt, img_parts, schema, &WithoutText(terminal))
+                }
+                (Some(schema), true) => {
+                    harness.run_for_json(&prompt, img_parts, schema, &JsonlEventSink)
+                }
             };
             if !json_events {
                 kestrel::notify::run_ended();
@@ -493,6 +507,16 @@ fn main() -> Result<()> {
                 drop(harness);
                 std::process::exit(1);
             }
+            if schema.is_some() && !json_events {
+                match &harness.answer {
+                    Some(answer) => println!("{answer:#}"),
+                    // The report on what is done so far.
+                    None => eprintln!(
+                        "\n{}",
+                        sanitize_terminal_multiline(result.as_deref().unwrap_or_default())
+                    ),
+                }
+            }
             use kestrel::agent::TurnOutcome;
             if matches!(
                 harness.outcome,
@@ -501,6 +525,11 @@ fn main() -> Result<()> {
                 // So that a script can tell this from work that is done.
                 drop(harness);
                 std::process::exit(3);
+            }
+            if schema.is_some() && harness.answer.is_none() {
+                eprintln!("Error: the model gave no answer that fits the schema");
+                drop(harness);
+                std::process::exit(1);
             }
         }
         Some(Commands::Serve {
@@ -533,6 +562,29 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Shows what happens in a turn, but not what the model writes: stdout is for its answer.
+struct WithoutText(TerminalEventSink);
+
+impl kestrel::agent::EventSink for WithoutText {
+    fn on_event(&self, event: &kestrel::agent::HarnessEvent) {
+        if !matches!(event, kestrel::agent::HarnessEvent::TextDelta(_)) {
+            self.0.on_event(event);
+        }
+    }
+}
+
+/// A JSON Schema, from a file or from the command line itself.
+fn read_schema(given: &str) -> Result<serde_json::Value> {
+    let text = match given.trim_start().starts_with('{') {
+        true => given.to_string(),
+        false => std::fs::read_to_string(given)
+            .with_context(|| format!("the schema {given} cannot be read"))?,
+    };
+    let schema = serde_json::from_str(&text).context("the schema is not valid JSON")?;
+    kestrel::tools::answer_tool::AnswerTool::new(&schema)?;
+    Ok(schema)
 }
 
 fn cmd_sessions(action: &SessionsAction, workspace: &Path) -> Result<()> {
@@ -1752,7 +1804,16 @@ fn build_harness(
         harness.set_subagent_presets(config.subagents.clone());
     }
     let mut extra_tools = config.build_custom_tools();
-    let mcp = config.connect_mcp();
+    // A program that uses `serve` on stdio says with each prompt whether it can answer.
+    let is_served = matches!(
+        cli.command,
+        Some(Commands::Serve {
+            mcp: false,
+            http: None,
+            ..
+        })
+    );
+    let mcp = config.connect_mcp_for(is_served || harness.policy.approval.can_answer());
     kestrel::notify::start(config.notify);
     harness.notes = kestrel::context::instruction_notes(workspace);
     if cli.thinking.is_some() || config.thinking_level.is_some() {
@@ -1763,6 +1824,7 @@ fn build_harness(
     harness.notes.extend(problems);
     harness.add_mcp_skills(mcp.skills);
     harness.add_mcp_prompts(mcp.prompts);
+    harness.add_mcp_clients(mcp.clients);
     extra_tools.extend(mcp.tools);
     if !extra_tools.is_empty() {
         harness.set_extra_deferred_tools(extra_tools);

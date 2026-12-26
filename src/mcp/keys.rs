@@ -1,5 +1,6 @@
 //! Keys for MCP servers over HTTP, and the `kestrel mcp` commands.
 
+use super::ask::Inbox;
 use super::oauth::{self, OAuthLoginOptions};
 use super::stdio::{Launch, MAX_COPIES};
 use super::{McpClient, McpServerConfig};
@@ -110,35 +111,53 @@ impl McpServerConfig {
 
     /// Starts the server, or connects to it.
     pub fn connect(&self, passthrough_env: &[String]) -> Result<Arc<McpClient>> {
-        let client = self.connect_unlimited(passthrough_env)?;
+        self.connect_for(passthrough_env, false)
+    }
+
+    /// The same, where the server is told whether it may ask the user something.
+    pub fn connect_for(&self, passthrough_env: &[String], may_ask: bool) -> Result<Arc<McpClient>> {
+        let client = self.connect_unlimited(passthrough_env, Inbox::new(&self.name, may_ask))?;
         if let Some(secs) = self.timeout_secs {
             client.limit_calls(std::time::Duration::from_secs(secs.max(1)));
         }
         Ok(client)
     }
 
-    fn connect_unlimited(&self, passthrough_env: &[String]) -> Result<Arc<McpClient>> {
+    fn connect_unlimited(
+        &self,
+        passthrough_env: &[String],
+        inbox: Arc<Inbox>,
+    ) -> Result<Arc<McpClient>> {
         match (&self.command, &self.url) {
             (Some(cmd), _) => {
                 let copies = self.copies.unwrap_or(1);
                 if !(1..=MAX_COPIES).contains(&copies) {
                     bail!("`copies` must be from 1 to {MAX_COPIES}");
                 }
-                let launch = Launch::new(&self.name, cmd, &self.args, &self.env, passthrough_env);
+                let launch = Launch::new(
+                    &self.name,
+                    cmd,
+                    &self.args,
+                    &self.env,
+                    passthrough_env,
+                    inbox,
+                );
                 McpClient::connect_copies(&self.name, launch, copies)
             }
-            (None, Some(url)) => self.connect_with_key(url, None),
+            (None, Some(url)) => self.connect_with_key(url, None, inbox),
             (None, None) => bail!("it has neither a `command` nor a `url`"),
         }
     }
 
-    fn connect_with_key(&self, url: &str, key: Option<&str>) -> Result<Arc<McpClient>> {
+    fn connect_with_key(
+        &self,
+        url: &str,
+        key: Option<&str>,
+        inbox: Arc<Inbox>,
+    ) -> Result<Arc<McpClient>> {
         let auth = self.resolve_http_auth(url, key)?;
-        if let Some(bundle) = auth.oauth {
-            McpClient::connect_http_oauth(&self.name, url, auth.headers, bundle, true, None)
-        } else {
-            McpClient::connect_http_with(&self.name, url, auth.headers, None)
-        }
+        let sign_in = auth.oauth.map(|bundle| (bundle, true));
+        McpClient::open_http(inbox, url, auth.headers, sign_in, None)
     }
 
     fn connect_with_oauth(
@@ -314,7 +333,7 @@ pub fn login(config: &HarnessConfig, name: &str, opts: LoginOptions) -> Result<(
     if !opts.no_verify {
         println!("Trying the key with {url} ...");
         server
-            .connect_with_key(url, Some(&key))
+            .connect_with_key(url, Some(&key), Inbox::new(&server.name, false))
             .and_then(|client| client.list_tools())
             .context(
                 "the key did not work, so it was not saved. Use --no-verify to save it anyway",
@@ -373,7 +392,11 @@ pub fn list(config: &HarnessConfig) -> Vec<String> {
         lines.push(format!("  {target}"));
         lines.push("  off: read this project's kestrel.toml, then run `kestrel trust`".into());
     }
-    for (server, found) in config.mcp_servers.iter().zip(config.connect_each_mcp()) {
+    for (server, found) in config
+        .mcp_servers
+        .iter()
+        .zip(config.connect_each_mcp(false))
+    {
         let target = server.command.as_ref().or(server.url.as_ref());
         lines.push(server.name.clone());
         lines.push(format!("  {}", target.map_or("nothing", |t| t)));

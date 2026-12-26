@@ -78,7 +78,12 @@ impl RpcCallbackBridge {
 
     /// Lets the user of the program answer a question of the model.
     fn ask(&self, question: &Question) -> Option<String> {
-        let params = json!({ "text": question.text, "options": question.options });
+        let mut params = json!({ "text": question.text, "options": question.options });
+        for (name, value) in [("server", &question.server), ("url", &question.url)] {
+            if let Some(value) = value {
+                params[name] = json!(value);
+            }
+        }
         // People take as long as they need.
         let reply = self.request("question.ask", params, None)?;
         reply["result"]["answer"].as_str().map(ToString::to_string)
@@ -208,7 +213,13 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
                     "description": "Run a full multi-step coding agent prompt in the workspace.",
                     "inputSchema": {
                         "type": "object",
-                        "properties": { "prompt": { "type": "string" } },
+                        "properties": {
+                            "prompt": { "type": "string" },
+                            "schema": {
+                                "type": "object",
+                                "description": "A JSON Schema, if the answer has to be JSON that fits it"
+                            }
+                        },
                         "required": ["prompt"]
                     }
                 }));
@@ -222,8 +233,12 @@ pub fn serve_mcp_stdio(harness: &mut AgentHarness) -> Result<()> {
                     .unwrap_or_else(|| json!({}));
                 let (text, is_err) = if name == "agent_prompt" {
                     let sink = CollectingEventSink::default();
-                    match harness.run_prompt(text(&args, "prompt"), Vec::new(), &sink) {
-                        Ok(reply) => (reply, false),
+                    match run(harness, text(&args, "prompt"), Vec::new(), &args, &sink) {
+                        // A report is not what was asked for.
+                        Ok(reply) => {
+                            let lacks_answer = answer_schema(&args).is_some();
+                            (reply, lacks_answer && harness.answer.is_none())
+                        }
                         Err(e) => (format!("{e:#}"), true),
                     }
                 } else {
@@ -661,9 +676,37 @@ fn prompt_of(
     Ok((raw.to_string(), Vec::new()))
 }
 
+/// The schema that the answer has to fit, if there is one.
+fn answer_schema(params: &Value) -> Option<&Value> {
+    params.get("schema").filter(|schema| !schema.is_null())
+}
+
+fn check_answer_schema(params: &Value) -> std::result::Result<(), RpcError> {
+    if let Some(schema) = answer_schema(params) {
+        let checked = crate::tools::answer_tool::AnswerTool::new(schema);
+        checked.map_err(|e| RpcError::new(BAD_PARAMS, e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Runs a turn, whose answer has to fit the `schema` in these parameters if there is one.
+fn run(
+    harness: &mut AgentHarness,
+    prompt: &str,
+    images: Vec<ContentPart>,
+    params: &Value,
+    sink: &dyn EventSink,
+) -> Result<String> {
+    match answer_schema(params) {
+        Some(schema) => harness.run_for_json(prompt, images, schema, sink),
+        None => harness.run_prompt(prompt, images, sink),
+    }
+}
+
 /// The result of a turn.
 fn turn_result(harness: &AgentHarness, reply: String) -> Value {
     json!({
+        "answer": harness.answer,
         "reply": reply,
         "stopped": harness.was_stopped,
         "outcome": harness.outcome,
@@ -685,9 +728,10 @@ fn answer_session_rpc(
     Ok(match method {
         "session.prompt" => {
             let (prompt, images) = prompt_of(harness, &params)?;
+            check_answer_schema(&params)?;
             let ran = {
                 let _guard = InFlightGuard::new(in_flight);
-                harness.run_prompt(&prompt, images, sink)
+                run(harness, &prompt, images, &params, sink)
             };
             let unsent = harness.control.take_unsent();
             match ran {
@@ -1093,8 +1137,11 @@ pub fn handle_http_daemon_request(
                 Ok(prompt) => prompt,
                 Err(e) => return http_error(400, &e.message),
             };
+            if let Err(e) = check_answer_schema(&args()) {
+                return http_error(400, &e.message);
+            }
             let sink = CollectingEventSink::default();
-            let result = match harness.run_prompt(&prompt, images, &sink) {
+            let result = match run(harness, &prompt, images, &args(), &sink) {
                 Ok(reply) => turn_result(harness, reply),
                 Err(e) => return http_error(500, &format!("{e:#}")),
             };
