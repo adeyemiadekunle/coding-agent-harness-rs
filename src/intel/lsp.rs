@@ -85,22 +85,7 @@ pub fn binary_exists(cmd: &str) -> bool {
     if p.components().count() > 1 {
         return p.is_file();
     }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(cmd);
-            if candidate.is_file() {
-                return true;
-            }
-            #[cfg(windows)]
-            {
-                let exe = dir.join(format!("{cmd}.exe"));
-                if exe.is_file() {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    crate::process::find_program(cmd).is_some()
 }
 
 /// Returns `(language, command, installed)` status for all configured + built-in LSP servers.
@@ -283,6 +268,7 @@ impl LspSession {
         confined: bool,
         only_reads: bool,
     ) -> Result<Self> {
+        let program = crate::process::to_start(&cfg.command);
         let mut cmd = if confined {
             let access = Access {
                 writable: !only_reads,
@@ -294,7 +280,7 @@ impl LspSession {
                 private: sandbox::Private::for_command("", false, &Default::default()),
             };
             let args: Vec<&str> = cfg.args.iter().map(String::as_str).collect();
-            let mut cmd = sandbox::confined(&cfg.command, &args, workspace_root, &access)?;
+            let mut cmd = sandbox::confined(&program, &args, workspace_root, &access)?;
             // The usual places for what Go keeps cannot be written to.
             for (name, dir) in [("GOCACHE", "go-build"), ("GOPLSCACHE", "gopls")] {
                 if std::env::var_os(name).is_none() {
@@ -303,7 +289,7 @@ impl LspSession {
             }
             cmd
         } else {
-            let mut cmd = Command::new(&cfg.command);
+            let mut cmd = Command::new(&program);
             cmd.args(&cfg.args);
             cmd
         };

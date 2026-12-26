@@ -8,6 +8,7 @@
 use super::capabilities::{claude_version, ModelSpec, ProviderKind};
 use super::transport::{HttpTransport, LlmError};
 use super::{effective_base_url, is_coding_suitable_model, own_env_var, RemoteModelInfo};
+use crate::process::find_program;
 use base64::Engine;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -171,18 +172,6 @@ pub(super) fn program(provider: ProviderKind) -> (&'static str, &'static str) {
         ProviderKind::Azure => ("az", "az login"),
         _ => ("gcloud", "gcloud auth login"),
     }
-}
-
-fn find_program(name: &str) -> Option<std::path::PathBuf> {
-    let names = match cfg!(windows) {
-        true => vec![format!("{name}.exe"), format!("{name}.cmd")],
-        false => vec![name.to_string()],
-    };
-    let folders = std::env::var_os("PATH")?;
-    std::env::split_paths(&folders)
-        .filter(|folder| folder.is_absolute())
-        .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
-        .find(|path| path.is_file())
 }
 
 /// Keys of AWS that are in the environment, as in most build systems.

@@ -29,6 +29,21 @@ cargo install kestrel-code --locked
 
 Kestrel uses `curl` to reach the models. macOS and Windows have it, and so do most Linux systems.
 
+### Updates
+
+From version 0.10.0 on, `kestrel update` looks for a newer version, and shows the command to install it. It installs nothing itself. To be told about new versions when you open Kestrel in a terminal, set `update_check = true` in your settings. It then asks GitHub at most once a day, and sends nothing but its own version.
+
+### Complete commands with Tab
+
+Also new in version 0.10.0: your shell can complete commands, flags, models and the names of your MCP servers. Homebrew sets this up for you if your shell uses its completions. Otherwise, add one line:
+
+| Shell | File | Line |
+|---|---|---|
+| zsh | `~/.zshrc` | `eval "$(kestrel completions zsh)"` |
+| bash | `~/.bashrc` | `eval "$(kestrel completions bash)"` |
+| fish | `~/.config/fish/config.fish` | `kestrel completions fish \| source` |
+| PowerShell | the one that `$PROFILE` names | `kestrel completions powershell \| Out-String \| Invoke-Expression` |
+
 ## Start
 
 Go to your project and run:
@@ -212,7 +227,7 @@ A command with network access can also save packages in the cache of the package
 It needs no administrator, only [Git for Windows](https://git-scm.com/download/win) and a project on a disk with NTFS. There are differences to the other systems:
 
 - **The network is not closed to every program.** Most programs, such as `npm`, `pip`, `git` and `curl`, have none until you allow it. But a program can get around that, and some do without meaning to, such as scripts for Node.js and PowerShell that open a website. If that matters, use `interactive`.
-- **Passwords in Windows Credential Manager can be read** by every program that you run, and by commands too. Kestrel's own keys are there.
+- **Passwords in Windows Credential Manager can be read** by every program that you run, and by commands too. Kestrel's own keys are there, but from version 0.10.0 on they are encrypted, and commands in the sandbox cannot decrypt them.
 - A command that may read its keys, such as `git push` when you allow it, can read those of the other programs too.
 - Kestrel marks the files of your project, so that commands may change them, which takes a moment in a large project. The marks change nothing for your other programs. To take them away, run `icacls . /setintegritylevel "(OI)(CI)M" /t` in the project.
 - Commands use a copy of Git's shell, about 120 MB in `%LOCALAPPDATA%\kestrel\sandbox`.

@@ -3,7 +3,10 @@
 #![cfg(windows)]
 
 use kestrel::agent::{AgentConfig, AgentHarness};
+use kestrel::intel::lsp::{LspManager, LspServerConfig};
+use kestrel::llm::capabilities::ProviderKind;
 use kestrel::llm::LlmClient;
+use kestrel::mcp::McpClient;
 use kestrel::policy::{AutoApprovalHandler, PermissionMode, WorkspacePolicy};
 use kestrel::sandbox::{build_sandboxed_command, os_sandbox_available, use_helper, SandboxMode};
 use std::io::Write;
@@ -305,6 +308,91 @@ fn only_an_allowed_command_can_read_keys() {
     let own = std::fs::read_to_string(keys.join("credentials")).unwrap();
     assert_eq!(own, "made-up");
     std::fs::remove_dir_all(keys).unwrap();
+}
+
+/// The secret that the saved keys are encrypted with.
+#[test]
+fn no_command_can_open_the_saved_keys() {
+    if !is_test_machine() || !has_sandbox() {
+        return;
+    }
+    let address = "http://127.0.0.1:9/made-up";
+    kestrel::credentials::save(ProviderKind::OpenAi, address, "made-up-key").unwrap();
+    let place = Place::new();
+    let secret = dirs::config_dir().unwrap().join("kestrel/credentials.key");
+    let before = std::fs::read(&secret).unwrap();
+    let read = "cat \"$APPDATA/kestrel/credentials.key\"";
+    place.fails(read);
+    for change in ["rm -f", "echo x >"] {
+        place.fails(&format!("{change} \"$APPDATA/kestrel/credentials.key\""));
+    }
+    let refused = place.asks(&format!("{read} # aws"), true);
+    assert!(!refused.contains("exit_code: 0"), "{refused}");
+    let own = kestrel::credentials::load(ProviderKind::OpenAi, address);
+    kestrel::credentials::remove(ProviderKind::OpenAi, Some(address)).unwrap();
+    assert_eq!(own.unwrap().unwrap(), "made-up-key");
+    assert_eq!(std::fs::read(&secret).unwrap(), before);
+}
+
+/// Answers every request, as a language server or, with one message in each line, as one for MCP.
+const SERVER: &str = r#"
+const lines = process.argv[2] === "mcp";
+let text = "";
+process.stdin.on("data", (data) => {
+  text += data;
+  for (;;) {
+    let end = text.indexOf(lines ? "\n" : "\r\n\r\n");
+    if (end < 0) return;
+    let body = text.slice(0, end);
+    if (!lines) {
+      const size = Number(/content-length: *(\d+)/i.exec(body)[1]);
+      if (text.length < end + 4 + size) return;
+      body = text.slice(end + 4, end + 4 + size);
+      end += 3 + size;
+    }
+    text = text.slice(end + 1);
+    if (!body.trim()) continue;
+    const { id, method } = JSON.parse(body);
+    if (id === undefined || !method) continue;
+    const result = method === "initialize"
+      ? { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "x", version: "1" } }
+      : method === "tools/list" ? { tools: [] } : { contents: "it answers" };
+    const out = JSON.stringify({ jsonrpc: "2.0", id, result });
+    process.stdout.write(lines ? out + "\n" : `Content-Length: ${out.length}\r\n\r\n${out}`);
+  }
+});
+"#;
+
+#[test]
+fn servers_that_npm_installed_start() {
+    if !has_sandbox() || Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let place = Place::new();
+    let bin = place.dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("server.js"), SERVER).unwrap();
+    // npm makes both of these.
+    std::fs::write(bin.join("made-up-server"), "#!/bin/sh\nexit 1\n").unwrap();
+    let start = "@ECHO off\r\nnode \"%~dp0\\server.js\" %*\r\n";
+    std::fs::write(bin.join("made-up-server.cmd"), start).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let dirs = std::iter::once(bin).chain(std::env::split_paths(&path));
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+
+    let project = place.dir.path().join("project");
+    std::fs::write(project.join("a.made"), "text\n").unwrap();
+    let server = LspServerConfig {
+        language: "made".into(),
+        command: "made-up-server".into(),
+        args: vec!["--stdio".into()],
+        extensions: vec!["made".into()],
+    };
+    let hover = LspManager::new(project.clone(), vec![server]).hover(&project.join("a.made"), 1, 1);
+    assert!(hover.unwrap().contains("it answers"));
+    let args = ["mcp".to_string()];
+    let env = Default::default();
+    McpClient::connect_stdio("x", "made-up-server", &args, &env, &[]).unwrap();
 }
 
 #[test]

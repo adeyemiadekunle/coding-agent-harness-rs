@@ -679,6 +679,7 @@ pub(crate) fn key_files() -> Vec<PathBuf> {
     };
     [
         "kestrel/credentials.json",
+        "kestrel/credentials.key",
         "kestrel/.env",
         "coding-agent-harness/.env",
     ]

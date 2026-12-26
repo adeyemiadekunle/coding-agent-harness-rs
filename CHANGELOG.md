@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Python and Node.js: `schema` in `prompt`, `stream_prompt` or `streamPrompt`, and the HTTP client, with the result in `answer`. Rust: `prompt_for_json` and `TurnResult::answer`.
   - `kestrel serve`: `schema` in `session.prompt`, `POST /v1/prompt` and `agent_prompt`. The GitHub Action: the input `schema`.
   - WebAssembly: `check_json` tells whether a value fits a schema, and what is wrong. Editors have no way to ask for such an answer, and the demo on the website has nobody to give it to.
+- **`kestrel update` looks for a newer version** and shows the command to install it. With `update_check = true` in your settings, Kestrel tells you about a new version when you open it in a terminal, and asks GitHub at most once a day. It never installs anything itself. [How it works](README.md#updates).
+  - This is for the program in a terminal only. Editors, `kestrel serve`, scripts and the SDKs never look by themselves, as `pip`, `npm` and `cargo` bring their updates. In Python and Node.js, `info` tells the version. WebAssembly and the demo on the website are part of a page.
+- **Your shell completes commands, flags, models and MCP servers with Tab**, in zsh, bash, fish and PowerShell: `kestrel completions <shell>`. Homebrew sets it up. [How to turn it on](README.md#complete-commands-with-tab). The other packages have no command line.
 - **MCP servers can ask you something while they work**, such as which account to use, or that you sign in on a page. You see which server asks and can always decline. The time you take does not count as time of the tool.
   - It works in the terminal app, `kestrel repl` and `kestrel run` in a terminal. Editors only show choices, so there a server cannot ask you to type something.
   - Your programs get these questions like those of the model, with the new fields `server` and `url`: in Python, Node.js, Rust and `kestrel serve --stdio`.
@@ -115,6 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/skills`, `/plugins`, `/undo`, `/save` and `/sessions` say the same in the terminal app and in `kestrel repl`.
 
 ### Security
+- **On Windows, commands in the sandbox cannot read the keys that you saved in Kestrel.** They are encrypted now, also those that you saved before. An older Kestrel cannot use them any more: if you go back to one, log in again.
+  - This holds for the terminal, editors, `kestrel serve`, and the Rust, Python and Node.js SDKs. WebAssembly saves no keys.
 - **Kestrel asks before it opens a website** if you use `web = true`. You can allow it once, for this session or from now on. **Scripts that nobody watches need `web_hosts = ["docs.rs"]`** with the websites they use, or `["*"]` for all.
 - **Commands in the sandbox cannot use the macOS Keychain.** `git`, `gh`, `docker` and the signing tools still can once you allow the network. To sign Mac apps without that, set `sandbox_readable = ["~/Library/Keychains"]`.
 - On Linux, commands in the sandbox cannot reach Docker Desktop, Colima, Lima, Rancher Desktop, containerd, LXD, Incus or libvirt, nor what `DOCKER_HOST` names. Until now this was only so for the usual places of Docker and Podman.
@@ -148,6 +153,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A hook that fails is reported. It used to be skipped without a word.
 - `kestrel rules` recognizes more ways to write the same command.
 - On Windows, stopping a command ends all that it started. Some programs went on.
+- **On Windows, language servers and MCP servers from npm start**, such as `typescript-language-server`, `pyright-langserver` and `npx`. Kestrel did not find them. This is so in every package that starts such servers, which WebAssembly does not.
 - `kestrel doctor` says if `curl` is missing.
 - In a program with several agents of the Rust SDK, each one uses the keys of its own project.
 - The search for tools finds words in all scripts, such as Cyrillic and Japanese. In the browser package, it also finds tools by name.

@@ -84,6 +84,10 @@ class Kestrel < Formula
       bin.install "#{src_dir}/kestrel"
       doc.install "#{src_dir}/README.md", "#{src_dir}/CHANGELOG.md", "#{src_dir}/kestrel.example.toml"
     end
+    # Older versions cannot do this.
+    if build.head? || version >= "0.10.0"
+      generate_completions_from_executable(bin/"kestrel", "completions")
+    end
   end
 
   test do
