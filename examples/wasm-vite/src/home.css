@@ -18,11 +18,30 @@ h1 { max-width: 11ch; font-size: clamp(40px, 6.2vw, 68px); font-weight: 750; lin
 .command button:hover { color: #ffc48f; }
 .command :focus-visible { outline-color: #ffc48f; outline-offset: -4px; }
 
-/* A kestrel hangs still in the wind while it looks. Its wings only beat while Kestrel works. */
+/* A kestrel hangs in the wind: a few quick beats, a glide, and a head that stays where it is.
+   While Kestrel works, the wings beat all the time. */
 #bird { width: 118%; margin-inline: -9%; overflow: visible; }
-.wing { transform-origin: 14px -8px; }
+.wing { transform-origin: 14px -8px; animation: hover 5s ease-in-out infinite; }
+.fan { transform-origin: 0 60px; animation: steer 5s ease-in-out infinite; }
+:is(.eye, .glint) { transform-box: fill-box; transform-origin: center; animation: blink-eye 6.5s infinite; }
 .working .wing { animation: beat 0.2s ease-in-out infinite alternate; }
-@keyframes beat { from { transform: rotate(-7deg); } to { transform: rotate(9deg) scaleX(0.97); } }
+.working .fan { animation-duration: 1.6s; }
+@keyframes hover {
+  0%, 100% { transform: rotate(0deg); }
+  5%, 13%, 21%, 29% { transform: rotate(-9deg); }
+  9%, 17%, 25% { transform: rotate(9deg) scaleX(0.97); }
+  36% { transform: rotate(3deg); }
+  58% { transform: rotate(-3deg); }
+  80% { transform: rotate(2deg); }
+}
+@keyframes steer {
+  0%, 100% { transform: rotate(0deg) scaleX(1); }
+  15% { transform: rotate(0deg) scaleX(1.1); }
+  45% { transform: rotate(4deg) scaleX(0.92); }
+  75% { transform: rotate(-4deg) scaleX(0.96); }
+}
+@keyframes beat { from { transform: rotate(-9deg); } to { transform: rotate(10deg) scaleX(0.97); } }
+@keyframes blink-eye { 0%, 95%, 100% { transform: scaleY(1); } 97.5% { transform: scaleY(0.08); } }
 .quill { fill: #33414e; }
 @media (prefers-color-scheme: dark) { .quill { fill: #506575; } }
 .bar-mark { stroke: #e9cfa6; stroke-width: 3; }
