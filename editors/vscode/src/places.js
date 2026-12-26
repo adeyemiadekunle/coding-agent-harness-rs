@@ -18,6 +18,17 @@ function placeOf(cwd, target, path = nodePath) {
   return undefined;
 }
 
+/** The same for a chat, which can work in more than one folder. */
+function placeIn({ cwd, folders = [] }, target, path = nodePath) {
+  const place = placeOf(cwd, target, path);
+  if (place || !path.isAbsolute(target)) return place;
+  for (const folder of folders) {
+    const place = placeOf(folder, target, path);
+    if (place) return { file: place.file, name: path.join(path.basename(folder), place.name) };
+  }
+  return undefined;
+}
+
 function realFolder(cwd) {
   try {
     return fs.realpathSync.native(cwd);
@@ -38,4 +49,4 @@ function readLink(target) {
   return { path, line: line ? Number(line) : undefined };
 }
 
-module.exports = { placeOf, readLink };
+module.exports = { placeIn, placeOf, readLink };

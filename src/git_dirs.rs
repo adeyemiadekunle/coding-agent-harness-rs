@@ -176,6 +176,23 @@ pub(crate) fn find(root: &Path) -> GitDirs {
     dirs
 }
 
+/// The same for a project and other folders that are worked in.
+pub(crate) fn find_all(root: &Path, folders: &[PathBuf]) -> GitDirs {
+    let mut all = find(root);
+    for folder in folders {
+        let more = find(folder);
+        for (all, more) in [
+            (&mut all.writable, more.writable),
+            (&mut all.protected, more.protected),
+            (&mut all.links, more.links),
+        ] {
+            let new: Vec<PathBuf> = more.into_iter().filter(|dir| !all.contains(dir)).collect();
+            all.extend(new);
+        }
+    }
+    all
+}
+
 /// Whether the project is only a part of its repository, whose other files commands cannot change.
 pub(crate) fn is_part(root: &Path) -> bool {
     top_of(root).is_some_and(|top| top != root)

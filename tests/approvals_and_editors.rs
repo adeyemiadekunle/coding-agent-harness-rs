@@ -797,6 +797,85 @@ fn a_stop_ends_the_turn_even_while_a_question_is_open() {
 }
 
 #[test]
+fn an_editor_can_name_more_folders() {
+    let (dir, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let file = other.path().join("a.txt");
+    std::fs::write(&file, "from the other folder").unwrap();
+    let read = json!({ "path": file });
+    let mut editor = Editor::new(move |_, request: &CompletionRequest| {
+        let last = &request.messages.last().unwrap().parts[0];
+        match last {
+            ContentPart::ToolResult(result) => Message::assistant_text(&result.content),
+            _ => call("read_file", read.clone()),
+        }
+    });
+    let start = json!({ "protocolVersion": 1, "clientCapabilities": {} });
+    let (_, about) = editor.reply("initialize", start);
+    let can = &about["result"]["agentCapabilities"]["sessionCapabilities"];
+    assert!(can["additionalDirectories"].is_object(), "{about}");
+
+    let place = |folders: Value| json!({ "cwd": dir.path(), "mcpServers": [], "additionalDirectories": folders });
+    let read_in = |editor: &mut Editor, id: &str| {
+        let turn = editor.prompt(id, "go");
+        let seen = editor.until(|m| m["id"] == turn);
+        said(&seen, "agent_message_chunk")
+    };
+    let (_, reply) = editor.reply("session/new", place(json!([other.path()])));
+    let with = reply["result"]["sessionId"].as_str().unwrap().to_string();
+    let text = read_in(&mut editor, &with);
+    assert!(text.contains("from the other folder"), "{text}");
+
+    // The editor names them each time. Without that, the session has none.
+    let again = json!({ "sessionId": with, "cwd": dir.path(), "mcpServers": [] });
+    editor.reply("session/resume", again);
+    let text = read_in(&mut editor, &with);
+    assert!(!text.contains("from the other folder"), "{text}");
+    let more = editor.prompt(&with, &format!("/add-dir {}", other.path().display()));
+    editor.until(|m| m["id"] == more);
+    let text = read_in(&mut editor, &with);
+    assert!(text.contains("from the other folder"), "{text}");
+
+    let missing = other.path().join("missing");
+    for wrong in [
+        json!("x"),
+        json!(null),
+        json!([1]),
+        json!(["relative"]),
+        json!([missing]),
+    ] {
+        let (_, reply) = editor.reply("session/new", place(wrong.clone()));
+        assert_eq!(reply["error"]["code"], -32602, "{wrong}: {reply}");
+    }
+}
+
+/// The extension for VS Code shows it. The protocol has nothing for it.
+#[cfg(unix)]
+#[test]
+fn an_editor_hears_when_a_background_command_ends() {
+    let dir = TempDir::new().unwrap();
+    let mut editor = Editor::new(|n, _: &CompletionRequest| match n {
+        1 => call("task_start", json!({ "command": "sleep 1; exit 4" })),
+        _ => Message::assistant_text("It runs."),
+    });
+    let session = editor.open(dir.path());
+    let turn = editor.prompt(&session, "go");
+    let question = editor.until(is_question).pop().unwrap();
+    editor.choose(&question, "once");
+    let is_news = |m: &Value| m["method"] == "_kestrel/task_ended";
+    let mut seen = editor.until(|m| m["id"] == turn || is_news(m));
+    if !seen.iter().any(is_news) {
+        seen.extend(editor.until(is_news));
+    }
+    let news = seen.iter().find(|m| is_news(m)).unwrap();
+    assert_eq!(news["params"]["sessionId"], session);
+    let text = news["params"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("sleep 1; exit 4") && text.contains("exit code 4"),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_editor_can_go_on_with_an_earlier_session() {
     let dir = TempDir::new().unwrap();
     let answer = |_: usize, request: &CompletionRequest| {

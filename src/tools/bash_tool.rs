@@ -207,7 +207,7 @@ impl Tool for BashTool {
                 "properties": {
                     "command": { "type": "string", "description": "Shell command to run via sh -c" },
                     "timeout_secs": { "type": "integer", "description": "Time limit in seconds (default 120, at most 600). Set it for long builds and tests." },
-                    "working_dir": { "type": "string", "description": "Optional subdirectory inside workspace" },
+                    "working_dir": { "type": "string", "description": "Folder to run it in, relative to the workspace, or the full path of another folder of the user" },
                     "network": { "type": "boolean", "description": "Set to true for a command that needs the network, such as installing packages, `git push` or `gh`, or that opens a port. The user may be asked. Without it there is no network." }
                 },
                 "required": ["command"]
@@ -248,14 +248,15 @@ impl Tool for BashTool {
             Err(e) => return ToolOutput::err(e.to_string()),
         };
         let root = &ctx.policy.canonical_root;
-        let before = ctx.checkpoints.project_state(root);
+        let before = ctx.checkpoints.project_state(&ctx.policy);
         let run = match run_captured(command, None, Duration::from_secs(timeout_secs)) {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(format!("failed spawning command: {e}")),
         };
 
         let mut combined = String::new();
-        if crate::git_dirs::remove_redirects(root) {
+        let redirects = ctx.policy.roots().map(crate::git_dirs::remove_redirects);
+        if redirects.fold(false, |any, removed| any | removed) {
             combined.push_str("[.git/commondir was removed: it belongs to Git itself]\n");
         }
         if run.timed_out {
@@ -288,7 +289,7 @@ impl Tool for BashTool {
             run.code(),
             truncate_keeping_all(&combined, 24_000, 400, root)
         );
-        let changes = before.and_then(|b| ctx.checkpoints.mark_changed_since(&b, root));
+        let changes = before.and_then(|b| ctx.checkpoints.mark_changed_since(&b, &ctx.policy));
         if changes.is_none() {
             ctx.checkpoints.mark_unwatched_command();
             if let Some(remark) = ctx.checkpoints.remark_on_size() {

@@ -133,9 +133,18 @@ impl Copies {
     }
 
     pub fn add(&self, path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-        let outside = || io::Error::other("it is not in the project");
-        let name = path.strip_prefix(&self.root).map_err(|_| outside())?;
-        let copy = self.dir.join(name);
+        let outside = || io::Error::other("it is no file of a folder");
+        let copy = match path.strip_prefix(&self.root) {
+            Ok(name) => self.dir.join(name),
+            // From another folder that is worked in.
+            Err(_) => {
+                let parts = path.components();
+                let names = parts.filter(|part| matches!(part, std::path::Component::Normal(_)));
+                self.dir
+                    .join("other-folders")
+                    .join(names.collect::<PathBuf>())
+            }
+        };
         std::fs::create_dir_all(copy.parent().ok_or_else(outside)?)?;
         new_file(&copy)?.write_all(bytes)?;
         Ok(copy)

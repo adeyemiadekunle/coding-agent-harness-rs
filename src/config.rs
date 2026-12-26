@@ -104,6 +104,9 @@ pub struct HarnessConfig {
     pub sandbox_mode: SandboxMode,
     #[serde(default)]
     pub sandbox_passthrough_env: Vec<String>,
+    /// Other folders to work in like in the project, such as `../shared`.
+    #[serde(default)]
+    pub folders: Vec<String>,
     /// Folders outside of the project that commands may write to, such as `~/.gradle`.
     #[serde(default)]
     pub sandbox_writable: Vec<String>,
@@ -248,6 +251,7 @@ impl Default for HarnessConfig {
             default_mode: PermissionMode::WorkspaceWrite,
             sandbox_mode: SandboxMode::Auto,
             sandbox_passthrough_env: Vec::new(),
+            folders: Vec::new(),
             sandbox_writable: Vec::new(),
             sandbox_readable: Vec::new(),
             sandbox_localhost: false,
@@ -297,6 +301,8 @@ struct PartialHarnessConfig {
     sandbox_mode: Option<SandboxMode>,
     #[serde(default)]
     sandbox_passthrough_env: Vec<String>,
+    #[serde(default)]
+    folders: Vec<String>,
     #[serde(default)]
     sandbox_writable: Vec<String>,
     #[serde(default)]
@@ -435,6 +441,7 @@ impl PartialHarnessConfig {
             default_mode: _,
             sandbox_mode: _,
             sandbox_passthrough_env: _,
+            folders: _,
             sandbox_writable: _,
             sandbox_readable: _,
             sandbox_localhost: _,
@@ -527,6 +534,7 @@ impl PartialHarnessConfig {
             ignored.push(format!("sandbox_passthrough_env: {var}"));
         }
         for (label, folders) in [
+            ("folders", &mut self.folders),
             ("sandbox_writable", &mut self.sandbox_writable),
             ("sandbox_readable", &mut self.sandbox_readable),
             ("plugin_catalogs", &mut self.plugin_catalogs),
@@ -904,6 +912,7 @@ impl HarnessConfig {
         if !parsed.sandbox_passthrough_env.is_empty() {
             self.sandbox_passthrough_env = parsed.sandbox_passthrough_env;
         }
+        self.folders.extend(parsed.folders);
         self.sandbox_writable.extend(parsed.sandbox_writable);
         self.sandbox_readable.extend(parsed.sandbox_readable);
         if let Some(localhost) = parsed.sandbox_localhost {

@@ -8,6 +8,7 @@
 - Select code and choose **Add the Selection to the Chat** from its menu to ask about it. You can add files and paste images too.
 - Change the mode in the message box and the model below it, and go on with earlier chats.
 - See below the message how much of the context is left, before Kestrel replaces older messages with a summary. Choose it to see what fills the context, and to make room now. This needs Kestrel 0.11.0 or newer.
+- Work in all folders of the window in one chat, and see when a background command has ended. This needs Kestrel 0.11.0 or newer.
 - Type `/` for commands, such as `/undo` and `/review`.
 - Let it suggest code while you type, if you want that.
 

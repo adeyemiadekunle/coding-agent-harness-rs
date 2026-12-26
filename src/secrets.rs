@@ -4,6 +4,7 @@
 //! values in `.env` files. This stops accidental exposure. It cannot stop a command that encodes a
 //! key before printing it, which is what the sandbox and approvals are for.
 
+use crate::paths::PathExt;
 use crate::sandbox::is_secret_env_var;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -142,6 +143,24 @@ pub fn check_overwrite(path: &Path, new_text: &str) -> Result<(), String> {
 
 type Listing = BTreeMap<PathBuf, (Instant, Vec<PathBuf>)>;
 
+/// Other folders whose keys are kept out of what the model sees of a project.
+static ALSO: Mutex<BTreeSet<(PathBuf, PathBuf)>> = Mutex::new(BTreeSet::new());
+
+pub(crate) fn look_in_too(root: &Path, folder: &Path) {
+    let mut also = ALSO.lock().unwrap();
+    also.insert((root.to_path_buf(), folder.to_path_buf()));
+}
+
+fn also_in(root: &Path) -> Vec<PathBuf> {
+    let also = ALSO.lock().unwrap();
+    if also.is_empty() {
+        return Vec::new();
+    }
+    let root = root.canonical().unwrap_or_else(|_| root.to_path_buf());
+    let of_this = also.iter().filter(|(project, _)| *project == root);
+    of_this.map(|(_, folder)| folder.clone()).collect()
+}
+
 fn listings() -> std::sync::MutexGuard<'static, Listing> {
     static LISTINGS: OnceLock<Mutex<Listing>> = OnceLock::new();
     LISTINGS.get_or_init(Default::default).lock().unwrap()
@@ -185,9 +204,12 @@ fn env_files(root: &Path) -> Vec<PathBuf> {
 /// Replaces every known credential value in tool output.
 pub fn redact(text: &str, workspace_root: &Path) -> Option<String> {
     let mut values: Vec<String> = known().lock().unwrap().iter().cloned().collect();
-    let mut paths = env_files(workspace_root);
-    // Always look at the usual place, which may have been written a moment ago.
-    paths.push(workspace_root.join(".env"));
+    let mut paths = Vec::new();
+    for root in std::iter::once(workspace_root.to_path_buf()).chain(also_in(workspace_root)) {
+        paths.extend(env_files(&root));
+        // Always look at the usual place, which may have been written a moment ago.
+        paths.push(root.join(".env"));
+    }
     for path in paths {
         let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() < 256 * 1024);
         let Some(contents) = small.then(|| std::fs::read(&path).ok()).flatten() else {

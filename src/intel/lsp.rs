@@ -272,6 +272,7 @@ impl LspSession {
         let mut cmd = if confined {
             let access = Access {
                 writable: !only_reads,
+                folders: Vec::new(),
                 also_writable: Vec::new(),
                 caches: Vec::new(),
                 protect_git: true,

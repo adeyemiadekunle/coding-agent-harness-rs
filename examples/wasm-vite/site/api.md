@@ -6,7 +6,7 @@
 | `kestrel serve --http 127.0.0.1:7788` | Requests over HTTP. [A part of it](#over-http) works there |
 | `kestrel run "…" --json-events` | One task. It prints an [event](#events) per line |
 
-`--workspace`, `--model` and `--mode` choose the project, the model and what Kestrel may do, and `--max-cost 2` stops a session when it has cost $2, and `--thinking high` lets the model think more. This page describes version 0.10.0.
+`--workspace`, `--model` and `--mode` choose the project, the model and what Kestrel may do, `--add-dir ../api` lets it [work in another folder too](../docs/#work-in-several-folders) (from version 0.11.0 on), `--max-cost 2` stops a session when it has cost $2, and `--thinking high` lets the model think more. This page describes version 0.10.0.
 
 ## Send a request
 
@@ -146,6 +146,8 @@ Each has a `type`. New versions can add types and fields, so skip what you do no
 | `subagent` | `id`, `role`, `event` | An event of a subagent |
 | `turn_stopped` | | |
 | `turn_finished` | `steps`, `usage`, `cost_usd`, `outcome`, `session_id`, `answer?` | `answer` is there with a [`schema`](#answers-as-json). `outcome` is `finished`, `step_limit`, `spending_limit`, `checks_failed` or `stopped` |
+
+From version 0.11.0 on, `kestrel serve --stdio` also sends the notification `task.ended` when a background command of the model has ended by itself, which can be long after the prompt. Its `params` have the `id`, `label`, `command`, `exit_code` (null if a signal ended it), `log_path`, `started_at` and `finished_at`. The model hears of it with the next prompt.
 
 `kestrel run` ends with code 0 when the task is done, 3 when it ran out of steps or reached the spending limit, and 1 when it failed. With `--schema`, 1 also stands for no answer that fits.
 

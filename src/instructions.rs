@@ -2,7 +2,7 @@
 //! link to with `@path`, and those of the folders it works in.
 
 use crate::paths::PathExt;
-use crate::policy::inside;
+use crate::policy::{inside, WorkspacePolicy};
 use std::path::{Component, Path, PathBuf};
 
 const FILES: [&str; 5] = [
@@ -72,6 +72,8 @@ struct Reader<'a> {
     found: Vec<Instructions>,
     notes: Vec<String>,
     read: Vec<PathBuf>,
+    /// Whether `root` is not the project, whose files have short names.
+    is_other: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -83,14 +85,15 @@ impl<'a> Reader<'a> {
             found: Vec::new(),
             notes: Vec::new(),
             read: Vec::new(),
+            is_other: false,
         }
     }
 
     /// What a file is called: as the tools take it, if it is in the project.
     fn name(&self, path: &Path) -> String {
         match path.strip_prefix(self.root) {
-            Ok(inner) => inner.to_string_lossy().replace('\\', "/"),
-            Err(_) => path.display().to_string(),
+            Ok(inner) if !self.is_other => inner.to_string_lossy().replace('\\', "/"),
+            _ => path.display().to_string(),
         }
     }
 
@@ -252,12 +255,19 @@ pub(crate) fn of_project(root: &Path) -> (Vec<Instructions>, Vec<String>) {
 /// The instructions of the folders between the project and one in it. Not those that the model has
 /// already, and not of what others wrote, such as the packages in `node_modules`.
 pub(crate) fn of_folder(
-    root: &Path,
+    policy: &WorkspacePolicy,
     dir: &Path,
     is_known: &dyn Fn(&str) -> bool,
 ) -> (Vec<Instructions>, Vec<String>) {
+    let project = policy.canonical_root.as_path();
+    let root = policy.root_of(dir).unwrap_or(project);
     let mut reader = Reader::new(root, is_known);
     let mut between: Vec<&Path> = dir.ancestors().take_while(|dir| *dir != root).collect();
+    if root != project {
+        // Those of the project itself are known from the start, but not those of another folder.
+        between.push(root);
+        reader.is_other = true;
+    }
     between.reverse();
     for folder in between.into_iter().filter(|dir| dir.starts_with(root)) {
         for name in FILES {
@@ -383,7 +393,9 @@ mod tests {
             write(root, path, text);
         }
         let none = |_: &str| false;
-        let of = |dir: &str| of_folder(root, &root.join(dir), &none).0;
+        let policy =
+            WorkspacePolicy::new(root.clone(), crate::policy::PermissionMode::ReadOnly).unwrap();
+        let of = |dir: &str| of_folder(&policy, &root.join(dir), &none).0;
         let web = ["web/AGENTS.md", "web/style.md"];
         assert_eq!(
             files(&of("web/api")),
@@ -393,7 +405,7 @@ mod tests {
         assert_eq!(files(&of("web/build")), web);
         assert!(of("").is_empty());
         let known = |file: &str| file.starts_with("web/A") || file.ends_with("style.md");
-        let (rest, _) = of_folder(root, &root.join("web/api"), &known);
+        let (rest, _) = of_folder(&policy, &root.join("web/api"), &known);
         assert_eq!(files(&rest), ["web/api/CLAUDE.md"]);
         assert!(has(&rest[0].block(), "web/api/CLAUDE.md"));
     }

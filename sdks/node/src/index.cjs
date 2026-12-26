@@ -115,6 +115,7 @@ class KestrelClient {
     if (this.options.sandbox) args.push("--sandbox", String(this.options.sandbox));
     if (this.options.baseUrl) args.push("--base-url", String(this.options.baseUrl));
     if (this.options.configPath) args.push("--config", String(this.options.configPath));
+    for (const folder of this.options.folders ?? []) args.push(`--add-dir=${folder}`);
     if (this.options.maxCostUsd != null) args.push("--max-cost", String(this.options.maxCostUsd));
     if (this.options.suggestionModel) args.push("--suggestion-model", String(this.options.suggestionModel));
     if (this.options.thinking) args.push("--thinking", String(this.options.thinking));
@@ -183,6 +184,13 @@ class KestrelClient {
           // Ignore listener exceptions to keep stream healthy
         }
       }
+      return;
+    }
+
+    // A background command has ended by itself
+    if (msg.method === "task.ended") {
+      const tell = async () => this.options.onTaskEnd?.(msg.params);
+      tell().catch((err) => process.emitWarning(`onTaskEnd failed: ${err?.message ?? err}`));
       return;
     }
 

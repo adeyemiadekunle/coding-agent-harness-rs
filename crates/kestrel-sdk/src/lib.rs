@@ -141,6 +141,7 @@ pub struct HeadlessHarnessBuilder {
     sandbox_mode: Option<SandboxMode>,
     max_steps: Option<usize>,
     max_cost_usd: Option<f64>,
+    folders: Vec<PathBuf>,
     suggestion_model: Option<String>,
     compact_at_tokens: Option<usize>,
     stream: Option<bool>,
@@ -174,6 +175,7 @@ impl HeadlessHarnessBuilder {
             sandbox_mode: None,
             max_steps: None,
             max_cost_usd: None,
+            folders: Vec::new(),
             suggestion_model: None,
             compact_at_tokens: None,
             stream: None,
@@ -232,6 +234,13 @@ impl HeadlessHarnessBuilder {
 
     pub fn max_steps(mut self, steps: usize) -> Self {
         self.max_steps = Some(steps);
+        self
+    }
+
+    /// Lets the session work in another folder too, as in the workspace. A path is relative to the
+    /// workspace. Can be called several times.
+    pub fn folder(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.folders.push(folder.into());
         self
     }
 
@@ -453,6 +462,9 @@ impl HeadlessHarnessBuilder {
         let mut policy = WorkspacePolicy::new(self.workspace.clone(), perm_mode)?;
         policy.sandbox_mode = self.sandbox_mode.unwrap_or(config.sandbox_mode);
         policy.use_config(&config);
+        for folder in &self.folders {
+            policy.add_folder(folder)?;
+        }
         if let Some(answer) = self.on_question {
             policy.approval = Arc::new(AnswerHandler::new(policy.approval.clone(), answer));
         }
@@ -568,6 +580,22 @@ impl HeadlessHarness {
             self.config
                 .resolve_model_and_options(spec_or_alias, None, None, None);
         self.inner.switch_model(&resolved, opts)
+    }
+
+    /// Calls `tell` when a background command of the model has ended by itself, which can be long after
+    /// the turn, in a thread of its own. The model hears of it with the next prompt.
+    pub fn on_task_end(&self, tell: impl Fn(&TaskSummary) + Send + Sync + 'static) {
+        self.inner.tasks.on_end(tell);
+    }
+
+    /// Lets the session work in another folder too, from the next turn on. Returns where it is.
+    pub fn add_folder(&mut self, folder: impl AsRef<Path>) -> Result<PathBuf> {
+        self.inner.policy.add_folder(folder.as_ref())
+    }
+
+    /// The folders that the session works in besides the workspace.
+    pub fn folders(&self) -> &[PathBuf] {
+        &self.inner.policy.folders
     }
 
     /// Changes what the session may cost in total, in US dollars, or removes the limit. This is how
@@ -1000,6 +1028,44 @@ return { mem, custom };
             .memory_delete("rust_style", Some(MemoryScope::Workspace))
             .unwrap());
         assert!(sdk.memory_list(Some(MemoryScope::Workspace)).is_empty());
+    }
+
+    #[test]
+    fn a_session_works_in_other_folders_and_tells_when_a_command_ends() {
+        let (tmp, one, two) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        for (dir, text) in [(&one, "in the first"), (&two, "in the second")] {
+            std::fs::write(dir.path().join("a.txt"), text).unwrap();
+        }
+        let mut sdk = HeadlessHarness::builder(tmp.path())
+            .model("mock://echo")
+            .folder(one.path())
+            .build()
+            .unwrap();
+        let read = |sdk: &HeadlessHarness, dir: &TempDir| {
+            let path = dir.path().join("a.txt");
+            sdk.inner
+                .execute_tool("read_file", json!({ "path": path }))
+                .content
+        };
+        assert!(read(&sdk, &one).contains("in the first"));
+        assert!(!read(&sdk, &two).contains("in the second"));
+        sdk.add_folder(two.path()).unwrap();
+        assert!(read(&sdk, &two).contains("in the second"));
+        assert_eq!(sdk.folders().len(), 2);
+        assert!(sdk.add_folder(tmp.path().join("missing")).is_err());
+
+        let (tell, told) = std::sync::mpsc::channel();
+        let tell = std::sync::Mutex::new(tell);
+        sdk.on_task_end(move |task| tell.lock().unwrap().send(task.exit_code).unwrap());
+        let start = json!({ "command": "exit 3" });
+        let started = sdk.inner.execute_tool("task_start", start);
+        assert!(!started.is_error, "{}", started.content);
+        let limit = std::time::Duration::from_secs(20);
+        assert_eq!(told.recv_timeout(limit).unwrap(), Some(3));
     }
 
     #[test]

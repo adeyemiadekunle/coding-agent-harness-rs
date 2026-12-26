@@ -1,8 +1,10 @@
+use crate::policy::{ApprovalDecision, ApprovalHandler, Question};
 use crate::process::run_captured;
 use crate::sandbox::{build_sandboxed_command, SandboxMode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -24,6 +26,21 @@ pub enum HookEvent {
     TurnFinished,
     #[serde(alias = "session_start", alias = "session-start")]
     SessionStart,
+    /// The session is over: Kestrel closes, or another conversation begins.
+    #[serde(alias = "session_end", alias = "session-end")]
+    SessionEnd,
+    /// Kestrel is about to ask the user for permission. The hook can answer for them.
+    #[serde(alias = "permission_request", alias = "permission-request")]
+    PermissionRequest,
+    /// The conversation is about to be shortened. The hook can say what has to be kept.
+    #[serde(alias = "pre_compact", alias = "pre-compact")]
+    PreCompact,
+    /// A subagent has reported.
+    #[serde(alias = "subagent_finished", alias = "subagent-finished")]
+    SubagentFinished,
+    /// A background command has ended by itself, maybe long after the turn that started it.
+    #[serde(alias = "task_finished", alias = "task-finished")]
+    TaskFinished,
 }
 
 impl HookEvent {
@@ -34,6 +51,11 @@ impl HookEvent {
             Self::PrePrompt => "PrePrompt",
             Self::TurnFinished => "TurnFinished",
             Self::SessionStart => "SessionStart",
+            Self::SessionEnd => "SessionEnd",
+            Self::PermissionRequest => "PermissionRequest",
+            Self::PreCompact => "PreCompact",
+            Self::SubagentFinished => "SubagentFinished",
+            Self::TaskFinished => "TaskFinished",
         }
     }
 }
@@ -44,7 +66,10 @@ impl HookEvent {
 /// - Receives a JSON event payload on stdin (`{ event, workspace, session_id, tool?, args?, result?, is_error?, prompt? }`).
 /// - Exit code `0`: allow. Optional JSON stdout may include:
 ///   - `updatedInput` (or `args`): replacement JSON object for tool arguments (PreToolUse)
-///   - `additionalContext`: extra context appended to prompt or tool output
+///   - `additionalContext`: extra context appended to prompt or tool output. For `PreCompact`, what
+///     the summary has to keep
+///   - `decision`: `allow` or `deny`, with a `reason`, for `PermissionRequest`. Without one, the user
+///     is asked
 /// - Exit code `2`: block the tool call (or prompt), feeding stderr (or stdout `reason`) back to the agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookConfig {
@@ -102,6 +127,8 @@ pub struct HookDecision {
     pub block_reason: Option<String>,
     pub modified_args: Option<Value>,
     pub additional_context: Option<String>,
+    /// Whether a hook gave a permission in place of the user.
+    pub approved: bool,
 }
 
 impl HookDecision {
@@ -111,6 +138,7 @@ impl HookDecision {
             block_reason: None,
             modified_args: None,
             additional_context: None,
+            approved: false,
         }
     }
 }
@@ -164,10 +192,34 @@ impl HookRunner {
         workspace_root: &Path,
         session_id: &str,
         tool_name: Option<&str>,
-        mut current_args: Option<Value>,
+        current_args: Option<Value>,
         result_preview: Option<&str>,
         is_error: Option<bool>,
         prompt: Option<&str>,
+    ) -> HookDecision {
+        let about = json!({
+            "tool": tool_name,
+            "args": current_args,
+            "result": result_preview,
+            "is_error": is_error,
+            "prompt": prompt,
+        });
+        self.run(event, workspace_root, session_id, about)
+    }
+
+    /// Whether there is a hook for this event.
+    pub fn has(&self, event: HookEvent) -> bool {
+        self.hooks.iter().any(|hook| hook.event == event)
+    }
+
+    /// Runs the hooks for an event. They get what `about` holds, with the name of the event, the
+    /// project and the session. Its `tool` is what their matchers look at.
+    pub(crate) fn run(
+        &self,
+        event: HookEvent,
+        workspace_root: &Path,
+        session_id: &str,
+        mut about: Value,
     ) -> HookDecision {
         // Hooks have time limits of their own, and also run after a turn was stopped.
         let _outside = crate::turn::join(None);
@@ -178,25 +230,18 @@ impl HookRunner {
 
         let mut extra_contexts: Vec<String> = Vec::new();
         for hook in &self.hooks {
-            if hook.event != event || !hook.matches_tool(tool_name) {
+            if hook.event != event || !hook.matches_tool(about["tool"].as_str()) {
                 continue;
             }
-            let payload = json!({
-                "event": event.as_str(),
-                "workspace": workspace_root,
-                "session_id": session_id,
-                "tool": tool_name,
-                "args": current_args,
-                "result": result_preview,
-                "is_error": is_error,
-                "prompt": prompt,
-            });
+            about["event"] = json!(event.as_str());
+            about["workspace"] = json!(workspace_root);
+            about["session_id"] = json!(session_id);
             let timeout = Duration::from_secs(hook.timeout_secs.unwrap_or(15).clamp(1, 120));
             let (code, stdout, stderr) = run_hook_command(
                 &hook.command,
                 workspace_root,
                 &self.passthrough_env,
-                &payload,
+                &about,
                 timeout,
             );
 
@@ -240,8 +285,20 @@ impl HookRunner {
 
             if code == 0 && !stdout.trim().is_empty() {
                 if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
+                    if event == HookEvent::PermissionRequest {
+                        match v["decision"].as_str() {
+                            Some("allow") => decision.approved = true,
+                            Some("deny") => {
+                                let reason = v["reason"].as_str().unwrap_or("it gave no reason");
+                                decision.allow = false;
+                                decision.block_reason = Some(reason.to_string());
+                                return decision;
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Some(updated) = v.get("updatedInput").or_else(|| v.get("args")) {
-                        current_args = Some(updated.clone());
+                        about["args"] = updated.clone();
                         decision.modified_args = Some(updated.clone());
                     }
                     if let Some(ctx) = v
@@ -261,6 +318,134 @@ impl HookRunner {
             decision.additional_context = Some(extra_contexts.join("\n"));
         }
         decision
+    }
+}
+
+/// Tells the hooks that a session is over when this is dropped.
+#[derive(Default)]
+pub(crate) struct SessionEnd(Option<(Arc<HookRunner>, PathBuf, String)>);
+
+impl SessionEnd {
+    pub fn of(hooks: &Arc<HookRunner>, root: &Path, session_id: &str) -> Self {
+        Self(Some((hooks.clone(), root.into(), session_id.into())))
+    }
+
+    /// Whether the session has begun.
+    pub fn is_due(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn use_hooks(&mut self, hooks: &Arc<HookRunner>) {
+        if let Some(due) = &mut self.0 {
+            due.0 = hooks.clone();
+        }
+    }
+}
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        if let Some((hooks, root, session_id)) = self.0.take() {
+            hooks.run(HookEvent::SessionEnd, &root, &session_id, json!({}));
+        }
+    }
+}
+
+thread_local! {
+    /// The tool that runs in this thread, and why a hook refused what it needs a permission for.
+    static ASKING: RefCell<(Option<String>, Option<String>)> = const { RefCell::new((None, None)) };
+}
+
+/// While this is there, questions of this thread are about a tool.
+pub(crate) struct AskedBy(Option<String>);
+
+impl AskedBy {
+    pub fn tool(name: &str) -> Self {
+        Self(ASKING.with_borrow_mut(|asking| asking.0.replace(name.into())))
+    }
+}
+
+impl Drop for AskedBy {
+    fn drop(&mut self) {
+        ASKING.with_borrow_mut(|asking| asking.0 = self.0.take());
+    }
+}
+
+pub(crate) fn take_refusal() -> Option<String> {
+    ASKING.with_borrow_mut(|asking| asking.1.take())
+}
+
+/// Lets hooks answer for the user, who is asked if they do not.
+pub(crate) struct HookedApproval {
+    pub user: Arc<dyn ApprovalHandler>,
+    pub hooks: Arc<HookRunner>,
+    pub root: PathBuf,
+    pub session_id: String,
+}
+
+impl HookedApproval {
+    /// What the hooks say, if they say anything.
+    fn answer(&self, question: &str) -> Option<bool> {
+        let about = json!({
+            "tool": ASKING.with_borrow(|asking| asking.0.clone()),
+            "request": question,
+        });
+        let event = HookEvent::PermissionRequest;
+        let decision = self.hooks.run(event, &self.root, &self.session_id, about);
+        if !decision.allow {
+            ASKING.with_borrow_mut(|asking| asking.1 = decision.block_reason);
+            return Some(false);
+        }
+        decision.approved.then_some(true)
+    }
+
+    fn ask_user(&self, question: &str) -> ApprovalDecision {
+        if self.user.can_ask() {
+            return self.user.decide(question);
+        }
+        let why = "it did not allow it, and nobody can be asked here";
+        ASKING.with_borrow_mut(|asking| asking.1 = Some(why.into()));
+        ApprovalDecision::Deny
+    }
+}
+
+impl ApprovalHandler for HookedApproval {
+    fn confirm(&self, question: &str) -> bool {
+        self.decide(question) != ApprovalDecision::Deny
+    }
+
+    fn decide(&self, question: &str) -> ApprovalDecision {
+        match self.answer(question) {
+            Some(true) => ApprovalDecision::AllowOnce,
+            Some(false) => ApprovalDecision::Deny,
+            None => self.ask_user(question),
+        }
+    }
+
+    fn decide_in_person(&self, question: &str) -> ApprovalDecision {
+        match self.answer(question) {
+            Some(false) => ApprovalDecision::Deny,
+            _ => self.ask_user(question),
+        }
+    }
+
+    fn can_ask(&self) -> bool {
+        true
+    }
+
+    fn can_answer(&self) -> bool {
+        self.user.can_answer()
+    }
+
+    fn ask(&self, question: &Question) -> Option<String> {
+        self.user.ask(question)
+    }
+
+    fn takes_own_words(&self) -> bool {
+        self.user.takes_own_words()
+    }
+
+    fn opens_pages(&self) -> bool {
+        self.user.opens_pages()
     }
 }
 

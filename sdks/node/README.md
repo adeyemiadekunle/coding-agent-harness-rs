@@ -134,6 +134,20 @@ for (const row of (await client.usageReport()).by_model) {
 
 If an administrator has set rules for the computer, they hold for your program too, and `(await client.info()).administrator_rules` lists them.
 
+## Several folders, and background commands
+
+These need Kestrel 0.11.0. `folders` lets the model work in other folders too, with the same permissions as in the workspace. `onTaskEnd` is called when a background command of the model has ended by itself, which can be long after the prompt:
+
+```ts
+const client = await KestrelClient.connect({
+  workspace: ".",
+  folders: ["../api"],
+  onTaskEnd: ({ command, exit_code }) => console.log(command, exit_code), // null if a signal ended it
+});
+```
+
+The model hears of it with the next prompt. Over HTTP, start the daemon with `--add-dir ../api`. It cannot tell you when a command ends.
+
 ## Suggest code at a cursor
 
 This needs Kestrel 0.11.0, for an editor or a tool of your own:

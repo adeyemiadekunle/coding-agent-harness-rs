@@ -299,10 +299,11 @@ impl Tool for DeclarativeUserTool {
             }
             let timeout_secs = self.cfg.timeout_secs.unwrap_or(120).clamp(1, 600);
             let root = &ctx.policy.canonical_root;
-            let before = (!self.cfg.read_only).then(|| ctx.checkpoints.project_state(root));
+            let before = (!self.cfg.read_only).then(|| ctx.checkpoints.project_state(&ctx.policy));
             let run = run_captured(cmd, None, Duration::from_secs(timeout_secs));
             if let Some(before) = before {
-                let changes = before.and_then(|b| ctx.checkpoints.mark_changed_since(&b, root));
+                let changes =
+                    before.and_then(|b| ctx.checkpoints.mark_changed_since(&b, &ctx.policy));
                 if changes.is_none() {
                     ctx.checkpoints.mark_unwatched_command();
                 }

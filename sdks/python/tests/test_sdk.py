@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 import pathlib
+import queue
 import tempfile
 import threading
 import time
@@ -238,6 +239,32 @@ for line in sys.stdin:
                     client.set_max_cost(0)
                 client.set_max_cost(None)
                 self.assertEqual(client.prompt("go on").outcome, "finished")
+
+    def test_other_folders_and_the_end_of_background_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as other:
+            file = pathlib.Path(other, "a.txt")
+            file.write_text("from the other folder")
+            steps = [
+                tool_call("read_file", {"path": str(file)}),
+                tool_call("task_start", {"command": "sleep 0.5; exit 3"}),
+                {"content": "Done."},
+            ]
+            ended: "queue.Queue[dict]" = queue.Queue()
+            with scripted_model(lambda n: steps[min(n, 2)]) as (url, asked), KestrelClient(
+                workspace=ws,
+                model="openai/a",
+                base_url=url,
+                api_key="test-key",
+                binary_path=resolve_kestrel_binary(),
+                folders=[pathlib.Path(other)],
+                on_task_end=ended.put,
+            ) as client:
+                client.prompt("go")
+                self.assertIn("from the other folder", asked[1])
+                task = ended.get(timeout=20)
+                self.assertEqual((task["command"], task["exit_code"]), ("sleep 0.5; exit 3", 3))
+                client.prompt("go on")
+                self.assertIn("ended with exit code 3", asked[-1])
 
     def test_suggestions(self) -> None:
         with tempfile.TemporaryDirectory() as ws, scripted_model(lambda _: {"text": "b();"}) as (

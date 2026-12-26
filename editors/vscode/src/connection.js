@@ -23,6 +23,8 @@ class Connection extends EventEmitter {
     this._waiting = new Map();
     this._nextId = 1;
     this._ended = false;
+    /** What sessions of this Kestrel can do. */
+    this.can = {};
     this._lastLines = [];
     this._process = spawn(program, [...args, "acp"], {
       // Not in the project, as nothing of it should count before a session is opened there.
@@ -55,6 +57,7 @@ class Connection extends EventEmitter {
         _meta: { kestrel: { takesOwnWords: true } },
       },
     });
+    this.can = answer.agentCapabilities?.sessionCapabilities ?? {};
     return answer.agentInfo ?? {};
   }
 
@@ -105,6 +108,8 @@ class Connection extends EventEmitter {
   async _answer({ id, method, params }) {
     if (method === "session/update") {
       this.emit("update", params.sessionId, params.update);
+    } else if (method === "_kestrel/task_ended") {
+      this.emit("taskEnded", params.sessionId, params.text);
     } else if (method === "session/request_permission") {
       const { optionId, words } = (await this._ask?.(params)) ?? {};
       const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };

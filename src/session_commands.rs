@@ -245,6 +245,7 @@ pub(crate) fn run(
         "/redo" => redo(harness),
         "/mode" => Ok(set_mode(harness, arg)),
         "/limit" => limit(harness, arg),
+        "/add-dir" => add_folder(harness, arg),
         "/thinking" => thinking(harness, arg),
         "/models" if sub == Some("add") => add_model(harness, config, arg),
         "/models" if sub == Some("remove") => remove_model(harness, config, arg),
@@ -524,6 +525,39 @@ pub(crate) fn thinking(harness: &mut AgentHarness, arg: &str) -> Result<String> 
         "{now} Change that for this session with /thinking <level>: {}, or default for what your \
          settings say.",
         levels.join(", ")
+    ))
+}
+
+/// Adds a folder to work in, or lists those there are.
+pub(crate) fn add_folder(harness: &mut AgentHarness, arg: &str) -> Result<String> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        let folders = &harness.policy.folders;
+        if folders.is_empty() {
+            return Ok(
+                "Kestrel works only in the project. Add a folder with /add-dir <folder>.".into(),
+            );
+        }
+        let list = folders.iter().map(|dir| format!("\n  {}", dir.display()));
+        return Ok(format!(
+            "Besides the project, Kestrel works in:{}",
+            list.collect::<String>()
+        ));
+    }
+    let quoted = |mark: char| arg.strip_prefix(mark)?.strip_suffix(mark);
+    let folder = quoted('"').or_else(|| quoted('\'')).unwrap_or(arg);
+    let before = harness.policy.folders.len();
+    let real = harness.policy.add_folder(std::path::Path::new(folder))?;
+    if harness.policy.folders.len() == before {
+        return Ok(format!(
+            "Kestrel works in {} already.",
+            harness.policy.root_of(&real).unwrap_or(&real).display()
+        ));
+    }
+    Ok(format!(
+        "Kestrel now works in {} too, for this session, with the same permissions as in the \
+         project. For every session, name it under `folders` in your settings.",
+        real.display()
     ))
 }
 
