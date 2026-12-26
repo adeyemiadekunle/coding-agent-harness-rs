@@ -331,6 +331,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Show the tokens used, and the size of the context",
     ),
     (
+        "/usage",
+        "Show what all sessions have used and cost: /usage <days>",
+    ),
+    (
         "/limit",
         "Stop when this session has cost that much: /limit <dollars>",
     ),
@@ -2797,7 +2801,8 @@ fn handle_key(
                 "/model" | "/help" | "/image" | "/copy" | "/edit" => {
                     handle_tui_slash(app, &line, harness_slot, config);
                 }
-                command @ ("/plan" | "/diff" | "/tokens" | "/tasks" | "/memory" | "/mode") => {
+                command @ ("/plan" | "/diff" | "/tokens" | "/usage" | "/tasks" | "/memory"
+                | "/mode") => {
                     let arg = line[command.len()..].trim();
                     app.chat.push(match app.watch.run(command, arg) {
                         Some(Err(e)) => ChatEntry::Error(format!("{e:#}")),

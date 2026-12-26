@@ -373,6 +373,7 @@ impl McpClient {
         sign_in: Option<(oauth::OAuthTokenBundle, bool)>,
         transport: Option<Arc<dyn HttpTransport>>,
     ) -> Result<Arc<Self>> {
+        crate::managed::rules().check_mcp_server(url)?;
         let oauth = sign_in.map(|(bundle, persist)| {
             bundle.register_secrets();
             headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));

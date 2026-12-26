@@ -105,7 +105,7 @@ pub(super) fn tidy(provider: ProviderKind, address: String) -> String {
 
 /// Whether the address belongs to the cloud itself. Others, such as a company's gateway, never get
 /// the user's sign-in.
-fn is_own_address(provider: ProviderKind, address: &str) -> bool {
+pub(crate) fn is_own_address(provider: ProviderKind, address: &str) -> bool {
     let Some(rest) = address.strip_prefix("https://") else {
         return false;
     };

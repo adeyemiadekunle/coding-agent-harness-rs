@@ -81,10 +81,14 @@ impl Watch {
             "/plan" => Ok(plan(&self.plan.lock().unwrap())),
             "/diff" => Ok(changes(&self.checkpoints)),
             "/tokens" => Ok(self.usage().text()),
+            "/usage" => crate::usage::command(arg),
             "/tasks" => tasks(&self.tasks, arg),
             "/memory" => memory(&self.memory, arg),
             "/mode" => Ok(match mode_named(arg) {
                 Some(mode) => {
+                    if let Err(why) = allowed(mode) {
+                        return Some(Ok(why));
+                    }
                     self.control.set_mode(mode);
                     format!(
                         "Permission mode is {} from the next step on. What runs now is not changed; /stop ends it.",
@@ -175,7 +179,7 @@ pub(crate) fn run(
 ) -> Option<Result<String>> {
     let sub = arg.split_whitespace().next();
     Some(match command {
-        "/plan" | "/diff" | "/tokens" | "/tasks" | "/memory" => {
+        "/plan" | "/diff" | "/tokens" | "/usage" | "/tasks" | "/memory" => {
             harness.note_usage();
             return Watch::new(harness).run(command, arg);
         }
@@ -399,10 +403,23 @@ fn mode_named(name: &str) -> Option<PermissionMode> {
     }
 }
 
+/// Whether the administrator allows a mode.
+fn allowed(mode: PermissionMode) -> std::result::Result<(), String> {
+    let rules = crate::managed::rules();
+    let what = || format!("the mode {}", mode.as_str());
+    let is_allowed = rules.mode(mode) == mode;
+    is_allowed
+        .then_some(())
+        .ok_or_else(|| rules.refuse(&what()))
+}
+
 fn set_mode(harness: &mut AgentHarness, arg: &str) -> String {
     let Some(mode) = mode_named(arg) else {
         return MODE_USAGE.into();
     };
+    if let Err(why) = allowed(mode) {
+        return why;
+    }
     harness.set_permission_mode(mode);
     format!("Permission mode set to {}", mode.as_str())
 }
@@ -416,6 +433,13 @@ pub(crate) fn limit(harness: &mut AgentHarness, arg: &str) -> Result<String> {
             let amount = crate::config::parse_usd(amount).map_err(anyhow::Error::msg)?;
             harness.config.max_cost_usd = Some(amount);
         }
+    }
+    let wanted = harness.config.max_cost_usd;
+    harness.config.max_cost_usd = crate::managed::rules().cost(wanted);
+    let most = harness.config.max_cost_usd.filter(|_| !arg.is_empty());
+    if let Some(most) = most.filter(|most| wanted.is_none_or(|wanted| wanted > *most)) {
+        let why = crate::managed::rules().refuse(&format!("more than {} for a session", usd(most)));
+        return Ok(format!("The limit is now {}: {why}", usd(most)));
     }
     let spent = harness.session.total_cost_usd;
     Ok(match harness.config.max_cost_usd {

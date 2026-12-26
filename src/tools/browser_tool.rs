@@ -69,6 +69,10 @@ impl Tool for BrowserTool {
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let rules = crate::managed::rules();
+        if !rules.allows_browser() {
+            return ToolOutput::err(rules.refuse("the browser"));
+        }
         match self.act(&args, ctx) {
             Ok(output) => output,
             Err(why) => ToolOutput::err(why),

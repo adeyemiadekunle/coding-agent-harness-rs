@@ -538,6 +538,13 @@ impl WorkspacePolicy {
         Ok(())
     }
 
+    /// Puts what the administrator allows in place of a mode or sandbox that goes further.
+    pub(crate) fn keep_to_rules(&mut self) {
+        let rules = crate::managed::rules();
+        self.mode = rules.mode(self.mode);
+        self.sandbox_mode = rules.sandbox(self.sandbox_mode);
+    }
+
     /// Takes over what the settings say about commands and websites.
     pub fn use_config(&mut self, config: &crate::config::HarnessConfig) {
         self.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
@@ -572,6 +579,11 @@ impl WorkspacePolicy {
 
     /// Whether running this command may put a question to the user.
     pub fn may_ask_about(&self, command: &str, network: bool) -> bool {
+        match crate::managed::rules().check_command(command, &self.canonical_root) {
+            Err(_) => return false,
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+        }
         let rules = self.rules.read().unwrap();
         let rule = crate::rules::find(&rules, command, network, &self.canonical_root);
         match rule.map(|rule| rule.action) {
@@ -590,6 +602,7 @@ impl WorkspacePolicy {
         if self.mode == PermissionMode::ReadOnly {
             bail!("shell command blocked in read-only mode: {command}");
         }
+        let managed = crate::managed::rules().check_command(command, &self.canonical_root)?;
         // Without a sandbox, every command has it.
         let network = network && crate::sandbox::is_enforced(self.sandbox_mode);
         let rule = {
@@ -600,15 +613,21 @@ impl WorkspacePolicy {
             Some(rule) if rule.action == RuleAction::Deny => {
                 bail!("the user's rule `{}` forbids this command", rule.command)
             }
+            _ if managed.is_some() => {}
             Some(rule) if rule.action == RuleAction::Allow => return Ok(()),
             None if !network && self.mode == PermissionMode::WorkspaceWrite => return Ok(()),
             _ => {}
         }
         let with = if network { " with network access" } else { "" };
         if self.mode == PermissionMode::WorkspaceWrite && !self.approval.can_ask() {
+            // The user's own rules cannot change what the administrator wants to be asked about.
+            let help = match managed {
+                Some(_) => ", as the administrator of this computer has set",
+                None => ". The user can allow it beforehand with `kestrel rules add`",
+            };
             bail!(
-                "running this command{with} needs the user's approval, and nobody can be asked here. \
-                 The user can allow it beforehand with `kestrel rules add`"
+                "running this command{with} needs the user's approval, and nobody can be asked \
+                 here{help}"
             );
         }
         let warning = if network {
@@ -621,6 +640,7 @@ impl WorkspacePolicy {
             .decide(&format!("{COMMAND}`{command}`{with}{warning}"))
         {
             ApprovalDecision::AllowOnce | ApprovalDecision::AlwaysAllowCategory => Ok(()),
+            ApprovalDecision::AlwaysSave if managed.is_some() => Ok(()),
             ApprovalDecision::AlwaysSave => self.save_rule(command, network),
             ApprovalDecision::Deny => bail!("user denied shell command: {command}"),
         }
@@ -628,6 +648,9 @@ impl WorkspacePolicy {
 
     /// Whether the user has allowed this website before, by its name in small letters.
     pub(crate) fn allows_website(&self, host: &str) -> bool {
+        if crate::managed::rules().check_website(host).is_err() {
+            return false;
+        }
         let hosts = self.web_hosts.read().unwrap();
         hosts.iter().any(|allowed| is_website(allowed, host))
     }
@@ -640,6 +663,7 @@ impl WorkspacePolicy {
         if self.mode == PermissionMode::ReadOnly {
             bail!("web pages cannot be opened in read-only mode: {url}");
         }
+        crate::managed::rules().check_website(host)?;
         let is_allowed = || self.allows_website(host);
         if is_allowed() {
             return Ok(());
@@ -810,7 +834,7 @@ pub(crate) fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
 }
 
 /// Whether an entry of `web_hosts` stands for this website.
-fn is_website(allowed: &str, host: &str) -> bool {
+pub(crate) fn is_website(allowed: &str, host: &str) -> bool {
     let allowed = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
     match allowed.strip_prefix("*.") {
         // `python.org` and what is below it, but not `notpython.org`.

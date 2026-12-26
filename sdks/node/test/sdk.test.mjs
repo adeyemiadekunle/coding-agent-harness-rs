@@ -12,6 +12,11 @@ import { KestrelClient, KestrelHttpClient } from "../src/index.mjs";
 const require = createRequire(import.meta.url);
 const cjs = require("../src/index.cjs");
 
+// What the tests use must not get into the log of the person who runs them.
+process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "kestrel-node-home-"));
+delete process.env.XDG_DATA_HOME;
+test.after(() => fs.rmSync(process.env.HOME, { recursive: true, force: true }));
+
 function resolveKestrelBinary() {
   if (process.env.KESTREL_BIN) return process.env.KESTREL_BIN;
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -174,6 +179,7 @@ test("HTTP client authenticates with the daemon's token", async () => {
     const client = new KestrelHttpClient(url, { token: "test-token" });
     assert.match((await client.execCode("return 42;")).content, /42/);
     assert.match((await client.prompt("hé")).reply, /hé/);
+    assert.equal((await client.usageReport({ days: 7 })).days, 7);
     const denied = new KestrelHttpClient(url, { token: "wrong" }).execCode("return 1;");
     await assert.rejects(denied, { code: 401 });
   } finally {
@@ -465,6 +471,10 @@ test("sessions can go back, be copied, saved, found and exported", async () => {
     await client.prompt("first");
     await client.prompt("second");
     assert.deepEqual((await client.messages()).map((m) => m.text), ["second", "first"]);
+    const used = await client.usageReport({ days: 1, onlyHere: true });
+    assert.equal(used.total.requests, 2);
+    assert.equal(used.by_day.length, 1);
+    assert.deepEqual((await client.info()).administrator_rules, []);
     const copy = await client.fork();
     assert.equal((await client.rewind(1)).text, "second");
     assert.doesNotMatch(await client.exportMarkdown(), /second/);

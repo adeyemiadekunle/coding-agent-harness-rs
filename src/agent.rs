@@ -24,6 +24,7 @@ use crate::tools::answer_tool::{AnswerTool, FINAL_ANSWER};
 use crate::tools::subagent_tool::{SubagentPreset, SubagentRunner, SubagentSpec};
 use crate::tools::{ModelAccess, Tool, ToolContext, ToolOutput, ToolRegistry};
 use crate::turn::{StopSignal, TurnControl};
+use crate::usage::{Amount, Bill, ByModel, Spent};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
@@ -779,7 +780,11 @@ pub struct AgentHarness {
     /// The folders the model has worked in since it last got the rules of folders.
     folders: Arc<Mutex<std::collections::BTreeSet<std::path::PathBuf>>>,
     /// Tokens and cost of subagents and searches that are not in the session's totals yet.
-    subagent_usage: Arc<Mutex<(TokenUsage, f64)>>,
+    subagent_usage: Arc<Mutex<Spent>>,
+    /// What this agent has spent on each model, for the one that started it.
+    by_model: ByModel,
+    /// Where what is used is noted for `kestrel usage`, if at all. See [`crate::usage`].
+    pub usage_dir: Option<std::path::PathBuf>,
     /// What is left of the spending limit, in dollars. The agent shares it with its subagents, so
     /// that several at once cannot each spend all of it.
     budget: Option<Arc<Mutex<f64>>>,
@@ -890,7 +895,12 @@ impl AgentHarness {
         Self::with_router(ModelRouter::new(client), policy, config)
     }
 
-    pub fn with_router(router: ModelRouter, policy: WorkspacePolicy, config: AgentConfig) -> Self {
+    pub fn with_router(
+        router: ModelRouter,
+        mut policy: WorkspacePolicy,
+        config: AgentConfig,
+    ) -> Self {
+        policy.keep_to_rules();
         let client = router.executor.clone();
         let control = TurnControl::default();
         // Several agents of one program must not use the keys of each other's projects.
@@ -959,6 +969,8 @@ impl AgentHarness {
             subagent_presets: Vec::new(),
             folders: Default::default(),
             subagent_usage: Default::default(),
+            by_model: Default::default(),
+            usage_dir: None,
             budget: None,
             harness_config: None,
             depth: 0,
@@ -1680,6 +1692,7 @@ impl AgentHarness {
         opts: ClientOptions,
     ) -> Result<ModelCapabilities> {
         let new_client = Arc::new(LlmClient::from_spec(new_model_spec, opts));
+        new_client.check_allowed()?;
         let caps = new_client.capabilities.clone();
         if new_client.spec.provider != self.client.spec.provider {
             strip_signed_reasoning(&mut self.session.messages);
@@ -1696,6 +1709,7 @@ impl AgentHarness {
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {
         self.policy.mode = mode;
+        self.policy.keep_to_rules();
         self.rebuild_tools();
     }
 
@@ -1709,6 +1723,9 @@ impl AgentHarness {
         self.was_stopped = false;
         self.answer = None;
         self.outcome = TurnOutcome::default();
+        // A program can have changed these directly.
+        self.policy.keep_to_rules();
+        self.config.max_cost_usd = crate::managed::rules().cost(self.config.max_cost_usd);
         if self.depth == 0 {
             let spent = self.session.total_cost_usd;
             let limit = self.config.max_cost_usd;
@@ -2066,8 +2083,11 @@ impl AgentHarness {
                 plan_req.max_tokens = Some(4096);
                 set_status(sink, Activity::Planning, short_name(&planner));
                 if let Ok((plan_resp, _)) = planner.complete(&plan_req, None) {
-                    self.session.total_usage.accumulate(&plan_resp.usage);
-                    self.charge(planner.estimate_cost_usd(&plan_resp.usage));
+                    let bill = Bill {
+                        model: planner.spec.canonical_id(),
+                        cost_usd: planner.estimate_cost_usd(&plan_resp.usage),
+                    };
+                    self.charge(&plan_resp.usage, &bill);
                     let plan_txt = plan_resp.message.text_content();
                     if !plan_txt.trim().is_empty() {
                         let preview: String = plan_txt
@@ -2218,7 +2238,7 @@ impl AgentHarness {
                 // A connection that was cut can look like the regular end of a reply.
                 anyhow::bail!("the user stopped the turn");
             }
-            let (resp, used_fallback, step_cost_usd, failed_over) = result?;
+            let (resp, used_fallback, bill, failed_over) = result?;
             unsaved_text.lock().unwrap().clear();
             // Another model counts tokens differently.
             if !failed_over && resp.usage.input_tokens > 0 {
@@ -2240,8 +2260,7 @@ impl AgentHarness {
                 });
             }
 
-            self.session.total_usage.accumulate(&resp.usage);
-            self.charge(step_cost_usd);
+            self.charge(&resp.usage, &bill);
             self.note_usage();
             let tool_calls: Vec<ToolCall> =
                 resp.message.tool_calls().into_iter().cloned().collect();
@@ -2331,9 +2350,10 @@ impl AgentHarness {
                     ));
                 }
             }
-            let (usage, cost) = std::mem::take(&mut *self.subagent_usage.lock().unwrap());
-            self.session.total_usage.accumulate(&usage);
-            self.session.total_cost_usd += cost; // it is off the budget already
+            let spent = std::mem::take(&mut *self.subagent_usage.lock().unwrap());
+            self.session.total_usage.accumulate(&spent.tokens);
+            self.session.total_cost_usd += spent.cost_usd; // it is off the budget already
+            self.note_spent(spent.by_model);
             let mut extra_image_parts = Vec::new();
 
             for ((tc, mut out), refused) in tool_calls.into_iter().zip(outputs).zip(refused) {
@@ -2649,11 +2669,26 @@ impl AgentHarness {
         problems
     }
 
-    /// Adds what a request cost.
-    fn charge(&mut self, cost: f64) {
-        self.session.total_cost_usd += cost;
+    /// Adds what a request used and cost.
+    fn charge(&mut self, usage: &TokenUsage, bill: &Bill) {
+        self.session.total_usage.accumulate(usage);
+        self.session.total_cost_usd += bill.cost_usd;
         if let Some(budget) = &self.budget {
-            *budget.lock().unwrap() -= cost;
+            *budget.lock().unwrap() -= bill.cost_usd;
+        }
+        let amount = Amount::of(usage, bill.cost_usd);
+        self.note_spent(ByModel::from([(bill.model.clone(), amount)]));
+    }
+
+    /// Notes at once what was spent, as the turn may not get to its end.
+    fn note_spent(&mut self, spent: ByModel) {
+        if self.depth > 0 {
+            for (model, amount) in spent {
+                self.by_model.entry(model).or_default().add(&amount);
+            }
+        } else if let Some(dir) = &self.usage_dir {
+            let root = &self.policy.canonical_root;
+            let _ = crate::usage::note(dir, root, &self.session.id, &spent);
         }
     }
 
@@ -2703,9 +2738,8 @@ impl AgentHarness {
         req.tools = self.tools.definitions();
         req.stream = self.config.stream && self.client.capabilities.supports_streaming;
         let report = match self.call_with_retries(&req, sink) {
-            Ok((resp, _, cost, _)) => {
-                self.session.total_usage.accumulate(&resp.usage);
-                self.charge(cost);
+            Ok((resp, _, bill, _)) => {
+                self.charge(&resp.usage, &bill);
                 resp.message.text_content()
             }
             Err(_) => String::new(),
@@ -2904,9 +2938,13 @@ impl AgentHarness {
                 Summary::By(model) => model,
                 _ => &self.client,
             };
-            let cost = model.estimate_cost_usd(&used);
-            self.session.total_usage.accumulate(&used);
-            self.charge(cost);
+            let bill = Bill {
+                model: model.spec.canonical_id(),
+                cost_usd: model.estimate_cost_usd(&used),
+            };
+            if used.total() > 0 {
+                self.charge(&used, &bill);
+            }
             let compacted = match compacted {
                 Ok(compacted) => compacted,
                 Err(e) => {
@@ -3056,7 +3094,7 @@ impl AgentHarness {
         &self,
         req: &CompletionRequest,
         sink: &dyn EventSink,
-    ) -> Result<(crate::llm::types::CompletionResponse, bool, f64, bool)> {
+    ) -> Result<(crate::llm::types::CompletionResponse, bool, Bill, bool)> {
         let mut attempt = 0usize;
         loop {
             let streamed_text = std::cell::Cell::new(false);
@@ -3109,8 +3147,8 @@ impl AgentHarness {
                     return Err(self.explained(err));
                 }
                 Ok((resp, used_xml, failover)) => {
-                    let step_cost_usd = if let Some(ref switch) = failover {
-                        let cost = self
+                    let bill = if let Some(ref switch) = failover {
+                        let cost_usd = self
                             .router
                             .fallbacks
                             .iter()
@@ -3122,16 +3160,22 @@ impl AgentHarness {
                             to: switch.to.clone(),
                             reason: switch.reason.clone(),
                         });
-                        cost
+                        Bill {
+                            model: switch.to.clone(),
+                            cost_usd,
+                        }
                     } else {
-                        self.client.estimate_cost_usd(&resp.usage)
+                        Bill {
+                            model: self.client.spec.canonical_id(),
+                            cost_usd: self.client.estimate_cost_usd(&resp.usage),
+                        }
                     };
                     // Without streaming, the answer still has to reach whoever is watching.
                     let text = resp.message.text_content();
                     if !streamed_text.get() && !text.is_empty() {
                         sink.on_event(&HarnessEvent::TextDelta(text));
                     }
-                    return Ok((resp, used_xml, step_cost_usd, failover.is_some()));
+                    return Ok((resp, used_xml, bill, failover.is_some()));
                 }
                 Err(err) if crate::turn::stopped() => return Err(err.into()),
                 Err(err) => {
@@ -3518,7 +3562,7 @@ struct HarnessSubagentSpawner {
     harness_config: Option<Arc<crate::config::HarnessConfig>>,
     config: AgentConfig,
     report: Option<SubagentReporter>,
-    usage: Arc<Mutex<(TokenUsage, f64)>>,
+    usage: Arc<Mutex<Spent>>,
     budget: Option<Arc<Mutex<f64>>>,
 }
 
@@ -3764,8 +3808,11 @@ impl SubagentRunner for HarnessSubagentSpawner {
         {
             // Also after a failure, which may have come late.
             let mut spent = self.usage.lock().unwrap();
-            spent.0.accumulate(&child.session.total_usage);
-            spent.1 += child.session.total_cost_usd;
+            spent.tokens.accumulate(&child.session.total_usage);
+            spent.cost_usd += child.session.total_cost_usd;
+            for (model, amount) in std::mem::take(&mut child.by_model) {
+                spent.by_model.entry(model).or_default().add(&amount);
+            }
         }
         let result = match child.was_stopped {
             // Half-finished work is not merged.

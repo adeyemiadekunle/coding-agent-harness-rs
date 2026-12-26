@@ -696,6 +696,9 @@ impl PluginManager {
         extra_dirs: &[PathBuf],
         trust_store: &TrustedPluginsStore,
     ) -> Self {
+        if !crate::managed::rules().allows_plugins() {
+            return Self::discover_from_roots(&[], trust_store);
+        }
         let ws_state =
             PluginStateStore::new(workspace_root.join(".kestrel").join("plugins-state.json"));
         let user_state = PluginStateStore::new(
@@ -966,6 +969,10 @@ impl PluginManager {
         trust_store: &TrustedPluginsStore,
         trust_flag: bool,
     ) -> Result<PluginRecord> {
+        let rules = crate::managed::rules();
+        if !rules.allows_plugins() {
+            bail!(rules.refuse("plugins"));
+        }
         let trimmed = source.trim();
         if trimmed.is_empty() {
             bail!("plugin source cannot be empty");

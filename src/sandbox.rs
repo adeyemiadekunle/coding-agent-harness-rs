@@ -34,6 +34,15 @@ impl SandboxMode {
             Self::None => "none",
         }
     }
+
+    pub(crate) fn strength(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::EnvScrub => 1,
+            Self::Auto => 2,
+            Self::OsEnforced => 3,
+        }
+    }
 }
 
 pub(crate) fn names_a_credential(key: &str) -> bool {

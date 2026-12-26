@@ -49,6 +49,11 @@ impl Launch {
     }
 
     pub fn start(&self) -> Result<StdioSession> {
+        let words: Vec<&str> = std::iter::once(&self.command)
+            .chain(&self.args)
+            .map(String::as_str)
+            .collect();
+        crate::managed::rules().check_mcp_server(&words.join(" "))?;
         let mut cmd = Command::new(crate::process::to_start(&self.command));
         cmd.args(&self.args)
             .stdin(Stdio::piped())

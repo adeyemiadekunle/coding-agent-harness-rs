@@ -452,6 +452,10 @@ class KestrelClient {
     return (await this.rpc("session.list", { query })).sessions;
   }
 
+  async usageReport(opts = {}) {
+    return this.rpc("usage.report", { days: opts.days ?? 30, here: opts.onlyHere ?? false });
+  }
+
   async resume(session) {
     return (await this.rpc("session.resume", { session })).title;
   }
@@ -574,6 +578,10 @@ class KestrelHttpClient {
 
   commands() {
     return this._json("GET", "/v1/commands").then((r) => r.commands || []);
+  }
+
+  usageReport(opts = {}) {
+    return this._json("GET", `/v1/usage?days=${opts.days ?? 30}&here=${opts.onlyHere ?? false}`);
   }
 
   prompt(promptText, opts = {}) {

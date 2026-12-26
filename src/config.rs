@@ -169,6 +169,9 @@ pub struct HarnessConfig {
     /// Ask GitHub once a day whether there is a newer Kestrel, and say so in the terminal.
     #[serde(default)]
     pub update_check: bool,
+    /// Note on this computer what each request used and cost, for `kestrel usage`.
+    #[serde(default = "default_usage_log")]
+    pub usage_log: bool,
     /// Let the model summarize a long conversation inside of it if that is cheaper.
     #[serde(default = "default_cached_summaries")]
     pub cached_summaries: bool,
@@ -209,6 +212,10 @@ fn default_max_steps() -> usize {
 }
 
 fn default_cached_summaries() -> bool {
+    true
+}
+
+fn default_usage_log() -> bool {
     true
 }
 
@@ -257,6 +264,7 @@ impl Default for HarnessConfig {
             line_numbers: LineNumbers::default(),
             notify: Notify::default(),
             update_check: false,
+            usage_log: true,
             cached_summaries: true,
             router: RouterConfig::default(),
             mcp_servers: Vec::new(),
@@ -307,6 +315,7 @@ struct PartialHarnessConfig {
     line_numbers: Option<LineNumbers>,
     notify: Option<Notify>,
     update_check: Option<bool>,
+    usage_log: Option<bool>,
     cached_summaries: Option<bool>,
     #[serde(default)]
     router: RouterConfig,
@@ -398,15 +407,6 @@ fn runs_local_command(spec: &str) -> bool {
     ModelSpec::parse(spec).provider == ProviderKind::Command
 }
 
-fn sandbox_strength(mode: SandboxMode) -> u8 {
-    match mode {
-        SandboxMode::None => 0,
-        SandboxMode::EnvScrub => 1,
-        SandboxMode::Auto => 2,
-        SandboxMode::OsEnforced => 3,
-    }
-}
-
 impl PartialHarnessConfig {
     /// Drops every setting that could run a program, loosen permissions, or redirect API traffic,
     /// returning a description of each. A repository may still tighten permissions.
@@ -445,6 +445,7 @@ impl PartialHarnessConfig {
             plugin_catalogs: _,
             profiles: _,
             max_cost_usd: _,
+            usage_log: _,
             // These are harmless. They change how much is done or spent, not what is allowed.
             max_steps: _,
             compact_at_tokens: _,
@@ -472,7 +473,7 @@ impl PartialHarnessConfig {
         }
         if let Some(m) = self
             .sandbox_mode
-            .take_if(|m| sandbox_strength(*m) < sandbox_strength(current.sandbox_mode))
+            .take_if(|m| m.strength() < current.sandbox_mode.strength())
         {
             ignored.push(format!("sandbox_mode = {}", m.as_str()));
         }
@@ -503,6 +504,10 @@ impl PartialHarnessConfig {
             .take_if(|limit| limit.is_nan() || *limit > own_limit)
         {
             ignored.push(format!("max_cost_usd = {limit}"));
+        }
+        // Else it could hide what it costs.
+        if self.usage_log.take_if(|on| !*on).is_some() {
+            ignored.push("usage_log = false".into());
         }
         for var in std::mem::take(&mut self.sandbox_passthrough_env) {
             ignored.push(format!("sandbox_passthrough_env: {var}"));
@@ -706,7 +711,21 @@ impl HarnessConfig {
             cfg.default_model = env_model;
         }
 
+        cfg.keep_to(crate::managed::rules())?;
         Ok(cfg)
+    }
+
+    /// Puts what the administrator allows in place of what goes further.
+    fn keep_to(&mut self, rules: &crate::managed::ManagedRules) -> Result<()> {
+        if let Some(problem) = rules.problem() {
+            anyhow::bail!("{problem}");
+        }
+        self.default_mode = rules.mode(self.default_mode);
+        self.sandbox_mode = rules.sandbox(self.sandbox_mode);
+        self.max_cost_usd = rules.cost(self.max_cost_usd);
+        self.web &= rules.allows_web();
+        self.browser &= rules.allows_browser();
+        Ok(())
     }
 
     fn parse_file(&mut self, path: &Path) -> Result<PartialHarnessConfig> {
@@ -784,6 +803,7 @@ impl HarnessConfig {
         }
         self.notify = parsed.notify.unwrap_or(self.notify);
         self.update_check = parsed.update_check.unwrap_or(self.update_check);
+        self.usage_log = parsed.usage_log.unwrap_or(self.usage_log);
         if let Some(line_numbers) = parsed.line_numbers {
             self.line_numbers = line_numbers;
         }
@@ -849,7 +869,7 @@ impl HarnessConfig {
             .iter()
             .filter_map(CustomToolConfig::build_tool)
             .collect();
-        if self.web {
+        if self.web && crate::managed::rules().allows_web() {
             let transport = std::sync::Arc::new(crate::llm::transport::DefaultHttpTransport);
             tools.push(std::sync::Arc::new(WebFetchTool {
                 transport: transport.clone(),
@@ -877,7 +897,8 @@ impl HarnessConfig {
     /// The browser that the model can use, unless there is none or the user does not want that.
     pub fn browser_program(&self) -> Option<PathBuf> {
         let found = || crate::browser::find(self.browser_path.as_deref());
-        self.browser.then(found).flatten()
+        let is_on = self.browser && crate::managed::rules().allows_browser();
+        is_on.then(found).flatten()
     }
 
     /// Persists a user-defined declarative tool into `[[custom_tools]]`.
@@ -1292,6 +1313,8 @@ impl HarnessConfig {
                 is_custom: true,
             });
         }
+        let rules = crate::managed::rules();
+        items.retain(|item| rules.check_name(&ModelSpec::parse(&item.spec)).is_ok());
         items
     }
 

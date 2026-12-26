@@ -163,6 +163,15 @@ fn forms_of(part: &str) -> Vec<String> {
     forms
 }
 
+/// Whether a command is the one of a rule, or starts with it if the rule ends with ` *`.
+pub(crate) fn covers(rule: &str, command: &str) -> bool {
+    let rule = CommandRule {
+        command: rule.into(),
+        ..Default::default()
+    };
+    rule.covers(command)
+}
+
 /// What the rules say about a command. Restrictions come before permissions.
 pub(crate) fn find<'a>(
     rules: &'a [CommandRule],

@@ -51,9 +51,10 @@ A `?` marks what you can leave out.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `harness.info` | | `version`, `session_id`, `model`, `permission_mode`, `workspace` |
+| `harness.info` | | `version`, `session_id`, `model`, `permission_mode`, `workspace`, `administrator_rules` (one line for each) |
 | `models.list` | `provider?` | `models` |
 | `session.list` | `query?`: words that were said | `sessions`: the saved ones, each with `session_id`, `title`, `model`, `turns_completed`, `modified`, `is_copy`, `excerpt` |
+| `usage.report` | `days?` (default 30, up to 366), `here?`: only this project | `total`, `sessions`, and `by_model`, `by_project` and `by_day` with a `name`, `requests`, tokens and `cost_usd` |
 | `skills.list` | `query?` | `skills` |
 | `skills.load` | `name` | `name`, `description`, `source`, `body`, `resources` |
 | `skills.read_resource` | `name`, `path` | `content` |
@@ -166,6 +167,7 @@ Every request needs the header `Authorization: Bearer <token>`, except `/health`
 | `POST /v1/prompt` | `session.prompt`. With the header `Accept: text/event-stream`, it answers with the events, followed by one named `done` that has the result. They all come at the end |
 | `POST /v1/codemode` | `codemode.exec` |
 | `GET /v1/models` | `models.list`. With `?live=true`, it asks the providers that you have keys for |
+| `GET /v1/usage` | `usage.report`, such as `?days=7&here=true` |
 | `GET /v1/skills` | `skills.list` |
 | `GET /v1/plugins` | `plugins.list` |
 | `GET /v1/commands` | `commands.list` |
