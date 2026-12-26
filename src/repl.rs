@@ -5,7 +5,7 @@ use crate::llm::{is_key_missing, list_provider_models, live_providers, ClientOpt
 use crate::session::{Said, Session};
 use crate::session_commands::Watch;
 use crate::turn::TurnControl;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -318,6 +318,37 @@ pub(crate) fn keep_model(
     Ok(format!("It is the default now, in {}.", path.display()))
 }
 
+/// Changes the colors and keeps that for the next start, or lists the themes.
+pub(crate) fn change_theme(
+    harness: Option<&AgentHarness>,
+    config: &mut HarnessConfig,
+    arg: &str,
+) -> Result<String> {
+    use crate::theme::Theme;
+    let names = Theme::ALL.map(Theme::as_str).join(", ");
+    if arg.is_empty() {
+        let now = config.theme.as_str();
+        return Ok(format!(
+            "The theme is {now}. Change it with /theme <name>: {names}."
+        ));
+    }
+    let theme = Theme::parse(arg)
+        .with_context(|| format!("there is no theme `{arg}`. There are {names}"))?;
+    config.theme = theme;
+    crate::theme::choose(theme);
+    let name = theme.as_str();
+    let Some(harness) = harness else {
+        return Ok(format!(
+            "The theme is {name} now. To keep it, choose it again when the model is done."
+        ));
+    };
+    let path = HarnessConfig::default_user_config_path(&harness.policy.workspace_root, false);
+    Ok(match HarnessConfig::set_theme(&path, theme) {
+        Ok(()) => format!("The theme is {name} from now on, in {}.", path.display()),
+        Err(e) => format!("The theme is {name} for now. It could not be saved: {e:#}"),
+    })
+}
+
 enum SlashOutcome {
     Continue,
     Quit,
@@ -354,6 +385,7 @@ fn handle_slash_command(
                 "Slash commands:\n\
                  /help                 Show this help\n\
                  /model <spec>         Switch to another model; add --default to keep it\n\
+                 /theme <name>         Change the colors, such as light or dark-colorblind\n\
                  /login [provider]     Save an API key\n\
                  /models               List the models; also live [provider], add and remove\n\
                  /mode <mode>          Switch permission mode (read-only|workspace-write|interactive)\n\
@@ -391,6 +423,7 @@ fn handle_slash_command(
             );
         }
         "/quit" | "/exit" => return Ok(SlashOutcome::Quit),
+        "/theme" => say_out!("{}", change_theme(Some(harness), config, arg)?),
         "/copy" => {
             let said = harness.session.transcript().into_iter().rev();
             let last = said.filter_map(|said| match said {

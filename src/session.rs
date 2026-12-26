@@ -524,6 +524,34 @@ impl Session {
         Ok(found)
     }
 
+    /// What the user wrote in the sessions of this project, the last used session last, to write it
+    /// again. Each message is there once, and only the latest ones are. The session with the ID
+    /// `but` is left out.
+    pub fn written_before(workspace_root: &Path, but: &str) -> Vec<String> {
+        const SESSIONS: usize = 50;
+        const MESSAGES: usize = 500;
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Vec::new();
+        let sessions = Self::by_time(workspace_root).unwrap_or_default();
+        let others = sessions.into_iter().filter(|(_, id)| id != but);
+        for (_, id) in others.take(SESSIONS) {
+            let Ok(session) = Self::load(workspace_root, &id) else {
+                continue;
+            };
+            for said in session.transcript().into_iter().rev() {
+                let Said::User(text) = said else { continue };
+                if found.len() == MESSAGES {
+                    break;
+                }
+                if seen.insert(text.clone()) {
+                    found.push(text);
+                }
+            }
+        }
+        found.reverse();
+        found
+    }
+
     /// The sessions in which all of these words were said, or that have them in their name, the
     /// last used first. Small and capital letters are the same.
     pub fn search(workspace_root: &Path, words: &str) -> Result<Vec<FoundSession>> {

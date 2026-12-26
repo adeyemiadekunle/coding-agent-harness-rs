@@ -787,6 +787,7 @@ pub struct AgentHarness {
     /// Where what is used is noted for `kestrel usage`, if at all. See [`crate::usage`].
     pub usage_dir: Option<std::path::PathBuf>,
     suggestions: std::sync::OnceLock<Arc<crate::suggest::Suggestions>>,
+    reports: std::sync::OnceLock<crate::reports::Reports>,
     /// What is left of the spending limit, in dollars. The agent shares it with its subagents, so
     /// that several at once cannot each spend all of it.
     budget: Option<Arc<Mutex<f64>>>,
@@ -977,6 +978,7 @@ impl AgentHarness {
             by_model: Default::default(),
             usage_dir: None,
             suggestions: Default::default(),
+            reports: Default::default(),
             budget: None,
             harness_config: None,
             depth: 0,
@@ -1163,6 +1165,22 @@ impl AgentHarness {
         self.skills = Arc::new((*self.skills).clone().chosen(&cfg));
         self.harness_config = Some(Arc::new(cfg));
         self.suggestions = Default::default();
+        self.reports = Default::default();
+    }
+
+    /// Marks a turn as running. What a subagent does is reported as a part of the call that started
+    /// it, which its signal knows already.
+    fn start_turn(&self) -> crate::turn::RunningTurn {
+        let mut turn = self.control.run();
+        if turn.signal.place().is_none() {
+            let config = self.harness_config.as_deref();
+            let reports = || crate::reports::Reports::of(config);
+            let place = self.reports.get_or_init(reports).place(&self.session.id);
+            if let Some(place) = place {
+                turn.signal = turn.signal.within(place);
+            }
+        }
+        turn
     }
 
     /// Adds skills of MCP servers, except those the user turned off.
@@ -1766,7 +1784,14 @@ impl AgentHarness {
         images: Vec<ContentPart>,
         sink: &dyn EventSink,
     ) -> Result<String> {
-        let turn = self.control.run();
+        let mut turn = self.start_turn();
+        let mut span = {
+            let _turn = crate::turn::join(Some(turn.signal.clone()));
+            crate::reports::Span::turn(&self.client, self.depth)
+        };
+        if let Some(span) = &span {
+            turn.signal = turn.signal.within(span.place());
+        }
         self.was_stopped = false;
         self.answer = None;
         self.outcome = TurnOutcome::default();
@@ -1781,6 +1806,17 @@ impl AgentHarness {
         }
         let mut progress = Progress::default();
         let result = self.run_turn(user_prompt, images, sink, &mut progress, &turn.signal);
+        if let Some(span) = &mut span {
+            span.set("kestrel.steps", progress.steps);
+            span.set("kestrel.mode", self.policy.mode.as_str());
+            match (&result, turn.signal.is_stopped()) {
+                (_, true) => span.fail("stopped"),
+                (Err(_), _) => span.fail("turn_failed"),
+                (Ok(_), _) => span.set("kestrel.outcome", json!(self.outcome)),
+            }
+        }
+        // Hooks and the like do not count as work of the agent.
+        drop(span);
         self.save_undo();
         let final_text = if turn.signal.is_stopped() && !progress.prompt.is_empty() {
             // Whatever failed did so because it was stopped.
@@ -2874,7 +2910,7 @@ impl AgentHarness {
     /// user. Returns the size before and after, in tokens. It can be stopped like a turn, and
     /// `was_stopped` says so then.
     pub fn compact(&mut self, focus: Option<&str>) -> Result<(usize, usize)> {
-        let turn = self.control.run();
+        let turn = self.start_turn();
         let _turn = crate::turn::join(Some(turn.signal.clone()));
         let result = self.compact_about(0, focus);
         self.was_stopped = result.is_err() && turn.signal.is_stopped();
@@ -3402,7 +3438,7 @@ impl AgentHarness {
     /// Runs a Code Mode script without a model.
     pub fn execute_code(&self, args: serde_json::Value) -> ToolOutput {
         // It can be stopped like a turn, but there is no model to steer.
-        let run = self.control.run();
+        let run = self.start_turn();
         self.control.take_messages(true);
         let _turn = crate::turn::join(Some(run.signal.clone()));
         let ctx = self.make_tool_context();

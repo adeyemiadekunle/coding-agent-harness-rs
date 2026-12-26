@@ -22,9 +22,11 @@ Kestrel talks straight to the services that you set up:
 - **MCP servers, plugins, hooks and your own tools** get what they are called with. You choose which ones to add.
 - **Commands** that Kestrel runs for you, such as `npm install`, can use the network only if you allow it, on macOS and on Linux with `bubblewrap`. On Windows this holds for most programs, but some get around it. Without a sandbox, they always can.
 
+- **A collector of your company**, from version 0.11.0 on and only if you or your administrator set one, gets which models and tools Kestrel uses, when, how long they take, whether they fail and what they cost, with the ID of the session. It never gets a part of a conversation, a command or a file name. Kestrel tells you at each start if an administrator has set this.
+
 Kestrel replaces the API keys it knows, and the values in `.env` files, before the model sees the output of a tool. This stops accidents, but it cannot find every secret.
 
-It does not report how you use it or send crash reports. It only looks for updates when you run `kestrel update`, or once a day if you set `update_check = true`. It then asks GitHub for the newest version, and GitHub sees your IP address and the version you have.
+It does not report to us how you use it, and sends no crash reports. It only looks for updates when you run `kestrel update`, or once a day if you set `update_check = true`. It then asks GitHub for the newest version, and GitHub sees your IP address and the version you have.
 
 ## The program: what it keeps on your computer
 

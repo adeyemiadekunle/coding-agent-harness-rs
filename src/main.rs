@@ -944,6 +944,16 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
             println!("               {}", sanitize_terminal_inline(&line));
         }
     }
+    if let Some(reports) = kestrel::reports::settings(Some(config)) {
+        let to = sanitize_terminal_inline(&reports.endpoint);
+        match kestrel::reports::check(reports) {
+            Ok(()) => println!("Reports:       sent to {to}, which takes them"),
+            Err(e) => println!(
+                "Reports:       not sent. {}",
+                sanitize_terminal_inline(&format!("{e:#}"))
+            ),
+        }
+    }
     let curl = std::process::Command::new("curl").arg("--version").output();
     let has_curl = curl.is_ok_and(|run| run.status.success());
     println!(
@@ -1906,11 +1916,13 @@ fn build_harness(
     );
     let mcp = config.connect_mcp_for(is_served || harness.policy.approval.can_answer());
     kestrel::notify::start(config.notify);
+    kestrel::theme::choose(config.theme);
     if config.usage_log {
         harness.usage_dir = kestrel::usage::default_dir();
     }
     let notes = kestrel::context::instruction_notes(workspace);
     harness.notes.extend(notes);
+    harness.notes.extend(kestrel::reports::note(config));
     let rules = kestrel::managed::rules();
     if harness.policy.mode != mode {
         let what = format!("the mode {}", mode.as_str());

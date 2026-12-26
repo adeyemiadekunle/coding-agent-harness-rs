@@ -34,6 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The chat in VS Code shows how much of the context is left**, below the message. Choose it to see what fills the context, and to compact it now, also with what to keep.
   - `kestrel acp` tells every editor how full the context is and what the session cost, in the way of the Agent Client Protocol. Zed, JetBrains IDEs and others decide themselves whether they show it.
 - **Answer questions in your own words in VS Code**, and not only with one of the choices. MCP servers can ask you to type something there too, as in the terminal. Zed and JetBrains IDEs only have choices, and the other packages could do it before.
+- **Colours that suit your terminal.** Kestrel asks the terminal for its background and uses darker colours on a light one. `/theme` chooses another: `light`, `dark`, or `light-colorblind` and `dark-colorblind`, which have blue and orange instead of green and red. [How it works](README.md#keys-and-commands).
+  - This is for the terminal app and everything else that Kestrel writes to a terminal. The chat in VS Code follows the theme of VS Code, and the other packages show nothing themselves.
+- **Your messages from earlier sessions** come back with `↑` in the terminal app, and `Ctrl+R` searches them. They come from the sessions of the project, so nothing more is kept.
+  - VS Code: `↑` goes on to the messages of earlier chats and of the terminal. Zed and JetBrains IDEs decide themselves what `↑` does. Rust: `Session::written_before`. In the other packages, your program has the input box.
+- **Reports for the systems of your company**, in the format of OpenTelemetry: the models and tools that Kestrel uses, how long they take, whether they fail, and what they cost. They are off until you set an address, and never have a part of a conversation, a command or a path. [How it works](README.md#reports-for-your-company).
+  - An administrator can turn them on for everyone on a computer, and Kestrel says so at each start. A project cannot, unless you trust it.
+  - They come from wherever Kestrel does its work: the terminal, editors, `kestrel serve`, the GitHub Action, and the Python, Node.js and Rust SDKs. `harness.info` says where they go, as `reports_to`.
+  - A page with the WebAssembly package asks the model itself, so it has to report that itself too.
 - WebAssembly has only the suggestions of all these, and the demo on the website has none. They read no files on the computer, run no commands, start no subagents, and leave the conversation to the page.
 
 ### Changed

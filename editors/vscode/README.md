@@ -37,7 +37,7 @@ They are off at first, as they send code to a model, and cost money, each time y
 | `Shift+Enter` | Starts a new line |
 | `Escape` | Stops the work |
 | `↑` in an empty message, while Kestrel asks | Goes to the answers, and the arrow keys go through them |
-| `↑` in an empty message | Brings back the last one |
+| `↑` in an empty message | Brings back the last one, then those before it, also from other chats and the terminal |
 
 ## Settings
 

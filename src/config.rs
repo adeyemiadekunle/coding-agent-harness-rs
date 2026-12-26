@@ -9,10 +9,12 @@ use crate::llm::ClientOptions;
 use crate::mcp::{McpClient, McpPromptSpec, McpServerConfig};
 use crate::notify::Notify;
 use crate::policy::PermissionMode;
+use crate::reports::ReportsConfig;
 use crate::router::RouterConfig;
 use crate::rules::{CommandRule, RuleAction};
 use crate::sandbox::SandboxMode;
 use crate::skills::SkillRecord;
+use crate::theme::Theme;
 use crate::tools::custom_tools::CustomToolConfig;
 use crate::tools::fs_tools::LineNumbers;
 use crate::tools::subagent_tool::SubagentPreset;
@@ -169,12 +171,18 @@ pub struct HarnessConfig {
     /// How the user learns that Kestrel is done or needs an answer.
     #[serde(default)]
     pub notify: Notify,
+    /// The colors of the terminal.
+    #[serde(default)]
+    pub theme: Theme,
     /// Ask GitHub once a day whether there is a newer Kestrel, and say so in the terminal.
     #[serde(default)]
     pub update_check: bool,
     /// Note on this computer what each request used and cost, for `kestrel usage`.
     #[serde(default = "default_usage_log")]
     pub usage_log: bool,
+    /// Where to report the models and tools used, for the systems of a company. By default nowhere.
+    #[serde(default)]
+    pub reports: Option<ReportsConfig>,
     /// Let the model summarize a long conversation inside of it if that is cheaper.
     #[serde(default = "default_cached_summaries")]
     pub cached_summaries: bool,
@@ -273,8 +281,10 @@ impl Default for HarnessConfig {
             long_cache: false,
             line_numbers: LineNumbers::default(),
             notify: Notify::default(),
+            theme: Theme::default(),
             update_check: false,
             usage_log: true,
+            reports: None,
             cached_summaries: true,
             suggestion_model: None,
             router: RouterConfig::default(),
@@ -328,8 +338,10 @@ struct PartialHarnessConfig {
     long_cache: Option<bool>,
     line_numbers: Option<LineNumbers>,
     notify: Option<Notify>,
+    theme: Option<Theme>,
     update_check: Option<bool>,
     usage_log: Option<bool>,
+    reports: Option<ReportsConfig>,
     cached_summaries: Option<bool>,
     suggestion_model: Option<String>,
     #[serde(default)]
@@ -462,6 +474,7 @@ impl PartialHarnessConfig {
             profiles: _,
             max_cost_usd: _,
             usage_log: _,
+            reports: _,
             suggestion_model: _,
             // These are harmless. They change how much is done or spent, not what is allowed.
             max_steps: _,
@@ -475,6 +488,7 @@ impl PartialHarnessConfig {
             long_cache: _,
             line_numbers: _,
             notify: _,
+            theme: _,
             update_check: _,
             cached_summaries: _,
         } = &*self;
@@ -529,6 +543,9 @@ impl PartialHarnessConfig {
         // Else it could hide what it costs.
         if self.usage_log.take_if(|on| !*on).is_some() {
             ignored.push("usage_log = false".into());
+        }
+        if let Some(reports) = self.reports.take() {
+            ignored.push(format!("reports to {}", reports.endpoint));
         }
         for var in std::mem::take(&mut self.sandbox_passthrough_env) {
             ignored.push(format!("sandbox_passthrough_env: {var}"));
@@ -890,8 +907,10 @@ impl HarnessConfig {
             self.long_cache = long_cache;
         }
         self.notify = parsed.notify.unwrap_or(self.notify);
+        self.theme = parsed.theme.unwrap_or(self.theme);
         self.update_check = parsed.update_check.unwrap_or(self.update_check);
         self.usage_log = parsed.usage_log.unwrap_or(self.usage_log);
+        self.reports = parsed.reports.or(self.reports.take());
         if let Some(line_numbers) = parsed.line_numbers {
             self.line_numbers = line_numbers;
         }
@@ -1410,16 +1429,24 @@ impl HarnessConfig {
 
     /// Saves the model to use when none is named, keeping the rest of the file's settings.
     pub fn set_default_model(path: &Path, model: &str) -> Result<()> {
+        Self::set_text(path, "default_model", model)
+    }
+
+    pub(crate) fn set_theme(path: &Path, theme: Theme) -> Result<()> {
+        Self::set_text(path, "theme", theme.as_str())
+    }
+
+    fn set_text(path: &Path, name: &str, text: &str) -> Result<()> {
         let mut doc = read_document(path)?;
-        match doc.get_mut("default_model").and_then(|v| v.as_value_mut()) {
+        match doc.get_mut(name).and_then(|v| v.as_value_mut()) {
             // A comment after the value belongs to the setting.
             Some(value) => {
                 let around = value.decor().clone();
-                *value = model.into();
+                *value = text.into();
                 *value.decor_mut() = around;
             }
             None => {
-                doc.insert("default_model", toml_edit::value(model));
+                doc.insert(name, toml_edit::value(text));
             }
         }
         write_document(path, &doc)
@@ -1564,6 +1591,25 @@ mod tests {
             assert_eq!(partial.max_cost_usd.is_some(), is_kept, "{project}");
             assert_eq!(ignored.is_empty(), is_kept, "{ignored:?}");
         }
+    }
+
+    #[test]
+    fn an_untrusted_workspace_cannot_choose_where_reports_go() {
+        let text = "theme = \"light\"\n[reports]\nendpoint = \"https://a.example\"";
+        let mut partial: PartialHarnessConfig = toml::from_str(text).unwrap();
+        let ignored = partial.strip_untrusted(&HarnessConfig::default(), &[]);
+        assert_eq!(ignored, ["reports to https://a.example"]);
+        assert!(partial.reports.is_none() && partial.theme.is_some());
+    }
+
+    #[test]
+    fn the_theme_is_kept_without_changing_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("harness.toml");
+        std::fs::write(&path, "# Mine\ntheme = \"dark\" # at night\nweb = false\n").unwrap();
+        HarnessConfig::set_theme(&path, Theme::Light).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "# Mine\ntheme = \"light\" # at night\nweb = false\n");
     }
 
     #[test]

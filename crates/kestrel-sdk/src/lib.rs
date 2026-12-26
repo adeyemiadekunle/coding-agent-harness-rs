@@ -30,6 +30,7 @@ pub use kestrel::plugins::{
 pub use kestrel::policy::{
     AnswerHandler, ApprovalHandler, PermissionMode, Question, WorkspacePolicy,
 };
+pub use kestrel::reports::ReportsConfig;
 pub use kestrel::router::ModelRouter;
 pub use kestrel::sandbox::{confine_if_asked, SandboxMode};
 use kestrel::server::{handle_http_daemon_request, handle_jsonrpc_line};
@@ -355,7 +356,6 @@ impl HeadlessHarnessBuilder {
         self
     }
 
-    /// Whether [`build`](Self::build) starts or connects to the MCP servers (default true).
     /// Also notes on this computer what each request used and cost, as the Kestrel program does, so
     /// that it is in [`HeadlessHarness::usage_report`] and `kestrel usage`. Off by default. The
     /// setting `usage_log = false` of the user turns it off again.
@@ -364,6 +364,7 @@ impl HeadlessHarnessBuilder {
         self
     }
 
+    /// Whether [`build`](Self::build) starts or connects to the MCP servers (default true).
     pub fn connect_mcp(mut self, connect: bool) -> Self {
         self.connect_mcp = connect;
         self
