@@ -55,6 +55,7 @@ A `?` marks what you can leave out.
 | `models.list` | `provider?` | `models` |
 | `session.list` | `query?`: words that were said | `sessions`: the saved ones, each with `session_id`, `title`, `model`, `turns_completed`, `modified`, `is_copy`, `excerpt` |
 | `usage.report` | `days?` (default 30, up to 366), `here?`: only this project | `total`, `sessions`, and `by_model`, `by_project` and `by_day` with a `name`, `requests`, tokens and `cost_usd` |
+| `code.suggest` | `before`, `after?`: the text of the file on both sides of the cursor, `path?`, `others?`: parts of other files as `{"path", "text"}` | `text` to insert, or null, `cost_usd`, `model`. From version 0.11.0 on. It needs a [`suggestion_model`](../docs/#suggestions-while-you-type), and does not wait for a running turn |
 | `skills.list` | `query?` | `skills` |
 | `skills.load` | `name` | `name`, `description`, `source`, `body`, `resources` |
 | `skills.read_resource` | `name`, `path` | `content` |
@@ -168,6 +169,8 @@ Every request needs the header `Authorization: Bearer <token>`, except `/health`
 | `POST /v1/codemode` | `codemode.exec` |
 | `GET /v1/models` | `models.list`. With `?live=true`, it asks the providers that you have keys for |
 | `GET /v1/usage` | `usage.report`, such as `?days=7&here=true` |
+| `POST /v1/suggest` | `code.suggest`. Over HTTP, it waits for a running prompt |
+| `POST /v1/completions` | The same in the format of OpenAI's completions, for editors such as Zed: `prompt`, with the marks of Qwen or StarCoder for the cursor, or with a `suffix`. The answer has one choice |
 | `GET /v1/skills` | `skills.list` |
 | `GET /v1/plugins` | `plugins.list` |
 | `GET /v1/commands` | `commands.list` |

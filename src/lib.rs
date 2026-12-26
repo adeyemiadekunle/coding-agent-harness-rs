@@ -100,6 +100,7 @@ pub mod session;
 mod session_commands;
 pub mod skills;
 pub mod status;
+pub mod suggest;
 pub mod tasks;
 #[doc(hidden)]
 pub mod text_diff;

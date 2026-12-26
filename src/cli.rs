@@ -87,6 +87,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "USD", value_parser = crate::config::parse_usd)]
     pub max_cost: Option<f64>,
 
+    /// Model that suggests code while you type in an editor, such as deepseek/deepseek-flash
+    #[arg(long, global = true, value_name = "MODEL")]
+    pub suggestion_model: Option<String>,
+
     /// Context size in tokens at which to compact the conversation (default 200000, at most 80% of the model's window)
     #[arg(long, global = true, value_name = "TOKENS")]
     pub compact_at: Option<usize>,

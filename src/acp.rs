@@ -127,6 +127,7 @@ struct Opened {
     config: HarnessConfig,
     control: TurnControl,
     view: Arc<View>,
+    suggestions: Arc<crate::suggest::Suggestions>,
 }
 
 /// What the editor shows of a session.
@@ -235,6 +236,15 @@ impl Server {
                 self.open_session(params, Some(id), method == "session/load")
             }
             "session/list" => self.list(params),
+            "_kestrel/suggest" => {
+                let session = self.session(params)?;
+                let cursor = serde_json::from_value(params["cursor"].clone())
+                    .map_err(|e| (INVALID_PARAMS, e.to_string()))?;
+                let found = session.suggestions.suggest(&cursor);
+                found
+                    .map(|found| json!(found))
+                    .map_err(|e| (INTERNAL, e.to_string()))
+            }
             "session/close" => {
                 let id = text(params, "sessionId")?;
                 if let Some(session) = self.sessions.lock().unwrap().remove(id) {
@@ -327,8 +337,14 @@ impl Server {
         if !params["sessionId"].is_string() {
             reply["sessionId"] = json!(id);
         }
+        // The protocol has no suggestions, so this is for the extension of Kestrel.
+        let suggestions = harness.suggestions();
+        if let Some(model) = &suggestions.model {
+            reply["_meta"] = json!({ "kestrel": { "suggestionModel": model } });
+        }
         let session = Opened {
             control: harness.control.clone(),
+            suggestions,
             harness: Mutex::new(Some(harness)),
             config,
             view,

@@ -138,6 +138,36 @@ All of these are new in version 0.10.0.
 
 The editor shows each change and command, and asks you when Kestrel needs your approval. You can change the model and the mode there, go on with earlier sessions, and use `/undo`, `/redo` and, from version 0.10.0 on, `/rewind`, `/fork`, `/rename` and `/export`.
 
+#### Suggestions while you type
+
+From version 0.11.0 on, Kestrel can suggest code at the cursor. This is off until you choose a model for it, as it sends the code around the cursor, and costs money, each time you stop typing. In [your settings](#settings):
+
+```toml
+suggestion_model = "deepseek/deepseek-flash"
+```
+
+- **A model made for it is the fastest**: DeepSeek, `ollama/qwen2.5-coder:1.5b-base` on your own computer, one of Mistral or Inception, or any other with llama.cpp or an OpenAI-compatible server, as a [profile](https://github.com/adeyemiadekunle/kestrel/blob/main/kestrel.example.toml). Others work too, but often take longer. Kestrel gives up after 10 seconds.
+- **In VS Code**, also turn on `kestrel.suggestions` in the settings of the extension. `Tab` takes a suggestion.
+- **In Zed**, start `kestrel serve --http 127.0.0.1:7788` in your project, and leave it open. Start Zed with the token that it prints in the variable `ZED_OPEN_AI_COMPATIBLE_EDIT_PREDICTION_API_KEY`, and add this to `settings.json`:
+
+  ```json
+  {
+    "edit_predictions": {
+      "provider": "open_ai_compatible_api",
+      "open_ai_compatible_api": {
+        "api_url": "http://127.0.0.1:7788/v1/completions",
+        "model": "kestrel",
+        "prompt_format": "qwen",
+        "max_output_tokens": 256
+      }
+    }
+  }
+  ```
+
+- **JetBrains IDEs** show no suggestions of Kestrel. They would need a plugin of their own for it.
+
+Kestrel sends no `.env` files, and replaces the keys it knows. Zed does not tell which file you are in, and leaves such files out itself. `kestrel usage` shows what the suggestions cost, as a session of their own. `max_cost_usd` limits them too, apart from the conversation. A project cannot choose the model unless you trust it.
+
 ## Choose a model
 
 Use `--model`, `/model`, or `default_model` in the settings:

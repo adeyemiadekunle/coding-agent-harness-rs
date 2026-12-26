@@ -339,6 +339,7 @@ struct SharedRpcState {
     commands: Arc<CommandRegistry>,
     memory: Arc<MemoryStore>,
     checkpoints: Arc<CheckpointManager>,
+    suggestions: Arc<crate::suggest::Suggestions>,
 }
 
 impl SharedRpcState {
@@ -353,6 +354,7 @@ impl SharedRpcState {
             commands: harness.commands.clone(),
             memory: harness.memory.clone(),
             checkpoints: harness.checkpoints.clone(),
+            suggestions: harness.suggestions(),
         }
     }
 }
@@ -458,7 +460,49 @@ const SHARED_METHODS: &[&str] = &[
     "intel.repo_map",
     "intel.diagnostics",
     "bench.run",
+    SUGGEST,
 ];
+
+/// Nobody can wait with this one until a turn is over.
+const SUGGEST: &str = "code.suggest";
+
+fn suggest(state: &SharedRpcState, cursor: &crate::suggest::Cursor) -> RpcResult {
+    let found = state.suggestions.suggest(cursor);
+    let found = found.map_err(|e| RpcError::new(FAILED, e.to_string()))?;
+    Ok(json!({
+        "text": found.text,
+        "cost_usd": found.cost_usd,
+        "model": state.suggestions.model,
+    }))
+}
+
+/// The same in the format of OpenAI's old completions, which editors such as Zed can use. The
+/// prompt has the marks of Qwen's models, or there is a `suffix`.
+fn suggest_as_openai(state: &SharedRpcState, params: &Value) -> RpcResult {
+    let prompt = text(params, "prompt");
+    let (before, after) = kestrel_core::suggest::read_marks(prompt)
+        .unwrap_or_else(|| (prompt.into(), text(params, "suffix").into()));
+    let cursor = crate::suggest::Cursor {
+        before,
+        after,
+        ..Default::default()
+    };
+    let found = suggest(state, &cursor)?;
+    let choice = json!({
+        "index": 0,
+        "text": found["text"].as_str().unwrap_or_default(),
+        "finish_reason": "stop",
+        "logprobs": null,
+    });
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    Ok(json!({
+        "id": format!("kestrel-{}", now.as_nanos()),
+        "object": "text_completion",
+        "created": now.as_secs(),
+        "model": found["model"],
+        "choices": [choice],
+    }))
+}
 
 fn answer_shared_rpc(state: &SharedRpcState, method: &str, params: &Value) -> RpcResult {
     let root = &state.policy.canonical_root;
@@ -615,6 +659,11 @@ fn answer_shared_rpc(state: &SharedRpcState, method: &str, params: &Value) -> Rp
                 })
             });
             json!({ "models": items.collect::<Vec<_>>() })
+        }
+        SUGGEST => {
+            let cursor = serde_json::from_value(params.clone())
+                .map_err(|e| RpcError::new(BAD_PARAMS, e.to_string()))?;
+            suggest(state, &cursor)?
         }
         "session.diff" => json!({ "diffs": state.checkpoints.diff_current_vs_last_turn() }),
         "usage.report" => {
@@ -795,6 +844,8 @@ fn answer_session_rpc(
             }
             let usd = crate::managed::rules().cost(usd);
             harness.config.max_cost_usd = usd;
+            // They can be asked for without another request in between.
+            harness.suggestions();
             json!({ "max_cost_usd": usd })
         }
         "session.set_thinking" => {
@@ -970,7 +1021,9 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
                         let mut g = out.lock().unwrap();
                         let _ = write_jsonrpc_message(&mut *g, &resp, use_cl);
                     });
-                } else if in_flight_reader.load(Ordering::Acquire) && !may_wait {
+                } else if (in_flight_reader.load(Ordering::Acquire) && !may_wait)
+                    || method == SUGGEST
+                {
                     // While `session.prompt` or `codemode.exec` is active (potentially waiting on
                     // a host `tool.invoke` callback), service nested client RPCs on a helper
                     // thread so the stdin reader never blocks and callbacks never deadlock.
@@ -1112,6 +1165,7 @@ pub fn handle_http_daemon_request(
             let here = query.split('&').any(|kv| is_on(kv, "here"));
             Some(("usage.report", json!({ "days": days, "here": here })))
         }
+        ("POST", "/v1/suggest") => Some((SUGGEST, args())),
         ("GET", "/v1/worktrees") => Some(("worktree.list", json!({}))),
         ("POST", "/v1/repo-map") => Some(("intel.repo_map", args())),
         ("GET", "/v1/models") if !query.split('&').any(|kv| is_on(kv, "live")) => {
@@ -1129,6 +1183,12 @@ pub fn handle_http_daemon_request(
         };
     }
     let (status, result) = match (method, clean_path) {
+        ("POST", "/v1/completions") => {
+            match suggest_as_openai(&SharedRpcState::from_harness(harness), &args()) {
+                Ok(result) => (200, result),
+                Err(e) => return http_error(400, &e.message),
+            }
+        }
         ("GET", "/health") => {
             let model = harness.client.spec.canonical_id();
             let session = &harness.session.id;

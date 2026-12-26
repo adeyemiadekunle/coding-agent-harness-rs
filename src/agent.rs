@@ -785,6 +785,7 @@ pub struct AgentHarness {
     by_model: ByModel,
     /// Where what is used is noted for `kestrel usage`, if at all. See [`crate::usage`].
     pub usage_dir: Option<std::path::PathBuf>,
+    suggestions: std::sync::OnceLock<Arc<crate::suggest::Suggestions>>,
     /// What is left of the spending limit, in dollars. The agent shares it with its subagents, so
     /// that several at once cannot each spend all of it.
     budget: Option<Arc<Mutex<f64>>>,
@@ -971,6 +972,7 @@ impl AgentHarness {
             subagent_usage: Default::default(),
             by_model: Default::default(),
             usage_dir: None,
+            suggestions: Default::default(),
             budget: None,
             harness_config: None,
             depth: 0,
@@ -1113,6 +1115,27 @@ impl AgentHarness {
         ));
     }
 
+    /// Suggests code at the cursor of an editor, with the `suggestion_model` of the settings. The
+    /// conversation has no part in it.
+    pub fn suggest(
+        &self,
+        cursor: &crate::suggest::Cursor,
+    ) -> Result<crate::suggest::Suggestion, crate::llm::transport::LlmError> {
+        self.suggestions().suggest(cursor)
+    }
+
+    /// The same for another thread, while this agent works.
+    pub(crate) fn suggestions(&self) -> Arc<crate::suggest::Suggestions> {
+        let make = || {
+            let root = &self.policy.canonical_root;
+            let config = self.harness_config.as_deref();
+            crate::suggest::Suggestions::new(config, root, self.usage_dir.as_deref()).into()
+        };
+        let suggestions = self.suggestions.get_or_init(make).clone();
+        *suggestions.max_cost_usd.lock().unwrap() = self.config.max_cost_usd;
+        suggestions
+    }
+
     pub fn set_harness_config(&mut self, mut cfg: crate::config::HarnessConfig) {
         self.plugins.apply_to_config(&mut cfg);
         if !cfg.lsp_servers.is_empty() {
@@ -1126,6 +1149,7 @@ impl AgentHarness {
         }
         self.skills = Arc::new((*self.skills).clone().chosen(&cfg));
         self.harness_config = Some(Arc::new(cfg));
+        self.suggestions = Default::default();
     }
 
     /// Adds skills of MCP servers, except those the user turned off.

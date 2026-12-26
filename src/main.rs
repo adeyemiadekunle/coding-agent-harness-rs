@@ -1796,7 +1796,10 @@ fn complete_if_asked() -> bool {
 }
 
 fn load_config(cli: &Cli, workspace: &Path) -> Result<HarnessConfig> {
-    let config = HarnessConfig::load(cli.config.as_deref(), workspace)?;
+    let mut config = HarnessConfig::load(cli.config.as_deref(), workspace)?;
+    if cli.suggestion_model.is_some() {
+        config.suggestion_model = cli.suggestion_model.clone();
+    }
     for problem in &config.unknown_settings {
         eprintln!("warning: unknown setting in {problem}");
     }

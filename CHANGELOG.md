@@ -7,12 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Suggestions while you type.** Kestrel can suggest code at the cursor, with a model that you choose as `suggestion_model` in your settings or with `--suggestion-model`. Without one, nothing is sent. [How to turn them on](README.md#suggestions-while-you-type).
+  - It works with models made for it, from DeepSeek, Mistral, Inception, Ollama and llama.cpp, and more slowly with others. It looks at the code around the cursor and at other open files, but not at `.env` files, and hides the keys it knows.
+  - `kestrel usage` shows what they cost, and `max_cost_usd` limits them.
+  - VS Code: the setting `kestrel.suggestions`. Zed: through `kestrel serve --http`. JetBrains IDEs would need a plugin of their own.
+  - `kestrel serve`: `code.suggest`, `POST /v1/suggest`, and `POST /v1/completions` in the format of OpenAI. Python, Node.js and Rust: `suggest`.
+  - WebAssembly: `suggestion_request` and `read_suggestion`, as the page itself asks the model. The demo on the website has no editor to show them in.
+
 ### Changed
+- A `thinking_budget_tokens` of 0 asks GPT, Grok and models with the same kind of API not to think at all. It used to ask for a little.
 - **The chat in VS Code has a new design.** The message, its files, the mode, the model and the send button are in one box that also fits a narrow panel. Steps take less room, each change is a card with its file, and you allow or deny with two buttons next to each other. An empty chat offers ways to start.
   - It follows the colours of your theme, as before. Other editors have a chat of their own, so nothing changes in Zed and JetBrains IDEs, and neither in the other packages.
 
 ### Fixed
 - In VS Code, the number on Kestrel's icon stayed there after you had answered its question.
+- In VS Code, a new chat sometimes offered no commands after `/`.
 
 ## [0.10.0] - 2026-12-26
 

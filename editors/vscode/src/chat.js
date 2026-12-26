@@ -23,14 +23,19 @@ class Chat extends EventEmitter {
     this.options = [];
     this.commands = [];
     this.title = "";
+    /** The model that suggests code, if one is chosen. */
+    this.suggestionModel = undefined;
     this.isBusy = false;
     /** Messages that are sent when the turn ends. */
     this.queue = [];
     this._isLoading = false;
     this._calls = new Map();
     this._asks = new Map();
+    /** What came before the id of a new chat was known. It can be for this chat. */
+    this._early = [];
     this._onUpdate = (id, update) => {
-      if (id === this.id) this._update(update);
+      if (!this.id) this._early.push([id, update]);
+      else if (id === this.id) this._update(update);
     };
     connection.on("update", this._onUpdate);
   }
@@ -38,7 +43,8 @@ class Chat extends EventEmitter {
   async start() {
     const answer = await this.connection.request("session/new", { cwd: this.cwd, mcpServers: [] });
     this.id = answer.sessionId;
-    this._setOptions(answer.configOptions);
+    this._open(answer);
+    for (const [id, update] of this._early.splice(0)) this._onUpdate(id, update);
   }
 
   /** Goes on with a saved session. */
@@ -49,11 +55,21 @@ class Chat extends EventEmitter {
     this._isLoading = true;
     try {
       const params = { sessionId: id, cwd: this.cwd, mcpServers: [] };
-      const answer = await this.connection.request("session/load", params);
-      this._setOptions(answer.configOptions);
+      this._open(await this.connection.request("session/load", params));
     } finally {
       this._isLoading = false;
     }
+  }
+
+  _open({ configOptions, _meta }) {
+    this.suggestionModel = _meta?.kestrel?.suggestionModel;
+    this._setOptions(configOptions);
+  }
+
+  /** Text for the cursor, as `{ path, before, after, others }`. It is no part of the chat. */
+  async suggest(cursor) {
+    const params = { sessionId: this.id, cursor };
+    return (await this.connection.request("_kestrel/suggest", params)).text;
   }
 
   close() {

@@ -17,6 +17,7 @@
   "bugs": { "url": "https://github.com/adeyemiadekunle/kestrel/issues" },
   "engines": { "vscode": "^1.90.0" },
   "main": "./src/extension.js",
+  "activationEvents": ["onStartupFinished"],
   "extensionKind": ["workspace"],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -47,6 +48,7 @@
       { "command": "kestrel.stop", "title": "Stop", "category": "Kestrel" },
       { "command": "kestrel.terminal", "title": "Open Kestrel in a Terminal", "category": "Kestrel" },
       { "command": "kestrel.restart", "title": "Restart Kestrel", "category": "Kestrel" },
+      { "command": "kestrel.toggleSuggestions", "title": "Turn Suggestions On or Off", "category": "Kestrel" },
       { "command": "kestrel.log", "title": "Show the Log", "category": "Kestrel" }
     ],
     "menus": {
@@ -92,6 +94,12 @@
           "type": "boolean",
           "default": true,
           "description": "Save the changed files of the project before each message. Kestrel does not see changes that are not saved."
+        },
+        "kestrel.suggestions": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "markdownDescription": "Suggest code while you type. It needs a `suggestion_model` in the settings of Kestrel, which gets the code around the cursor."
         }
       }
     }

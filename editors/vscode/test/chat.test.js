@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -11,6 +12,7 @@ const { Chat } = require("../src/chat.js");
 const { Connection } = require("../src/connection.js");
 const { placeOf, readLink } = require("../src/places.js");
 const { findProgram } = require("../src/program.js");
+const { Suggestions, linesAround } = require("../src/suggestions.js");
 
 const kestrel = () => {
   const name = process.platform === "win32" ? "kestrel.exe" : "kestrel";
@@ -24,7 +26,7 @@ function folder(t) {
   return dir;
 }
 
-/** A chat with a real Kestrel and a model that gives `answer(request, number)`. */
+/** A chat with a real Kestrel and a model that gives `answer(request, number)`, as text for a gap. */
 async function chatWith(t, answer, args = []) {
   const [home, cwd] = [folder(t), folder(t)];
   const asked = [];
@@ -34,6 +36,11 @@ async function chatWith(t, answer, args = []) {
     request.on("end", async () => {
       asked.push(JSON.parse(body));
       const delta = await answer(asked.at(-1), asked.length - 1);
+      if (request.url.endsWith("/fim/completions")) {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ choices: [{ text: delta }] }));
+        return;
+      }
       const event = JSON.stringify({ choices: [{ delta, finish_reason: "stop" }] });
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.end(`data: ${event}\n\ndata: [DONE]\n\n`);
@@ -44,6 +51,12 @@ async function chatWith(t, answer, args = []) {
   const env = { ...process.env, HOME: home, USERPROFILE: home, KESTREL_CREDENTIAL_STORE: "file" };
   delete env.XDG_CONFIG_HOME;
   delete env.XDG_DATA_HOME;
+  const suggesting = [
+    `suggestion_model = "small"\n[profiles.small]\nprovider = "openai"\nmodel = "small"`,
+    `base_url = "${url}"\napi_key = "k"\n`,
+  ].join("\n");
+  fs.writeFileSync(path.join(home, "suggesting.toml"), suggesting);
+  if (args[0] === "suggesting") args = ["--config", path.join(home, "suggesting.toml")];
   let chat;
   const connection = new Connection(kestrel(), {
     args: ["--model", "openai/made-up", "--base-url", url, "--api-key", "k", ...args],
@@ -166,6 +179,62 @@ test("a turn can be stopped, and messages wait for its end", async (t) => {
   assert.ok(asked.length <= 3);
 });
 
+test("code is suggested at the cursor, and typing it asks nothing again", async (t) => {
+  const { chat, cwd, asked } = await chatWith(t, () => "sum(a, b)", ["suggesting"]);
+  await chat.start();
+  assert.equal(chat.suggestionModel, "small");
+  const told = [];
+  const suggestions = new Suggestions({ chatFor: async () => chat, tell: (text) => told.push(text), pause: 1 });
+  const at = (before, after, more) => ({
+    file: path.join(cwd, "src", "a.js"),
+    text: before + after,
+    offset: before.length,
+    ...more,
+  });
+  const others = [
+    { file: path.join(cwd, "b.js"), text: "function sum(a, b) {}" },
+    { file: path.join(path.dirname(cwd), "outside.js"), text: "not this" },
+  ];
+  assert.equal(await suggestions.suggest(at("const x = ", ";\n", { others })), "sum(a, b)");
+  assert.equal(asked[0].suffix, ";\n");
+  assert.match(asked[0].prompt, /^\/\/ b\.js\nfunction sum.*\/\/ src\/a\.js\nconst x = $/s);
+  assert.doesNotMatch(asked[0].prompt, /not this/);
+  assert.equal(await suggestions.suggest(at("const x = su", ";\n")), "m(a, b)");
+  assert.equal(await suggestions.suggest(at("const x = sum(a, b)", ";\n")), undefined);
+  // In a word, and when the user has typed on, nothing is asked.
+  assert.equal(await suggestions.suggest(at("const y", "ear = 1")), undefined);
+  assert.equal(await suggestions.suggest(at("const z = ", "", { isOver: () => true })), undefined);
+  assert.equal(asked.length, 1);
+  // Two at the same time ask one after another, and the answer to the first is enough for both.
+  const both = [at("let y = ", ""), at("let y = s", "")].map((cursor) => suggestions.suggest(cursor));
+  assert.deepEqual(await Promise.all(both), ["sum(a, b)", "um(a, b)"]);
+  assert.equal(asked.length, 2);
+  assert.deepEqual([told, chat.items], [[], []]);
+});
+
+test("a problem with suggestions is told once, and they rest", async (t) => {
+  let tries = 0;
+  const told = [];
+  const chat = { cwd: folder(t), suggestionModel: undefined, suggest: () => Promise.reject(new Error("no money")) };
+  const chatFor = async () => {
+    tries += 1;
+    return chat;
+  };
+  const suggestions = new Suggestions({ chatFor, tell: (text) => told.push(text), pause: 1 });
+  const cursor = { file: path.join(chat.cwd, "a.js"), text: "a", offset: 1 };
+  for (const _ of [1, 2]) assert.equal(await suggestions.suggest(cursor), undefined);
+  assert.match(told[0], /suggestion_model/);
+  assert.equal(tries, 1);
+  chat.suggestionModel = "small";
+  for (const _ of [1, 2]) await suggestions.suggest({ ...cursor, isAsked: true });
+  assert.deepEqual([told[1], told.length, tries], ["No suggestions: no money", 2, 3]);
+  suggestions.reset();
+  await suggestions.suggest(cursor);
+  assert.equal(told.length, 3);
+  assert.equal(linesAround("0\n1\n2", 1), "0\n1\n2");
+  assert.equal(linesAround("x\n".repeat(100), 50).split("\n").length, 41);
+});
+
 test("the mode and the model can be changed, and a wrong one is told", async (t) => {
   const { chat } = await chatWith(t, () => ({ content: "Done." }));
   await chat.start();
@@ -230,4 +299,21 @@ test("a change is shown with the lines around it", () => {
   assert.deepEqual(changedLines("a\na\n", "a\n").lines, [[" ", "a"], ["-", "a"]]);
   const long = changedLines(null, "x\n".repeat(5000));
   assert.deepEqual([long.lines.length, long.added, long.isAll], [200, 5000, false]);
+});
+
+test("what comes together with the id of a new chat is not lost", async () => {
+  const connection = new EventEmitter();
+  const commands = (name) => ({
+    sessionUpdate: "available_commands_update",
+    availableCommands: [{ name, description: "" }],
+  });
+  connection.request = () => {
+    const answer = Promise.resolve({ sessionId: "this" });
+    connection.emit("update", "this", commands("review"));
+    connection.emit("update", "another", commands("wrong"));
+    return answer;
+  };
+  const chat = new Chat(connection, "/project");
+  await chat.start();
+  assert.deepEqual(chat.commands.map(({ name }) => name), ["review"]);
 });

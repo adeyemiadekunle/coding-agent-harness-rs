@@ -58,6 +58,21 @@ exports.run = async () => {
   await view.receive({ type: "open", target: "a.txt:3" });
   await until("the file", () => vscode.window.activeTextEditor?.selection.active.line === 2);
 
+  // What is suggested shows at the cursor, and can be taken over.
+  const code = vscode.Uri.file(path.join(cwd, "b.js"));
+  fs.writeFileSync(code.fsPath, "");
+  const other = await vscode.window.showTextDocument(code);
+  await other.edit((edit) => edit.insert(new vscode.Position(0, 0), "let x = th"));
+  await vscode.commands.executeCommand("cursorEnd");
+  const line = () => other.document.getText();
+  for (let tries = 0; line() === "let x = th" && tries < 50; tries += 1) {
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
+  }
+  assert.equal(line(), "let x = three + four");
+  await other.document.save();
+
   // An answer to a question.
   await view.receive({ type: "option", id: "mode", value: "interactive" });
   const turn = view.receive({ type: "send", text: "Run it" });

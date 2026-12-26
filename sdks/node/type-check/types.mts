@@ -13,7 +13,8 @@ const http = new KestrelHttpClient("http://127.0.0.1:7788", { token: "t" });
 const overHttp: boolean = (await http.prompt("Hello")).stopped;
 // @ts-expect-error There is no such mode.
 await KestrelClient.connect({ mode: "yolo" });
-export { address, cached, cost, files, overHttp, stopped };
+const suggestion: string | null = (await http.suggest({ before: "a", others: [{ path: "b", text: "c" }] })).text;
+export { address, cached, cost, files, overHttp, stopped, suggestion };
 
 export async function decide(): Promise<number | undefined> {
   const client = await KestrelClient.connect({
