@@ -75,6 +75,10 @@ h1 { max-width: 11ch; font-size: clamp(40px, 6.2vw, 68px); font-weight: 750; lin
 .part li { margin-top: 8px; }
 .part li::marker { color: var(--accent); }
 
+figure { grid-column: 1 / -1; margin-top: 28px; }
+figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; }
+figcaption { margin-top: 10px; color: var(--dim); font-size: 15px; }
+
 @media (max-width: 860px) {
   .opening { grid-template-columns: 1fr; padding-block: 8px 32px; }
   #bird { order: -1; width: min(100%, 420px); margin: 0 auto; }
