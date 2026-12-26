@@ -1,6 +1,6 @@
-# Kestrel in the browser
+# Kestrel's website
 
-A coding agent in a web page, made with [Vite](https://vite.dev) and [`@kestrel-code/wasm`](https://www.npmjs.com/package/@kestrel-code/wasm). Its files and shell are in the page's memory, so nothing touches your computer.
+The website of Kestrel, with a coding agent in the page that visitors can try. It is made with [Vite](https://vite.dev) and [`@kestrel-code/wasm`](https://www.npmjs.com/package/@kestrel-code/wasm). Its files and shell are in the page's memory, so nothing touches your computer.
 
 ```bash
 npm install
@@ -25,6 +25,8 @@ Do not share a key of your own with visitors. They would use up your credit, and
 
 ### The other pages
 
+[index.html](index.html) is the start page. The build adds the drawing, the size and start time from [release.json](release.json), and the news of the last release from `CHANGELOG.md`.
+
 [site](site) makes the instructions, MCP, code, changelog and privacy pages. Most of their text comes from this repository's `README.md`, `CHANGELOG.md` and SDK guides, so change it there.
 
 ## What Kestrel does here
@@ -43,7 +45,7 @@ To use the version in this checkout, run `./scripts/build-wasm-npm.sh` in the ma
 
 ## Version, size and speed
 
-The numbers at the top of the page come from [release.json](release.json). After a release, measure the new program, on an Apple silicon Mac to keep the numbers comparable:
+The size and start time on the start page come from [release.json](release.json). After a release, measure the new program, on an Apple silicon Mac to keep the numbers comparable:
 
 ```bash
 npm run measure -- /path/to/kestrel

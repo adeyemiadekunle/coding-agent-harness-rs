@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { html, PAGES, render } from "../site/site.ts";
+import { home, html, PAGES, render } from "../site/site.ts";
 
 const file = (path: string) => new URL(`../${path}`, import.meta.url);
 const pages: Record<string, string> = {
-  "": readFileSync(file("index.html"), "utf8"),
+  "": home(readFileSync(file("index.html"), "utf8")),
   ...Object.fromEntries(Object.keys(PAGES).map((path) => [`${path}/`, html(path)])),
 };
 
@@ -36,6 +36,14 @@ test("the texts of other files are included", () => {
   assert.match(pages["code/"], /pip install kestrel-code-sdk/);
   assert.match(pages["changelog/"], /id="080-2026-12-24"/);
   assert.doesNotMatch(pages["changelog/"], /Unreleased/);
+});
+
+test("the start page has the drawing, the numbers and the news of the last release", () => {
+  const version = /^## \[(\d[^\]]*)\]/m.exec(readFileSync(file("../../CHANGELOG.md"), "utf8"))![1];
+  assert.ok(pages[""].includes(`<h2>New in ${version}</h2>`));
+  assert.match(pages[""], /<svg id="bird"/);
+  assert.match(pages[""], /one file of [\d.]+ MiB\. It starts in \d+ milliseconds/);
+  assert.ok((pages[""].match(/<li>/g) ?? []).length >= 3);
 });
 
 test("sections with the same name get different links", () => {

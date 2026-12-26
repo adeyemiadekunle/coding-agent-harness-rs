@@ -136,16 +136,16 @@ export function html(path: string): string {
     <header>
       <a class="logo" href="../">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 4l7 3 7-3-5 6-2 4-2-4z" /></svg>
-        kestrel
+        Kestrel
       </a>
       <nav aria-label="Site">
-        ${link("docs", "docs")}
-        ${link("mcp", "mcp")}
-        ${link("code", "code")}
-        ${link("changelog", "changelog")}
-        <a href="https://github.com/adeyemiadekunle/kestrel">github</a>
+        ${link("docs", "Docs")}
+        ${link("mcp", "MCP")}
+        ${link("code", "Code")}
+        ${link("changelog", "Changelog")}
+        <a href="https://github.com/adeyemiadekunle/kestrel">GitHub</a>
       </nav>
-      <div class="actions"><a href="../">try it</a></div>
+      <a class="action" href="../#install">Install</a>
     </header>
     <main class="page">
       <nav class="sections" aria-label="On this page">
@@ -158,12 +158,38 @@ export function html(path: string): string {
     </main>
     <footer id="credit">
       <span>Developed by Kunemi Technology Limited</span>
-      <span>${link("privacy", "Privacy")} · <a href="https://kunemi.com">kunemi.com</a></span>
+      <span>${link("privacy", "Privacy")} <a href="https://kunemi.com">kunemi.com</a></span>
     </footer>
     <script type="module" src="/site/page.ts"></script>
   </body>
 </html>
 `;
+}
+
+/** Fills in the start page: the drawing, the numbers and the news of the last release. */
+export function home(page: string): string {
+  const { sizeMiB, startMs, measuredOn } = JSON.parse(readFileSync(resolve(ROOT, "release.json"), "utf8"));
+  return page
+    .replace("<!-- bird -->", () => readFileSync(resolve(HERE, "bird.svg"), "utf8").trim())
+    .replace("<!-- size -->", `${sizeMiB} MiB`)
+    .replace("<!-- start -->", `${startMs} milliseconds, measured on an ${measuredOn.split(", ").pop()}`)
+    .replace("<!-- news -->", () => (existsSync(CHANGELOG) ? news(PAGES.changelog.markdown()) : ""));
+}
+
+/** The introduction of the newest release, and the names of its first new features. */
+function news(changelog: string): string {
+  const [, version, , rest] = /^## ([\d.]+), (\S+)\n([^]*?)(?=^## |$(?![^]))/m.exec(changelog)!;
+  const added = part(`${rest}\n### End\n`, "### Added", "### End").split(/^### (?!Added)/m)[0];
+  const names = [...added.matchAll(/^- (?=.*\*\*)(.*?\*\*.*?\*\*)/gm)].slice(0, 6);
+  const introduction = rest.trim().startsWith("#") ? "" : rest.trim().split("\n\n")[0];
+  const list = names.map(([, name]) => `- ${name.replaceAll("**", "").replace(/\.$/, "")}`).join("\n");
+  return `<section class="part">
+        <h2>New in ${version}</h2>
+        <div>
+          ${render(`${introduction}\n\n${list}`).body}
+          <p><a href="./changelog/">Everything that changed</a></p>
+        </div>
+      </section>`;
 }
 
 /** Adds the pages above to the site. Outside of Kestrel's repository there is only the demo. */
@@ -172,6 +198,7 @@ export function site(): Plugin {
   const available = existsSync(CHANGELOG);
   return {
     name: "kestrel-site",
+    transformIndexHtml: { order: "pre", handler: home },
     config: () => ({
       build: { rolldownOptions: { input: [resolve(ROOT, "index.html"), ...(available ? files.keys() : [])] } },
     }),

@@ -1,0 +1,69 @@
+/* The start page. */
+.opening {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px 56px;
+  align-items: center;
+  padding-block: 40px 44px;
+}
+h1 { max-width: 11ch; font-size: clamp(40px, 6.2vw, 68px); font-weight: 750; line-height: 1.02; letter-spacing: -0.035em; text-wrap: balance; }
+.opening p { max-width: 46ch; margin-top: 20px; font-size: 18px; }
+.home .aside { max-width: 72ch; margin-top: 10px; color: var(--dim); font-size: 15px; }
+.home a { color: var(--accent); }
+.home dd a { white-space: nowrap; }
+
+.command { display: flex; margin-top: 24px; border-radius: 8px; background: var(--ink); color: #e6eef3; }
+.command code { flex: 1; min-width: 0; padding: 14px 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.command button { flex: none; width: 84px; border-left: 1px solid #3a4956; color: #e6eef3; font-size: 14px; }
+.command button:hover { color: #ffc48f; }
+.command :focus-visible { outline-color: #ffc48f; outline-offset: -4px; }
+
+/* A kestrel hangs still in the wind while it looks. Its wings only beat while Kestrel works. */
+#bird { width: 118%; margin-inline: -9%; overflow: visible; }
+.wing { transform-origin: 14px -8px; }
+.working .wing { animation: beat 0.2s ease-in-out infinite alternate; }
+@keyframes beat { from { transform: rotate(-7deg); } to { transform: rotate(9deg) scaleX(0.97); } }
+.quill { fill: #33414e; }
+@media (prefers-color-scheme: dark) { .quill { fill: #506575; } }
+.bar-mark { stroke: #e9cfa6; stroke-width: 3; }
+.covert0 { fill: #8f4320; }
+.covert1, .arm { fill: #b8592b; }
+.spot, .band { fill: #1b232b; }
+.tail { fill: #8099ab; stroke: #6b8496; stroke-width: 0.8; }
+.breast { fill: #eed6b0; }
+.streak { stroke: #7a4526; stroke-width: 3; stroke-linecap: round; }
+.head { fill: #7b95a8; }
+.cheek { fill: #f3e4cb; }
+.malar { stroke: #2b3742; stroke-width: 5; stroke-linecap: round; }
+.eye { fill: #141a20; stroke: #f0b83c; stroke-width: 1.4; }
+.glint { fill: #fff; }
+.cere { fill: #f0b83c; }
+.beak { fill: #2b3742; }
+
+.part { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 8fr); gap: 20px 56px; margin-top: 104px; scroll-margin-top: 32px; }
+.part h2 { font-size: 28px; font-weight: 700; line-height: 1.15; letter-spacing: -0.02em; text-wrap: balance; }
+.part h3 { margin: 28px 0 0; font-size: 17px; }
+.part h3:first-child { margin-top: 4px; }
+.part p { max-width: 64ch; }
+.part :is(p, ul) + p, .part h3 + p { margin-top: 16px; }
+.part .command { margin-top: 10px; }
+.part .command + p { margin-top: 28px; }
+.part dl > div { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 5fr); gap: 4px 32px; }
+.part dl > div + div { margin-top: 26px; }
+.part dt { font-weight: 650; }
+.part dt code { display: block; color: var(--dim); font-weight: 400; }
+.part ul { margin-top: 16px; padding-left: 20px; }
+.part li { margin-top: 8px; }
+.part li::marker { color: var(--accent); }
+
+@media (max-width: 860px) {
+  .opening { grid-template-columns: 1fr; padding-block: 8px 32px; }
+  #bird { order: -1; width: min(100%, 420px); margin: 0 auto; }
+  h1 { max-width: 14ch; }
+  .part { grid-template-columns: 1fr; margin-top: 72px; }
+}
+@media (max-width: 600px) {
+  .opening p { font-size: 17px; }
+  .part dl > div { grid-template-columns: 1fr; }
+  .command button { width: 68px; }
+}

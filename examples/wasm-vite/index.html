@@ -6,18 +6,18 @@
     <!-- Scripts only from this page, and connections only to it and OpenRouter: a key is in here. -->
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://openrouter.ai; base-uri 'none'; form-action 'none'" />
     <meta name="color-scheme" content="dark light" />
-    <title>Kestrel: a coding agent for your terminal</title>
-    <meta name="description" content="Kestrel is a fast, open-source coding agent for your terminal. It edits code, runs commands and checks its work, with the AI model you choose. Try it in your browser." />
+    <title>Kestrel: the coding agent for any model</title>
+    <meta name="description" content="A free, open-source coding agent that works with any AI model. It reads your code, changes it, runs your tests and checks its work, on your computer. Try it in your browser." />
     <link rel="canonical" href="https://adeyemiadekunle.github.io/kestrel/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Kestrel" />
-    <meta property="og:title" content="Kestrel: a coding agent for your terminal" />
-    <meta property="og:description" content="Kestrel is a fast, open-source coding agent for your terminal. It edits code, runs commands and checks its work, with the AI model you choose. Try it in your browser." />
+    <meta property="og:title" content="Kestrel: the coding agent for any model" />
+    <meta property="og:description" content="A free, open-source coding agent that works with any AI model. It reads your code, changes it, runs your tests and checks its work, on your computer. Try it in your browser." />
     <meta property="og:url" content="https://adeyemiadekunle.github.io/kestrel/" />
     <meta property="og:image" content="https://adeyemiadekunle.github.io/kestrel/share.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Kestrel, a coding agent, fixing a failing test in a terminal" />
+    <meta property="og:image:alt" content="A kestrel hovering beside the words: The coding agent for any model" />
     <meta name="twitter:card" content="summary_large_image" />
     <script type="application/ld+json">
       {
@@ -25,7 +25,7 @@
         "@type": "SoftwareApplication",
         "name": "Kestrel",
         "url": "https://adeyemiadekunle.github.io/kestrel/",
-        "description": "Kestrel is a fast, open-source coding agent for your terminal. It edits code, runs commands and checks its work, with the AI model you choose. Try it in your browser.",
+        "description": "A free, open-source coding agent that works with any AI model. It reads your code, changes it, runs your tests and checks its work, on your computer. Try it in your browser.",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "macOS, Linux, Windows",
         "license": "https://opensource.org/license/mit",
@@ -50,40 +50,47 @@
     <link rel="icon" href="/favicon.png" type="image/png" sizes="96x96" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="stylesheet" href="/src/style.css" />
+    <link rel="stylesheet" href="/src/home.css" />
   </head>
   <body>
     <header>
-      <h1>
+      <span class="logo">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 4l7 3 7-3-5 6-2 4-2-4z" /></svg>
-        kestrel
-      </h1>
+        Kestrel
+      </span>
       <nav aria-label="Site">
-        <a href="./docs/">docs</a>
-        <a href="./mcp/">mcp</a>
-        <a href="./code/">code</a>
-        <a href="./changelog/">changelog</a>
-        <a href="https://github.com/adeyemiadekunle/kestrel">github</a>
+        <a href="./docs/">Docs</a>
+        <a href="./mcp/">MCP</a>
+        <a href="./code/">Code</a>
+        <a href="./changelog/">Changelog</a>
+        <a href="https://github.com/adeyemiadekunle/kestrel">GitHub</a>
       </nav>
-      <div class="actions">
-        <button id="open-key" type="button">use your key</button>
-        <button id="install" type="button" title="Copy the install command">copy install</button>
-      </div>
+      <a class="action" href="#install">Install</a>
     </header>
-    <main>
-      <p class="about">
-        Kestrel is a fast coding agent for your terminal. Try it here: its core runs as WebAssembly, with
-        files and a shell in this page's memory, so nothing touches your computer.
-        Once installed, it can also use services such as GitHub, <a href="./mcp/">through MCP</a>.
-      </p>
-      <dl id="facts"></dl>
-      <noscript><p class="about">This page needs JavaScript.</p></noscript>
-      <section id="terminal" aria-label="Terminal">
+    <main class="home">
+      <section class="opening">
+        <div>
+          <h1>The coding agent for any model</h1>
+          <p>
+            Kestrel reads your code, changes it, runs your tests and checks its own work, on your
+            computer. You choose the AI model, and what it may do. It is free and open source.
+          </p>
+          <div class="command">
+            <code>curl -fsSL https://raw.githubusercontent.com/<wbr>adeyemiadekunle/<wbr>kestrel/<wbr>main/<wbr>scripts/<wbr>install.sh | sh</code>
+            <button type="button" class="copy">Copy</button>
+          </div>
+          <p class="aside">For macOS and Linux. There is also <a href="#install">Windows, Homebrew and Rust</a>.</p>
+        </div>
+        <!-- bird -->
+      </section>
+      <section id="terminal" aria-label="Try Kestrel">
         <div class="bar">
-          <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span>kestrel</span>
-          <button id="expand" type="button" aria-pressed="false">expand</button>
+          <h2>Try it here</h2>
+          <button id="open-key" type="button">Use your key</button>
+          <button id="expand" type="button" aria-pressed="false">Expand</button>
         </div>
         <div id="screen">
+          <noscript>This part needs JavaScript.</noscript>
           <div id="log" role="log" aria-label="Conversation"></div>
           <div id="suggestions"></div>
           <form id="form">
@@ -94,10 +101,124 @@
           <p id="status">loading…</p>
         </div>
       </section>
+      <p class="aside">
+        This is the core of Kestrel in WebAssembly. Its files and its shell are in this page's memory,
+        so nothing touches your computer. <span id="loaded"></span>
+      </p>
+
+      <section class="part">
+        <h2>You stay in charge</h2>
+        <dl>
+          <div>
+            <dt>Any model <code>/model</code></dt>
+            <dd>Claude, GPT, Gemini, Grok, DeepSeek and others with your own key, through OpenRouter, or in your company's cloud. A model on your own computer, with Ollama, needs no key at all. <a href="./docs/#choose-a-model">Choose a model</a></dd>
+          </div>
+          <div>
+            <dt>Your permission <code>--mode interactive</code></dt>
+            <dd>Kestrel can ask before each change and command, or only read. Without that, it works in your project by itself, and asks before a command uses the network. <a href="./docs/#what-kestrel-may-do">What it may do</a></dd>
+          </div>
+          <div>
+            <dt>A sandbox <code>kestrel doctor</code></dt>
+            <dd>Commands can change files only in your project and in temporary folders. This works on macOS, on Windows, and on Linux with <code>bubblewrap</code>.</dd>
+          </div>
+          <div>
+            <dt>A way back <code>/undo</code></dt>
+            <dd>Take back the changes of the last turn, or go back to an earlier message with <code>/rewind</code>, also after a restart.</dd>
+          </div>
+          <div>
+            <dt>A spending limit <code>--max-cost 5</code></dt>
+            <dd>Kestrel stops when a session has cost as much as you allow, subagents included. <code>kestrel usage</code> shows where the money went.</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="part">
+        <h2>Use it where you work</h2>
+        <dl>
+          <div>
+            <dt>Terminal <code>kestrel</code></dt>
+            <dd>A full-screen app, or single tasks for your scripts with <code>kestrel run</code>. <a href="./docs/#start">Start</a></dd>
+          </div>
+          <div>
+            <dt>VS Code</dt>
+            <dd>A chat beside your code, where you compare and approve each change. <a href="./docs/#in-your-editor">Get the extension</a></dd>
+          </div>
+          <div>
+            <dt>Zed and JetBrains <code>kestrel acp</code></dt>
+            <dd>Kestrel works in every editor that speaks the Agent Client Protocol. <a href="./docs/#in-your-editor">Set it up</a></dd>
+          </div>
+          <div>
+            <dt>GitHub Actions</dt>
+            <dd>Let it review each pull request, or answer a question about your code in a workflow. <a href="./code/#github-actions">Add it to a workflow</a></dd>
+          </div>
+          <div>
+            <dt>Your own programs</dt>
+            <dd>Packages for Node.js, Python, Rust and the browser, and a server for every other language. <a href="./code/">Use it in your code</a></dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="part">
+        <h2>Give it more to work with</h2>
+        <dl>
+          <div>
+            <dt>Your services <code>kestrel mcp add</code></dt>
+            <dd>GitHub, Notion, Linear and others through MCP. You choose which of their tools need your permission. <a href="./mcp/">Connect one</a></dd>
+          </div>
+          <div>
+            <dt>A real browser</dt>
+            <dd>Kestrel opens the web app it is working on, clicks through it, and looks at the result. <a href="./docs/#trying-web-apps">Try web apps</a></dd>
+          </div>
+          <div>
+            <dt>Your rules <code>AGENTS.md</code></dt>
+            <dd>Write down how your project works once. Skills and plugins teach it more. <a href="./docs/#add-skills-and-tools">Add skills and tools</a></dd>
+          </div>
+        </dl>
+      </section>
+      <!-- news -->
+      <section class="part">
+        <h2>Small and private</h2>
+        <div>
+          <p>The program is one file of <!-- size -->. It starts in <!-- start -->.</p>
+          <p>
+            There is no account, no tracking and no advertising. Your code goes to the model you choose,
+            and to the services you add. <a href="./privacy/">What it sends and keeps</a>
+          </p>
+        </div>
+      </section>
+
+      <section class="part" id="install">
+        <h2>Install Kestrel</h2>
+        <div>
+          <h3>macOS and Linux</h3>
+          <div class="command">
+            <code>curl -fsSL https://raw.githubusercontent.com/<wbr>adeyemiadekunle/<wbr>kestrel/<wbr>main/<wbr>scripts/<wbr>install.sh | sh</code>
+            <button type="button" class="copy">Copy</button>
+          </div>
+          <h3>Homebrew</h3>
+          <div class="command">
+            <code>brew tap adeyemiadekunle/kestrel https://github.com/adeyemiadekunle/kestrel
+brew install adeyemiadekunle/kestrel/kestrel</code>
+            <button type="button" class="copy">Copy</button>
+          </div>
+          <h3>Windows</h3>
+          <p>
+            Download the <code>.zip</code> from the
+            <a href="https://github.com/adeyemiadekunle/kestrel/releases/latest">latest release</a>, and install
+            <a href="https://git-scm.com/download/win">Git for Windows</a>, whose shell runs the commands.
+          </p>
+          <h3>Rust, on any system</h3>
+          <div class="command">
+            <code>cargo install kestrel-code --locked</code>
+            <button type="button" class="copy">Copy</button>
+          </div>
+          <p>Then open your project and run <code>kestrel</code>. The first time, it asks for a model and a key. <a href="./docs/">Read the docs</a></p>
+        </div>
+      </section>
     </main>
     <footer id="credit">
       <span>Developed by Kunemi Technology Limited</span>
-      <span><a href="./privacy/">Privacy</a> · <a href="https://kunemi.com">kunemi.com</a></span>
+      <span><a href="./privacy/">Privacy</a> <a href="https://kunemi.com">kunemi.com</a></span>
     </footer>
     <dialog id="key-dialog" aria-labelledby="key-title">
       <h2 id="key-title">Use a real model</h2>
