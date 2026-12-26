@@ -87,7 +87,8 @@ test("a chat shows what is said and done, and goes on later", async (t) => {
   const request = JSON.stringify(asked[0].messages);
   assert.ok(request.includes("See `b c.txt`") && request.includes("the selection"), request);
   assert.equal(tool.status, "completed");
-  assert.equal(tool.path, path.join(cwd, "a.txt"));
+  // Windows can have a short name for the folder, and Kestrel answers with the real one.
+  assert.equal(placeOf(cwd, tool.path)?.name, "a.txt", tool.path);
   assert.deepEqual(tool.lines.lines, [["+", "one"], ["+", "two"]]);
   assert.equal(answer.text, "It is **done**.");
   assert.equal(chat.isBusy, false);
