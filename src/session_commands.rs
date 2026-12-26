@@ -574,6 +574,15 @@ fn remove_model(
     Ok(format!("Removed custom model `{alias}`."))
 }
 
+/// What `/compact` tells about the size before and after, in tokens.
+pub(crate) fn compacted((before, after): (usize, usize)) -> String {
+    if after < before {
+        format!("The conversation takes {after} tokens now instead of {before}.")
+    } else {
+        format!("There is nothing to compact yet, as the conversation takes only {after} tokens.")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

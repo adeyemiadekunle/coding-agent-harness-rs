@@ -2895,9 +2895,7 @@ fn compact(harness: &mut AgentHarness, focus: &str) -> Result<String> {
     let result = harness.compact(Some(focus));
     match result {
         _ if harness.was_stopped => Ok("[Stopped by the user.]".into()),
-        Ok((before, after)) => Ok(format!(
-            "The conversation takes {after} tokens now instead of {before}."
-        )),
+        Ok(sizes) => Ok(crate::session_commands::compacted(sizes)),
         Err(e) => Err(e),
     }
 }

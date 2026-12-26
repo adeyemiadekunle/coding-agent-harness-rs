@@ -538,7 +538,7 @@ fn said(seen: &[Value], kind: &str) -> String {
 fn an_editor_shows_what_the_model_asks() {
     let dir = TempDir::new().unwrap();
     let mut editor = Editor::new(|n, _| match n {
-        1 | 2 => call(
+        1 | 2 | 4 | 6 => call(
             "ask_user",
             json!({ "question": "Which one?", "options": ["The first", "The second"] }),
         ),
@@ -559,6 +559,24 @@ fn an_editor_shows_what_the_model_asks() {
         assert!(done.to_string().contains(told), "{done}");
     }
     editor.until(|m| m["id"] == json!(turn));
+
+    // The words of the user only count from an editor that has a place for them.
+    for (takes_words, told) in [(false, "gave no answer"), (true, "answered: A third")] {
+        let ours = json!({ "kestrel": { "takesOwnWords": takes_words } });
+        let params =
+            json!({ "protocolVersion": 1, "clientCapabilities": { "_meta": ours.clone() } });
+        editor.reply("initialize", params);
+        let asked = editor.prompt(&session, "Ask again");
+        let question = editor.until(is_question).pop().unwrap();
+        let shown = question["params"]["_meta"] == ours;
+        assert_eq!(shown, takes_words, "{question}");
+        let outcome = json!({ "outcome": "selected", "optionId": "none" });
+        let words = json!({ "kestrel": { "answer": " A third " } });
+        let result = json!({ "outcome": outcome, "_meta": words });
+        editor.send(json!({ "jsonrpc": "2.0", "id": question["id"], "result": result }));
+        let seen = editor.until(|m| m["id"] == json!(asked));
+        assert!(json!(seen).to_string().contains(told), "{seen:?}");
+    }
 
     let limit = editor.prompt(&session, "/limit 2.50");
     let seen = editor.until(|m| m["id"] == json!(limit));
@@ -592,7 +610,7 @@ fn an_editor_shows_what_the_model_asks() {
         ("/fork", "as a copy"),
         ("/tokens", "What fills the context"),
         ("/agents", "No subagents are set up"),
-        ("/compact the names", "tokens."),
+        ("/compact the names", "tokens now instead of"),
         ("/rewind 1", "back to before that message"),
         ("/rewind 99", ""),
     ] {
@@ -627,6 +645,17 @@ fn an_editor_shows_the_work_and_answers_questions() {
     let commands =
         editor.until(|m| !updates(std::slice::from_ref(m), "available_commands_update").is_empty());
     assert!(commands[0].to_string().contains("\"review\""));
+    // How full the context is, before anything is said, after each step, and with its parts.
+    let is_usage = |m: &Value| !updates(std::slice::from_ref(m), "usage_update").is_empty();
+    let first = editor.until(is_usage).pop().unwrap()["params"]["update"].clone();
+    let ours = &first["_meta"]["kestrel"];
+    assert!(first["used"].as_u64() > Some(0) && first["used"].as_u64() < first["size"].as_u64());
+    assert!(
+        ours["compactAt"].as_u64() <= first["size"].as_u64(),
+        "{first}"
+    );
+    assert!(ours["parts"][0]["tokens"].as_u64() > Some(0), "{first}");
+    assert_eq!(first["cost"]["currency"], "USD");
 
     let turn = editor.prompt(&session, "change it");
     let mut seen = editor.until(is_question);
@@ -659,6 +688,8 @@ fn an_editor_shows_the_work_and_answers_questions() {
         "it was allowed for the session"
     );
     assert_eq!(said(&seen, "agent_message_chunk"), "All done.");
+    let used = updates(&seen, "usage_update").pop().unwrap()["used"].as_u64();
+    assert!(used > first["used"].as_u64(), "{seen:?}");
     assert_eq!(
         std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
         "more\n"
@@ -674,6 +705,37 @@ fn an_editor_shows_the_work_and_answers_questions() {
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "old\n"
     );
+}
+
+#[test]
+fn an_editor_compacts_whenever_the_user_asks() {
+    let dir = TempDir::new().unwrap();
+    let mut editor = Editor::new(|_, _| Message::assistant_text("All done."));
+    let session = editor.open(dir.path());
+    let empty = editor.prompt(&session, "/compact");
+    let seen = editor.until(|m| m["id"] == json!(empty));
+    let answer = said(&seen, "agent_message_chunk");
+    assert!(answer.contains("nothing to compact yet"), "{answer}");
+    let mut before = None;
+    for text in [
+        "a line of a log\n".repeat(12_000).as_str(),
+        "b",
+        "c",
+        "d",
+        "e",
+    ] {
+        let asked = editor.prompt(&session, text);
+        let seen = editor.until(|m| m["id"] == json!(asked));
+        before = updates(&seen, "usage_update").pop().unwrap()["used"].as_u64();
+    }
+    // This is less than half of what fits.
+    assert!(before < Some(100_000), "{before:?}");
+    let asked = editor.prompt(&session, "/compact");
+    let seen = editor.until(|m| m["id"] == json!(asked));
+    let answer = said(&seen, "agent_message_chunk");
+    assert!(answer.contains("tokens now instead of"), "{answer}");
+    let usage = updates(&seen, "usage_update").pop().unwrap()["used"].as_u64();
+    assert!(usage < before, "{usage:?}, {before:?}");
 }
 
 #[test]

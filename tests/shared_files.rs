@@ -468,4 +468,5 @@ fn the_parts_of_the_context_add_up() {
     assert!(size("your messages") < 50, "{parts:?}");
     let sum: usize = parts.iter().map(|part| part.tokens).sum();
     assert!(sum.abs_diff(harness.context_tokens()) <= parts.len());
+    assert!(parts.iter().all(|part| part.name != "MCP tools"));
 }

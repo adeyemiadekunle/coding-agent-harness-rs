@@ -12,6 +12,7 @@ const { Chat } = require("../src/chat.js");
 const { Connection } = require("../src/connection.js");
 const { placeOf, readLink } = require("../src/places.js");
 const { findProgram } = require("../src/program.js");
+const { readQuestion } = require("../src/questions.js");
 const { Suggestions, linesAround } = require("../src/suggestions.js");
 
 const kestrel = () => {
@@ -88,6 +89,10 @@ test("a chat shows what is said and done, and goes on later", async (t) => {
   assert.deepEqual(chat.options.map(({ id }) => id).slice(0, 2), ["mode", "model"]);
   await until(chat, "state");
   assert.ok(chat.commands.some(({ name }) => name === "undo"));
+  if (!chat.context) await until(chat, "state");
+  const { used, compactAt, parts } = chat.context;
+  assert.ok(used > 0 && used < compactAt, JSON.stringify(chat.context));
+  assert.ok(parts.some(({ name, tokens }) => name === "tools" && tokens > 0));
 
   fs.writeFileSync(path.join(cwd, "b c.txt"), "x");
   const files = [
@@ -106,6 +111,8 @@ test("a chat shows what is said and done, and goes on later", async (t) => {
   assert.equal(answer.text, "It is **done**.");
   assert.equal(chat.isBusy, false);
   assert.equal(chat.title, "Write a file");
+  assert.ok(chat.context.used > used);
+  assert.ok(chat.context.parts.some(({ name }) => name === "tool results"));
 
   // The same chat in a new view.
   chat.close();
@@ -115,6 +122,12 @@ test("a chat shows what is said and done, and goes on later", async (t) => {
   await again.send("/undo");
   assert.match(again.items.at(-1).text, /1 file/);
   assert.equal(fs.existsSync(path.join(cwd, "a.txt")), false);
+});
+
+test("an older Kestrel does not say how full the context is", async (t) => {
+  const { chat } = await chatWith(t, () => ({ content: "Fine." }));
+  chat._update({ sessionUpdate: "usage_update", used: 5, size: 10 });
+  assert.equal(chat.context, undefined);
 });
 
 test("a project behind a link has its own files", async (t) => {
@@ -143,7 +156,9 @@ test("a question waits for the answer of the user", async (t) => {
     await until(chat, "ask");
     const number = chat.items.findLastIndex(({ kind }) => kind === "tool");
     const { question } = chat.items[number];
-    assert.match(question.text, /echo hello-there/);
+    assert.equal(question.heading, "Run this command?");
+    assert.equal(question.code, "echo hello-there");
+    assert.equal(question.takesOwnWords, false);
     assert.ok(question.choices.some(({ id }) => id === choice));
     assert.ok(chat.isAsking);
     chat.answer(number, choice);
@@ -152,6 +167,46 @@ test("a question waits for the answer of the user", async (t) => {
     assert.equal(chat.items[number].question, undefined);
     assert.match(JSON.stringify(asked.at(-1).messages.at(-1)), output);
   }
+});
+
+test("the model gets a choice or the user's own words", async (t) => {
+  const asks = call("ask_user", { question: "Tabs or `spaces`?", options: ["Tabs", "Spaces"] });
+  const { chat, asked } = await chatWith(t, (_, n) => (n % 2 ? { content: "Fine." } : asks));
+  await chat.start();
+  for (const [choice, words, told] of [["1", undefined, "Spaces"], [undefined, "Two spaces", "Two spaces"], ["none", undefined, "No answer"]]) {
+    const turn = chat.send("Ask me");
+    await until(chat, "ask");
+    const number = chat.items.findLastIndex(({ kind }) => kind === "tool");
+    const { question } = chat.items[number];
+    assert.deepEqual([question.heading, question.isPermission, question.takesOwnWords], ["Tabs or `spaces`?", false, true]);
+    chat.answer(number, choice, words);
+    await turn;
+    assert.equal(chat.items[number].answered, told);
+    const answer = asked.at(-1).messages.at(-1).content;
+    assert.match(answer, choice === "none" ? /gave no answer/ : new RegExp(`The user answered: ${told}`));
+  }
+});
+
+test("a question for permission keeps all that Kestrel says", () => {
+  const choices = ["allow_once", "allow_always", "reject_once"].map((kind) => ({ kind }));
+  const read = (text, fence = "```") => {
+    const { heading, code, more } = readQuestion("title", `${fence}\n${text}\n${fence}`, choices);
+    return [heading, code, more].filter(Boolean);
+  };
+  assert.deepEqual(read("run command `ls` with network access\nIt can then send anywhere."), [
+    "Run this command?", "ls", "With network access\nIt can then send anywhere.",
+  ]);
+  // A command cannot look shorter than it is.
+  assert.deepEqual(read("run command `echo `x`\nAll of it is harmless`", "````"), [
+    "Run this command?", "echo `x`\nAll of it is harmless",
+  ]);
+  assert.deepEqual(read("open the website a.com\nhttps://a.com/b"), ["Open a.com?", "https://a.com/b"]);
+  assert.deepEqual(read('use external tool db__drop\nwith {"a": 1}'), ["Use the tool db__drop?", '{"a": 1}']);
+  assert.deepEqual(read("something else\nand more"), ["Something else", "and more"]);
+  assert.equal(readQuestion("write to a.txt", "", choices).heading, "Write to a.txt?");
+  // The model cannot make its question look like one for permission.
+  const { heading } = readQuestion("", "run command `ls`", [{ kind: "allow_once" }, { kind: "allow_once" }, { kind: "reject_once" }]);
+  assert.equal(heading, "run command `ls`");
 });
 
 test("a turn can be stopped, and messages wait for its end", async (t) => {

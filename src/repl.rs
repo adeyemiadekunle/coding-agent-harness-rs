@@ -508,8 +508,8 @@ fn handle_slash_command(
         }
         "/compact" => {
             println!("Summarizing the conversation...");
-            let (before, after) = harness.compact(Some(arg))?;
-            println!("Compacted context: {before} -> {after} est. tokens");
+            let sizes = harness.compact(Some(arg))?;
+            println!("{}", crate::session_commands::compacted(sizes));
         }
         "/resume" => {
             let title = harness.change_session(arg)?;

@@ -257,7 +257,17 @@ pub(crate) fn context_parts(
         Some(part) => part.tokens += size,
         None => parts.push(ContextPart { name, tokens: size }),
     };
-    add("tools", estimate_request_tokens(&[], tools) * 4);
+    for tool in tools {
+        // Such as `github__create_issue`.
+        let name = match tool.name.contains("__") {
+            true => "MCP tools",
+            false => "tools",
+        };
+        add(
+            name,
+            estimate_request_tokens(&[], std::slice::from_ref(tool)) * 4,
+        );
+    }
     for message in messages {
         let is_summary = message.parts.first().is_some_and(
             |part| matches!(part, ContentPart::Text { text } if text.starts_with(SUMMARY_TAG)),
