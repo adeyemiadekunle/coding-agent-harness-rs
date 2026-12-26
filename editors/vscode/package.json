@@ -1,0 +1,99 @@
+{
+  "name": "kestrel",
+  "displayName": "Kestrel",
+  "description": "Kestrel, a coding agent for any model, in a view beside your code",
+  "version": "0.9.2",
+  "publisher": "kestrel-code",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "categories": ["AI", "Chat"],
+  "keywords": ["kestrel", "coding agent", "ai", "llm", "agent client protocol"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/adeyemiadekunle/kestrel.git",
+    "directory": "editors/vscode"
+  },
+  "homepage": "https://adeyemiadekunle.github.io/kestrel/",
+  "bugs": { "url": "https://github.com/adeyemiadekunle/kestrel/issues" },
+  "engines": { "vscode": "^1.90.0" },
+  "main": "./src/extension.js",
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Kestrel changes files and runs commands in the project."
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "Kestrel needs the files on a disk."
+    }
+  },
+  "scripts": {
+    "test": "node --test test/chat.test.js"
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "kestrel", "title": "Kestrel", "icon": "media/icon.svg" }]
+    },
+    "views": {
+      "kestrel": [{ "id": "kestrel.chat", "name": "Chat", "type": "webview", "icon": "media/icon.svg" }]
+    },
+    "commands": [
+      { "command": "kestrel.open", "title": "Open the Chat", "category": "Kestrel" },
+      { "command": "kestrel.newChat", "title": "New Chat", "category": "Kestrel", "icon": "$(add)" },
+      { "command": "kestrel.history", "title": "Earlier Chats", "category": "Kestrel", "icon": "$(history)" },
+      { "command": "kestrel.addSelection", "title": "Add the Selection to the Chat", "category": "Kestrel" },
+      { "command": "kestrel.addFile", "title": "Add to the Kestrel Chat", "category": "Kestrel" },
+      { "command": "kestrel.stop", "title": "Stop", "category": "Kestrel" },
+      { "command": "kestrel.terminal", "title": "Open Kestrel in a Terminal", "category": "Kestrel" },
+      { "command": "kestrel.restart", "title": "Restart Kestrel", "category": "Kestrel" },
+      { "command": "kestrel.log", "title": "Show the Log", "category": "Kestrel" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "kestrel.newChat", "when": "view == kestrel.chat", "group": "navigation@1" },
+        { "command": "kestrel.history", "when": "view == kestrel.chat", "group": "navigation@2" },
+        { "command": "kestrel.terminal", "when": "view == kestrel.chat", "group": "more@1" },
+        { "command": "kestrel.restart", "when": "view == kestrel.chat", "group": "more@2" },
+        { "command": "kestrel.log", "when": "view == kestrel.chat", "group": "more@3" }
+      ],
+      "editor/context": [
+        {
+          "command": "kestrel.addSelection",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "z_kestrel"
+        }
+      ],
+      "explorer/context": [
+        { "command": "kestrel.addFile", "when": "resourceScheme == file && !explorerResourceIsFolder", "group": "z_kestrel" }
+      ],
+      "commandPalette": [
+        { "command": "kestrel.addSelection", "when": "editorHasSelection && resourceScheme == file" },
+        { "command": "kestrel.addFile", "when": "false" }
+      ]
+    },
+    "configuration": {
+      "title": "Kestrel",
+      "properties": {
+        "kestrel.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "The full path of the `kestrel` program, if it is not found by itself."
+        },
+        "kestrel.arguments": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "scope": "machine",
+          "markdownDescription": "Options for `kestrel`, such as `[\"--mode\", \"interactive\", \"--max-cost\", \"5\"]`."
+        },
+        "kestrel.saveFiles": {
+          "type": "boolean",
+          "default": true,
+          "description": "Save the changed files of the project before each message. Kestrel does not see changes that are not saved."
+        }
+      }
+    }
+  }
+}

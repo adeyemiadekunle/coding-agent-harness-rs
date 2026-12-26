@@ -57,6 +57,9 @@ jobs:
         run: echo "KESTREL_TEST_CLIPBOARD=1" >> "$GITHUB_ENV"
       - name: Workspace Test Suite
         run: cargo test --workspace --no-fail-fast
+      - name: VS Code Extension
+        if: success() || failure()
+        run: node --test editors/vscode/test/chat.test.js
 
   advisories:
     name: Known Problems in Dependencies

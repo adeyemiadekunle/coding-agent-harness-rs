@@ -305,6 +305,13 @@ jobs:
         run: python -m unittest discover -s sdks/python/tests -v
       - name: Check the Types of the Node SDK
         run: npx --yes --package typescript@5.9.3 tsc --project sdks/node/type-check
+      - name: Test the VS Code Extension
+        env:
+          KESTREL_BIN: ${{ github.workspace }}/target/debug/kestrel
+        run: node --test editors/vscode/test/chat.test.js
+      - name: Package the VS Code Extension
+        working-directory: editors/vscode
+        run: npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out "$RUNNER_TEMP/kestrel.vsix"
       # The oldest versions that the packages say they support.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

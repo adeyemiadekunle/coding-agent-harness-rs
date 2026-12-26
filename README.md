@@ -112,7 +112,9 @@ All of these are new in version 0.10.0.
 
 ### In your editor
 
-`kestrel acp` works inside editors that speak the [Agent Client Protocol](https://agentclientprotocol.com). Start `kestrel` once in a terminal first, to choose a model and save its key. Then add Kestrel to the settings of the editor.
+**VS Code**, and editors made from it: from version 0.10.0 on, there is [an extension](https://github.com/adeyemiadekunle/kestrel/tree/main/editors/vscode) with a chat beside your code. Download `kestrel-vscode-….vsix` from [the release](https://github.com/adeyemiadekunle/kestrel/releases/latest), and choose **Install from VSIX…** in the menu of the Extensions view.
+
+`kestrel acp` works inside other editors that speak the [Agent Client Protocol](https://agentclientprotocol.com). Start `kestrel` once in a terminal first, to choose a model and save its key. Then add Kestrel to the settings of the editor.
 
 **Zed**, in `settings.json`:
 
