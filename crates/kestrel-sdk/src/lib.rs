@@ -4,7 +4,7 @@
 //! Call [`confine_if_asked`] first in your `main`. On Windows there is no sandbox for commands
 //! without it.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 pub use kestrel::agent::{
     AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent, Rewound, TurnOutcome,
 };
@@ -19,6 +19,7 @@ pub use kestrel::llm::capabilities::{
 pub use kestrel::llm::thinking::ThinkingLevel;
 pub use kestrel::llm::types::{ContentPart, TokenUsage, ToolDefinition};
 pub use kestrel::llm::{list_provider_models, ClientOptions, LlmClient, RemoteModelInfo};
+pub use kestrel::managed::ManagedRules;
 pub use kestrel::mcp::McpServerConfig;
 pub use kestrel::memory::{MemoryEntry, MemoryScope, MemoryStore};
 pub use kestrel::plugins::{
@@ -38,6 +39,7 @@ pub use kestrel::tools::custom_tools::CustomToolConfig;
 pub use kestrel::tools::subagent_tool::{SubagentPreset, SubagentSpec};
 pub use kestrel::tools::{Tool, ToolContext, ToolOutput};
 use kestrel::trust::WorkspaceTrust;
+pub use kestrel::usage::{Amount, UsageReport, UsageRow};
 pub use kestrel::worktree::{WorktreeInfo, WorktreeManager, WorktreeMergeOutcome};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -152,6 +154,7 @@ pub struct HeadlessHarnessBuilder {
     plugin_dirs: Vec<PathBuf>,
     trust_store_path: Option<PathBuf>,
     trust_workspace: bool,
+    note_usage: bool,
     on_question: Option<AnswerFn>,
 }
 
@@ -183,6 +186,7 @@ impl HeadlessHarnessBuilder {
             plugin_dirs: Vec::new(),
             trust_store_path: None,
             trust_workspace: false,
+            note_usage: false,
             on_question: None,
         }
     }
@@ -333,6 +337,14 @@ impl HeadlessHarnessBuilder {
     }
 
     /// Whether [`build`](Self::build) starts or connects to the MCP servers (default true).
+    /// Also notes on this computer what each request used and cost, as the Kestrel program does, so
+    /// that it is in [`HeadlessHarness::usage_report`] and `kestrel usage`. Off by default. The
+    /// setting `usage_log = false` of the user turns it off again.
+    pub fn note_usage(mut self, on: bool) -> Self {
+        self.note_usage = on;
+        self
+    }
+
     pub fn connect_mcp(mut self, connect: bool) -> Self {
         self.connect_mcp = connect;
         self
@@ -449,6 +461,9 @@ impl HeadlessHarnessBuilder {
         };
 
         let mut harness = AgentHarness::with_router(router, policy, agent_cfg);
+        if self.note_usage && config.usage_log {
+            harness.usage_dir = kestrel::usage::default_dir();
+        }
         harness.set_plugins(plugins_mgr.clone());
         if !self.skill_dirs.is_empty() {
             let mut extra_skill_dirs = plugins_mgr.enabled_skill_dirs();
@@ -540,8 +555,23 @@ impl HeadlessHarness {
 
     /// Changes what the session may cost in total, in US dollars, or removes the limit. This is how
     /// to go on after [`TurnOutcome::SpendingLimit`].
+    /// Never more than the administrator of the computer allows.
     pub fn set_max_cost(&mut self, usd: Option<f64>) {
-        self.inner.config.max_cost_usd = usd;
+        self.inner.config.max_cost_usd = kestrel::managed::rules().cost(usd);
+    }
+
+    /// What the administrator of this computer allows and forbids. This holds for your program too.
+    pub fn administrator_rules(&self) -> &'static ManagedRules {
+        kestrel::managed::rules()
+    }
+
+    /// What Kestrel has used and cost on this computer in the last `days`, in all projects or only
+    /// in this one. It has what the Kestrel program noted, and your own programs if they use
+    /// [`HeadlessHarnessBuilder::note_usage`].
+    pub fn usage_report(&self, days: u32, only_here: bool) -> Result<UsageReport> {
+        let dir = kestrel::usage::default_dir().context("there is no folder for local data")?;
+        let root = only_here.then(|| self.canonical_root());
+        kestrel::usage::report(&dir, days, root)
     }
 
     /// Changes how much the model thinks, from the next prompt on. `None` for what the settings say.
@@ -551,6 +581,8 @@ impl HeadlessHarness {
         self.inner.thinking_level().and_then(|(_, got)| got)
     }
 
+    /// Changes what the agent may do. It gets a stricter mode if the administrator of the computer
+    /// does not allow this one.
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {
         self.inner.set_permission_mode(mode);
     }

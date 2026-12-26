@@ -57,6 +57,35 @@ export interface HarnessInfo {
   model: string;
   permission_mode: PermissionMode;
   workspace: string;
+  /** What the administrator of the computer allows and forbids, one line for each rule. */
+  administrator_rules: string[];
+}
+
+export interface UsageAmount {
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  /** The part of the input that came from the provider's cache. */
+  cached_tokens: number;
+  reasoning_tokens: number;
+  /** By list prices. 0 for what is free, and for models whose price Kestrel does not know. */
+  cost_usd: number;
+}
+
+export interface UsageRow extends UsageAmount {
+  /** The model, the folder of the project, or the day, such as `2026-12-26`. */
+  name: string;
+}
+
+export interface UsageReport {
+  days: number;
+  /** The project, if the report is only about one. */
+  project?: string;
+  sessions: number;
+  total: UsageAmount;
+  by_model: UsageRow[];
+  by_project: UsageRow[];
+  by_day: UsageRow[];
 }
 
 export interface SessionSummary {
@@ -281,6 +310,8 @@ export class KestrelClient {
   save(name?: string): Promise<string>;
   /** The saved sessions, the last used first, or those in which all words of `query` were said. */
   sessions(query?: string): Promise<SessionSummary[]>;
+  /** What Kestrel has used and cost on this computer, in the last 30 days unless you say more. */
+  usageReport(opts?: { days?: number; onlyHere?: boolean }): Promise<UsageReport>;
   /** Goes on with a saved session, by its ID or name. Returns what it is about. */
   resume(session: string): Promise<string>;
   /**
@@ -301,6 +332,7 @@ export class KestrelHttpClient {
   skills(): Promise<SkillSummary[]>;
   plugins(): Promise<PluginSummary[]>;
   commands(): Promise<SlashCommandSummary[]>;
+  usageReport(opts?: { days?: number; onlyHere?: boolean }): Promise<UsageReport>;
   prompt(promptText: string, opts?: { expandCommands?: boolean; schema?: Record<string, unknown> }): Promise<PromptResult>;
   execCode(code: string, opts?: { dryRun?: boolean; atomic?: boolean }): Promise<CodeExecResult>;
   repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;

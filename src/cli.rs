@@ -198,6 +198,21 @@ pub enum Commands {
     /// Diagnose API keys, config files, and workspace status
     Doctor,
 
+    /// Show what Kestrel has used and cost on this computer, by model, project and day
+    Usage {
+        /// How many days to go back, with today
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=366))]
+        days: u32,
+
+        /// Only this project
+        #[arg(long)]
+        here: bool,
+
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Look for a newer version of Kestrel, and show how to get it
     Update,
 

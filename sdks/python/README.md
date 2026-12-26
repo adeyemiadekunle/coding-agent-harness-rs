@@ -101,6 +101,17 @@ print(client.export_markdown())     # the conversation as a document
 
 `client.messages()` lists the messages you can go back to. `rewind(1, keep_files=True)` leaves the files as they are.
 
+## What it has used and cost
+
+This needs Kestrel 0.10.0. `client.usage_report(days=7)` adds up what Kestrel has used on this computer, by model, project and day, with your own programs. `only_here=True` leaves the other projects out:
+
+```python
+for row in client.usage_report()["by_model"]:
+    print(row["name"], row["requests"], row["cost_usd"])
+```
+
+If an administrator has set rules for the computer, they hold for your program too, and `client.info()["administrator_rules"]` lists them.
+
 ## HTTP daemon
 
 `kestrel serve --http` requires a bearer token. It prints one at startup unless `KESTREL_HTTP_TOKEN` is set, which this client also reads:

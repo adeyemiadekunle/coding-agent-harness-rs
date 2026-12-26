@@ -71,6 +71,7 @@ pub mod images;
 mod instructions;
 pub mod intel;
 pub mod llm;
+pub mod managed;
 pub(crate) mod markdown;
 pub mod mcp;
 pub mod memory;
@@ -111,6 +112,7 @@ pub mod turn;
 pub mod undo_store;
 #[doc(hidden)]
 pub mod updates;
+pub mod usage;
 #[doc(hidden)]
 pub mod verify;
 #[cfg(windows)]

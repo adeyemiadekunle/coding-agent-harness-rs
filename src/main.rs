@@ -48,6 +48,17 @@ fn main() -> Result<()> {
             print!("{}", kestrel::completions::script(*shell));
             return Ok(());
         }
+        Some(Commands::Usage { days, here, json }) => {
+            let dir = kestrel::usage::default_dir().context("there is no folder for local data")?;
+            let project = here.then(|| WorkspacePolicy::new(workspace, PermissionMode::ReadOnly));
+            let project = project.transpose()?.map(|policy| policy.canonical_root);
+            let report = kestrel::usage::report(&dir, *days, project.as_deref())?;
+            match json {
+                true => println!("{}", serde_json::to_string_pretty(&report)?),
+                false => println!("{}", report.text()),
+            }
+            return Ok(());
+        }
         Some(Commands::Update) => {
             let transport = kestrel::llm::transport::DefaultHttpTransport;
             println!("{}", kestrel::updates::report(&transport)?);
@@ -925,6 +936,13 @@ fn cmd_doctor(workspace: &Path, config: &HarnessConfig) {
     if let Some(problem) = kestrel::sandbox::problem() {
         println!("               {problem}");
     }
+    let rules = kestrel::managed::rules();
+    if !rules.is_empty() {
+        println!("Administrator: {}", kestrel::managed::path().display());
+        for line in rules.lines() {
+            println!("               {}", sanitize_terminal_inline(&line));
+        }
+    }
     let curl = std::process::Command::new("curl").arg("--version").output();
     let has_curl = curl.is_ok_and(|run| run.status.success());
     println!(
@@ -1698,6 +1716,10 @@ fn cmd_rules(action: Option<&RulesAction>, workspace: &Path, config: &HarnessCon
             for rule in rules {
                 println!("{}", sanitize_terminal_inline(&rule.describe()));
             }
+            for rule in &kestrel::managed::rules().command_rules {
+                let rule = sanitize_terminal_inline(&rule.describe());
+                println!("{rule}  set by the administrator");
+            }
         }
         Some(RulesAction::Add {
             command,
@@ -1876,7 +1898,15 @@ fn build_harness(
     );
     let mcp = config.connect_mcp_for(is_served || harness.policy.approval.can_answer());
     kestrel::notify::start(config.notify);
+    if config.usage_log {
+        harness.usage_dir = kestrel::usage::default_dir();
+    }
     harness.notes = kestrel::context::instruction_notes(workspace);
+    let rules = kestrel::managed::rules();
+    if harness.policy.mode != mode {
+        let what = format!("the mode {}", mode.as_str());
+        harness.notes.push(rules.refuse(&what));
+    }
     if cli.thinking.is_some() || config.thinking_level.is_some() {
         harness.notes.extend(harness.thinking_note());
     }

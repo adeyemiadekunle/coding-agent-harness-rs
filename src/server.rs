@@ -3,7 +3,7 @@ use crate::checkpoint::CheckpointManager;
 use crate::commands::CommandRegistry;
 use crate::intel::diagnostics::run_workspace_diagnostics;
 use crate::intel::repo_map::build_repo_map;
-use crate::llm::capabilities::{builtin_model_catalog, ProviderKind};
+use crate::llm::capabilities::{builtin_model_catalog, ModelSpec, ProviderKind};
 use crate::llm::types::{ContentPart, ToolDefinition};
 use crate::llm::{list_provider_models, live_providers, ClientOptions};
 use crate::mcp::{read_jsonrpc_message, write_jsonrpc_message, NotJson};
@@ -454,6 +454,7 @@ const SHARED_METHODS: &[&str] = &[
     "models.list",
     "session.diff",
     "session.list",
+    "usage.report",
     "intel.repo_map",
     "intel.diagnostics",
     "bench.run",
@@ -477,6 +478,7 @@ fn answer_shared_rpc(state: &SharedRpcState, method: &str, params: &Value) -> Rp
             "model": state.model,
             "permission_mode": state.permission_mode,
             "workspace": state.policy.workspace_root,
+            "administrator_rules": crate::managed::rules().lines(),
         }),
         "skills.list" => {
             let query = text(params, "query");
@@ -601,6 +603,8 @@ fn answer_shared_rpc(state: &SharedRpcState, method: &str, params: &Value) -> Rp
             let provider = optional_text(params, "provider").and_then(ProviderKind::from_prefix);
             let items = builtin_model_catalog().into_iter();
             let items = items.filter(|e| provider.is_none_or(|p| e.provider == p));
+            let rules = crate::managed::rules();
+            let items = items.filter(|e| rules.check_name(&ModelSpec::parse(e.spec)).is_ok());
             let items = items.map(|e| {
                 json!({
                     "spec": e.spec,
@@ -613,6 +617,18 @@ fn answer_shared_rpc(state: &SharedRpcState, method: &str, params: &Value) -> Rp
             json!({ "models": items.collect::<Vec<_>>() })
         }
         "session.diff" => json!({ "diffs": state.checkpoints.diff_current_vs_last_turn() }),
+        "usage.report" => {
+            let days = params.get("days").map_or(Some(30), Value::as_u64);
+            let days = days.and_then(|days| u32::try_from(days).ok());
+            let days = days.filter(|days| (1..=crate::usage::MOST_DAYS).contains(days));
+            let days = days.ok_or_else(|| {
+                let why = format!("days has to be from 1 to {}", crate::usage::MOST_DAYS);
+                RpcError::new(BAD_PARAMS, why)
+            })?;
+            let dir = crate::usage::default_dir().context("there is no folder for local data")?;
+            let project = (params["here"] == true).then_some(root.as_path());
+            json!(crate::usage::report(&dir, days, project)?)
+        }
         "session.list" => {
             let root = &state.policy.workspace_root;
             let words = text(params, "query");
@@ -777,6 +793,7 @@ fn answer_session_rpc(
                 let why = format!("max_cost_usd has to be more than 0, or null: {limit}");
                 return Err(RpcError::new(BAD_PARAMS, why));
             }
+            let usd = crate::managed::rules().cost(usd);
             harness.config.max_cost_usd = usd;
             json!({ "max_cost_usd": usd })
         }
@@ -1089,6 +1106,12 @@ pub fn handle_http_daemon_request(
         ("POST", "/v1/commands/expand") => Some(("commands.expand", args())),
         ("GET", "/v1/memory") => Some(("memory.list", json!({}))),
         ("POST", "/v1/memory") => Some(("memory.save", args())),
+        ("GET", "/v1/usage") => {
+            let days = query.split('&').find_map(|kv| kv.strip_prefix("days="));
+            let days = days.map_or(json!(30), |days| json!(days.parse::<u64>().ok()));
+            let here = query.split('&').any(|kv| is_on(kv, "here"));
+            Some(("usage.report", json!({ "days": days, "here": here })))
+        }
         ("GET", "/v1/worktrees") => Some(("worktree.list", json!({}))),
         ("POST", "/v1/repo-map") => Some(("intel.repo_map", args())),
         ("GET", "/v1/models") if !query.split('&').any(|kv| is_on(kv, "live")) => {

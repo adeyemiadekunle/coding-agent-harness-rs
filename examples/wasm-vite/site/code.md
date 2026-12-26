@@ -60,6 +60,8 @@ From version 0.10.0 on, `prompt_for_json("How risky is this?", &schema)` gives a
 
 For a sandbox on Windows, which is new in 0.10.0, make `kestrel_sdk::confine_if_asked();` the first line of your `main`. Kestrel starts your program again there to confine a command. Without the call, commands run on Windows without a sandbox. The Node.js and Python packages need nothing.
 
+From version 0.10.0 on, `note_usage(true)` on the builder adds what your program uses to the log of `kestrel usage`, and `usage_report(30, false)` gives the report. The [rules of an administrator](../docs/#rules-for-everyone-on-a-computer) hold for your program too, and `administrator_rules()` shows them.
+
 [docs.rs](https://docs.rs/kestrel-sdk) describes everything else.
 
 ## Browsers (WebAssembly)
@@ -87,7 +89,7 @@ const result = kestrel.execute_code(
 console.log(JSON.parse(result));
 ```
 
-From version 0.10.0 on, `kestrel.estimate_cost(model, usage)` tells what a reply cost, so that your agent can stop at a limit, and `kestrel.export_markdown(title, messages)` gives a conversation as a document. `kestrel.check_json(schema, value)` takes two texts and tells what is wrong with an answer that has to fit a JSON Schema, or gives nothing if it fits. Questions to the user are a tool like any other that you give the model.
+From version 0.10.0 on, `kestrel.estimate_cost(model, usage)` tells what a reply cost, so that your agent can stop at a limit, and `kestrel.export_markdown(title, messages)` gives a conversation as a document. `kestrel.check_json(schema, value)` takes two texts and tells what is wrong with an answer that has to fit a JSON Schema, or gives nothing if it fits. Questions to the user are a tool like any other that you give the model. Usage reports and the rules of an administrator need files on the computer, which a page cannot read, so keep what `estimate_cost` tells you yourself.
 
 It can also read PDFs and Jupyter notebooks, so that your tools can show them to the model:
 

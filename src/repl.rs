@@ -260,7 +260,7 @@ fn typed_during_turn(
             control.stop();
             return;
         }
-        "/plan" | "/diff" | "/tokens" | "/tasks" | "/memory" | "/mode" => {
+        "/plan" | "/diff" | "/tokens" | "/usage" | "/tasks" | "/memory" | "/mode" => {
             let _hold = crate::status::hold();
             match watch.run(command, rest.trim()) {
                 Some(Err(e)) => say_err!("\x1b[31m[error]\x1b[0m {e:#}"),
@@ -325,7 +325,7 @@ fn handle_slash_command(
                  /queue <text>         Sent when the turn ends\n\
                  /model <spec>         Switches when the turn ends\n\
                  /mode <mode>          Applies from the next step on\n\
-                 /plan /diff /tokens /tasks /memory   Show how it goes\n\
+                 /plan /diff /tokens /usage /tasks /memory   Show how it goes\n\
                  /stop | Ctrl-C        Stop the turn\n"
             } else {
                 ""
@@ -348,6 +348,7 @@ fn handle_slash_command(
                  /redo                 Bring back what was undone last\n\
                  /compact              Compact conversation history\n\
                  /tokens               Show token usage & context estimate\n\
+                 /usage [days]         Show what all sessions have used and cost\n\
                  /limit <dollars>      Stop when this session has cost that much; /limit off\n\
                  /thinking <level>     How much the model thinks: low, medium, high, xhigh, max or default\n\
                  /save                 Save session to .kestrel/sessions/\n\

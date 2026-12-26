@@ -178,6 +178,8 @@ pub struct LlmClient {
     pub base_url_override: Option<String>,
     pub api_key_override: Option<String>,
     options: ClientOptions,
+    /// Why the administrator does not allow this model.
+    refused: Option<String>,
     pub force_xml_fallback: AtomicBool,
 }
 
@@ -186,8 +188,9 @@ impl LlmClient {
         let options = opts.clone();
         let spec = ModelSpec::parse(spec_str);
         let base_url = effective_base_url(spec.provider, opts.base_url.as_deref());
+        let refused = crate::managed::rules().check_model(&spec, &base_url).err();
         let mut capabilities = ModelCapabilities::infer(&spec);
-        if spec.provider == ProviderKind::OpenRouter {
+        if spec.provider == ProviderKind::OpenRouter && refused.is_none() {
             if let Some(facts) = openrouter::lookup(&spec.model, &base_url, opts.transport.as_ref())
             {
                 openrouter::apply(&facts, &mut capabilities);
@@ -282,8 +285,15 @@ impl LlmClient {
             base_url_override,
             api_key_override,
             options,
+            refused,
             force_xml_fallback: AtomicBool::new(false),
         }
+    }
+
+    /// Fails if the administrator of this computer does not allow the model.
+    pub fn check_allowed(&self) -> Result<(), LlmError> {
+        let refused = self.refused.clone();
+        refused.map_or(Ok(()), |why| Err(LlmError::Setup(why)))
     }
 
     /// The options this client was built with, for building a variation of it.
@@ -365,6 +375,7 @@ impl LlmClient {
         provider: Arc<dyn LlmProvider>,
     ) -> Self {
         Self {
+            refused: crate::managed::rules().check_name(&spec).err(),
             spec,
             capabilities,
             provider,
@@ -410,6 +421,7 @@ impl LlmClient {
     /// Searches the web with the search of the model's company. Returns what it cost as well, in US
     /// dollars.
     pub fn web_search(&self, query: &str) -> Result<(web_search::WebAnswer, f64), LlmError> {
+        self.check_allowed()?;
         if !self.has_web_search() {
             let why = format!("{} cannot search the web", self.spec.canonical_id());
             return Err(LlmError::Setup(why));
@@ -431,6 +443,7 @@ impl LlmClient {
         req: &CompletionRequest,
         mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<(CompletionResponse, bool), LlmError> {
+        self.check_allowed()?;
         let merged_req;
         let effective_req = if !self.default_headers.is_empty() || req.thinking_level.is_some() {
             let mut r = req.clone();

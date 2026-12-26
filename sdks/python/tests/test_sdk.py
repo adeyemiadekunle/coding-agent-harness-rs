@@ -24,6 +24,13 @@ from kestrel_sdk import (
 )
 
 
+# What the tests use must not get into the log of the person who runs them.
+_HOME = tempfile.TemporaryDirectory()
+os.environ["HOME"] = _HOME.name
+os.environ["KESTREL_TEST_USAGE_DIR"] = os.path.join(_HOME.name, "usage")
+os.environ.pop("XDG_DATA_HOME", None)
+
+
 def resolve_kestrel_binary() -> str:
     env_bin = os.environ.get("KESTREL_BIN")
     if env_bin:
@@ -239,6 +246,10 @@ for line in sys.stdin:
                 client.prompt("first")
                 client.prompt("second")
                 self.assertEqual([m["text"] for m in client.messages()], ["second", "first"])
+                used = client.usage_report(1, only_here=True)
+                self.assertEqual(used["total"]["requests"], len(asked))
+                self.assertEqual(used["by_model"][0]["name"], "openai/gpt-6.2-sol")
+                self.assertEqual(client.info()["administrator_rules"], [])
                 self.assertEqual(client.sessions(), [])
                 copy = client.fork()
                 back = client.rewind(1)
@@ -437,6 +448,7 @@ for line in sys.stdin:
                 client = KestrelHttpClient(url[0], token="test-token")
                 self.assertIn("42", client.exec_code("return 42;").content)
                 self.assertIn("hi", client.prompt("hi").reply)
+                self.assertEqual(client.usage_report(7)["days"], 7)
                 with self.assertRaises(KestrelRpcError) as denied:
                     KestrelHttpClient(url[0], token="wrong").exec_code("return 1;")
                 self.assertEqual(denied.exception.code, 401)

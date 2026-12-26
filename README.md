@@ -91,6 +91,7 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `/model <model> --default` | Change the model, and keep it for the next start |
 | `/mode <mode>` | Change what Kestrel may do |
 | `/limit <dollars>` | Stop when this session has cost that much; `/limit off` removes the limit |
+| `/usage`, `/usage <days>` | Show what all sessions on this computer have used and cost |
 | `/thinking <level>` | How much the model thinks: `low`, `medium`, `high`, `xhigh`, `max`, or `default` for what your settings say |
 | `/plan`, `/diff`, `/tokens` | Show the plan, the changes, or the use of tokens, also while it works |
 | `/memory`, `/memory delete <number>` | Show what Kestrel remembers between sessions, and delete some of it |
@@ -236,6 +237,44 @@ It needs no administrator, only [Git for Windows](https://git-scm.com/download/w
 
 A project's own `kestrel.toml` can start programs, so those settings stay off until you have read the file and run `kestrel trust` there.
 
+### Rules for everyone on a computer
+
+New in version 0.10.0: an administrator can limit what Kestrel does on a computer, for all of its users. The rules can only make things stricter. They are in a file that only an administrator can change:
+
+| | |
+|---|---|
+| macOS | `/Library/Application Support/kestrel/managed.toml` |
+| Linux | `/etc/kestrel/managed.toml` |
+| Windows | `C:\Program Files\kestrel\managed.toml` |
+
+Each line is optional:
+
+```toml
+contact = "it@example.com"             # shown when something is not allowed
+most_permissive_mode = "interactive"   # users can still choose read-only
+sandbox_mode = "os-enforced"           # the weakest sandbox: env-scrub, auto or os-enforced
+max_cost_usd = 10                      # the most that one session may cost
+models = ["anthropic/*", "openai/gpt-6*"]
+base_urls = ["https://ai.example.com/v1"]  # a gateway of your own for these models
+web = false                            # no web pages and no web search
+web_hosts = ["docs.rs", "*.python.org"]    # or only these websites
+browser = false
+plugins = false
+mcp_servers = ["https://mcp.example.com/*", "npx -y some-server *"]
+
+[[command_rules]]
+command = "git push *"
+action = "deny"                        # or "ask"
+```
+
+- With `models`, requests only go to the companies' own addresses and those in `base_urls`. For Ollama and other local models, name them, such as `ollama/*`.
+- `web_hosts` limits which websites can be opened. Kestrel still asks the user about each, unless the user allowed it.
+- An empty list, such as `mcp_servers = []`, allows none.
+- If the file has a mistake, Kestrel does not start, so that a typing mistake does not lift the rules.
+- `kestrel doctor` shows the rules. They count from the next start on, also in editors, for `kestrel serve`, and for programs that use one of the SDKs.
+
+The rules guide Kestrel and its users. They do not stop someone who runs a different program, or an older Kestrel. For that, use the tools that manage the computer and its network.
+
 ### Trying web apps
 
 From version 0.10.0 on, the model can open the web app it works on in a real browser: click, type, choose, take screenshots, change the size of the window to that of a phone, and read errors and failed requests. Ask for it, such as "add a dark mode and check it in the browser". It needs Chrome, Edge, Chromium or Brave on your computer.
@@ -266,6 +305,16 @@ web_hosts = ["docs.rs"]           # websites it may open without asking
 From version 0.10.0 on, `thinking_level`, or `--thinking high` for one start, sets how much the model thinks before it answers. More helps with hard problems, takes longer and costs more. Without it, the company behind the model decides. A model that does not have a level gets the nearest one below it, and Kestrel tells you. Changing the level in the middle of a long conversation makes the next request cost more, as companies keep their cache for one level.
 
 `max_cost_usd`, or `--max-cost 5` for one start, counts subagents too. It goes by list prices, or by what the provider reports, so your bill can differ. Requests that are running when the limit is reached still end, and can go a little over it. A project can only lower your limit, unless you trust it.
+
+To see what Kestrel has used and cost over time, run `kestrel usage`, new in version 0.10.0. It adds up the last 30 days by model, project and day:
+
+```bash
+kestrel usage --days 7        # or up to 366
+kestrel usage --here          # only this project
+kestrel usage --json          # for a script or a spreadsheet
+```
+
+This comes from a log on your computer, which is sent to nobody. It starts with version 0.10.0, and has numbers, the names of the models and the folders of the projects, but nothing of the conversations. `usage_log = false` turns it off. `kestrel eval` is not in it.
 
 With `web = true`, Kestrel asks before it opens a website, because an address can carry text from your project. You can allow one page, the website for this session, or the website from now on. When nobody can answer, as in a script, it only opens those in `web_hosts`; `"*.python.org"` includes all names below it, and `"*"` allows every website.
 

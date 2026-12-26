@@ -726,6 +726,11 @@ class KestrelClient:
         `query` were said."""
         return list(self.rpc("session.list", {"query": query})["sessions"])
 
+    def usage_report(self, days: int = 30, *, only_here: bool = False) -> Dict[str, Any]:
+        """What Kestrel has used and cost on this computer in the last `days`, in all projects or
+        only in this one: `total`, `by_model`, `by_project` and `by_day`."""
+        return self.rpc("usage.report", {"days": days, "here": only_here})
+
     def resume(self, session: str) -> str:
         """Goes on with a saved session, by its ID or name. Returns what it is about."""
         return str(self.rpc("session.resume", {"session": session})["title"])
@@ -865,6 +870,11 @@ class AsyncKestrelClient:
     async def sessions(self, query: Optional[str] = None) -> List[Dict[str, Any]]:
         return await asyncio.to_thread(self._sync.sessions, query)
 
+    async def usage_report(
+        self, days: int = 30, *, only_here: bool = False
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.usage_report, days, only_here=only_here)
+
     async def resume(self, session: str) -> str:
         return await asyncio.to_thread(self._sync.resume, session)
 
@@ -996,6 +1006,11 @@ class KestrelHttpClient:
 
     def commands(self) -> List[Dict[str, Any]]:
         return list(self._request("GET", "/v1/commands").get("commands", []))
+
+    def usage_report(self, days: int = 30, *, only_here: bool = False) -> Dict[str, Any]:
+        """What Kestrel has used and cost on that computer, as in `KestrelClient.usage_report`."""
+        here = "true" if only_here else "false"
+        return self._request("GET", f"/v1/usage?days={days}&here={here}")
 
     def prompt(
         self,

@@ -38,12 +38,13 @@ use crate::intel::lsp::{
     LspSymbolsTool,
 };
 use crate::intel::repo_map::RepoMapTool;
-use crate::llm::types::{ContentPart, TokenUsage, ToolDefinition};
+use crate::llm::types::{ContentPart, ToolDefinition};
 use crate::llm::web_search::WebAnswer;
 use crate::llm::LlmClient;
 use crate::paths::PathExt;
 use crate::policy::WorkspacePolicy;
 use crate::session::PlanStep;
+use crate::usage::{Amount, Spent};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -101,7 +102,8 @@ pub struct ToolContext {
 
 impl ToolContext {
     /// A context for calling tools without an agent. It has no subagents, skills or hooks.
-    pub fn new(policy: WorkspacePolicy) -> Self {
+    pub fn new(mut policy: WorkspacePolicy) -> Self {
+        policy.keep_to_rules();
         let root = policy.workspace_root.clone();
         Self {
             policy,
@@ -137,7 +139,7 @@ impl ToolContext {
 #[non_exhaustive]
 pub struct ModelAccess {
     pub client: Arc<LlmClient>,
-    spent: Arc<Mutex<(TokenUsage, f64)>>,
+    spent: Arc<Mutex<Spent>>,
     /// What is left of the spending limit, in dollars.
     budget: Option<Arc<Mutex<f64>>>,
 }
@@ -145,7 +147,7 @@ pub struct ModelAccess {
 impl ModelAccess {
     pub(crate) fn new(
         client: Arc<LlmClient>,
-        spent: Arc<Mutex<(TokenUsage, f64)>>,
+        spent: Arc<Mutex<Spent>>,
         budget: Option<Arc<Mutex<f64>>>,
     ) -> Self {
         Self {
@@ -166,8 +168,10 @@ impl ModelAccess {
             *budget.lock().unwrap() -= cost;
         }
         let mut spent = self.spent.lock().unwrap();
-        spent.0.accumulate(&answer.usage);
-        spent.1 += cost;
+        spent.tokens.accumulate(&answer.usage);
+        spent.cost_usd += cost;
+        let model = spent.by_model.entry(self.client.spec.canonical_id());
+        model.or_default().add(&Amount::of(&answer.usage, cost));
         if answer.text.trim().is_empty() {
             return Err("the search came back without an answer".into());
         }

@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Rules for everyone on a computer.** An administrator can limit the mode, the sandbox, the cost of a session, models and their addresses, commands, websites, the browser, MCP servers and plugins, in a file that users cannot change. The rules can only make things stricter, and `kestrel doctor` shows them. [How it works](README.md#rules-for-everyone-on-a-computer).
+  - They hold wherever Kestrel runs: in the terminal, editors, `kestrel serve`, the GitHub Action, and programs with the Python, Node.js and Rust SDKs. `harness.info` lists them as `administrator_rules`, and so does `administrator_rules()` in Rust.
+  - WebAssembly and the demo on the website cannot read files on the computer, so there are none.
+- **`kestrel usage` shows what Kestrel has used and cost** in the last 30 days, by model, project and day, with subagents and searches. It comes from a new log on your computer that is sent to nobody. `usage_log = false` turns it off. [How it works](README.md#settings).
+  - `/usage` in the terminal app, `kestrel repl` and editors. `usage.report` and `GET /v1/usage` in `kestrel serve`.
+  - Python: `usage_report`. Node.js: `usageReport`. Rust: `usage_report`, and `note_usage(true)` to add what your own program uses.
+  - WebAssembly keeps no log. `estimate_cost` tells what a reply cost.
 - **Answers as JSON for your scripts.** `kestrel run "…" --schema risk.json` prints only JSON that fits your JSON Schema. The model can use its tools first, and corrects an answer that does not fit. It works with every model. [How it works](https://adeyemiadekunle.github.io/kestrel/api/#answers-as-json).
   - Python and Node.js: `schema` in `prompt`, `stream_prompt` or `streamPrompt`, and the HTTP client, with the result in `answer`. Rust: `prompt_for_json` and `TurnResult::answer`.
   - `kestrel serve`: `schema` in `session.prompt`, `POST /v1/prompt` and `agent_prompt`. The GitHub Action: the input `schema`.

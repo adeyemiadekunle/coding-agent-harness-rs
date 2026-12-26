@@ -371,6 +371,11 @@ impl Server {
                 "input": { "hint": "delete <number>" },
             }),
             json!({
+                "name": "usage",
+                "description": "Show what all sessions have used and cost",
+                "input": { "hint": "<days>, 30 without a number" },
+            }),
+            json!({
                 "name": "limit",
                 "description": "Stop when this session has cost that much",
                 "input": { "hint": "<dollars>, or off" },
@@ -394,6 +399,7 @@ impl Server {
             "redo".to_string(),
             "compact".to_string(),
             "memory".to_string(),
+            "usage".to_string(),
             "limit".to_string(),
             "thinking".to_string(),
         ]);
@@ -462,6 +468,10 @@ impl Server {
                 let mode = mode.ok_or_else(|| {
                     (INVALID_PARAMS, format!("there is no mode called `{value}`"))
                 })?;
+                let rules = crate::managed::rules();
+                if rules.mode(mode) != mode {
+                    return Err((INVALID_PARAMS, rules.refuse(&format!("the mode {value}"))));
+                }
                 harness.set_permission_mode(mode);
             }
             "model" => {
@@ -536,11 +546,12 @@ impl Server {
         let (memory, limit) = (argument("/memory"), argument("/limit"));
         let thinking = argument("/thinking");
         let (rewind, rename) = (argument("/rewind"), argument("/rename"));
-        let export = argument("/export");
+        let (export, usage) = (argument("/export"), argument("/usage"));
         let own = memory.is_some()
             || rewind.is_some()
             || rename.is_some()
             || export.is_some()
+            || usage.is_some()
             || limit.is_some()
             || thinking.is_some()
             || matches!(command, "/undo" | "/redo" | "/compact" | "/fork");
@@ -553,6 +564,8 @@ impl Server {
                     _ if memory.is_some() => {
                         crate::session_commands::memory(&harness.memory, memory.unwrap_or_default())
                     }
+                    _ if usage.is_some() => crate::usage::command(usage.unwrap_or_default())
+                        .map(|said| fenced(&said, "")),
                     _ if limit.is_some() => {
                         crate::session_commands::limit(harness, limit.unwrap_or_default().trim())
                     }

@@ -343,6 +343,10 @@ impl Tool for WebSearchTool {
         let Some(query) = args.get("query").and_then(Value::as_str) else {
             return ToolOutput::err("missing required argument: query");
         };
+        let rules = crate::managed::rules();
+        if !rules.allows_web() {
+            return ToolOutput::err(rules.refuse("web search"));
+        }
         if let Err(e) = approve(ctx, "web_search", query) {
             return ToolOutput::err(e);
         }
