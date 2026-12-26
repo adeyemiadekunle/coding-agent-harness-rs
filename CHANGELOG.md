@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The model was never told which subagents are in your settings, so it only used them by chance.
+- On Linux, a background command in the sandbox, such as a development server, was ended as soon as Kestrel had answered, and so was a language server.
+  - This happened where each answer has a thread of its own, as in editors, and is fixed in all packages. macOS and Windows never had it.
 - In Rust, a subagent that a program adds comes before one of the same name in the settings.
 - In VS Code, the number on Kestrel's icon stayed there after you had answered its question.
 - In VS Code, a new chat sometimes offered no commands after `/`.

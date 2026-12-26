@@ -95,6 +95,38 @@ fn spawn_reader<R: Read + Send + 'static>(
     buf
 }
 
+/// Starts a program that goes on after the work that needed it, such as a background command.
+///
+/// The sandbox on Linux ends a program together with the thread that started it, and a turn can have
+/// a thread of its own. So one that stays for as long as Kestrel starts all of them.
+pub(crate) fn spawn_lasting(mut cmd: Command) -> io::Result<Child> {
+    type Order = (Command, mpsc::Sender<io::Result<Child>>);
+    static STARTER: Mutex<Option<mpsc::Sender<Order>>> = Mutex::new(None);
+    if !cfg!(target_os = "linux") {
+        return cmd.spawn();
+    }
+    let (tx, started) = mpsc::channel();
+    {
+        let mut starter = STARTER.lock().unwrap_or_else(|e| e.into_inner());
+        if starter.is_none() {
+            let (orders, todo) = mpsc::channel::<Order>();
+            std::thread::Builder::new()
+                .name("starter".into())
+                .spawn(move || {
+                    for (mut cmd, tx) in todo {
+                        let _ = tx.send(cmd.spawn());
+                    }
+                })?;
+            *starter = Some(orders);
+        }
+        if let Some(starter) = &*starter {
+            let _ = starter.send((cmd, tx));
+        }
+    }
+    let gone = |_| io::Error::other("the thread that starts programs is gone");
+    started.recv().map_err(gone)?
+}
+
 /// Puts the command in its own process group so the whole tree can be signalled together.
 pub fn isolate_process_group(cmd: &mut Command) {
     #[cfg(unix)]
@@ -512,6 +544,28 @@ mod tests {
         let mut c = Command::new("sh");
         c.arg("-c").arg(script);
         c
+    }
+
+    /// The sandbox asks for the same with `--die-with-parent`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lasting_program_outlives_the_thread_that_wanted_it() {
+        use std::os::unix::process::CommandExt;
+        let start = || {
+            let mut cmd = sh("sleep 0.5; exit 4");
+            // SAFETY: only a system call, which is allowed between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) {
+                        0 => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                });
+            }
+            spawn_lasting(cmd).unwrap()
+        };
+        let mut child = std::thread::spawn(start).join().unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(4));
     }
 
     #[test]
