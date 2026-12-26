@@ -104,15 +104,17 @@ test("a chat shows what is said and done, and goes on later", async (t) => {
 });
 
 test("a project behind a link has its own files", async (t) => {
-  const { cwd, connection } = await chatWith(t, (_, n) =>
+  const { cwd, asked, connection } = await chatWith(t, (_, n) =>
     n === 0 ? call("write_file", { path: "a.txt", content: "one\n" }) : { content: "Done." },
   );
+  fs.writeFileSync(path.join(cwd, "b.txt"), "");
   const link = path.join(folder(t), "link");
   // Windows lets everybody make junctions, and only some people links.
   fs.symlinkSync(cwd, link, "junction");
   const chat = new Chat(connection, link);
   await chat.start();
-  await chat.send("Write a file", []);
+  await chat.send("Write a file", [{ path: path.join(link, "b.txt") }]);
+  assert.match(asked[0].messages.at(-1).content, /See `b\.txt`/);
   const { path: file } = chat.items.find(({ kind }) => kind === "tool");
   assert.equal(placeOf(link, file)?.name, "a.txt", file);
   assert.equal(chat.change(1).path, file);
