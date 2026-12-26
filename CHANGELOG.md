@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The chat in VS Code has a new design.** The message, its files, the mode, the model and the send button are in one box that also fits a narrow panel. Steps take less room, each change is a card with its file, and you allow or deny with two buttons next to each other. An empty chat offers ways to start.
+  - It follows the colours of your theme, as before. Other editors have a chat of their own, so nothing changes in Zed and JetBrains IDEs, and neither in the other packages.
+
+### Fixed
+- In VS Code, the number on Kestrel's icon stayed there after you had answered its question.
+
 ## [0.10.0] - 2026-12-26
 
 Kestrel comes to VS Code and GitHub Actions, tries web apps in a real browser, searches the web, and works with models in your company's cloud. Sessions can be named, searched and rewound, and a spending limit stops them in time.

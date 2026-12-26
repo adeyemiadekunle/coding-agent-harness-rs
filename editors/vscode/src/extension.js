@@ -168,7 +168,8 @@ class ChatView {
 
   showBadge() {
     if (!this.view) return;
-    this.view.badge = this.chat?.isAsking ? { value: 1, tooltip: "Kestrel asks something" } : undefined;
+    // VS Code keeps showing the old number if there is none, but hides a zero.
+    this.view.badge = this.chat?.isAsking ? { value: 1, tooltip: "Kestrel asks something" } : { value: 0, tooltip: "" };
   }
 
   /** Tells the user about something while the chat is out of sight. */
@@ -488,6 +489,9 @@ async function saveFiles(cwd) {
   await Promise.all(vscode.workspace.textDocuments.filter(isOurs).map((document) => document.save()));
 }
 
+/** The mark of Kestrel, in parts, so that its wings can beat. */
+const BIRD = `<svg class="bird" viewBox="0 0 16 12" aria-hidden="true"><path class="left" d="M1 2l7 3v3.5L6 8z"/><path class="right" d="M15 2L8 5v3.5L10 8z"/><path d="M6 8l2-3 2 3-2 4z"/></svg>`;
+
 function page(source, style, script) {
   const policy = `default-src 'none'; style-src ${source}; script-src ${source}; img-src ${source} data:`;
   return `<!DOCTYPE html>
@@ -500,21 +504,32 @@ function page(source, style, script) {
 <body>
   <main id="scroll">
     <div id="notice" hidden>
-      <p>Ask about this project, or say what to change. Kestrel reads files, edits them and runs commands.</p>
-      <p>Type / for commands. Select code and choose “Add the Selection to the Chat” from its menu to ask about it.</p>
+      ${BIRD}
+      <h2>What should Kestrel do?</h2>
+      <p>It reads your files, changes them and runs commands. You decide what it may do.</p>
+      <div>
+        <button type="button" class="start">Explain this project to me</button>
+        <button type="button" class="start">Find a bug and fix it</button>
+        <button type="button" class="start">Review my changes</button>
+      </div>
+      <p>Type / for commands. To ask about some code, select it and choose “Add the Selection to the Chat” from its menu.</p>
     </div>
     <div id="log" role="log" aria-label="Chat"></div>
+    <div id="working" role="status" hidden>${BIRD}<span>Working</span></div>
   </main>
+  <button id="down" type="button" class="icon" title="Go to the end" aria-label="Go to the end" hidden></button>
   <details id="plan" hidden><summary id="plan-title"></summary><ol id="plan-steps"></ol></details>
   <div id="queue"></div>
   <form id="form">
     <div id="suggestions" role="listbox" aria-label="Commands" hidden></div>
-    <div id="attached"></div>
-    <textarea id="input" rows="2" placeholder="Ask Kestrel…" aria-label="Message"></textarea>
-    <div class="bar">
-      <button id="attach" type="button" class="second" title="Add files of the project">Add files</button>
-      <div id="options"></div>
-      <button id="action" type="submit">Send</button>
+    <div id="box">
+      <div id="attached"></div>
+      <textarea id="input" rows="1" placeholder="Ask Kestrel…" aria-label="Message"></textarea>
+      <div class="bar">
+        <button id="attach" type="button" class="icon" title="Add files of the project" aria-label="Add files of the project"></button>
+        <div id="options"></div>
+        <button id="action" type="submit"></button>
+      </div>
     </div>
   </form>
   <script type="module" src="${script}"></script>
