@@ -344,7 +344,9 @@ test("a chat works in the other folders of the window too", async (t) => {
   const chat = new Chat(connection, cwd, [other]);
   await chat.start();
   await chat.send("Read it", [{ path: file }]);
-  assert.ok(asked[0].messages.at(-1).content.includes(file), asked[0].messages.at(-1).content);
+  // The model gets paths with `/`, also on Windows.
+  const { content } = asked[0].messages.at(-1);
+  assert.ok(content.includes(file.replaceAll("\\", "/")), content);
   assert.match(JSON.stringify(asked[1].messages), /from the other folder/);
   // It is opened again without being told of them by Kestrel.
   chat.close();
