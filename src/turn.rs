@@ -20,7 +20,11 @@ struct Signal {
 
 /// Set once, when the user stops the turn it belongs to.
 #[derive(Clone, Default)]
-pub struct StopSignal(Arc<(Mutex<Signal>, Condvar)>);
+pub struct StopSignal(
+    Arc<(Mutex<Signal>, Condvar)>,
+    /// Where the work with this signal belongs in the reports, if there are any.
+    Option<crate::reports::Place>,
+);
 
 impl StopSignal {
     /// For work on this project, where one program works on several.
@@ -29,6 +33,15 @@ impl StopSignal {
         let root = root.map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
         signal.0 .0.lock().unwrap().project = root;
         signal
+    }
+
+    /// The same signal for a part of the work.
+    pub(crate) fn within(&self, place: crate::reports::Place) -> Self {
+        Self(self.0.clone(), Some(place))
+    }
+
+    pub(crate) fn place(&self) -> Option<&crate::reports::Place> {
+        self.1.as_ref()
     }
 
     pub fn stop(&self) {

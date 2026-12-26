@@ -263,6 +263,10 @@ impl Server {
                     .map(|found| json!(found))
                     .map_err(|e| (INTERNAL, e.to_string()))
             }
+            "_kestrel/earlier_messages" => {
+                let root = &self.session(params)?.view.root;
+                Ok(json!({ "messages": Session::written_before(root, "") }))
+            }
             "session/close" => {
                 let id = text(params, "sessionId")?;
                 if let Some(session) = self.sessions.lock().unwrap().remove(id) {

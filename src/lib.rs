@@ -89,6 +89,7 @@ mod project_changes;
 mod repeats;
 #[doc(hidden)]
 pub mod repl;
+pub mod reports;
 pub mod router;
 pub mod rules;
 pub mod sandbox;
@@ -105,6 +106,7 @@ pub mod suggest;
 pub mod tasks;
 #[doc(hidden)]
 pub mod text_diff;
+pub mod theme;
 pub mod tools;
 pub mod trust;
 #[doc(hidden)]

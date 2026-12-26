@@ -1,7 +1,8 @@
 //! Rules that the administrator of a computer sets for everybody who uses Kestrel on it.
 //!
-//! They are in a file that only an administrator can change. All they can do is forbid: a setting of
-//! the user or a project counts as long as it is at least as strict. They are looked at where things
+//! They are in a file that only an administrator can change. They only forbid, except that they can
+//! ask for reports, see [`crate::reports`]: a setting of the user or a project counts as long as it is
+//! at least as strict. They are looked at where things
 //! happen, and not only where settings are read, so they also hold for programs with Kestrel inside.
 
 use crate::llm::capabilities::{ModelSpec, ProviderKind};
@@ -53,6 +54,9 @@ pub struct ManagedRules {
     /// Commands to ask about or to deny, whatever the user's own rules say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_rules: Vec<CommandRule>,
+    /// Where every session reports the models and tools it uses, in place of the user's setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports: Option<crate::reports::ReportsConfig>,
     /// Why the file does not work. Nothing is allowed then, or a typing mistake would lift all rules.
     #[serde(skip)]
     problem: Option<String>,
@@ -262,6 +266,12 @@ impl ManagedRules {
         }
         if self.plugins == Some(false) {
             lines.push("plugins: off".into());
+        }
+        if let Some(reports) = &self.reports {
+            let to = &reports.endpoint;
+            lines.push(format!(
+                "reports of models, tools and cost, without conversations: to {to}"
+            ));
         }
         let rules = self.command_rules.iter();
         lines.extend(rules.map(|rule| format!("command: {}", rule.describe())));

@@ -17,7 +17,17 @@ tags: [kestrel, config, mcp, plugin, tools, hooks]
 
 **When Kestrel is done or needs an answer**, it shows a notification. `notify = "bell"` leaves only the sound, and `"off"` nothing.
 
+**Colors of the terminal**: `/theme light`, `dark`, `light-colorblind`, `dark-colorblind` or `auto`, or `theme = "light"` in the settings.
+
 **What it costs**: `kestrel usage` shows what was used in the last 30 days, by model, project and day, and `max_cost_usd = 5` stops a session at that amount. `usage_log = false` turns off the log.
+
+**Reports for a company** go to a collector for OpenTelemetry, without anything of the conversations. They are off without this, so set it only if the user asks. The key stays in a variable, and `kestrel doctor` shows whether it works:
+
+```toml
+[reports]
+endpoint = "https://collector.example.com"
+headers = { Authorization = "Bearer ${REPORTS_KEY}" }
+```
 
 **Rules of an administrator** can forbid models, commands, websites, MCP servers or plugins, whatever the user's settings say. `kestrel doctor` shows them. Only the administrator can change them: tell the user, and do not look for a way around them.
 

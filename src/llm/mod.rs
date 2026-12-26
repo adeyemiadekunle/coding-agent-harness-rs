@@ -426,24 +426,46 @@ impl LlmClient {
             let why = format!("{} cannot search the web", self.spec.canonical_id());
             return Err(LlmError::Setup(why));
         }
-        let answer = self
+        let span = crate::reports::Span::request(self, "chat");
+        let found = self
             .provider
-            .web_search(&self.spec.model, query, &self.default_headers)?;
+            .web_search(&self.spec.model, query, &self.default_headers);
         let per_search = match self.spec.original().provider {
             ProviderKind::Gemini => 0.014,
             _ => 0.01,
         };
-        let cost = self.estimate_cost_usd(&answer.usage) + per_search * f64::from(answer.searches);
-        Ok((answer, cost))
+        let found = found.map(|answer| {
+            let searches = per_search * f64::from(answer.searches);
+            let cost = self.estimate_cost_usd(&answer.usage) + searches;
+            (answer, cost)
+        });
+        if let Some(span) = span {
+            span.answered(found.as_ref().map(|(answer, cost)| (&answer.usage, *cost)));
+        }
+        found
     }
 
     /// Executes a completion request, returning `(CompletionResponse, activated_xml_fallback)`.
     pub fn complete(
         &self,
         req: &CompletionRequest,
-        mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
+        on_event: Option<&mut dyn FnMut(StreamEvent)>,
     ) -> Result<(CompletionResponse, bool), LlmError> {
         self.check_allowed()?;
+        let span = crate::reports::Span::request(self, "chat");
+        let result = self.complete_unreported(req, on_event);
+        if let Some(span) = span {
+            let used = |usage| (usage, self.estimate_cost_usd(usage));
+            span.answered(result.as_ref().map(|(resp, _)| used(&resp.usage)));
+        }
+        result
+    }
+
+    fn complete_unreported(
+        &self,
+        req: &CompletionRequest,
+        mut on_event: Option<&mut dyn FnMut(StreamEvent)>,
+    ) -> Result<(CompletionResponse, bool), LlmError> {
         let merged_req;
         let effective_req = if !self.default_headers.is_empty() || req.thinking_level.is_some() {
             let mut r = req.clone();

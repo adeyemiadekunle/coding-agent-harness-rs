@@ -69,6 +69,7 @@ class ChatView {
       case "ready":
         this.showAll();
         if (!this.chat && !this.problem) await this.open({ last: true });
+        else await this.showEarlier();
         break;
       case "send":
         await this.send(text);
@@ -122,6 +123,12 @@ class ChatView {
     const { change, ...shown } = item;
     if (item.path) shown.name = placeIn(this.chat, item.path)?.name;
     return shown;
+  }
+
+  /** For the arrow keys in the input. */
+  async showEarlier() {
+    const messages = await this.chat?.writtenBefore();
+    if (messages) this.post({ type: "earlier", messages });
   }
 
   state() {
@@ -206,6 +213,7 @@ class ChatView {
       const chat = await this.start(connection, cwd, id, title, last);
       this.chat = chat;
       this.remember();
+      this.showEarlier();
     } catch (error) {
       this.problem = { kind: "error", text: error.message, actions: error.actions ?? this.helpActions() };
     }

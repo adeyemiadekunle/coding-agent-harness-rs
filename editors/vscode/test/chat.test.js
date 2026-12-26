@@ -119,6 +119,7 @@ test("a chat shows what is said and done, and goes on later", async (t) => {
   const again = new Chat(connection, cwd);
   await again.load(chat.id, chat.title);
   assert.deepEqual(again.items.map(({ kind }) => kind), ["user", "agent"]);
+  assert.deepEqual(await again.writtenBefore(), [again.items[0].text]);
   await again.send("/undo");
   assert.match(again.items.at(-1).text, /1 file/);
   assert.equal(fs.existsSync(path.join(cwd, "a.txt")), false);

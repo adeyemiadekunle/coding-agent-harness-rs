@@ -102,10 +102,12 @@ pub(crate) struct Suggestions {
     pub max_cost_usd: Mutex<Option<f64>>,
     #[allow(clippy::type_complexity)]
     made: LazyLock<Option<Suggester>, Box<dyn FnOnce() -> Option<Suggester> + Send>>,
+    reports: crate::reports::Reports,
 }
 
 impl Suggestions {
     pub fn new(config: Option<&HarnessConfig>, root: &Path, usage_dir: Option<&Path>) -> Self {
+        let reports = crate::reports::Reports::of(config);
         let model = config.and_then(|config| config.suggestion_model.clone());
         let model = model.filter(|model| !model.trim().is_empty());
         let config = config.cloned().unwrap_or_default();
@@ -124,6 +126,7 @@ impl Suggestions {
             model,
             max_cost_usd: Mutex::default(),
             made: LazyLock::new(Box::new(make)),
+            reports,
         }
     }
 
@@ -133,6 +136,12 @@ impl Suggestions {
                 "no model is chosen for suggestions. Set suggestion_model in your settings".into(),
             )
         })?;
+        // They belong to no conversation.
+        let signal = self.reports.place("suggestions").map(|place| {
+            let signal = crate::turn::current().unwrap_or_default();
+            signal.within(place)
+        });
+        let _reported = signal.map(|signal| crate::turn::join(Some(signal)));
         made.suggest(cursor, *self.max_cost_usd.lock().unwrap())
     }
 }
@@ -257,6 +266,16 @@ impl Suggester {
         if way == Way::Chat {
             return self.ask_in_chat(cursor);
         }
+        let span = crate::reports::Span::request(&self.client, "text_completion");
+        let answer = self.ask_to_fill(way, cursor);
+        if let Some(span) = span {
+            let used = |usage| (usage, self.client.estimate_cost_usd(usage));
+            span.answered(answer.as_ref().map(|(_, usage)| used(usage)));
+        }
+        answer
+    }
+
+    fn ask_to_fill(&self, way: Way, cursor: &Cursor) -> Result<(String, TokenUsage), LlmError> {
         let spec = &self.client.spec;
         let base = self.base_url.as_str();
         let host = base.strip_suffix("/v1").unwrap_or(base);

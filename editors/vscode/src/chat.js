@@ -89,6 +89,12 @@ class Chat extends EventEmitter {
     return (await this.connection.request("_kestrel/suggest", params)).text;
   }
 
+  /** What the user wrote in this project before, the latest last. An older Kestrel does not know. */
+  async writtenBefore() {
+    const params = { sessionId: this.id };
+    return (await this.connection.request("_kestrel/earlier_messages", params).catch(() => ({}))).messages ?? [];
+  }
+
   close() {
     this.connection.off("update", this._onUpdate);
     this.connection.off("taskEnded", this._onTaskEnd);

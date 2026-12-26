@@ -123,6 +123,28 @@ impl ToolGate {
         &self,
         name: &str,
         tool: Option<Arc<dyn Tool>>,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> GatedOutput {
+        let Some(mut span) = crate::reports::Span::tool(name, tool.is_some()) else {
+            return self.execute_unreported(name, tool, args, ctx);
+        };
+        let signal = crate::turn::current().map(|signal| signal.within(span.place()));
+        let _within = crate::turn::join(signal);
+        let done = self.execute_unreported(name, tool, args, ctx);
+        if done.output.is_error {
+            span.fail(match crate::turn::stopped() {
+                true => "stopped",
+                false => "tool_error",
+            });
+        }
+        done
+    }
+
+    fn execute_unreported(
+        &self,
+        name: &str,
+        tool: Option<Arc<dyn Tool>>,
         mut args: Value,
         ctx: &ToolContext,
     ) -> GatedOutput {

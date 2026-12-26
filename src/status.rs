@@ -138,7 +138,7 @@ pub(crate) fn styled(text: String, to_stdout: bool) -> String {
         false => std::io::stderr().is_terminal(),
     };
     match has_colors(is_terminal) {
-        true => text,
+        true => crate::theme::styled(text),
         false => without_styles(&text),
     }
 }

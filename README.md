@@ -77,6 +77,8 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `Esc` while it works | Stop. Finished edits stay |
 | `Ctrl+J` or `Alt+Enter` | Start a new line |
 | `Tab` after `/…` or `@…` | Complete a command or the name of a file |
+| `↑` and `↓` | Go through your earlier messages, from version 0.11.0 on also those of other sessions in the project |
+| `Ctrl+R` | Search them. `Enter` puts the chosen one into the input box, from version 0.11.0 on |
 | `Ctrl+C` | Stop, then clear the input, then quit |
 | `Ctrl+O` | Show the commands that ran, and their output, in full |
 | `Ctrl+V` | Attach the image in the clipboard. You can also drop an image file on the terminal, or use `/image <file>` |
@@ -92,6 +94,7 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `/mode <mode>` | Change what Kestrel may do |
 | `/add-dir <folder>` | [Work in another folder too](#work-in-several-folders), or list those you added, from version 0.11.0 on |
 | `/limit <dollars>` | Stop when this session has cost that much; `/limit off` removes the limit |
+| `/theme`, `/theme <name>` | List the [colors](#colors), or change them, from version 0.11.0 on |
 | `/usage`, `/usage <days>` | Show what all sessions on this computer have used and cost |
 | `/thinking <level>` | How much the model thinks: `low`, `medium`, `high`, `xhigh`, `max`, or `default` for what your settings say |
 | `/plan`, `/diff`, `/tokens` | Show the plan, the changes, or the use of tokens, also while it works. From version 0.11.0 on, `/tokens` also shows what fills the context |
@@ -112,6 +115,19 @@ When Kestrel asks for approval, `y` allows it once, `a` for this session, `s` sa
 `!<command>` runs as in your own terminal: without the sandbox, without a question, and with your keys. It cannot ask you anything while it runs, and `/undo` does not take back what it does. Kestrel hides the keys it knows from the model.
 
 `/rewind`, `/fork`, `/rename`, `/export`, `/edit`, `kestrel sessions search` and `!<command>` are new in version 0.10.0.
+
+### Colors
+
+From version 0.11.0 on, Kestrel uses darker colors on a light background. It asks your terminal which one it has. Choose one yourself with `/theme <name>`, or `theme = "light"` in your settings:
+
+| | |
+|---|---|
+| `auto` | Goes by your terminal, as without the setting |
+| `dark` | The colors of your terminal, as in older versions |
+| `light` | Darker ones |
+| `dark-colorblind`, `light-colorblind` | Blue and orange instead of green and red |
+
+On Windows, and in `kestrel repl` and `kestrel run`, Kestrel does not ask the terminal, so choose `light` there if your background is. `NO_COLOR=1` turns all colors off.
 
 ### Work in several folders
 
@@ -322,6 +338,7 @@ action = "deny"                        # or "ask"
 - With `models`, requests only go to the companies' own addresses and those in `base_urls`. For Ollama and other local models, name them, such as `ollama/*`.
 - `web_hosts` limits which websites can be opened. Kestrel still asks the user about each, unless the user allowed it.
 - An empty list, such as `mcp_servers = []`, allows none.
+- From version 0.11.0 on, a `[reports]` section sends [reports](#reports-for-your-company) to a collector of your company, instead of the one in the user's settings. This is the only thing here that does not make Kestrel stricter, and users are told about it at each start.
 - If the file has a mistake, Kestrel does not start, so that a typing mistake does not lift the rules.
 - `kestrel doctor` shows the rules. They count from the next start on, also in editors, for `kestrel serve`, and for programs that use one of the SDKs.
 
@@ -367,6 +384,30 @@ kestrel usage --json          # for a script or a spreadsheet
 ```
 
 This comes from a log on your computer, which is sent to nobody. It starts with version 0.10.0, and has numbers, the names of the models and the folders of the projects, but nothing of the conversations. `usage_log = false` turns it off. `kestrel eval` is not in it.
+
+### Reports for your company
+
+From version 0.11.0 on, Kestrel can report its work to systems such as Grafana, Datadog, Honeycomb or your own collector, in the format of [OpenTelemetry](https://opentelemetry.io). This is off until you set an address in your settings:
+
+```toml
+[reports]
+endpoint = "https://collector.example.com"     # `/v1/traces` is added to it
+headers = { Authorization = "Bearer ${REPORTS_KEY}" }
+attributes = { team = "payments" }             # added to every report
+```
+
+`${REPORTS_KEY}` stands for the value of that variable. The collector has to take OTLP over HTTP as JSON. `kestrel doctor` sends an empty report to see whether it does.
+
+Each turn is a trace, with a span for each request to a model, each tool and each subagent:
+
+- **In a report**: the names of the model, its company and the tool, times, tokens, the estimated cost as `kestrel.cost_usd`, the mode, how it ended, and the ID of the session. This includes the names of your own tools and MCP servers.
+- **Never in a report**: what you, the model or a tool said, commands, file names, the project, error messages, or who you are. Add that yourself with `attributes` if you want it, as in `"user.name" = "${USER}"`.
+
+No work waits for a report. Those that cannot be delivered are tried again while Kestrel runs, and are then lost. For exact bills, use the figures of your provider.
+
+An administrator can set the same `[reports]` in the [rules for everyone on a computer](#rules-for-everyone-on-a-computer). They then count instead of yours, and Kestrel says so at each start.
+
+### Websites and rules for the model
 
 With `web = true`, Kestrel asks before it opens a website, because an address can carry text from your project. You can allow one page, the website for this session, or the website from now on. When nobody can answer, as in a script, it only opens those in `web_hosts`; `"*.python.org"` includes all names below it, and `"*"` allows every website.
 

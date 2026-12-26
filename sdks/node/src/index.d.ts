@@ -81,6 +81,8 @@ export interface HarnessInfo {
   workspace: string;
   /** What the administrator of the computer allows and forbids, one line for each rule. */
   administrator_rules: string[];
+  /** Where the user or the administrator has reports sent. Missing before Kestrel 0.11.0. */
+  reports_to?: string | null;
 }
 
 export interface UsageAmount {

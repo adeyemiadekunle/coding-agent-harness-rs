@@ -49,6 +49,9 @@ stream = true
 # How you learn that Kestrel is done or needs an answer while you do something else: "desktop" is a
 # notification and the sound of the terminal, "bell" only the sound, "off" nothing (default "desktop")
 # notify = "bell"
+# The colors of the terminal: "auto" goes by its background, "light", "dark", "light-colorblind" or
+# "dark-colorblind" (default "auto"). Also /theme
+# theme = "light"
 # Ask GitHub once a day whether there is a newer Kestrel, and say so when you open it in a terminal
 # (default false). `kestrel update` looks at once
 # update_check = true

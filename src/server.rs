@@ -334,6 +334,7 @@ struct SharedRpcState {
     session_id: String,
     model: String,
     permission_mode: String,
+    reports_to: Option<String>,
     policy: WorkspacePolicy,
     skills: Arc<SkillManager>,
     plugins: Arc<PluginManager>,
@@ -350,6 +351,8 @@ impl SharedRpcState {
             session_id: harness.session.id.clone(),
             model: harness.client.spec.canonical_id(),
             permission_mode: harness.policy.mode.as_str().to_string(),
+            reports_to: crate::reports::settings(harness.harness_config.as_deref())
+                .map(|reports| reports.endpoint.clone()),
             policy: harness.policy.clone(),
             skills: harness.skills.clone(),
             plugins: harness.plugins.clone(),
@@ -527,6 +530,7 @@ fn answer_shared_rpc(state: &SharedRpcState, method: &str, params: &Value) -> Rp
             "permission_mode": state.permission_mode,
             "workspace": state.policy.workspace_root,
             "administrator_rules": crate::managed::rules().lines(),
+            "reports_to": state.reports_to,
         }),
         "skills.list" => {
             let query = text(params, "query");

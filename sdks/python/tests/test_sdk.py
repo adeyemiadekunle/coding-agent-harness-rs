@@ -335,6 +335,7 @@ for line in sys.stdin:
                 self.assertEqual(used["total"]["requests"], len(asked))
                 self.assertEqual(used["by_model"][0]["name"], "openai/gpt-6.2-sol")
                 self.assertEqual(client.info()["administrator_rules"], [])
+                self.assertIsNone(client.info()["reports_to"])
                 self.assertEqual(client.sessions(), [])
                 copy = client.fork()
                 back = client.rewind(1)

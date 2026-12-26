@@ -36,6 +36,8 @@ const questions = new Map();
 const saved = editor.getState() ?? {};
 /** Earlier messages, for the arrow keys. */
 const said = saved.said ?? [];
+/** The same of other chats, and of the terminal. */
+let earlier = [];
 let recalled = said.length;
 let chosen = 0;
 
@@ -375,13 +377,18 @@ function complete(name) {
   fit();
 }
 
+const recalledText = () => (recalled < 0 ? earlier.at(recalled) : said[recalled]);
+
 function recall(step) {
   const next = recalled + step;
-  if (next < 0 || next > said.length) return;
+  if (next < -earlier.length || next > said.length) return;
   recalled = next;
-  input.value = said[recalled] ?? "";
+  input.value = recalledText() ?? "";
   fit();
 }
+
+/** Whether the arrows have nowhere to go in the text, so that the next one is meant. */
+const isOneLineOfBefore = () => input.value === recalledText() && !input.value.includes("\n");
 
 room.addEventListener("click", () => openContext(context.hidden));
 at("compact").addEventListener("click", () => {
@@ -438,9 +445,11 @@ input.addEventListener("keydown", (event) => {
     // Up to the question
     handled();
     [...dock.querySelectorAll("button")].at(-1).focus();
-  } else if (has("ArrowUp") && input.selectionStart === 0 && input.selectionEnd === 0) {
+  } else if (has("ArrowUp") && ((input.selectionStart === 0 && input.selectionEnd === 0) || isOneLineOfBefore())) {
+    handled();
     recall(-1);
   } else if (has("ArrowDown") && input.selectionStart === input.value.length && recalled < said.length) {
+    handled();
     recall(1);
   }
 });
@@ -499,6 +508,9 @@ window.addEventListener("message", ({ data }) => {
         state = data.state ?? state;
         if (data.state) showState();
       });
+      break;
+    case "earlier":
+      earlier = data.messages.filter((text) => !said.includes(text));
       break;
     case "restore":
       input.value = [data.text, input.value].filter(Boolean).join("\n\n");

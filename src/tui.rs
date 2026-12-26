@@ -10,6 +10,7 @@ use crate::policy::{
 use crate::session::{Said, Session};
 use crate::session_commands::Watch;
 use crate::status::{self, Activity};
+use crate::theme::Theme;
 use crate::turn::TurnControl;
 use anyhow::Result;
 use crossterm::event::{
@@ -266,6 +267,13 @@ pub struct KeyPrompt {
     checking: Option<(String, Receiver<KeyCheck>)>,
 }
 
+/// The search for something that the user wrote before.
+#[derive(Default)]
+struct Recall {
+    words: String,
+    row: usize,
+}
+
 /// A question of the model, which the user is about to answer.
 pub struct OpenQuestion {
     request: QuestionRequest,
@@ -364,6 +372,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/rename", "Give this session a name: /rename <name>"),
     ("/export", "Write the conversation to a Markdown file"),
     ("/edit", "Write the message in your editor, as with Ctrl+G"),
+    ("/theme", "Change the colors: /theme <name>, such as light"),
     (
         "/memory",
         "Show what Kestrel remembers; /memory delete <number>",
@@ -458,8 +467,15 @@ pub struct TuiApp {
     pub tick: usize,
     pub input: String,
     pub cursor: usize,
+    /// What the user wrote in this session.
     pub history: Vec<String>,
+    /// The same of the other sessions of this project, and where it comes from once it is read.
+    older: Vec<String>,
+    coming_older: Option<Receiver<Vec<String>>>,
+    /// Which one of both together is in the input box.
     pub history_idx: Option<usize>,
+    /// The search for an earlier message, if it is open.
+    recall: Option<Recall>,
     pub chat: Vec<ChatEntry>,
     pub streaming_text: String,
     pub streaming_thinking: String,
@@ -471,6 +487,8 @@ pub struct TuiApp {
     pub total_cost_usd: f64,
     max_cost_usd: Option<f64>,
     no_color: bool,
+    /// Whether the terminal said that its background is light.
+    is_light: bool,
     /// Puts a text into the clipboard. Tests must not use the real one.
     copy: fn(&str) -> Result<Option<&'static str>, String>,
     watch: Watch,
@@ -552,6 +570,7 @@ impl TuiApp {
             && self.pending_question.is_none()
             && !self.show_model_picker
             && !self.show_command_palette
+            && self.recall.is_none()
             && self.key_prompt.is_none()
     }
 
@@ -723,21 +742,102 @@ impl TuiApp {
     }
 
     fn show_history(&mut self, back: bool) {
+        let count = self.older.len() + self.history.len();
         let at = match (self.history_idx, back) {
-            (None, true) if !self.history.is_empty() => {
+            (None, true) if count > 0 => {
                 self.draft = Some(self.input.clone());
-                Some(self.history.len() - 1)
+                Some(count - 1)
             }
             (None, _) => return,
             (Some(at), true) => Some(at.saturating_sub(1)),
-            (Some(at), false) => Some(at + 1).filter(|at| *at < self.history.len()),
+            (Some(at), false) => Some(at + 1).filter(|at| *at < count),
         };
         self.history_idx = at;
         self.input = match at {
-            Some(at) => self.history[at].clone(),
+            Some(at) => self.said().nth(at).cloned().unwrap_or_default(),
             None => self.draft.take().unwrap_or_default(),
         };
         self.cursor = self.input.len();
+    }
+
+    /// What the user wrote in this project, the latest last.
+    fn said(&self) -> impl DoubleEndedIterator<Item = &String> {
+        self.older.iter().chain(&self.history)
+    }
+
+    /// Reads the messages of the other sessions, which can take a moment if there are many.
+    fn read_older(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let (root, id) = (self.workspace.clone(), self.session_id.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Session::written_before(&root, &id));
+        });
+        self.older.clear();
+        self.coming_older = Some(rx);
+    }
+
+    /// Takes the messages of the other sessions once they are there, and says whether they are.
+    fn poll_older(&mut self) -> bool {
+        let Some(Ok(older)) = self.coming_older.as_ref().map(Receiver::try_recv) else {
+            return false;
+        };
+        self.coming_older = None;
+        // The user can be looking at one of this session already.
+        self.history_idx = self.history_idx.map(|at| at + older.len());
+        self.older = older;
+        true
+    }
+
+    /// The messages that have all the words of the search, the latest first and each once.
+    fn recalled(&self) -> Vec<&String> {
+        let words = self.recall.as_ref().map_or("", |recall| &recall.words);
+        let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut found: Vec<&String> = self.said().rev().collect();
+        found.retain(|text| {
+            let lower = text.to_lowercase();
+            words.iter().all(|word| lower.contains(word)) && seen.insert(text.as_str())
+        });
+        found
+    }
+
+    fn render_recall(&self, f: &mut Frame, recall: &Recall) {
+        let area = centered_rect(76, 70, f.area());
+        f.render_widget(Clear, area);
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(5)])
+            .split(area);
+        let words = Paragraph::new(format!("Search: {}", recall.words)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(" Earlier messages (Up/Down + Enter, Esc to close) "),
+        );
+        f.render_widget(words, parts[0]);
+        let found = self.recalled();
+        let width = usize::from(area.width).saturating_sub(4);
+        let rows = found.iter().enumerate().map(|(i, text)| {
+            let is_chosen = i == recall.row;
+            let mark = if is_chosen { "▶ " } else { "  " };
+            let style = match is_chosen {
+                true => Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+                false => Style::default(),
+            };
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let row = status::fit(&text, width.saturating_sub(2));
+            ListItem::new(format!("{mark}{row}")).style(style)
+        });
+        let title = match &self.coming_older {
+            Some(_) => format!(" {} message(s), reading more ", found.len()),
+            None => format!(" {} message(s) ", found.len()),
+        };
+        let list = List::new(rows.collect::<Vec<_>>())
+            .block(Block::default().borders(Borders::ALL).title(title));
+        self.render_list(f, list, recall.row, parts[1]);
     }
 
     /// The part of the text that a suggestion replaces: a command, or a file after `@`.
@@ -852,12 +952,15 @@ impl TuiApp {
             let _ = request.reply_tx.send(ApprovalDecision::Deny);
         }
         self.pending_question = None;
-        let is_box_open =
-            self.key_prompt.is_some() || self.show_model_picker || self.show_command_palette;
+        let is_box_open = self.key_prompt.is_some()
+            || self.show_model_picker
+            || self.show_command_palette
+            || self.recall.is_some();
         if is_box_open {
             self.key_prompt = None;
             self.show_model_picker = false;
             self.show_command_palette = false;
+            self.recall = None;
         } else if self.busy && !self.stopping {
             self.stop_turn();
         } else if !self.input.is_empty() {
@@ -932,7 +1035,10 @@ impl TuiApp {
             input: String::new(),
             cursor: 0,
             history: Vec::new(),
+            older: Vec::new(),
+            coming_older: None,
             history_idx: None,
+            recall: None,
             chat: Vec::new(),
             streaming_text: String::new(),
             streaming_thinking: String::new(),
@@ -945,6 +1051,7 @@ impl TuiApp {
             total_cost_usd: harness.session.total_cost_usd,
             max_cost_usd: harness.config.max_cost_usd,
             no_color: crate::status::no_color(),
+            is_light: false,
             copy: crate::clipboard::copy,
             watch: Watch::new(harness),
             running_bg_tasks: harness.tasks.running_count(),
@@ -1076,6 +1183,7 @@ impl TuiApp {
         self.total_out_tokens = harness.session.total_usage.output_tokens;
         self.total_cost_usd = harness.session.total_cost_usd;
         self.show_earlier(&harness.session);
+        self.read_older();
     }
 
     /// Puts what was written in the editor into the input box.
@@ -1543,6 +1651,13 @@ impl TuiApp {
                 }
                 (cell.fg, cell.bg) = (Color::Reset, Color::Reset);
             }
+            return;
+        }
+        let theme = crate::theme::chosen().on(self.is_light);
+        if theme != Theme::Dark {
+            for cell in &mut f.buffer_mut().content {
+                (cell.fg, cell.bg) = theme.cell(cell.fg, cell.bg);
+            }
         }
     }
 
@@ -1727,6 +1842,7 @@ impl TuiApp {
             Line::from("F2 / Ctrl+P : Model Picker"),
             Line::from("F3 / Ctrl+K : Skills & Commands"),
             Line::from("Ctrl+O : Commands in full"),
+            Line::from("Ctrl+R : Earlier messages"),
             Line::from("Ctrl+V / /image : Attach an image"),
             Line::from("/undo /quit : Undo / Exit"),
             Line::from(format!("Workspace: {}", self.workspace_display)),
@@ -1820,6 +1936,10 @@ impl TuiApp {
                     .title(format!(" {} model(s) ", filtered.len())),
             );
             self.render_list(f, list_widget, self.model_picker_idx, modal_chunks[1]);
+        }
+
+        if let Some(recall) = &self.recall {
+            self.render_recall(f, recall);
         }
 
         if let Some(p) = &self.key_prompt {
@@ -2148,6 +2268,13 @@ fn run_tui_loop(
         let _ = news_tx.lock().unwrap().send(task.news());
     });
     let mut app = TuiApp::from_harness(&harness, config, show_thinking);
+    if !app.no_color {
+        // Also with a theme that does not need it, as the user may go back to `auto`.
+        let answer = crate::theme::look();
+        app.is_light = answer.is_light.unwrap_or(false);
+        app.insert_text(&answer.typed);
+    }
+    app.read_older();
     let mut harness_slot: Option<AgentHarness> = Some(harness);
     let mut worker_rx: Option<Receiver<WorkerMsg>> = None;
 
@@ -2281,6 +2408,7 @@ fn run_tui_loop(
             .is_some_and(|p| p.checking.is_some());
         poll_key_check(&mut app, &mut harness_slot);
         changed |= is_checking || app.poll_files() || app.poll_tasks();
+        changed |= app.poll_older();
         // A running turn shows how long it takes. Otherwise the screen stays as it is.
         if changed || app.busy && drawn.elapsed() > Duration::from_millis(200) {
             if app.busy {
@@ -2637,6 +2765,51 @@ fn handle_key(
         return;
     }
 
+    if let Some(recall) = &app.recall {
+        let row = recall.row;
+        let mut search = |change: &dyn Fn(&mut String)| {
+            if let Some(recall) = &mut app.recall {
+                change(&mut recall.words);
+                recall.row = 0;
+            }
+        };
+        match key.code {
+            KeyCode::Esc => app.recall = None,
+            // Pressed again, it goes on to the one before, as in a shell.
+            KeyCode::Char('r') if control => {
+                let len = app.recalled().len();
+                app.recall.as_mut().unwrap().row = moved(row, KeyCode::Down, len);
+            }
+            KeyCode::Char('u') if control => search(&String::clear),
+            KeyCode::Char(_) if control => {}
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                let len = app.recalled().len();
+                app.recall.as_mut().unwrap().row = moved(row, key.code, len);
+            }
+            KeyCode::Backspace => search(&|words| {
+                words.pop();
+            }),
+            KeyCode::Char(c) => search(&|words| words.push(c)),
+            KeyCode::Enter => {
+                let chosen = app.recalled().get(row).map(|text| text.to_string());
+                app.recall = None;
+                if let Some(text) = chosen {
+                    // As with the arrow keys, which also lead back to what was being written.
+                    let at = app.said().rev().position(|said| *said == text);
+                    let count = app.said().count();
+                    if app.history_idx.is_none() {
+                        app.draft = Some(app.input.clone());
+                    }
+                    app.history_idx = at.map(|from_end| count - 1 - from_end);
+                    app.input = text;
+                    app.cursor = app.input.len();
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     if app.show_command_palette {
         match key.code {
             KeyCode::Esc => {
@@ -2703,6 +2876,10 @@ fn handle_key(
 
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
+        KeyCode::Char('r') if control => {
+            app.list_offset.set(0);
+            app.recall = Some(Recall::default());
+        }
         KeyCode::F(2) => {
             app.catalog = config.all_models();
             app.model_filter.clear();
@@ -2823,7 +3000,7 @@ fn handle_key(
             match line.split_whitespace().next().unwrap_or("") {
                 "/quit" | "/exit" => app.should_quit = true,
                 "/stop" => app.stop_turn(),
-                "/model" | "/help" | "/image" | "/copy" | "/edit" => {
+                "/model" | "/help" | "/image" | "/copy" | "/edit" | "/theme" => {
                     handle_tui_slash(app, &line, harness_slot, config);
                 }
                 command @ ("/plan" | "/diff" | "/tokens" | "/usage" | "/tasks" | "/memory"
@@ -2971,9 +3148,16 @@ fn handle_tui_slash(
                 help.push_str(&format!("  {name:<11} {what}\n"));
             }
             help.push_str(
-                "Keys: Ctrl+J or Alt+Enter (new line), Tab (complete a /command or @file), Up/Down (earlier messages), Ctrl+G (write in your editor), Ctrl+V (image from the clipboard), F2/Ctrl+P (models), F3/Ctrl+K (skills and commands), F4 (thinking), Ctrl+O (commands and their output in full), Ctrl+C (stop, clear, then quit).\n!<command> runs a command yourself, without the sandbox, and the model sees its output.\nWhile the model works: Enter (steer), Tab (queue), Esc (stop).",
+                "Keys: Ctrl+J or Alt+Enter (new line), Tab (complete a /command or @file), Up/Down (earlier messages), Ctrl+R (search them), Ctrl+G (write in your editor), Ctrl+V (image from the clipboard), F2/Ctrl+P (models), F3/Ctrl+K (skills and commands), F4 (thinking), Ctrl+O (commands and their output in full), Ctrl+C (stop, clear, then quit).\n!<command> runs a command yourself, without the sandbox, and the model sees its output.\nWhile the model works: Enter (steer), Tab (queue), Esc (stop).",
             );
             app.chat.push(ChatEntry::System(help));
+        }
+        "/theme" => {
+            let said = crate::repl::change_theme(harness_slot.as_ref(), config, arg);
+            app.chat.push(match said {
+                Ok(said) => ChatEntry::System(said),
+                Err(e) => ChatEntry::Error(format!("{e:#}")),
+            });
         }
         "/copy" => {
             let replies = app.chat.iter().rev();
@@ -3628,6 +3812,75 @@ mod tests {
     }
 
     #[test]
+    fn messages_of_other_sessions_can_be_written_again() {
+        let tmp = TempDir::new().unwrap();
+        for (id, texts) in [
+            ("one", &["Fix the parser", "And the\nlexer"][..]),
+            ("two", &["Write docs", "Fix the parser"]),
+        ] {
+            let mut session = Session::new("mock://echo", tmp.path().into());
+            session.id = id.into();
+            for text in texts {
+                let message = crate::llm::types::Message::user(*text);
+                session.messages.push(message);
+            }
+            session.save().unwrap();
+            // Their order is that of their files.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let before = |but| Session::written_before(tmp.path(), but);
+        let (lexer, docs, parser) = ("And the\nlexer", "Write docs", "Fix the parser");
+        assert_eq!(before(""), [lexer, docs, parser]);
+        assert_eq!(before("two"), [parser, lexer]);
+
+        let (mut app, mut slot, mut config) = idle_app(&tmp);
+        app.workspace = tmp.path().into();
+        let mut key = |app: &mut TuiApp, code, modifiers| {
+            let event = KeyEvent::new(code, modifiers);
+            handle_key(app, event, &mut slot, &mut None, &mut config);
+        };
+        let (none, ctrl) = (KeyModifiers::NONE, KeyModifiers::CONTROL);
+        app.history.push("new".into());
+        app.read_older();
+        app.insert_text("draft");
+        // What comes while the user looks at a message does not change which one that is.
+        key(&mut app, KeyCode::Up, none);
+        while !app.poll_older() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.input, "new");
+        for expected in [parser, docs, lexer, lexer] {
+            // At the first line, and thus not a step within the message.
+            app.cursor = 0;
+            key(&mut app, KeyCode::Up, none);
+            assert_eq!(app.input, expected);
+        }
+        for _ in 0..4 {
+            key(&mut app, KeyCode::Down, none);
+        }
+        assert_eq!(app.input, "draft");
+
+        key(&mut app, KeyCode::Char('r'), ctrl);
+        let shown = screen(&app);
+        assert!(shown.contains("4 message(s)") && shown.contains("And the lexer"));
+        for c in "THE pars".chars() {
+            key(&mut app, KeyCode::Char(c), none);
+        }
+        assert!(screen(&app).contains("1 message(s)"));
+        key(&mut app, KeyCode::Esc, none);
+        assert_eq!(app.input, "draft");
+        key(&mut app, KeyCode::Char('r'), ctrl);
+        key(&mut app, KeyCode::Char('r'), ctrl);
+        key(&mut app, KeyCode::Enter, none);
+        assert!(app.recall.is_none() && !app.busy);
+        assert_eq!(app.input, parser);
+        for expected in ["new", "draft"] {
+            key(&mut app, KeyCode::Down, none);
+            assert_eq!(app.input, expected);
+        }
+    }
+
+    #[test]
     fn the_user_can_go_back_and_write_elsewhere() {
         let tmp = TempDir::new().unwrap();
         let (mut app, mut slot, mut config) = idle_app(&tmp);
@@ -3760,6 +4013,23 @@ mod tests {
         assert_eq!(colors(&app, "short"), [Color::Reset]);
         let wrapped = colors(&app, "wrong");
         assert!(wrapped.len() > 2 && wrapped.iter().all(|c| *c == Color::Red));
+        // The same places in the colors of a light terminal, which asks for no more than that.
+        let (fg, _) = Theme::Light.cell(Color::Red, Color::Reset);
+        app.is_light = true;
+        assert!(colors(&app, "wrong").iter().all(|c| *c == fg));
+        assert_eq!(colors(&app, "KESTREL"), [Color::Indexed(231)]);
+        let mut config = HarnessConfig::default();
+        let mut run = |app: &mut TuiApp, line| {
+            handle_tui_slash(app, line, &mut None, &mut config);
+            screen(app)
+        };
+        assert!(run(&mut app, "/theme").contains("The theme is auto."));
+        assert!(run(&mut app, "/theme pink").contains("[err] there is no theme `pink`"));
+        assert!(run(&mut app, "/theme dark").contains("The theme is dark now."));
+        app.chat.truncate(2);
+        assert!(colors(&app, "wrong").iter().all(|c| *c == Color::Red));
+        run(&mut app, "/theme auto");
+        assert_eq!(config.theme, Theme::Auto);
         app.no_color = true;
         let plain = drawn(&app, 120);
         assert!(plain

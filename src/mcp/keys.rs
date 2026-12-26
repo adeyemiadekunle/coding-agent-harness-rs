@@ -24,15 +24,25 @@ pub struct LoginOptions {
     pub no_browser: bool,
 }
 
-/// Replaces each `${NAME}` with the value of that variable, and says whether there was one.
-fn fill_in(text: &str) -> Result<(String, bool)> {
+/// Replaces each `${NAME}` with the value of that variable, and says whether there was one. The
+/// values are kept secret from then on.
+pub(crate) fn fill_in(text: &str) -> Result<(String, bool)> {
+    fill_in_by(text, crate::secrets::register)
+}
+
+/// The same for values that are no secrets, such as the name of the user.
+pub(crate) fn fill_in_open(text: &str) -> Result<String> {
+    Ok(fill_in_by(text, |_| ())?.0)
+}
+
+fn fill_in_by(text: &str, note: impl Fn(&str)) -> Result<(String, bool)> {
     let mut out = String::new();
     let mut rest = text;
     let mut found = false;
     while let Some((before, after)) = rest.split_once("${") {
         let (name, after) = after.split_once('}').context("a `${` has no `}`")?;
         let value = get_env_var(name).with_context(|| format!("the variable {name} is not set"))?;
-        crate::secrets::register(&value);
+        note(&value);
         out.push_str(before);
         out.push_str(&value);
         rest = after;

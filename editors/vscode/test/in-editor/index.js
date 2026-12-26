@@ -91,6 +91,9 @@ exports.run = async () => {
   await vscode.commands.executeCommand("kestrel.newChat");
   assert.notEqual(view.chat.id, chat.id);
   assert.equal(view.chat.items.length, 0);
+  // The arrow keys bring these back.
+  const isEarlier = ({ type, messages }) => type === "earlier" && messages.some((text) => text.startsWith("Change it"));
+  await until("the earlier messages", () => posted.some(isEarlier));
 
   // Without the program, it says what to do.
   const settings = vscode.workspace.getConfiguration("kestrel");

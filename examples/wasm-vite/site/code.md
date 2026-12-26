@@ -66,6 +66,8 @@ From version 0.11.0 on, `suggest(&cursor)` suggests code at the cursor of an edi
 
 From version 0.11.0 on, `.folder("../api")` on the builder lets a session [work in another folder too](../docs/#work-in-several-folders), and `add_folder` adds one between prompts. `on_task_end(|task| …)` tells you when a background command of the model has ended.
 
+From version 0.11.0 on, your program can [report its work](../docs/#reports-for-your-company) to the OpenTelemetry collector of your company, without anything of the conversations. This is a setting, and `ReportsConfig` in the code. `Session::written_before(folder, "")` gives what the user wrote in all sessions of a project, for an input box with a history.
+
 [docs.rs](https://docs.rs/kestrel-sdk) describes everything else.
 
 ## Browsers (WebAssembly)
