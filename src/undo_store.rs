@@ -271,7 +271,7 @@ pub(crate) fn save(dir: &Path, turns: &[TurnCheckpoint], undone: &[UndoneTurn]) 
 }
 
 /// What was saved for a session. Fails if anything about it is not as it was written.
-pub(crate) fn load(dir: &Path, root: &Path) -> Result<(Vec<TurnCheckpoint>, Vec<UndoneTurn>)> {
+pub(crate) fn load(dir: &Path, roots: &[&Path]) -> Result<(Vec<TurnCheckpoint>, Vec<UndoneTurn>)> {
     let index = match std::fs::read(dir.join(INDEX)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         index => index?,
@@ -290,8 +290,8 @@ pub(crate) fn load(dir: &Path, root: &Path) -> Result<(Vec<TurnCheckpoint>, Vec<
     let inside = |path: &PathBuf| -> Result<()> {
         let is_plain = !path.components().any(|part| part == Component::ParentDir);
         ensure!(
-            path.starts_with(root) && is_plain,
-            "a file is not in the project"
+            roots.iter().any(|root| path.starts_with(root)) && is_plain,
+            "a file is neither in the project nor in a folder that was added to it"
         );
         Ok(())
     };
@@ -404,7 +404,7 @@ mod tests {
             turn(&root, &[("new", half), ("small", 3)]),
         ];
         save(&dir, &turns, &[]).unwrap();
-        let (found, _) = load(&dir, &root).unwrap();
+        let (found, _) = load(&dir, &[&root]).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].snapshots.len(), 2);
         // Of the last one, what fits, and a note about the rest.
@@ -414,7 +414,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        let (found, _) = load(&dir, &root).unwrap();
+        let (found, _) = load(&dir, &[&root]).unwrap();
         assert!(found[0].snapshots.contains_key(&root.join("small")));
         assert_eq!(found[0].not_undone[&root.join("big")], NotUndone::TooLarge);
         // Contents that nothing needs any more are gone.
@@ -426,11 +426,11 @@ mod tests {
             let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
             assert_eq!((mode(&dir), mode(&dir.join(INDEX))), (0o700, 0o600));
         }
-        assert!(load(&dir, &base.path().join("other")).is_err());
+        assert!(load(&dir, &[&base.path().join("other")]).is_err());
         let content = std::fs::read_dir(&dir).unwrap().flatten();
         let content = content.map(|e| e.path()).find(|p| !p.ends_with(INDEX));
         std::fs::write(content.unwrap(), "forged").unwrap();
-        assert!(load(&dir, &root).is_err());
+        assert!(load(&dir, &[&root]).is_err());
 
         save(&dir, &[], &[]).unwrap();
         assert!(!dir.exists());

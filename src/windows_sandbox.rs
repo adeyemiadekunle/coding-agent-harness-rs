@@ -699,8 +699,12 @@ pub(crate) fn confined(
     let mut held: Vec<PathBuf> = Vec::new();
     if access.writable {
         check_project(root)?;
+        access
+            .folders
+            .iter()
+            .try_for_each(|dir| check_project(dir))?;
         let git = if access.protect_git {
-            git_dirs::find(root)
+            git_dirs::find_all(root, &access.folders)
         } else {
             GitDirs::default()
         };
@@ -719,6 +723,9 @@ pub(crate) fn confined(
                 .with_context(|| format!("the sandbox cannot protect {}", path.display()))?;
         }
         open_to(root, WORKS, true)?;
+        for dir in &access.folders {
+            open_to(dir, WORKS, true)?;
+        }
         for dir in git.writable.iter().chain(&access.also_writable) {
             open_to(dir, WORKS, false)?;
         }

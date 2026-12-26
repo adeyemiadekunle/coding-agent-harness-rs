@@ -68,7 +68,11 @@ matcher = "edit_file"
 command = "./scripts/format.sh"
 ```
 
+Other events are `PreToolUse`, `PrePrompt`, `TurnFinished`, `SessionStart`, `SessionEnd`, `PreCompact`, `SubagentFinished`, `TaskFinished` (a background command has ended) and `PermissionRequest`. The hook gets JSON as its input. Code 2 refuses, and `{"additionalContext": "…"}` on its output adds something. For `PermissionRequest`, `{"decision": "allow"}` or `"deny"` answers in place of the user, so write such a hook only if they ask for it, and allow as little as possible.
+
 Add `required = true` to a hook that guards something, so that nothing goes through if the hook itself fails.
+
+**More folders**: `folders = ["../api"]` lets every session work in another folder too. The user can type `/add-dir ../api` for one session. This gives Kestrel more to change, so set it only if the user agrees.
 
 **The sandbox** keeps commands in the project. `sandbox_writable = ["~/.gradle"]` lets them write to another folder, `sandbox_readable = ["~/.ssh"]` lets them read a folder with keys (`"~/Library/Keychains"` for the macOS Keychain), and `sandbox_localhost = true` lets tests start a server on macOS. These loosen a protection, so set them only if the user agrees.
 

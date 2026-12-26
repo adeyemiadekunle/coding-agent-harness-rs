@@ -1021,6 +1021,12 @@ pub fn serve_jsonrpc_stdio(harness: &mut AgentHarness) -> Result<()> {
     let in_flight_reader = in_flight.clone();
     let shared_reader = shared_state.clone();
     let stdout_reader = stdout.clone();
+    let (out, use_cl) = (stdout.clone(), use_cl_flag.clone());
+    harness.tasks.on_end(move |task| {
+        let note = json!({ "jsonrpc": "2.0", "method": "task.ended", "params": task });
+        let mut out = out.lock().unwrap();
+        let _ = write_jsonrpc_message(&mut *out, &note, use_cl.load(Ordering::Relaxed));
+    });
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut reader = BufReader::new(stdin.lock());

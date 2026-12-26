@@ -238,7 +238,12 @@ impl Server {
                         "loadSession": true,
                         "promptCapabilities": { "image": true, "embeddedContext": true },
                         "mcpCapabilities": { "http": true },
-                        "sessionCapabilities": { "list": {}, "resume": {}, "close": {} },
+                        "sessionCapabilities": {
+                            "list": {},
+                            "resume": {},
+                            "close": {},
+                            "additionalDirectories": {},
+                        },
                     },
                     "authMethods": [],
                 }))
@@ -296,6 +301,7 @@ impl Server {
         if open.is_some_and(|s| s.harness.lock().unwrap().is_none()) {
             return Err(busy());
         }
+        let folders = other_folders(params)?;
         let _one = self.opening.lock().unwrap_or_else(|e| e.into_inner());
         let earlier = earlier.map(|id| Session::load(&cwd, id));
         let earlier = earlier
@@ -313,6 +319,10 @@ impl Server {
         let servers = servers.filter_map(mcp_server).collect();
         let (mut harness, config) =
             (self.open)(&cwd, servers, approval).map_err(|e| (INTERNAL, format!("{e:#}")))?;
+        for folder in &folders {
+            let added = harness.policy.add_folder(folder);
+            added.map_err(|e| (INVALID_PARAMS, format!("`additionalDirectories`: {e:#}")))?;
+        }
         if let Some(earlier) = earlier {
             let stricter = earlier
                 .mode
@@ -325,6 +335,17 @@ impl Server {
         harness.control.set_project(view.root.clone());
         let id = harness.session.id.clone();
         *view.id.lock().unwrap() = id.clone();
+        // The protocol tells of nothing between turns, so this is for the extension of Kestrel.
+        // Others leave out what they do not know.
+        let shown = Arc::downgrade(&view);
+        harness.tasks.on_end(move |task| {
+            if let Some(view) = shown.upgrade() {
+                let params = json!({ "sessionId": view.id(), "text": task.news() });
+                let note =
+                    json!({ "jsonrpc": "2.0", "method": "_kestrel/task_ended", "params": params });
+                view.wire.send(&note);
+            }
+        });
         if replay {
             for said in harness.session.transcript() {
                 let (kind, text) = match &said {
@@ -416,6 +437,11 @@ impl Server {
                 "input": { "hint": "<dollars>, or off" },
             }),
             json!({
+                "name": "add-dir",
+                "description": "Work in another folder too",
+                "input": { "hint": "<folder>, or nothing for a list" },
+            }),
+            json!({
                 "name": "thinking",
                 "description": "How much the model thinks before it answers",
                 "input": { "hint": "low, medium, high, xhigh, max or default" },
@@ -439,6 +465,7 @@ impl Server {
             "usage".to_string(),
             "limit".to_string(),
             "thinking".to_string(),
+            "add-dir".to_string(),
         ]);
         for (name, description) in known.chain(skills) {
             if seen.insert(name.to_ascii_lowercase()) {
@@ -588,7 +615,7 @@ impl Server {
         let thinking = argument("/thinking");
         let (rewind, rename) = (argument("/rewind"), argument("/rename"));
         let (export, usage) = (argument("/export"), argument("/usage"));
-        let compact = argument("/compact");
+        let (compact, folder) = (argument("/compact"), argument("/add-dir"));
         let own = memory.is_some()
             || rewind.is_some()
             || rename.is_some()
@@ -597,6 +624,7 @@ impl Server {
             || limit.is_some()
             || thinking.is_some()
             || compact.is_some()
+            || folder.is_some()
             || matches!(command, "/undo" | "/redo" | "/fork" | "/tokens" | "/agents");
         let result = match command {
             _ if own => {
@@ -611,6 +639,9 @@ impl Server {
                         .map(|said| fenced(&said, "")),
                     _ if limit.is_some() => {
                         crate::session_commands::limit(harness, limit.unwrap_or_default().trim())
+                    }
+                    _ if folder.is_some() => {
+                        crate::session_commands::add_folder(harness, folder.unwrap_or_default())
                     }
                     _ if thinking.is_some() => {
                         let level = thinking.unwrap_or_default().trim();
@@ -1181,6 +1212,24 @@ fn mcp_server(server: &Value) -> Option<McpServerConfig> {
     // The older kind of HTTP server is not in our capabilities.
     let usable = server["type"] != "sse" && (config.command.is_some() || config.url.is_some());
     usable.then_some(config)
+}
+
+/// The folders that an editor wants a session to work in besides the project. It names all of them
+/// each time it opens the session.
+fn other_folders(params: &Value) -> std::result::Result<Vec<PathBuf>, (i64, String)> {
+    let named = match params.get("additionalDirectories") {
+        None => return Ok(Vec::new()),
+        Some(named) => named.as_array(),
+    };
+    let full = |name: &Value| {
+        let path = PathBuf::from(name.as_str()?);
+        path.is_absolute().then_some(path)
+    };
+    let folders = named.and_then(|named| named.iter().map(full).collect());
+    folders.ok_or_else(|| {
+        let why = "`additionalDirectories` is not a list of full paths";
+        (INVALID_PARAMS, why.to_string())
+    })
 }
 
 /// The text and the images of a prompt. Files the user refers to are named by their path, and what

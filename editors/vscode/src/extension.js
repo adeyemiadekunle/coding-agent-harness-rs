@@ -5,7 +5,7 @@ const path = require("node:path");
 const vscode = require("vscode");
 const { Chat } = require("./chat.js");
 const { Connection } = require("./connection.js");
-const { placeOf, readLink } = require("./places.js");
+const { placeIn, readLink } = require("./places.js");
 const { findProgram } = require("./program.js");
 const { Suggestions, linesAround } = require("./suggestions.js");
 
@@ -120,7 +120,7 @@ class ChatView {
     if (item.kind !== "tool") return item;
     // The whole texts stay here. They can be long.
     const { change, ...shown } = item;
-    if (item.path) shown.name = placeOf(this.chat.cwd, item.path)?.name;
+    if (item.path) shown.name = placeIn(this.chat, item.path)?.name;
     return shown;
   }
 
@@ -214,7 +214,7 @@ class ChatView {
 
   async start(connection, cwd, id, title, last) {
     const make = () => {
-      const chat = new Chat(connection, cwd);
+      const chat = new Chat(connection, cwd, openFolders().filter((folder) => folder !== cwd));
       chat.on("item", (number) => {
         if (this.chat !== chat) return;
         this.changed.add(number);
@@ -225,6 +225,7 @@ class ChatView {
       });
       chat.on("ask", (question) => this.tell(`Kestrel asks: ${question}`));
       chat.on("done", () => this.tell("Kestrel is done"));
+      chat.on("news", () => this.tell("A background command of Kestrel has ended"));
       return chat;
     };
     const known = last ? this.context.workspaceState.get(LAST) : undefined;
@@ -350,7 +351,7 @@ class ChatView {
       this.post({ type: "restore", text });
       return;
     }
-    if (settings().get("saveFiles", true)) await saveFiles(chat.cwd);
+    if (settings().get("saveFiles", true)) await saveFiles(chat);
     const sent = chat.send(text, this.attached.splice(0));
     this.showSoon();
     await sent;
@@ -381,11 +382,13 @@ class ChatView {
   }
 
   async chooseFiles() {
-    const cwd = this.chat?.cwd;
-    if (!cwd) return;
-    const files = await vscode.workspace.findFiles(new vscode.RelativePattern(cwd, "**/*"), undefined, 20000);
+    const { chat } = this;
+    if (!chat) return;
+    const inFolder = (folder) => vscode.workspace.findFiles(new vscode.RelativePattern(folder, "**/*"), undefined, 20000);
+    const files = await Promise.all([chat.cwd, ...chat.folders].map(inFolder));
     const picks = files
-      .map(({ fsPath }) => ({ label: path.basename(fsPath), description: placeOf(cwd, fsPath)?.name, fsPath }))
+      .flat()
+      .map(({ fsPath }) => ({ label: path.basename(fsPath), description: placeIn(chat, fsPath)?.name ?? fsPath, fsPath }))
       .sort((a, b) => a.description.localeCompare(b.description));
     const placeHolder = "Files that Kestrel should look at";
     const chosen = await vscode.window.showQuickPick(picks, { placeHolder, canPickMany: true, matchOnDescription: true });
@@ -434,7 +437,7 @@ class ChatView {
       return;
     }
     const find = (path) => {
-      const place = this.chat && placeOf(this.chat.cwd, path);
+      const place = this.chat && placeIn(this.chat, path);
       return place && fs.existsSync(place.file) ? place.file : undefined;
     };
     const link = readLink(target);
@@ -490,7 +493,7 @@ class SuggestionProvider {
   async chatFor(file) {
     const { view } = this;
     if (!view.chat && !view.problem) await view.open({ last: true });
-    return view.chat && view.connection && placeOf(view.chat.cwd, file) ? view.chat : undefined;
+    return view.chat && view.connection && placeIn(view.chat, file) ? view.chat : undefined;
   }
 
   remember({ document, selection }) {
@@ -533,21 +536,27 @@ function withActions(text, actions) {
   return Object.assign(new Error(text), { actions });
 }
 
-/** The folder that a chat is about. */
-async function chooseFolder(mustAsk = false) {
+/** The folders of the window that are on this computer. */
+function openFolders() {
   const folders = (vscode.workspace.workspaceFolders ?? []).filter(({ uri }) => uri.scheme === "file");
-  if (folders.length < 2) return folders[0]?.uri.fsPath;
+  return folders.map(({ uri }) => uri.fsPath);
+}
+
+/** The folder that a chat is about. It can work in the others too. */
+async function chooseFolder(mustAsk = false) {
+  const folders = openFolders();
+  if (folders.length < 2) return folders[0];
   const active = vscode.window.activeTextEditor?.document.uri;
   const open = active && vscode.workspace.getWorkspaceFolder(active);
   if (!mustAsk && open) return open.uri.fsPath;
-  const picks = folders.map(({ name, uri }) => ({ label: name, description: uri.fsPath }));
-  const pick = await vscode.window.showQuickPick(picks, { placeHolder: "The folder that Kestrel works in" });
+  const picks = folders.map((folder) => ({ label: path.basename(folder), description: folder }));
+  const pick = await vscode.window.showQuickPick(picks, { placeHolder: "The main folder of the chat. Its settings and chats count" });
   return pick?.description;
 }
 
 /** Kestrel reads the files on the disk. */
-async function saveFiles(cwd) {
-  const isOurs = ({ isDirty, uri }) => isDirty && uri.scheme === "file" && placeOf(cwd, uri.fsPath);
+async function saveFiles(chat) {
+  const isOurs = ({ isDirty, uri }) => isDirty && uri.scheme === "file" && placeIn(chat, uri.fsPath);
   await Promise.all(vscode.workspace.textDocuments.filter(isOurs).map((document) => document.save()));
 }
 

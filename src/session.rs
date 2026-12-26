@@ -168,6 +168,10 @@ pub struct Session {
     /// What the user calls it.
     #[serde(default)]
     pub name: Option<String>,
+    /// Other folders that were worked in, when the session was saved last. They count only if the
+    /// user names them again, as anyone could have written this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<PathBuf>,
     /// Whether it was kept as it was, while the conversation went on elsewhere.
     #[serde(default)]
     pub is_copy: bool,
@@ -479,6 +483,7 @@ impl Session {
             commands: BTreeMap::new(),
             mode: None,
             name: None,
+            folders: Vec::new(),
             is_copy: false,
             own: Vec::new(),
         }

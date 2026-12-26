@@ -6,6 +6,7 @@ use crate::context::{
     build_system_prompt, compact_with, deterministic_summary, estimate_request_tokens,
     prune_old_tool_outputs, shorten_unread, summarize_with_llm, transcript, workspace_state,
 };
+use crate::hooks::{HookEvent, HookedApproval};
 use crate::llm::capabilities::{compaction_threshold, ModelCapabilities, ModelSpec, ProviderKind};
 use crate::llm::thinking::ThinkingLevel;
 use crate::llm::transport::LlmError;
@@ -27,7 +28,7 @@ use crate::turn::{StopSignal, TurnControl};
 use crate::usage::{Amount, Bill, ByModel, Spent};
 use anyhow::Result;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -791,7 +792,8 @@ pub struct AgentHarness {
     budget: Option<Arc<Mutex<f64>>>,
     pub harness_config: Option<Arc<crate::config::HarnessConfig>>,
     pub depth: usize,
-    session_start_fired: bool,
+    /// Set once the hooks know that the session began.
+    session_end: crate::hooks::SessionEnd,
     activated_skills: std::collections::HashSet<String>,
     skill_index_sent: bool,
     subagent_index_sent: bool,
@@ -903,6 +905,7 @@ impl AgentHarness {
         config: AgentConfig,
     ) -> Self {
         policy.keep_to_rules();
+        let notes = std::mem::take(&mut policy.notes);
         let client = router.executor.clone();
         let control = TurnControl::default();
         // Several agents of one program must not use the keys of each other's projects.
@@ -977,7 +980,7 @@ impl AgentHarness {
             budget: None,
             harness_config: None,
             depth: 0,
-            session_start_fired: false,
+            session_end: Default::default(),
             activated_skills: std::collections::HashSet::new(),
             skill_index_sent: false,
             subagent_index_sent: false,
@@ -990,7 +993,7 @@ impl AgentHarness {
             answer_tool: None,
             outcome: TurnOutcome::default(),
             undone: Vec::new(),
-            notes: Vec::new(),
+            notes,
             save_each_step: false,
             undo_dir: None,
             open_session: None,
@@ -1075,6 +1078,7 @@ impl AgentHarness {
         self.session.plan = self.plan.lock().unwrap().clone();
         self.session.vm_state = self.vm_state.lock().unwrap().clone();
         self.session.mode = Some(self.policy.mode);
+        self.session.folders = self.policy.folders.clone();
         let changed = self.checkpoints.turns_with_changes();
         self.session.note_changes(&Default::default(), &changed);
     }
@@ -1121,6 +1125,7 @@ impl AgentHarness {
             hooks,
             self.policy.sandbox_passthrough_env.clone(),
         ));
+        self.session_end.use_hooks(&self.hooks);
     }
 
     /// Suggests code at the cursor of an editor, with the `suggestion_model` of the settings. The
@@ -1222,10 +1227,18 @@ impl AgentHarness {
         *self.plan.lock().unwrap() = earlier.plan.clone();
         *self.vm_state.lock().unwrap() = earlier.vm_state.clone();
         self.save_undo();
+        self.session_end = Default::default();
+        let missing = earlier.folders.iter();
+        let missing = missing.filter(|dir| self.policy.root_of(dir).is_none());
+        for folder in missing {
+            self.notes.push(format!(
+                "This session also worked in {0}. To go on there, type /add-dir {0}",
+                crate::policy::visible(&folder.to_string_lossy())
+            ));
+        }
         self.session = earlier;
         if let Some(place) = self.undo_place() {
-            let root = &self.policy.canonical_root;
-            if let Err(e) = self.checkpoints.load(&place, root) {
+            if let Err(e) = self.checkpoints.load(&place, &self.policy) {
                 let note = format!("/undo cannot take back earlier changes of this session: {e:#}");
                 self.notes.push(note);
             }
@@ -1442,6 +1455,7 @@ impl AgentHarness {
             self.session.workspace_root.clone(),
         );
         new.after_clear = true;
+        self.session_end = Default::default();
         let old = std::mem::replace(&mut self.session, new);
         self.forget_what_was_sent();
         self.plan.lock().unwrap().clear();
@@ -1884,13 +1898,9 @@ impl AgentHarness {
         if ended.is_empty() {
             return;
         }
-        let lines = ended.iter().map(|task| {
-            let how = match task.exit_code {
-                Some(code) => format!("ended with exit code {code}"),
-                None => "was ended by a signal".to_string(),
-            };
-            format!("\n- {} {how}: {}", task.id, task.command)
-        });
+        let lines = ended
+            .iter()
+            .map(|task| format!("\n- {} {}: {}", task.id, task.how_it_ended(), task.command));
         self.session.messages.push(Message::user(format!(
             "[harness] Background tasks that have ended:{}\nSee their output with task_output, if it \
              matters for your work.",
@@ -1968,8 +1978,12 @@ impl AgentHarness {
             turn = Some(self.checkpoints.begin_turn_after(self.session.last_turn()));
         }
 
-        if !self.session_start_fired {
-            self.session_start_fired = true;
+        if !self.session_end.is_due() {
+            self.session_end = crate::hooks::SessionEnd::of(
+                &self.hooks,
+                &self.policy.canonical_root,
+                &self.session.id,
+            );
             let _ = self.hooks.run_event(
                 crate::hooks::HookEvent::SessionStart,
                 &self.policy.canonical_root,
@@ -2027,6 +2041,7 @@ impl AgentHarness {
         }
         if let Some(state) = workspace_state(
             &self.policy.workspace_root,
+            &self.policy.folders,
             self.memory.recall(user_prompt, 6, &known),
             &self.session.messages,
         ) {
@@ -2402,7 +2417,7 @@ impl AgentHarness {
                     let read_only = self.find_tool(&tc.name).is_some_and(|t| t.is_read_only());
                     let edits = self.checkpoints.edit_count();
                     same_before = repeats.record(&tc, &out.content, edits, read_only, || {
-                        self.checkpoints.project_state(&self.policy.canonical_root)
+                        self.checkpoints.project_state(&self.policy)
                     });
                 }
                 if out.is_error && refused.is_none() && !signal.is_stopped() {
@@ -2617,8 +2632,7 @@ impl AgentHarness {
                 });
                 texts.any(|text| crate::instructions::has(text, file))
             };
-            let root = &self.policy.canonical_root;
-            let (rules, notes) = crate::instructions::of_folder(root, &dir, &is_known);
+            let (rules, notes) = crate::instructions::of_folder(&self.policy, &dir, &is_known);
             for text in notes {
                 sink.on_event(&HarnessEvent::Notice { text });
             }
@@ -2647,9 +2661,8 @@ impl AgentHarness {
             .iter()
             .map(|call| {
                 let refuse = !may_change
-                    && repeats.is_pointless(call, edits, || {
-                        self.checkpoints.project_state(&self.policy.canonical_root)
-                    });
+                    && repeats
+                        .is_pointless(call, edits, || self.checkpoints.project_state(&self.policy));
                 // What runs before a call in the same reply can change its result.
                 may_change |=
                     !refuse && !self.find_tool(&call.name).is_some_and(|t| t.is_read_only());
@@ -2666,7 +2679,7 @@ impl AgentHarness {
         let mut files = self.checkpoints.unchecked_files();
         files.retain(|f| f.extension().is_some_and(|e| e == "py"));
         let root = &self.policy.canonical_root;
-        let checks = crate::verify::checks_for(root, &files);
+        let checks = crate::verify::checks_in(&self.policy, &files);
         let (_, problems) = crate::verify::first_failure(&self.policy, &checks);
         problems.map(|p| crate::secrets::redact(&p, root).unwrap_or(p))
     }
@@ -2691,7 +2704,7 @@ impl AgentHarness {
                 .checkpoints
                 .along_with_turn(|| crate::verify::configured_failure(&self.policy, command))?,
             None => {
-                let checks = crate::verify::checks_for(&self.policy.canonical_root, &files);
+                let checks = crate::verify::checks_in(&self.policy, &files);
                 match crate::verify::first_failure(&self.policy, &checks) {
                     (0, _) => return None,
                     (_, problems) => problems,
@@ -2873,6 +2886,17 @@ impl AgentHarness {
         target: usize,
         focus: Option<&str>,
     ) -> Result<(usize, usize)> {
+        let mut wanted = focus.map(str::to_string);
+        if self.hooks.has(HookEvent::PreCompact) {
+            let (event, root) = (HookEvent::PreCompact, &self.policy.canonical_root);
+            let about = json!({ "prompt": focus });
+            let decision = self.hooks.run(event, root, &self.session.id, about);
+            if let Some(more) = decision.additional_context {
+                let both = [wanted.unwrap_or_default(), more];
+                wanted = Some(both.join("\n").trim().to_string());
+            }
+        }
+        let focus = wanted.as_deref();
         /// In milliseconds. It is not worth a longer wait, as it can be tried again later.
         const LONGEST_WAIT: u64 = 15_000;
         let mut last = None;
@@ -3314,13 +3338,23 @@ impl AgentHarness {
                 report,
                 usage: self.subagent_usage.clone(),
                 budget: self.budget.clone(),
+                session_id: self.session.id.clone(),
             }))
         } else {
             None
         };
+        let mut policy = self.policy.clone();
+        if self.hooks.has(HookEvent::PermissionRequest) {
+            policy.approval = Arc::new(HookedApproval {
+                user: policy.approval,
+                hooks: self.hooks.clone(),
+                root: policy.canonical_root.clone(),
+                session_id: self.session.id.clone(),
+            });
+        }
 
         ToolContext {
-            policy: self.policy.clone(),
+            policy,
             checkpoints: self.checkpoints.clone(),
             plan: self.plan.clone(),
             subagent_runner: runner,
@@ -3640,6 +3674,7 @@ struct HarnessSubagentSpawner {
     report: Option<SubagentReporter>,
     usage: Arc<Mutex<Spent>>,
     budget: Option<Arc<Mutex<f64>>>,
+    session_id: String,
 }
 
 impl HarnessSubagentSpawner {
@@ -3710,8 +3745,8 @@ impl HarnessSubagentSpawner {
     }
 }
 
-impl SubagentRunner for HarnessSubagentSpawner {
-    fn run_subagent(&self, raw_spec: &SubagentSpec, next_depth: usize) -> Result<String> {
+impl HarnessSubagentSpawner {
+    fn run_subagent_alone(&self, raw_spec: &SubagentSpec, next_depth: usize) -> Result<String> {
         let spec = self.resolve_spec(raw_spec)?;
         let is_explore = spec.is_explore();
         let explain = |e: anyhow::Error| match spec.model.as_deref() {
@@ -3985,6 +4020,36 @@ impl SubagentRunner for HarnessSubagentSpawner {
         }
 
         Ok(report)
+    }
+}
+
+impl SubagentRunner for HarnessSubagentSpawner {
+    fn run_subagent(&self, spec: &SubagentSpec, next_depth: usize) -> Result<String> {
+        let result = self.run_subagent_alone(spec, next_depth);
+        if !self.hooks.has(HookEvent::SubagentFinished) {
+            return result;
+        }
+        let said = match &result {
+            Ok(report) => report.clone(),
+            Err(e) => format!("{e:#}"),
+        };
+        let decision = self.checkpoints.along_with_turn(|| {
+            let about = json!({
+                "event": HookEvent::SubagentFinished.as_str(),
+                "tool": spec.preset.as_deref().or(spec.role.as_deref()),
+                "prompt": spec.prompt,
+                "result": said.chars().take(4000).collect::<String>(),
+                "is_error": result.is_err(),
+            });
+            let root = &self.policy.canonical_root;
+            self.hooks
+                .run(HookEvent::SubagentFinished, root, &self.session_id, about)
+        });
+        let more = decision.additional_context.or(decision.block_reason);
+        match more {
+            Some(more) => result.map(|report| format!("{report}\n\n[hook context]\n{more}")),
+            None => result,
+        }
     }
 
     fn run_subagents_parallel(

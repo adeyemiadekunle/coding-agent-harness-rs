@@ -99,6 +99,26 @@ fn takes_an_object(name: &str, schema: &Value) -> String {
 }
 
 impl ToolGate {
+    /// Runs the hooks for the end of a background command, if there are any.
+    pub(crate) fn when_task_ends(&self, root: &std::path::Path) -> Option<crate::tasks::OnEnd> {
+        let event = HookEvent::TaskFinished;
+        if !self.hooks.has(event) {
+            return None;
+        }
+        let (hooks, session) = (self.hooks.clone(), self.session_id.clone());
+        let root = root.to_path_buf();
+        Some(Arc::new(move |task| {
+            let about = serde_json::json!({
+                "tool": "task_start",
+                "args": { "command": task.command, "label": task.label },
+                "exit_code": task.exit_code,
+                "is_error": task.exit_code != Some(0),
+                "log": task.log_path,
+            });
+            hooks.run(event, &root, &session, about);
+        }))
+    }
+
     pub fn execute(
         &self,
         name: &str,
@@ -167,6 +187,7 @@ impl ToolGate {
             hook_context.push(format!("[hook context]\n{extra}"));
         }
         let args = pre.modified_args.unwrap_or(args);
+        let _asked_by = crate::hooks::AskedBy::tool(name);
         let mut output = match tool {
             // A bug in one tool must not take down the session (or a daemon) with it.
             Some(t) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -175,6 +196,9 @@ impl ToolGate {
             .unwrap_or_else(|_| ToolOutput::err(format!("internal error: tool '{name}' panicked"))),
             None => ToolOutput::err(unknown_tool(name, ctx)),
         };
+        if let Some(why) = crate::hooks::take_refusal().filter(|_| output.is_error) {
+            output.content = format!("The PermissionRequest hook refused this: {why}");
+        }
         if !output.is_error {
             let text = |key: &str| args.get(key).and_then(Value::as_str);
             let command = text("command");

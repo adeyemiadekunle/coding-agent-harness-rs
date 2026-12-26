@@ -114,6 +114,19 @@ for row in client.usage_report()["by_model"]:
 
 If an administrator has set rules for the computer, they hold for your program too, and `client.info()["administrator_rules"]` lists them.
 
+## Several folders, and background commands
+
+This needs Kestrel 0.11.0. `folders` lets the model work in other folders too, with the same permissions as in the workspace. `on_task_end` is called when a background command of the model has ended by itself, which can be long after the prompt:
+
+```python
+def ended(task):
+    print(task["command"], "ended with", task["exit_code"])    # None if a signal ended it
+
+client = KestrelClient(workspace=".", folders=["../api"], on_task_end=ended)
+```
+
+The model hears of it with the next prompt. Over HTTP, start the daemon with `--add-dir ../api`. It cannot tell you when a command ends.
+
 ## Suggest code at a cursor
 
 This needs Kestrel 0.11.0, for an editor or a tool of your own:

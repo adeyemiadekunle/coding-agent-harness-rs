@@ -64,6 +64,8 @@ From version 0.10.0 on, `note_usage(true)` on the builder adds what your program
 
 From version 0.11.0 on, `suggest(&cursor)` suggests code at the cursor of an editor. Choose the model with `suggestion_model("deepseek/deepseek-flash")` on the builder, or in the settings.
 
+From version 0.11.0 on, `.folder("../api")` on the builder lets a session [work in another folder too](../docs/#work-in-several-folders), and `add_folder` adds one between prompts. `on_task_end(|task| …)` tells you when a background command of the model has ended.
+
 [docs.rs](https://docs.rs/kestrel-sdk) describes everything else.
 
 ## Browsers (WebAssembly)
@@ -161,6 +163,7 @@ To use [your company's cloud](../docs/#models-in-your-companys-cloud), sign in w
 | `max-steps` | The most steps | 50, or what your settings say |
 | `sandbox` | With `os-enforced`, no command runs without a sandbox | `os-enforced` |
 | `working-directory` | The folder of the project | `.` |
+| `folders` | [Other folders](../docs/#work-in-several-folders) to work in too, one on each line, such as a second checkout. Relative to the working directory. From version 0.11.0 on | |
 | `schema` | A [JSON Schema](../api/#answers-as-json), as a file in the project or as text. The answer is then JSON that fits it | |
 | `summary` | Show the answer on the page of the run | `true` |
 | `version` | The version of Kestrel | That of the action |

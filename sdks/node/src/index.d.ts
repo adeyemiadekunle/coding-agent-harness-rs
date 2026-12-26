@@ -9,6 +9,8 @@ export interface KestrelConnectOptions {
   baseUrl?: string;
   apiKey?: string;
   configPath?: string;
+  /** Other folders to work in, as in the workspace. Relative to the folder this program runs in. */
+  folders?: string[];
   binaryPath?: string;
   env?: Record<string, string | undefined>;
   /**
@@ -30,6 +32,24 @@ export interface KestrelConnectOptions {
   onQuestion?: (
     question: Question
   ) => string | null | undefined | Promise<string | null | undefined>;
+  /**
+   * Is called when a background command of the model has ended by itself, which can be long after
+   * the prompt. The model hears of it with the next prompt.
+   */
+  onTaskEnd?: (task: EndedTask) => void | Promise<void>;
+}
+
+/** A background command that has ended. */
+export interface EndedTask {
+  id: string;
+  label: string | null;
+  command: string;
+  /** Null if a signal ended it. */
+  exit_code: number | null;
+  log_path: string;
+  /** In seconds since 1970. */
+  started_at: number;
+  finished_at: number | null;
 }
 
 export type ThinkingLevel = "low" | "medium" | "high" | "xhigh" | "max";

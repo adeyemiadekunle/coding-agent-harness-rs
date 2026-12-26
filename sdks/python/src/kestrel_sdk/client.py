@@ -22,6 +22,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -232,13 +233,18 @@ class KestrelClient:
         binary_path: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
         timeout: Optional[float] = 120.0,
+        folders: Optional[Sequence[Union[str, "os.PathLike[str]"]]] = None,
         max_cost_usd: Optional[float] = None,
         suggestion_model: Optional[str] = None,
         thinking: Optional[str] = None,
         on_question: Optional[Callable[[Question], Optional[str]]] = None,
+        on_task_end: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         """`timeout` limits each RPC in seconds, except prompts and Code Mode runs, which take
         their own `timeout` argument and by default may run as long as they need.
+
+        `folders` are other folders to work in, as in the workspace. They are relative to the
+        folder that this program runs in.
 
         `max_cost_usd` stops the session, with its subagents, when it has cost that much. The
         cost is estimated from list prices.
@@ -251,7 +257,11 @@ class KestrelClient:
 
         `on_question` lets the model and MCP servers ask the user something. It returns one of the options, other
         words, or None for no answer. The turn waits for it as long as it takes. It runs in a
-        thread of its own. Without it, the model decides by itself."""
+        thread of its own. Without it, the model decides by itself.
+
+        `on_task_end` is called when a background command of the model has ended by itself, which
+        can be long after the prompt. It gets a dict with its `id`, `command` and `exit_code`. The
+        model hears of it with the next prompt."""
         self._workspace = workspace
         self._model = model
         self._mode = mode
@@ -262,10 +272,12 @@ class KestrelClient:
         self._binary_path = binary_path or os.environ.get("KESTREL_BIN") or "kestrel"
         self._extra_env = dict(env or {})
         self._timeout = timeout
+        self._folders = [os.fspath(folder) for folder in folders or []]
         self._max_cost_usd = max_cost_usd
         self._suggestion_model = suggestion_model
         self._thinking = thinking
         self._on_question = on_question
+        self._on_task_end = on_task_end
 
         self._proc: Optional[subprocess.Popen[str]] = None
         self._write_lock = threading.Lock()
@@ -307,6 +319,8 @@ class KestrelClient:
             args.extend(["--base-url", str(self._base_url)])
         if self._config_path:
             args.extend(["--config", str(self._config_path)])
+        for folder in self._folders:
+            args.append(f"--add-dir={folder}")
         if self._max_cost_usd is not None:
             args.extend(["--max-cost", str(self._max_cost_usd)])
         if self._suggestion_model:
@@ -424,6 +438,13 @@ class KestrelClient:
                 self._event_queue.put((ev, listeners))
             return
 
+        if method == "task.ended":
+            if self._on_task_end is not None:
+                threading.Thread(
+                    target=self._dispatch_task_end, args=(msg.get("params") or {},), daemon=True
+                ).start()
+            return
+
         if method in ("tool.invoke", "question.ask") and "id" in msg:
             is_tool = method == "tool.invoke"
             threading.Thread(
@@ -439,6 +460,13 @@ class KestrelClient:
                 waiter = self._pending.pop(req_id, None)
             if waiter is not None:
                 waiter.put(msg)
+
+    def _dispatch_task_end(self, task: Dict[str, Any]) -> None:
+        assert self._on_task_end is not None
+        try:
+            self._on_task_end(task)
+        except Exception:
+            _log.exception("on_task_end failed")
 
     def _dispatch_host_tool(self, req_id: Any, params: Dict[str, Any]) -> None:
         reply: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id}

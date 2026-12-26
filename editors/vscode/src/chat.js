@@ -14,10 +14,13 @@ const ENDED = new Set(["completed", "failed", "cancelled"]);
  * else has changed.
  */
 class Chat extends EventEmitter {
-  constructor(connection, cwd) {
+  /** `folders` are others to work in besides `cwd`. */
+  constructor(connection, cwd, folders = []) {
     super();
     this.connection = connection;
     this.cwd = cwd;
+    // Older versions of Kestrel work in one folder only.
+    this.folders = connection.can?.additionalDirectories ? folders : [];
     this.id = undefined;
     this.items = [];
     this.plan = [];
@@ -41,10 +44,21 @@ class Chat extends EventEmitter {
       else if (id === this.id) this._update(update);
     };
     connection.on("update", this._onUpdate);
+    this._onTaskEnd = (id, text) => {
+      if (id !== this.id) return;
+      this._add({ kind: "note", text });
+      if (!this.isBusy) this.emit("news");
+    };
+    connection.on("taskEnded", this._onTaskEnd);
+  }
+
+  _place() {
+    const { cwd, folders } = this;
+    return { cwd, mcpServers: [], ...(folders.length && { additionalDirectories: folders }) };
   }
 
   async start() {
-    const answer = await this.connection.request("session/new", { cwd: this.cwd, mcpServers: [] });
+    const answer = await this.connection.request("session/new", this._place());
     this.id = answer.sessionId;
     this._open(answer);
     for (const [id, update] of this._early.splice(0)) this._onUpdate(id, update);
@@ -57,7 +71,7 @@ class Chat extends EventEmitter {
     this.title = title;
     this._isLoading = true;
     try {
-      const params = { sessionId: id, cwd: this.cwd, mcpServers: [] };
+      const params = { sessionId: id, ...this._place() };
       this._open(await this.connection.request("session/load", params));
     } finally {
       this._isLoading = false;
@@ -77,6 +91,7 @@ class Chat extends EventEmitter {
 
   close() {
     this.connection.off("update", this._onUpdate);
+    this.connection.off("taskEnded", this._onTaskEnd);
     this._forgetAsks();
     if (this.id) this.connection.request("session/close", { sessionId: this.id }).catch(() => {});
   }

@@ -3,7 +3,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,11 +56,13 @@ struct ManagedTask {
     child: Mutex<Child>,
     /// Until it has ended. Its number may belong to another program later.
     group: Mutex<Option<crate::process::GroupRegistration>>,
-    root: PathBuf,
+    roots: Vec<PathBuf>,
     state: Mutex<(BackgroundTaskState, Option<i32>, Option<u64>)>,
     ring: Arc<Mutex<VecDeque<String>>>,
     /// The model knows that it has ended.
     is_end_known: std::sync::atomic::AtomicBool,
+    /// Somebody stops it, so its end is not one of its own.
+    is_stopping: std::sync::atomic::AtomicBool,
     /// The command has ended, but not everything it started.
     #[cfg(unix)]
     left_running: std::sync::atomic::AtomicBool,
@@ -73,16 +75,22 @@ impl ManagedTask {
         unsafe { libc::kill(-(self.pid as libc::pid_t), signal) == 0 }
     }
 
+    fn remove_redirects(&self) {
+        for root in &self.roots {
+            crate::git_dirs::remove_redirects(root);
+        }
+    }
+
     fn poll_state(&self) -> (BackgroundTaskState, Option<i32>, Option<u64>) {
         let mut st = self.state.lock().unwrap();
-        if st.0 != BackgroundTaskState::Running {
+        if st.0 != BackgroundTaskState::Running || self.is_stopping.load(Ordering::Relaxed) {
             return *st;
         }
         if let Ok(mut child) = self.child.lock() {
             if let Ok(Some(exit)) = child.try_wait() {
                 let code = exit.code();
                 let now = epoch_secs();
-                crate::git_dirs::remove_redirects(&self.root);
+                self.remove_redirects();
                 // Its number cannot belong to another group as long as someone is in this one.
                 #[cfg(unix)]
                 self.left_running
@@ -139,8 +147,14 @@ impl ManagedTask {
                 }
                 self.signal_group(libc::SIGKILL);
             }
-            crate::git_dirs::remove_redirects(&self.root);
+            self.remove_redirects();
             return;
+        }
+
+        {
+            // Nobody looks at how it ends while this is held, or after it.
+            let _state = self.state.lock().unwrap();
+            self.is_stopping.store(true, Ordering::Relaxed);
         }
 
         // Send SIGTERM to the entire process group first for graceful shutdown.
@@ -186,7 +200,7 @@ impl ManagedTask {
             }
         }
 
-        crate::git_dirs::remove_redirects(&self.root);
+        self.remove_redirects();
         let mut st = self.state.lock().unwrap();
         if st.0 == BackgroundTaskState::Running {
             *st = (
@@ -198,11 +212,37 @@ impl ManagedTask {
     }
 }
 
+/// Is told when a command has ended by itself.
+pub(crate) type OnEnd = Arc<dyn Fn(&TaskSummary) + Send + Sync>;
+
+impl TaskSummary {
+    /// How a command ended that nobody stopped.
+    pub(crate) fn how_it_ended(&self) -> String {
+        match self.exit_code {
+            Some(code) => format!("ended with exit code {code}"),
+            None => "was ended by a signal".to_string(),
+        }
+    }
+
+    /// The same as a message to the user.
+    pub fn news(&self) -> String {
+        const SHOWN: usize = 200;
+        let command = self.label.as_ref().unwrap_or(&self.command);
+        let mut shown: String = command.chars().take(SHOWN).collect();
+        if shown.len() < command.len() {
+            shown.push('…');
+        }
+        let shown = crate::policy::visible(&shown).replace('\n', " ");
+        format!("The background command `{shown}` {}.", self.how_it_ended())
+    }
+}
+
 /// Managed concurrent background shell task controller with ring-buffered + file-backed logs
 /// and automatic graceful `SIGTERM` -> `SIGKILL` cleanup on drop.
 pub struct BackgroundTaskManager {
     workspace_root: PathBuf,
     tasks: Mutex<BTreeMap<String, Arc<ManagedTask>>>,
+    on_end: Arc<Mutex<Vec<OnEnd>>>,
 }
 
 impl BackgroundTaskManager {
@@ -210,7 +250,14 @@ impl BackgroundTaskManager {
         Self {
             workspace_root,
             tasks: Mutex::new(BTreeMap::new()),
+            on_end: Arc::default(),
         }
+    }
+
+    /// Calls `tell` when a command has ended by itself, at any time and in a thread of its own. Not
+    /// for those that somebody stopped.
+    pub fn on_end(&self, tell: impl Fn(&TaskSummary) + Send + Sync + 'static) {
+        self.on_end.lock().unwrap().push(Arc::new(tell));
     }
 
     pub fn tasks_dir(&self) -> PathBuf {
@@ -235,6 +282,19 @@ impl BackgroundTaskManager {
         label: Option<&str>,
         working_dir: Option<&str>,
         network: bool,
+    ) -> Result<TaskSummary> {
+        self.start_for(policy, command, label, working_dir, network, None)
+    }
+
+    /// `hook` is told of the end of this one, before the others.
+    pub(crate) fn start_for(
+        &self,
+        policy: &WorkspacePolicy,
+        command: &str,
+        label: Option<&str>,
+        working_dir: Option<&str>,
+        network: bool,
+        hook: Option<OnEnd>,
     ) -> Result<TaskSummary> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
@@ -267,8 +327,7 @@ impl BackgroundTaskManager {
         let log_file = crate::own_files::new_file(&log_path)
             .with_context(|| format!("failed opening task log {}", log_path.display()))?;
 
-        let mut child = cmd
-            .spawn()
+        let mut child = crate::process::spawn_lasting(cmd)
             .with_context(|| format!("failed spawning background task '{trimmed}'"))?;
         let pid = child.id();
         let log_sink = Arc::new(Mutex::new(log_file));
@@ -285,7 +344,7 @@ impl BackgroundTaskManager {
             id: id.clone(),
             label: label.map(ToString::to_string),
             command: trimmed.to_string(),
-            root: policy.canonical_root.clone(),
+            roots: policy.roots().map(Path::to_path_buf).collect(),
             pid,
             log_path,
             started_at: now,
@@ -294,10 +353,12 @@ impl BackgroundTaskManager {
             state: Mutex::new((BackgroundTaskState::Running, None, None)),
             ring,
             is_end_known: Default::default(),
+            is_stopping: Default::default(),
             #[cfg(unix)]
             left_running: Default::default(),
         });
         let summary = managed.summary();
+        watch(&managed, hook, self.on_end.clone());
         self.tasks.lock().unwrap().insert(id, managed);
         Ok(summary)
     }
@@ -410,6 +471,30 @@ impl Drop for BackgroundTaskManager {
     fn drop(&mut self) {
         self.stop_all();
     }
+}
+
+/// Notices the end of a command, whatever Kestrel does at that time.
+fn watch(task: &Arc<ManagedTask>, hook: Option<OnEnd>, others: Arc<Mutex<Vec<OnEnd>>>) {
+    const PAUSE: Duration = Duration::from_millis(250);
+    /// Until the last output is in the log too.
+    const LOG: Duration = Duration::from_millis(100);
+    let task = Arc::downgrade(task);
+    std::thread::spawn(move || {
+        let summary = loop {
+            std::thread::sleep(PAUSE);
+            let Some(task) = task.upgrade() else { return };
+            match task.poll_state().0 {
+                BackgroundTaskState::Running => {}
+                BackgroundTaskState::Completed => break task.summary(),
+                _ => return,
+            }
+        };
+        std::thread::sleep(LOG);
+        let others = others.lock().unwrap().clone();
+        for tell in hook.iter().chain(&others) {
+            tell(&summary);
+        }
+    });
 }
 
 fn spawn_log_reader<R: std::io::Read + Send + 'static>(

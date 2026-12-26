@@ -179,6 +179,43 @@ fn the_action_passes_the_answer_on() {
 }
 
 #[test]
+fn the_action_works_in_other_folders_too() {
+    let dir = TempDir::new().unwrap();
+    for name in ["project", "second one", "third"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+        std::fs::write(dir.path().join(name).join("a.txt"), format!("in {name}")).unwrap();
+    }
+    let read = |name: &str| {
+        let file = dir.path().join(name).join("a.txt");
+        call("read_file", json!({ "path": file }))
+    };
+    let replies = || {
+        vec![
+            read("second one"),
+            read("third"),
+            json!({ "content": "Done." }),
+        ]
+    };
+    let (url, sent) = model(replies());
+    let folders = "  ../second one \r\n\n../third\n";
+    let run = action(dir.path(), &url, &[("INPUT_FOLDERS", folders)]);
+    assert!(run.ok, "{}", run.log);
+    let last = sent.lock().unwrap().last().unwrap().clone();
+    assert!(
+        last.contains("in second one") && last.contains("in third"),
+        "{last}"
+    );
+
+    let (url, sent) = model(replies());
+    assert!(action(dir.path(), &url, &[]).ok);
+    let last = sent.lock().unwrap().last().unwrap().clone();
+    assert!(
+        !last.contains("in second one") && !last.contains("in third"),
+        "{last}"
+    );
+}
+
+#[test]
 fn the_action_gives_json_that_fits_a_schema() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("project")).unwrap();

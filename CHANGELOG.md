@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Work in several folders in one session**, such as a website and the service behind it: `kestrel --add-dir ../api`, `/add-dir ../api`, or `folders` in your settings. Kestrel reads, searches, changes and checks files there, runs commands, and takes changes back, with the same permissions as in the project. [How it works](README.md#work-in-several-folders).
+  - Your home folder and folders with keys cannot be added, and a project cannot add any by itself.
+  - VS Code uses all folders of the window. `kestrel acp` takes `additionalDirectories` from other editors.
+  - Python and Node.js: `folders`. Rust: `folder` and `add_folder`. The GitHub Action: the input `folders`. `kestrel serve`: `--add-dir`.
+- **Five more events for hooks**: `PermissionRequest`, which can allow or refuse something in your place, `PreCompact`, `SubagentFinished`, `TaskFinished` and `SessionEnd`. [All of them, and how to write a hook](README.md#hooks).
+  - They work wherever Kestrel does. A hook cannot allow what an administrator wants you to be asked about.
+- **Kestrel tells you when a background command has ended**, also while it waits for your next message. In the terminal, you get a notification if you do something else. The model hears of it with your next message, so this costs nothing.
+  - VS Code shows it in the chat. The Agent Client Protocol has nothing for it, so Zed and JetBrains IDEs cannot show it.
+  - Python: `on_task_end`. Node.js: `onTaskEnd`. Rust: `on_task_end`. `kestrel serve --stdio`: the notification `task.ended`. Over HTTP, nothing can be told between requests.
 - **Suggestions while you type.** Kestrel can suggest code at the cursor, with a model that you choose as `suggestion_model` in your settings or with `--suggestion-model`. Without one, nothing is sent. [How to turn them on](README.md#suggestions-while-you-type).
   - It works with models made for it, from DeepSeek, Mistral, Inception, Ollama and llama.cpp, and more slowly with others. It looks at the code around the cursor and at other open files, but not at `.env` files, and hides the keys it knows.
   - `kestrel usage` shows what they cost, and `max_cost_usd` limits them.
@@ -25,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The chat in VS Code shows how much of the context is left**, below the message. Choose it to see what fills the context, and to compact it now, also with what to keep.
   - `kestrel acp` tells every editor how full the context is and what the session cost, in the way of the Agent Client Protocol. Zed, JetBrains IDEs and others decide themselves whether they show it.
 - **Answer questions in your own words in VS Code**, and not only with one of the choices. MCP servers can ask you to type something there too, as in the terminal. Zed and JetBrains IDEs only have choices, and the other packages could do it before.
-- WebAssembly and the demo on the website have none of these six, as they read no files on the computer, start no subagents, and leave the conversation to the page.
+- WebAssembly has only the suggestions of all these, and the demo on the website has none. They read no files on the computer, run no commands, start no subagents, and leave the conversation to the page.
 
 ### Changed
 - A subagent that you have set up never gets more than you gave it. The model could choose another mode or other tools for it before.
@@ -36,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The model was never told which subagents are in your settings, so it only used them by chance.
+- On Linux, a background command in the sandbox, such as a development server, was ended as soon as Kestrel had answered, and so was a language server.
+  - This happened where each answer has a thread of its own, as in editors, and is fixed in all packages. macOS and Windows never had it.
 - In Rust, a subagent that a program adds comes before one of the same name in the settings.
 - In VS Code, the number on Kestrel's icon stayed there after you had answered its question.
 - In VS Code, a new chat sometimes offered no commands after `/`.

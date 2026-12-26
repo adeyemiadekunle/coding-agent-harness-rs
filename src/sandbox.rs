@@ -170,6 +170,7 @@ pub fn os_sandbox_available() -> bool {
             // With everything that commands get, since a system may allow only a part of it.
             let access = Access {
                 writable: false,
+                folders: Vec::new(),
                 also_writable: Vec::new(),
                 protect_git: false,
                 network: false,
@@ -429,7 +430,6 @@ const KEY_FOLDERS: [&str; 9] = [
 ];
 
 /// Those that there are.
-#[cfg(windows)]
 pub(crate) fn key_folders() -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     let dirs = KEY_FOLDERS.iter().map(|name| home.join(name).canonical());
@@ -705,6 +705,8 @@ pub(crate) fn key_files() -> Vec<PathBuf> {
 pub(crate) struct Access {
     /// Whether it may change the workspace. Temporary folders are always writable.
     pub writable: bool,
+    /// Folders that are worked in like the workspace.
+    pub folders: Vec<PathBuf>,
     pub also_writable: Vec<PathBuf>,
     /// The downloads of package managers, which only commands with a network may change.
     pub caches: Vec<PathBuf>,
@@ -752,13 +754,16 @@ fn seatbelt_profile(root: &Path, access: &Access) -> String {
         ""
     };
     let git = if access.protect_git {
-        git_dirs::find(root)
+        git_dirs::find_all(root, &access.folders)
     } else {
         GitDirs::default()
     };
     let may_write: Vec<&Path> = access
         .writable
-        .then(|| std::iter::once(root).chain(git.writable.iter().map(PathBuf::as_path)))
+        .then(|| {
+            let folders = access.folders.iter().chain(&git.writable);
+            std::iter::once(root).chain(folders.map(PathBuf::as_path))
+        })
         .into_iter()
         .flatten()
         .chain(access.also_writable.iter().map(PathBuf::as_path))
@@ -974,12 +979,15 @@ fn bwrap_args(root: &Path, access: &Access, hidden: &[PathBuf]) -> Vec<std::ffi:
     }
     if access.writable {
         add("--bind", &[root, root]);
+        for dir in &access.folders {
+            add("--bind", &[dir, dir]);
+        }
     }
     for dir in access.also_writable.iter().chain(&access.caches) {
         add("--bind", &[dir, dir]);
     }
     let git = if access.protect_git {
-        git_dirs::find(root)
+        git_dirs::find_all(root, &access.folders)
     } else {
         GitDirs::default()
     };
@@ -1084,6 +1092,7 @@ pub fn build_sandboxed_command(
         shell_cmd,
         cwd,
         workspace_root,
+        &[],
         mode,
         passthrough_env,
         &extra,
@@ -1092,10 +1101,12 @@ pub fn build_sandboxed_command(
 }
 
 /// The same for a command that may use the network, if the user allowed that.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_command(
     shell_cmd: &str,
     cwd: &Path,
     workspace_root: &Path,
+    folders: &[PathBuf],
     mode: SandboxMode,
     passthrough_env: &[String],
     extra: &SandboxExtra,
@@ -1106,7 +1117,8 @@ pub(crate) fn build_command(
     let mut cmd = if enforced {
         let access = Access {
             writable: true,
-            also_writable: folders(&extra.writable),
+            folders: folders.to_vec(),
+            also_writable: self::folders(&extra.writable),
             caches: if network {
                 package_caches(shell_cmd)
             } else {
@@ -1333,6 +1345,7 @@ mod tests {
         }
         let access = Access {
             writable: true,
+            folders: Vec::new(),
             also_writable: Vec::new(),
             caches: Vec::new(),
             protect_git: true,

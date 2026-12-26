@@ -337,6 +337,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "/usage",
         "Show what all sessions have used and cost: /usage <days>",
     ),
+    ("/add-dir", "Work in another folder too: /add-dir <folder>"),
     (
         "/limit",
         "Stop when this session has cost that much: /limit <dollars>",
@@ -2141,6 +2142,11 @@ fn run_tui_loop(
     let (question_tx, question_rx) = mpsc::channel::<QuestionRequest>();
     let handler = ChannelApprovalHandler::new(approval_tx).with_questions(question_tx);
     harness.policy.approval = Arc::new(handler);
+    let (news_tx, news_rx) = mpsc::channel::<String>();
+    let news_tx = std::sync::Mutex::new(news_tx);
+    harness.tasks.on_end(move |task| {
+        let _ = news_tx.lock().unwrap().send(task.news());
+    });
     let mut app = TuiApp::from_harness(&harness, config, show_thinking);
     let mut harness_slot: Option<AgentHarness> = Some(harness);
     let mut worker_rx: Option<Receiver<WorkerMsg>> = None;
@@ -2171,6 +2177,17 @@ fn run_tui_loop(
                 app.tell = Some("needs your approval");
                 changed = true;
             }
+        }
+
+        while let Ok(mut news) = news_rx.try_recv() {
+            app.running_bg_tasks = app.watch.tasks.running_count();
+            if !app.busy {
+                news.push_str(" The model hears of it with your next message.");
+                app.ring = true;
+                app.tell = Some("saw a background command end");
+            }
+            app.chat.push(ChatEntry::System(news));
+            changed = true;
         }
 
         // Drain worker channel messages without blocking UI rendering.

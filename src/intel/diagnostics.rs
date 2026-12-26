@@ -65,6 +65,16 @@ pub fn run_workspace_diagnostics(
     if let Some(cmd) = custom_cmd {
         return run_check(policy, cmd, root);
     }
+    let reports = policy.roots().map(|root| check_folder(policy, root));
+    let reports: Vec<_> = reports.collect::<Result<_>>()?;
+    reports
+        .into_iter()
+        .flatten()
+        .reduce(DiagnosticsReport::merge)
+        .context("no Cargo, TypeScript, Go or Python code to check here; pass `command`")
+}
+
+fn check_folder(policy: &WorkspacePolicy, root: &Path) -> Result<Vec<DiagnosticsReport>> {
     let files: Vec<PathBuf> = ["Cargo.toml", "tsconfig.json", "go.mod"]
         .iter()
         .map(|name| root.join(name))
@@ -84,10 +94,7 @@ pub fn run_workspace_diagnostics(
     for check in checks_for(root, &files) {
         reports.push(run_check(policy, &check.command, &check.dir)?);
     }
-    reports
-        .into_iter()
-        .reduce(DiagnosticsReport::merge)
-        .context("no Cargo, TypeScript, Go or Python code to check here; pass `command`")
+    Ok(reports)
 }
 
 impl DiagnosticsReport {

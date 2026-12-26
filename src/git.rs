@@ -136,6 +136,7 @@ pub(crate) fn work(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<O
         all.extend(args);
         let access = Access {
             writable: true,
+            folders: Vec::new(),
             also_writable: repository_dirs(&dir),
             caches: Vec::new(),
             protect_git: false,

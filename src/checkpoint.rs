@@ -1,5 +1,6 @@
 use crate::own_files::Copies;
 use crate::paths::PathExt;
+use crate::policy::WorkspacePolicy;
 use crate::project_changes::{Change, ProjectState, ProjectWatch};
 use anyhow::{bail, Context, Result};
 use std::cell::RefCell;
@@ -183,8 +184,8 @@ impl CheckpointManager {
     }
 
     /// Goes on with what was saved in a folder, instead of what is known now.
-    pub(crate) fn load(&self, dir: &Path, root: &Path) -> Result<()> {
-        let found = crate::undo_store::load(dir, root);
+    pub(crate) fn load(&self, dir: &Path, policy: &WorkspacePolicy) -> Result<()> {
+        let found = crate::undo_store::load(dir, &policy.roots().collect::<Vec<_>>());
         let (found, result) = match found {
             Ok(found) => (found, Ok(())),
             Err(e) => (Default::default(), Err(e)),
@@ -286,8 +287,8 @@ impl CheckpointManager {
         self.idle_writes.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn project_state(&self, root: &Path) -> Option<ProjectState> {
-        self.watch.look(root)
+    pub(crate) fn project_state(&self, policy: &WorkspacePolicy) -> Option<ProjectState> {
+        self.watch.look(&policy.canonical_root, &policy.folders)
     }
 
     /// Notes what a command changed since `before` as edits, and lists it. `None` if the project
@@ -295,13 +296,13 @@ impl CheckpointManager {
     pub(crate) fn mark_changed_since(
         &self,
         before: &ProjectState,
-        root: &Path,
+        policy: &WorkspacePolicy,
     ) -> Option<Vec<(PathBuf, Change)>> {
         self.root
             .lock()
             .unwrap()
-            .get_or_insert_with(|| root.to_path_buf());
-        let now = self.project_state(root)?;
+            .get_or_insert_with(|| policy.canonical_root.clone());
+        let now = self.project_state(policy)?;
         let changes = now.changes_since(before);
         let ignored = now.ignored_changes_since(before);
         let not_undone = |path: &Path, why| {

@@ -5,7 +5,7 @@ use globset::{Glob, GlobMatcher};
 use ignore::{DirEntry, WalkBuilder};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Walks `root` in name order, leaving out build output, dependencies and what Git ignores.
 pub(crate) fn walk(root: &Path, include_hidden: bool, include_ignored: bool) -> WalkBuilder {
@@ -45,6 +45,27 @@ pub(crate) fn walk_files(
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+}
+
+/// Where to search: in the folder or file that was asked for, or in everything that is worked in.
+fn searched(args: &Value, ctx: &ToolContext) -> anyhow::Result<Vec<PathBuf>> {
+    let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let mut roots = vec![ctx.policy.resolve_workspace_path(path)?];
+    if matches!(path, "" | "." | "./") {
+        roots.extend(ctx.policy.folders.iter().cloned());
+    }
+    Ok(roots)
+}
+
+/// The files below each of these folders, with the folder.
+fn all_files(
+    roots: &[PathBuf],
+    include_hidden: bool,
+    include_ignored: bool,
+) -> impl Iterator<Item = (&PathBuf, DirEntry)> {
+    roots.iter().flat_map(move |root| {
+        walk_files(root, include_hidden, include_ignored).map(move |entry| (root, entry))
+    })
 }
 
 /// Whether to look at dotfiles too: when asked to, or when the pattern or folder names one.
@@ -171,9 +192,8 @@ impl Tool for GlobFilesTool {
         let Some(pattern_str) = args.get("pattern").and_then(|v| v.as_str()) else {
             return ToolOutput::err("missing required argument: pattern");
         };
-        let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-        let root = match ctx.policy.resolve_workspace_path(raw_path) {
-            Ok(p) => p,
+        let roots = match searched(&args, ctx) {
+            Ok(roots) => roots,
             Err(e) => return ToolOutput::err(e.to_string()),
         };
 
@@ -183,12 +203,17 @@ impl Tool for GlobFilesTool {
         };
 
         let find = |hidden: bool| {
-            walk_files(&root, hidden, include_ignored(&args))
-                .map(|entry| {
-                    let path = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-                    path.slashed()
+            all_files(&roots, hidden, include_ignored(&args))
+                .filter_map(|(root, entry)| {
+                    let path = entry.path().strip_prefix(root).unwrap_or(entry.path());
+                    let rel = path.slashed();
+                    let is_match = pattern.is_match(&rel) || rel == pattern_str;
+                    is_match.then(|| match *root == roots[0] {
+                        true => rel,
+                        // Of another folder, which only its full path names.
+                        false => entry.path().slashed(),
+                    })
                 })
-                .filter(|rel| pattern.is_match(rel) || rel == pattern_str)
                 .take(301)
                 .collect::<Vec<_>>()
         };
@@ -245,9 +270,8 @@ impl Tool for GrepSearchTool {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(format!("invalid regex '{pattern_str}': {e}")),
         };
-        let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-        let root = match ctx.policy.resolve_workspace_path(raw_path) {
-            Ok(p) => p,
+        let roots = match searched(&args, ctx) {
+            Ok(roots) => roots,
             Err(e) => return ToolOutput::err(e.to_string()),
         };
         let include_pat = match args.get("include").and_then(|v| v.as_str()) {
@@ -265,9 +289,9 @@ impl Tool for GrepSearchTool {
         let include = args.get("include").and_then(Value::as_str).unwrap_or("");
         let search = |hidden: bool, only_hidden: bool| {
             let mut results = Vec::new();
-            for entry in walk_files(&root, hidden, include_ignored(&args)) {
+            for (root, entry) in all_files(&roots, hidden, include_ignored(&args)) {
                 let is_hidden = || {
-                    let below = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+                    let below = entry.path().strip_prefix(root).unwrap_or(entry.path());
                     let mut parts = below.components();
                     parts.any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
                 };
@@ -283,7 +307,7 @@ impl Tool for GrepSearchTool {
                             .is_ok_and(|rel| pat.is_match(rel.slashed()))
                     };
                     let named = if include.contains('/') {
-                        below(&root) || below(&ctx.policy.canonical_root)
+                        below(root) || below(&ctx.policy.canonical_root)
                     } else {
                         pat.is_match(&*file_name) || include == file_name
                     };

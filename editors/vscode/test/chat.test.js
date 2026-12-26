@@ -10,7 +10,7 @@ const test = require("node:test");
 const { changedLines } = require("../src/changes.js");
 const { Chat } = require("../src/chat.js");
 const { Connection } = require("../src/connection.js");
-const { placeOf, readLink } = require("../src/places.js");
+const { placeIn, placeOf, readLink } = require("../src/places.js");
 const { findProgram } = require("../src/program.js");
 const { readQuestion } = require("../src/questions.js");
 const { Suggestions, linesAround } = require("../src/suggestions.js");
@@ -332,6 +332,45 @@ test("only a full path is started, wherever a project puts a program", (t) => {
     fs.chmodSync(own, 0o644);
     assert.notEqual(findProgram("", { env, home, platform }), own);
   }
+});
+
+test("a chat works in the other folders of the window too", async (t) => {
+  const other = folder(t);
+  const file = path.join(other, "a.txt");
+  fs.writeFileSync(file, "from the other folder");
+  const { cwd, asked, connection } = await chatWith(t, (_, n) =>
+    n === 0 ? call("read_file", { path: file }) : { content: "Done." },
+  );
+  const chat = new Chat(connection, cwd, [other]);
+  await chat.start();
+  await chat.send("Read it", [{ path: file }]);
+  // The model gets paths with `/`, also on Windows.
+  const { content } = asked[0].messages.at(-1);
+  assert.ok(content.includes(file.replaceAll("\\", "/")), content);
+  assert.match(JSON.stringify(asked[1].messages), /from the other folder/);
+  // It is opened again without being told of them by Kestrel.
+  chat.close();
+  const again = new Chat(connection, cwd, [other]);
+  await again.load(chat.id, chat.title);
+  assert.equal(again.items[0].kind, "user");
+  assert.equal(placeIn(chat, file).name, path.join(path.basename(other), "a.txt"));
+  assert.equal(placeIn(chat, "b.txt").name, "b.txt");
+  assert.equal(placeIn(chat, path.join(other, "..", "x")), undefined);
+});
+
+test("the end of a background command is told, also between messages", async (t) => {
+  const { chat } = await chatWith(
+    t,
+    (_, n) => (n === 0 ? call("task_start", { command: "sleep 1; exit 3" }) : { content: "It runs." }),
+    ["--mode", "workspace-write"],
+  );
+  await chat.start();
+  const told = until(chat, "news");
+  await chat.send("Start it");
+  await told;
+  const { kind, text } = chat.items.at(-1);
+  assert.equal(kind, "note");
+  assert.match(text, /`sleep 1; exit 3` ended with exit code 3/);
 });
 
 test("links lead to files of the project and nowhere else", () => {

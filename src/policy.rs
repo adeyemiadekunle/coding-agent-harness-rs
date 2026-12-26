@@ -65,6 +65,11 @@ pub trait ApprovalHandler: Send + Sync {
         }
     }
 
+    /// The same, where the administrator wants the user to decide, and not a hook of theirs.
+    fn decide_in_person(&self, action_summary: &str) -> ApprovalDecision {
+        self.decide(action_summary)
+    }
+
     /// Whether there is somebody to ask.
     fn can_ask(&self) -> bool {
         true
@@ -467,6 +472,9 @@ impl ApprovalHandler for ChannelApprovalHandler {
 pub struct WorkspacePolicy {
     pub workspace_root: PathBuf,
     pub canonical_root: PathBuf,
+    /// Folders outside of the project that are worked in as well, without links. See
+    /// [`Self::add_folder`].
+    pub folders: Vec<PathBuf>,
     pub mode: PermissionMode,
     pub sandbox_mode: SandboxMode,
     pub sandbox_passthrough_env: Vec<String>,
@@ -479,6 +487,8 @@ pub struct WorkspacePolicy {
     pub web_hosts: Arc<RwLock<Vec<String>>>,
     /// Held during a question about a website, so that the answer counts for others that wait.
     pub(crate) asking: Arc<Mutex<()>>,
+    /// What the user should know about the settings, and was not told yet.
+    pub(crate) notes: Vec<String>,
 }
 
 impl WorkspacePolicy {
@@ -492,6 +502,7 @@ impl WorkspacePolicy {
         Ok(Self {
             workspace_root,
             canonical_root,
+            folders: Vec::new(),
             mode,
             sandbox_mode: SandboxMode::Auto,
             sandbox_passthrough_env: Vec::new(),
@@ -501,7 +512,54 @@ impl WorkspacePolicy {
             rules_file: None,
             web_hosts: Default::default(),
             asking: Default::default(),
+            notes: Vec::new(),
         })
+    }
+
+    /// The project, and the other folders that are worked in.
+    pub fn roots(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(&self.canonical_root)
+            .chain(&self.folders)
+            .map(PathBuf::as_path)
+    }
+
+    /// The one of [`Self::roots`] that a file is in. The innermost, if one is inside of another.
+    pub fn root_of(&self, path: &Path) -> Option<&Path> {
+        self.roots()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+    }
+
+    /// Lets the session work in another folder too, with the same permissions as in the project.
+    /// Its settings, hooks, skills and plugins are not used. Returns where it really is. A path is
+    /// relative to the project, or starts with `~`.
+    pub fn add_folder(&mut self, folder: &Path) -> Result<PathBuf> {
+        let home = dirs::home_dir();
+        let path = match (folder.strip_prefix("~"), &home) {
+            (Ok(rest), Some(home)) => home.join(rest),
+            _ => self.workspace_root.join(folder),
+        };
+        let shown = folder.display();
+        let real = path
+            .canonical()
+            .with_context(|| format!("there is no folder {shown}"))?;
+        if !real.is_dir() {
+            bail!("{shown} is not a folder");
+        }
+        let home = home.and_then(|home| home.canonical().ok());
+        if home.is_some_and(|home| home.starts_with(&real)) {
+            bail!("{shown} holds all of your files, so it cannot be added. Name a folder in it");
+        }
+        // Commands could then use the keys, and change who may sign in.
+        let keys = crate::sandbox::key_folders();
+        if keys.iter().any(|keys| real.starts_with(keys)) {
+            bail!("{shown} is for keys, so it cannot be added");
+        }
+        if !self.roots().any(|root| real.starts_with(root)) {
+            crate::secrets::look_in_too(&self.canonical_root, &real);
+            self.folders.push(real.clone());
+        }
+        Ok(real)
     }
 
     /// Whether a tool may prepare a change to this file. In interactive mode, `ask_to_write` has to
@@ -545,8 +603,14 @@ impl WorkspacePolicy {
         self.sandbox_mode = rules.sandbox(self.sandbox_mode);
     }
 
-    /// Takes over what the settings say about commands and websites.
+    /// Takes over what the settings say about folders, commands and websites.
     pub fn use_config(&mut self, config: &crate::config::HarnessConfig) {
+        for folder in &config.folders {
+            if let Err(e) = self.add_folder(Path::new(folder)) {
+                let note = format!("`folders` in the settings: {e:#}");
+                self.notes.push(note);
+            }
+        }
         self.sandbox_passthrough_env = config.sandbox_passthrough_env.clone();
         self.sandbox_extra.writable = config.sandbox_writable.clone();
         self.sandbox_extra.readable = config.sandbox_readable.clone();
@@ -570,6 +634,7 @@ impl WorkspacePolicy {
             command,
             dir,
             &self.canonical_root,
+            &self.folders,
             self.sandbox_mode,
             &self.sandbox_passthrough_env,
             &self.sandbox_extra,
@@ -635,10 +700,12 @@ impl WorkspacePolicy {
         } else {
             ""
         };
-        match self
-            .approval
-            .decide(&format!("{COMMAND}`{command}`{with}{warning}"))
-        {
+        let question = format!("{COMMAND}`{command}`{with}{warning}");
+        let answer = match managed {
+            Some(_) => self.approval.decide_in_person(&question),
+            None => self.approval.decide(&question),
+        };
+        match answer {
             ApprovalDecision::AllowOnce | ApprovalDecision::AlwaysAllowCategory => Ok(()),
             ApprovalDecision::AlwaysSave if managed.is_some() => Ok(()),
             ApprovalDecision::AlwaysSave => self.save_rule(command, network),
@@ -714,7 +781,8 @@ impl WorkspacePolicy {
         self
     }
 
-    /// Resolves a relative or workspace-scoped path and verifies it stays inside `canonical_root`.
+    /// Resolves a path, which is relative to the project, and verifies that it stays inside of it or
+    /// of one of the other folders.
     /// Handles not-yet-created files by canonicalizing the deepest existing ancestor.
     pub fn resolve_workspace_path(&self, raw_path: &str) -> Result<PathBuf> {
         let p = Path::new(raw_path);
@@ -726,7 +794,7 @@ impl WorkspacePolicy {
 
         let normalized = lexical_normalize(&joined);
         if let Ok(canon) = normalized.canonical() {
-            if !canon.starts_with(&self.canonical_root) {
+            if self.root_of(&canon).is_none() {
                 bail!(
                     "path '{}' resolves outside workspace root '{}'",
                     raw_path,
@@ -754,7 +822,7 @@ impl WorkspacePolicy {
         let canon_ancestor = cursor.canonical().with_context(|| {
             format!("'{raw_path}' leads through a link to something that is not there")
         })?;
-        if !canon_ancestor.starts_with(&self.canonical_root) {
+        if self.root_of(&canon_ancestor).is_none() {
             bail!(
                 "path '{}' escapes workspace root '{}'",
                 raw_path,
@@ -771,7 +839,8 @@ impl WorkspacePolicy {
 
     /// Whether a path in the workspace is a `.git`, or in one.
     fn is_in_git_folder(&self, path: &Path) -> bool {
-        let inside = path.strip_prefix(&self.canonical_root).unwrap_or(path);
+        let root = self.root_of(path).unwrap_or(&self.canonical_root);
+        let inside = path.strip_prefix(root).unwrap_or(path);
         inside.components().any(|part| {
             let name = part.as_os_str().to_string_lossy();
             // macOS and Windows ignore case, and Windows also what follows here.

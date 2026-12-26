@@ -90,6 +90,7 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `!<command>` | Run a command yourself. The model sees it and its output with your next message |
 | `/model <model> --default` | Change the model, and keep it for the next start |
 | `/mode <mode>` | Change what Kestrel may do |
+| `/add-dir <folder>` | [Work in another folder too](#work-in-several-folders), or list those you added, from version 0.11.0 on |
 | `/limit <dollars>` | Stop when this session has cost that much; `/limit off` removes the limit |
 | `/usage`, `/usage <days>` | Show what all sessions on this computer have used and cost |
 | `/thinking <level>` | How much the model thinks: `low`, `medium`, `high`, `xhigh`, `max`, or `default` for what your settings say |
@@ -111,6 +112,23 @@ When Kestrel asks for approval, `y` allows it once, `a` for this session, `s` sa
 `!<command>` runs as in your own terminal: without the sandbox, without a question, and with your keys. It cannot ask you anything while it runs, and `/undo` does not take back what it does. Kestrel hides the keys it knows from the model.
 
 `/rewind`, `/fork`, `/rename`, `/export`, `/edit`, `kestrel sessions search` and `!<command>` are new in version 0.10.0.
+
+### Work in several folders
+
+From version 0.11.0 on, one session can work in more folders than the project, such as a website and the service behind it:
+
+```bash
+kestrel --add-dir ../api --add-dir ~/shared
+```
+
+`/add-dir ../api` adds one while you work, and `folders = ["../api"]` in your settings adds it to every session. Kestrel then reads, searches and changes files there, runs commands, checks its edits and takes them back with `/undo`, with the same permissions as in the project.
+
+- Settings, hooks, skills and MCP servers only come from the project. The `AGENTS.md` of an added folder counts when the model opens a file there.
+- Your home folder and folders with keys, such as `~/.ssh`, cannot be added. A project's own `kestrel.toml` cannot add any until you run `kestrel trust` there.
+- A session that you go on with later does not get its folders back by itself. Kestrel tells you which ones there were.
+- Subagents that work in a Git worktree of their own only have the project.
+
+In VS Code, a chat works in all folders of the window. Other editors can name more folders too, if they support it.
 
 ### In your editor
 
@@ -397,9 +415,55 @@ This writes them to your settings for all projects, or with `--local` to the pro
 
 **Plugins** bundle skills, commands, tools, hooks and MCP servers. Install one from a folder or a Git address with `kestrel plugin install <source>`, and allow it to run programs with `kestrel plugin trust <name>`.
 
+**Hooks** run a command of yours when something happens, such as formatting a file after each edit. [How to write one](#hooks).
+
 **Memory:** When you correct how Kestrel works, or tell it a rule that also holds next time, it can remember that for this project or for all of them. It tells you each time. `/memory` shows what it remembers, and `/memory delete <number>` removes some of it.
 
 Kestrel can also work in separate Git worktrees (`kestrel worktree`). Just ask it to.
+
+### Hooks
+
+A hook is a command in your settings that Kestrel runs at a certain moment:
+
+```toml
+[[hooks]]
+event = "PostToolUse"
+matcher = "edit_file|write_file"      # only for these tools
+command = "./scripts/format.sh"
+timeout_secs = 30                     # 15 without this, and at most 120
+```
+
+| Event | When | What the hook can do |
+|---|---|---|
+| `SessionStart` | With the first message of a session | |
+| `PrePrompt` | Before each of your messages | Refuse it, or add to it |
+| `PreToolUse` | Before a tool runs | Refuse it, or change its `args` |
+| `PermissionRequest` * | Before Kestrel asks you to allow something | Answer for you |
+| `PostToolUse` | After a tool | Tell the model more |
+| `SubagentFinished` * | When a subagent has reported | Tell the model more |
+| `PreCompact` * | Before older messages are replaced by a summary | Say what it has to keep |
+| `TaskFinished` * | When a background command has ended by itself, also between messages | |
+| `TurnFinished` | When the model is done with a message | |
+| `SessionEnd` * | When Kestrel closes, or you start a new conversation | |
+
+\* From version 0.11.0 on.
+
+The command gets JSON as its input, with the `event`, the `workspace`, the `session_id` and what it is about: `tool`, `args`, `result`, `is_error`, `prompt`, `request` for what Kestrel would ask you, or `exit_code` and `log` of a background command. It answers with its exit code and what it prints:
+
+- **Code 0** lets everything go on. It can print `{"additionalContext": "…"}` to add something, or `{"updatedInput": {…}}` to change the `args`.
+- **Code 2** refuses it. The model sees what the hook wrote to its error output.
+- Any other code is a mistake of the hook. Kestrel tells you, and goes on. With `required = true`, it refuses instead.
+
+For `PermissionRequest`, print `{"decision": "allow"}`, or `{"decision": "deny", "reason": "…"}`. If the hook prints neither, Kestrel asks you. This one allows commands that only run tests:
+
+```sh
+#!/bin/sh
+case "$(jq -r .request)" in
+  'run command `npm test`') echo '{"decision": "allow"}' ;;
+esac
+```
+
+A hook can allow only what you could allow yourself, and not what an administrator wants you to be asked about. Hooks run without the sandbox, so read those of others before you use them. In a project's own `kestrel.toml`, they stay off until you run `kestrel trust` there.
 
 ### Subagents
 

@@ -255,6 +255,7 @@ fn main() -> Result<()> {
             let mut policy = WorkspacePolicy::new(workspace.clone(), mode)?;
             policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
             policy.use_config(&config);
+            add_folders(&cli, &mut policy)?;
             let (_, catalog) =
                 ToolRegistry::with_catalog(mode == PermissionMode::ReadOnly, false, {
                     let mut tools = config.build_custom_tools();
@@ -1869,6 +1870,7 @@ fn build_harness(
     let mut policy = WorkspacePolicy::new(workspace.to_path_buf(), mode)?;
     policy.sandbox_mode = cli.sandbox.unwrap_or(config.sandbox_mode);
     policy.use_config(config);
+    add_folders(cli, &mut policy)?;
     if let Some(approval) = approval {
         policy.approval = approval;
     }
@@ -1907,7 +1909,8 @@ fn build_harness(
     if config.usage_log {
         harness.usage_dir = kestrel::usage::default_dir();
     }
-    harness.notes = kestrel::context::instruction_notes(workspace);
+    let notes = kestrel::context::instruction_notes(workspace);
+    harness.notes.extend(notes);
     let rules = kestrel::managed::rules();
     if harness.policy.mode != mode {
         let what = format!("the mode {}", mode.as_str());
@@ -1927,6 +1930,19 @@ fn build_harness(
         harness.set_extra_deferred_tools(extra_tools);
     }
     Ok(harness)
+}
+
+/// The folders of `--add-dir`, which are relative to where the user is.
+fn add_folders(cli: &Cli, policy: &mut WorkspacePolicy) -> Result<()> {
+    let here = std::env::current_dir()?;
+    for folder in &cli.add_dirs {
+        let full = match folder.starts_with("~") {
+            true => folder.clone(),
+            false => here.join(folder),
+        };
+        policy.add_folder(&full).context("--add-dir")?;
+    }
+    Ok(())
 }
 
 /// A session of an editor. Flags given to `kestrel acp` count for all of them.

@@ -1,7 +1,7 @@
 "use strict";
 
 const path = require("node:path");
-const { placeOf } = require("./places.js");
+const { placeIn } = require("./places.js");
 
 /** Nothing is asked before the user stops typing for this long. */
 const PAUSE_MS = 150;
@@ -80,7 +80,7 @@ class Suggestions {
         this._restsUntil = Date.now() + REST_MS;
         return;
       }
-      const nameOf = (file) => placeOf(chat.cwd, file)?.name.split(path.sep).join("/");
+      const nameOf = (file) => placeIn(chat, file)?.name.split(path.sep).join("/");
       const parts = others
         .map(({ file, text }) => ({ path: nameOf(file), text }))
         .filter((part) => part.path)

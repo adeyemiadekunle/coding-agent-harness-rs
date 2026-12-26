@@ -6,7 +6,7 @@ use crate::llm::LlmClient;
 use crate::policy::PermissionMode;
 use crate::tools::truncate_output;
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What the user should know about the instruction files of a project: which ones are not used, and
 /// which ones the model only gets a part of.
@@ -136,6 +136,7 @@ const STATE_TAG: &str = "<workspace_state>";
 /// The Git state and relevant memories, unless the conversation already ends with the same ones.
 pub fn workspace_state(
     workspace_root: &Path,
+    folders: &[PathBuf],
     memories: Option<String>,
     messages: &[Message],
 ) -> Option<String> {
@@ -147,6 +148,24 @@ pub fn workspace_state(
         } else {
             facts.push_str(&format!("Git status (top 20):\n{status}\n"));
         }
+    }
+    if !folders.is_empty() {
+        facts.push_str(
+            "The user lets you work in these folders too, as you do in the project. Name files in \
+             them by the full path, and set `working_dir` for commands:\n",
+        );
+    }
+    for folder in folders {
+        facts.push_str(&format!("- {}", folder.display()));
+        if let Some((branch, status)) = git_state(folder) {
+            let changed = match status.lines().count() {
+                0 => "clean".to_string(),
+                20 => "20 or more files changed".to_string(),
+                n => format!("{n} file(s) changed"),
+            };
+            facts.push_str(&format!(" (Git branch {branch}, {changed})"));
+        }
+        facts.push('\n');
     }
     if let Some(memories) = memories {
         facts.push_str(memories.trim());

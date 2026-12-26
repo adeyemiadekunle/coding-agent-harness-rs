@@ -30,6 +30,19 @@ for f in sys.argv[1:]:
         print(\"%s:%d:%d: error: %s\" % (f, e.lineno or 1, e.offset or 1, e.msg))
 sys.exit(bad)";
 
+/// The checks for files in the project and in the other folders that are worked in.
+pub(crate) fn checks_in(policy: &WorkspacePolicy, files: &[PathBuf]) -> Vec<Check> {
+    let root = |file: &PathBuf| policy.root_of(file).unwrap_or(&policy.canonical_root);
+    let own = |top: &Path| -> Vec<PathBuf> {
+        let own = files.iter().filter(|file| root(file) == top);
+        own.cloned().collect()
+    };
+    policy
+        .roots()
+        .flat_map(|top| checks_for(top, &own(top)))
+        .collect()
+}
+
 /// Picks compile checks for `files`, using the project that each one belongs to.
 pub fn checks_for(root: &Path, files: &[PathBuf]) -> Vec<Check> {
     let mut projects: BTreeMap<PathBuf, &str> = BTreeMap::new();

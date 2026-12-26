@@ -44,9 +44,8 @@ pub struct ProjectState {
     /// The files that Git ignores, without build output and dependencies. `None` if there are too
     /// many to look at quickly.
     ignored: Option<BTreeMap<PathBuf, Stamp>>,
-    root: PathBuf,
-    /// Where `root` really is, without links.
-    real_root: PathBuf,
+    /// The folders that were looked at, and where each really is, without links.
+    roots: Vec<(PathBuf, PathBuf)>,
     taken: SystemTime,
 }
 
@@ -108,15 +107,19 @@ fn is_cache(path: &Path) -> bool {
 }
 
 impl ProjectWatch {
-    /// `None` if the project is too large to look at quickly.
-    pub fn look(&self, root: &Path) -> Option<ProjectState> {
+    /// Looks at a project, and at other folders that are worked in. `None` if that is too much to look
+    /// at quickly.
+    pub fn look(&self, root: &Path, folders: &[PathBuf]) -> Option<ProjectState> {
         if self.slow_looks.load(Ordering::Relaxed) >= MAX_SLOW_LOOKS {
             return None;
         }
         let start = Instant::now();
         let mut state = BTreeMap::new();
         let mut kept = 0;
-        for entry in walk_files(root, true, false) {
+        let roots = || std::iter::once(root).chain(folders.iter().map(PathBuf::as_path));
+        let entries =
+            roots().flat_map(|root| walk_files(root, true, false).map(move |e| (root, e)));
+        for (root, entry) in entries {
             if state.len() >= MAX_FILES || start.elapsed() > MAX_TIME {
                 // What was read so far is remembered, so the next look gets further.
                 self.slow_looks.fetch_add(1, Ordering::Relaxed);
@@ -159,17 +162,23 @@ impl ProjectWatch {
             state.insert(path.to_path_buf(), (hash, content));
         }
         Some(ProjectState {
-            ignored: self.look_at_ignored(root, &state),
+            ignored: self.look_at_ignored(roots(), &state),
             files: state,
-            root: root.to_path_buf(),
-            real_root: root.canonical().unwrap_or_else(|_| root.to_path_buf()),
+            roots: roots()
+                .map(|root| {
+                    (
+                        root.into(),
+                        root.canonical().unwrap_or_else(|_| root.into()),
+                    )
+                })
+                .collect(),
             taken: SystemTime::now(),
         })
     }
 
-    fn look_at_ignored(
+    fn look_at_ignored<'a>(
         &self,
-        root: &Path,
+        roots: impl Iterator<Item = &'a Path>,
         files: &BTreeMap<PathBuf, (u64, Content)>,
     ) -> Option<BTreeMap<PathBuf, Stamp>> {
         if self.slow_looks_at_ignored.load(Ordering::Relaxed) >= MAX_SLOW_LOOKS {
@@ -177,13 +186,16 @@ impl ProjectWatch {
         }
         let start = Instant::now();
         let mut found = BTreeMap::new();
-        let mut everything = walk(root, true, true);
-        everything.filter_entry(|e| {
-            let name = Path::new(e.file_name());
-            let skipped = [".git", ".kestrel", ".harness", "target", "node_modules"];
-            e.depth() == 0 || !(skipped.iter().any(|s| name == Path::new(s)) || is_cache(name))
-        });
-        for entry in everything.build().flatten() {
+        let everything = |root: &Path| {
+            let mut everything = walk(root, true, true);
+            everything.filter_entry(|e| {
+                let name = Path::new(e.file_name());
+                let skipped = [".git", ".kestrel", ".harness", "target", "node_modules"];
+                e.depth() == 0 || !(skipped.iter().any(|s| name == Path::new(s)) || is_cache(name))
+            });
+            everything.build().flatten()
+        };
+        for entry in roots.flat_map(everything) {
             if found.len() >= MAX_IGNORED || start.elapsed() > MAX_IGNORED_TIME {
                 self.slow_looks_at_ignored.fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -209,8 +221,11 @@ impl ProjectState {
     /// Where a file of the project really was at this moment, also if a folder on the way to it is a
     /// link now.
     pub fn real_place(&self, path: &Path) -> PathBuf {
-        path.strip_prefix(&self.root)
-            .map_or_else(|_| path.to_path_buf(), |rel| self.real_root.join(rel))
+        let mut places = self.roots.iter().filter_map(|(root, real)| {
+            let rel = path.strip_prefix(root).ok()?;
+            Some(real.join(rel))
+        });
+        places.next().unwrap_or_else(|| path.to_path_buf())
     }
 
     /// Whether a file that is new in `changes` was there before after all: Git ignored it then, or it
@@ -290,20 +305,24 @@ mod tests {
             write(name, "one");
         }
         let watch = ProjectWatch::default();
-        let before = watch.look(root).unwrap();
-        assert_eq!(watch.look(root).unwrap(), before);
+        let before = watch.look(root, &[]).unwrap();
+        assert_eq!(watch.look(root, &[]).unwrap(), before);
 
         std::thread::sleep(Duration::from_millis(20));
         write("same", "one");
         write("ignored.log", "two");
         write("__pycache__/a.pyc", "two");
-        assert!(watch.look(root).unwrap().changes_since(&before).is_empty());
+        assert!(watch
+            .look(root, &[])
+            .unwrap()
+            .changes_since(&before)
+            .is_empty());
 
         write("edited", "two");
         write("new", "");
         std::fs::remove_file(root.join("gone")).unwrap();
         assert_eq!(
-            watch.look(root).unwrap().changes_since(&before),
+            watch.look(root, &[]).unwrap().changes_since(&before),
             [
                 (root.join("edited"), Change::Edited),
                 (root.join("gone"), Change::Deleted),

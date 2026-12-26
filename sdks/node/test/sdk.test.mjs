@@ -389,6 +389,29 @@ test("the user can answer questions of the model", async () => {
   }
 });
 
+test("other folders can be read, and the end of background commands is told", async () => {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "kestrel-other-"));
+  const file = path.join(other, "a.txt");
+  fs.writeFileSync(file, "from the other folder");
+  const steps = [toolCall("read_file", { path: file }), toolCall("task_start", { command: "sleep 0.5; exit 3" })];
+  const model = await scriptedModel((n) => steps[n] ?? { content: "Done." });
+  let onTaskEnd;
+  const ended = new Promise((resolve) => (onTaskEnd = resolve));
+  const client = await KestrelClient.connect({ ...model.options, folders: [other], onTaskEnd });
+  try {
+    await client.prompt("go");
+    assert.match(model.asked[1], /from the other folder/);
+    const task = await ended;
+    assert.deepEqual([task.command, task.exit_code], ["sleep 0.5; exit 3", 3]);
+    await client.prompt("go on");
+    assert.match(model.asked.at(-1), /ended with exit code 3/);
+  } finally {
+    await client.close();
+    model.close();
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+});
+
 test("an answer fits a schema, and an MCP server can ask", async () => {
   const given = ["a", "b"];
   const replies = [

@@ -15,7 +15,7 @@ impl Tool for TaskStartTool {
                 "properties": {
                     "command": { "type": "string", "description": "Shell command to run in the background" },
                     "label": { "type": "string", "description": "Optional short human-readable task label" },
-                    "working_dir": { "type": "string", "description": "Optional workspace-relative working directory" },
+                    "working_dir": { "type": "string", "description": "Folder to run it in, relative to the workspace, or the full path of another folder of the user" },
                     "network": { "type": "boolean", "description": "Set to true for a server that opens a port, or a command that needs the network. The user may be asked. Without it there is no network." }
                 },
                 "required": ["command"]
@@ -33,10 +33,14 @@ impl Tool for TaskStartTool {
         let label = args.get("label").and_then(|v| v.as_str());
         let working_dir = args.get("working_dir").and_then(|v| v.as_str());
         let network = args["network"] == true;
-        match ctx
-            .tasks
-            .start_with(&ctx.policy, command, label, working_dir, network)
-        {
+        match ctx.tasks.start_for(
+            &ctx.policy,
+            command,
+            label,
+            working_dir,
+            network,
+            ctx.gate.when_task_ends(&ctx.policy.canonical_root),
+        ) {
             Ok(summary) => {
                 ToolOutput::ok(serde_json::to_string_pretty(&summary).unwrap_or(summary.id))
             }

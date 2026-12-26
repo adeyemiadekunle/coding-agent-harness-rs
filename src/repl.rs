@@ -8,6 +8,8 @@ use crate::turn::TurnControl;
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub fn run_repl(
     harness: &mut AgentHarness,
@@ -24,6 +26,22 @@ pub fn run_repl(
     show_last(&harness.session);
 
     let sink = TerminalEventSink::new(show_thinking).while_typing();
+    let waits = Arc::new(AtomicBool::new(false));
+    let is_waiting = waits.clone();
+    harness.tasks.on_end(move |task| {
+        // After a turn, it is on the line where the user types.
+        if is_waiting.load(Ordering::Relaxed) {
+            eprintln!(
+                "\n{} The model hears of it with your next message.",
+                task.news()
+            );
+            crate::notify::tell("Kestrel saw a background command end");
+            write_out!("\x1b[1;34m>\x1b[0m ");
+            let _ = io::stdout().flush();
+        } else {
+            eprintln!("\n{}", task.news());
+        }
+    });
     // Lines typed during a turn that run after it.
     let mut queued: VecDeque<String> = VecDeque::new();
 
@@ -41,7 +59,9 @@ pub fn run_repl(
         // Bytes, because pasted text that is not valid UTF-8 should not end the session.
         let mut raw = Vec::new();
         // Locked only while reading, because questions during a turn read answers too.
+        waits.store(true, Ordering::Relaxed);
         let n = io::stdin().lock().read_until(b'\n', &mut raw)?;
+        waits.store(false, Ordering::Relaxed);
         crate::notify::seen();
         let line = String::from_utf8_lossy(&raw);
         if n == 0 {
@@ -349,6 +369,7 @@ fn handle_slash_command(
                  /compact [what]       Shorten the conversation; say what the summary has to keep\n\
                  /tokens               Show the tokens used, and what fills the context\n\
                  /usage [days]         Show what all sessions have used and cost\n\
+                 /add-dir [folder]     Work in another folder too, or list those you added\n\
                  /limit <dollars>      Stop when this session has cost that much; /limit off\n\
                  /thinking <level>     How much the model thinks: low, medium, high, xhigh, max or default\n\
                  /save                 Save session to .kestrel/sessions/\n\

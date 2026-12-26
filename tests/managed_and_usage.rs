@@ -194,6 +194,20 @@ mod managed {
     }
 
     #[test]
+    fn a_hook_does_not_answer_where_the_administrator_wants_a_person() {
+        let place = Place::new("bash", json!({ "command": "echo hello-there" }));
+        let hook = r#"echo '{\"decision\":\"allow\"}'"#;
+        let hook = format!("[[hooks]]\nevent = \"PermissionRequest\"\ncommand = \"{hook}\"\n");
+        place.settings(&hook);
+        let go = ["--mode", "interactive", "run", "go"];
+        let said = place.says(&go);
+        assert!(said.contains("hello-there\n"), "{said}");
+        place.rules("[[command_rules]]\ncommand = \"echo *\"\naction = \"ask\"");
+        let said = place.says(&go);
+        assert!(said.contains("nobody can be asked"), "{said}");
+    }
+
+    #[test]
     fn only_the_allowed_models_and_servers_are_reached() {
         let place = Place::new("list_dir", json!({ "path": "." }));
         place.settings(
