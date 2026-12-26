@@ -2,23 +2,27 @@
   --line: var(--vscode-panel-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.35)));
   --quiet: var(--vscode-descriptionForeground);
   --code: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.12));
+  --hover: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2));
+  --side: 14px;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { height: 100%; }
 body {
-  display: flex; flex-direction: column; margin: 0; padding: 0;
+  position: relative; display: flex; flex-direction: column; margin: 0; padding: 0;
   color: var(--vscode-foreground); font: var(--vscode-font-size) / 1.5 var(--vscode-font-family);
 }
-#scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; }
-#log { display: flex; flex-direction: column; gap: 10px; }
-.item { min-width: 0; overflow-wrap: anywhere; }
+#scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px var(--side); }
+#log { display: flex; flex-direction: column; }
+/* Steps are close to each other, and what is said has room. */
+.item { min-width: 0; margin-top: 14px; overflow-wrap: anywhere; }
+.item:first-child { margin-top: 0; }
+.step + .step { margin-top: 3px; }
 .text { white-space: pre-wrap; }
-.note, #notice { color: var(--quiet); }
-#notice p { margin: 0 0 8px; }
+.note { color: var(--quiet); }
 
 button {
-  padding: 4px 10px; border: 1px solid var(--vscode-button-border, transparent); border-radius: 4px;
+  padding: 4px 12px; border: 1px solid var(--vscode-button-border, transparent); border-radius: 5px;
   color: var(--vscode-button-foreground); background: var(--vscode-button-background);
   font: inherit; text-align: left; cursor: pointer;
 }
@@ -32,42 +36,84 @@ button.link, a {
   text-decoration: none; overflow-wrap: anywhere;
 }
 button.link:hover, a:hover { background: none; text-decoration: underline; }
+button.icon, #action {
+  display: inline-flex; flex: none; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0;
+}
+button.icon { border: 0; color: inherit; background: none; }
+button.icon:hover { background: var(--hover); }
 :focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
+svg:not(.bird) { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 
-.user {
-  padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px;
-  background: var(--vscode-input-background);
-}
+/* The mark, whose wings beat while Kestrel works */
+.bird { width: 18px; fill: currentColor; overflow: visible; }
+.bird .left { transform-origin: 8px 6px; }
+.bird .right { transform-origin: 8px 6px; }
+#working { display: flex; gap: 8px; align-items: center; margin-top: 14px; color: var(--quiet); }
+#working .left { animation: beat-left 0.32s ease-in-out infinite alternate; }
+#working .right { animation: beat-right 0.32s ease-in-out infinite alternate; }
+@keyframes beat-left { from { transform: rotate(14deg); } to { transform: rotate(-20deg); } }
+@keyframes beat-right { from { transform: rotate(-14deg); } to { transform: rotate(20deg); } }
+
+#notice { max-width: 380px; margin: 9vh auto 0; }
+#notice .bird { width: 40px; color: var(--vscode-textLink-foreground); }
+#notice h2 { margin: 12px 0 6px; font-size: 1.35em; font-weight: 600; line-height: 1.3; }
+#notice p { margin: 0; color: var(--quiet); }
+#notice div { display: flex; flex-direction: column; gap: 6px; margin: 18px 0; }
+.start { padding: 7px 12px; border-color: var(--line); color: inherit; background: none; }
+.start:hover { background: var(--hover); }
+
+.user { padding: 9px 12px; border-radius: 10px; background: var(--vscode-input-background, var(--code)); border: 1px solid var(--vscode-input-border, transparent); }
+.item.user:not(:first-child) { margin-top: 24px; }
+.chips, #attached { display: flex; flex-wrap: wrap; gap: 5px; }
+.chips { margin-top: 7px; }
 .chip {
-  display: inline-flex; gap: 6px; margin: 4px 4px 0 0; padding: 1px 7px; border-radius: 10px;
-  color: var(--vscode-badge-foreground); background: var(--vscode-badge-background); font-size: 0.9em;
+  display: inline-flex; align-items: center; min-width: 0; padding: 1px 8px; border-radius: 5px; overflow-wrap: anywhere;
+  background: var(--hover); font-size: 0.92em;
 }
-.chip button { color: inherit; }
+.chip button.icon { width: 18px; height: 18px; margin-right: -5px; }
 .error {
-  padding: 8px 10px; border: 1px solid var(--vscode-inputValidation-errorBorder, var(--line)); border-radius: 6px;
+  padding: 9px 12px; border: 1px solid var(--vscode-inputValidation-errorBorder, var(--line)); border-radius: 8px;
   background: var(--vscode-inputValidation-errorBackground, transparent);
 }
 .error button { margin: 8px 6px 0 0; }
 
-.thought { color: var(--quiet); }
 summary { cursor: pointer; }
-.tool { border-left: 2px solid var(--line); padding-left: 8px; }
-.tool > summary { display: flex; gap: 6px; list-style: none; }
-.tool > summary::-webkit-details-marker { display: none; }
+.thought > summary, .tool > summary { display: flex; gap: 7px; align-items: center; min-height: 24px; color: var(--quiet); list-style: none; }
+:is(.thought, .tool) > summary::-webkit-details-marker { display: none; }
+:is(.thought, .tool) > summary:hover { color: var(--vscode-foreground); }
+.thought[open] .mark svg { transform: rotate(90deg); }
+.thought > .markdown { padding-left: 23px; color: var(--quiet); }
 .tool.empty > summary { cursor: default; }
-.tool > :not(summary) { margin: 6px 8px 0 0; }
+.tool > :not(summary) { margin: 4px 0 8px 23px; }
 .title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool[open] .title { white-space: normal; }
-.mark { width: 1em; flex: none; text-align: center; }
+.mark { display: inline-flex; flex: none; align-self: flex-start; height: 24px; align-items: center; }
 .mark.completed { color: var(--vscode-testing-iconPassed, inherit); }
 .mark.failed { color: var(--vscode-testing-iconFailed, var(--vscode-errorForeground)); }
-.mark.in_progress { animation: turn 1.6s linear infinite; }
+.mark.in_progress svg { animation: turn 1s linear infinite; }
 @keyframes turn { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .mark.in_progress { animation: none; } }
+
+.change { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.change-head { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: center; padding: 5px 10px; border-bottom: 1px solid var(--line); }
+.change-head > :first-child { min-width: 0; margin-right: auto; }
+.count { white-space: nowrap; }
+.count ins { color: var(--vscode-gitDecoration-addedResourceForeground, inherit); text-decoration: none; }
+.count del { color: var(--vscode-gitDecoration-deletedResourceForeground, inherit); text-decoration: none; }
+.change .code { margin: 0; }
+.change .code pre { padding: 6px 0; border-radius: 0; background: none; }
+.change .code code { display: block; width: max-content; min-width: 100%; }
+.change .code code > span { display: block; padding: 0 10px; }
+.change .note { padding: 5px 10px; border-top: 1px solid var(--line); }
+
 .ask {
-  display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 10px;
-  border: 1px solid var(--vscode-focusBorder, var(--line)); border-radius: 6px;
+  display: flex; flex-direction: column; gap: 9px; align-items: flex-start; margin-top: 8px; padding: 12px;
+  border: 1px solid var(--vscode-focusBorder, var(--line)); border-radius: 10px;
 }
+.ask > :is(.markdown, .text) { align-self: stretch; min-width: 0; }
+.ask pre { max-height: 220px; }
+.ask > button.second { width: 100%; }
+.answers { display: flex; flex-wrap: wrap; gap: 8px; align-self: stretch; }
+.answers button { flex: 1 1 90px; text-align: center; }
 
 .markdown > :first-child { margin-top: 0; }
 .markdown > :last-child { margin-bottom: 0; }
@@ -79,10 +125,12 @@ summary { cursor: pointer; }
 .markdown h3 { font-size: 1.2em; }
 .markdown hr { border: 0; border-top: 1px solid var(--line); }
 code { font-family: var(--vscode-editor-font-family); font-size: 0.95em; }
+/* VS Code gives each piece of code a background of its own. */
+pre code { padding: 0; color: inherit; background: none; }
 .markdown :not(pre) > code { padding: 1px 4px; border-radius: 3px; background: var(--code); }
 .code { position: relative; margin: 8px 0; }
 .code pre {
-  max-height: 340px; margin: 0; padding: 8px 10px; overflow: auto; border-radius: 4px; background: var(--code);
+  max-height: 340px; margin: 0; padding: 8px 10px; overflow: auto; border-radius: 8px; background: var(--code);
 }
 .code .copy {
   position: absolute; top: 4px; right: 4px; padding: 1px 7px; opacity: 0; font-size: 0.85em;
@@ -96,32 +144,64 @@ code { font-family: var(--vscode-editor-font-family); font-size: 0.95em; }
 table { border-collapse: collapse; }
 th, td { padding: 3px 8px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
 
-#plan { padding: 6px 12px; border-top: 1px solid var(--line); }
+#plan { margin: 0 var(--side); padding: 7px 12px; border: 1px solid var(--line); border-bottom: 0; border-radius: 10px 10px 0 0; }
 #plan-steps { max-height: 160px; margin: 4px 0 0; padding: 0; overflow-y: auto; list-style: none; }
-#plan-steps .completed { color: var(--quiet); }
-.waiting { display: flex; justify-content: space-between; gap: 8px; padding: 2px 12px; color: var(--quiet); }
-form { position: relative; padding: 8px 12px 12px; border-top: 1px solid var(--line); }
+#plan-steps li { display: flex; gap: 7px; line-height: 24px; }
+.waiting { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 0 var(--side); color: var(--quiet); }
+#down {
+  position: absolute; right: calc(var(--side) + 4px); bottom: 118px; border: 1px solid var(--line); border-radius: 50%;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+}
+
+form { position: relative; padding: 0 var(--side) var(--side); }
+#box {
+  padding: 8px; border: 1px solid var(--vscode-input-border, var(--line)); border-radius: 10px;
+  color: var(--vscode-input-foreground); background: var(--vscode-input-background); cursor: text;
+}
+#box:focus-within { border-color: var(--vscode-focusBorder); }
+#attached:not(:empty) { margin: 0 0 6px; }
 #input {
-  display: block; width: 100%; min-height: 56px; margin-top: 4px; padding: 6px 8px; resize: none;
-  border: 1px solid var(--vscode-input-border, var(--line)); border-radius: 4px;
-  color: var(--vscode-input-foreground); background: var(--vscode-input-background); font: inherit;
+  display: block; width: 100%; min-height: 40px; padding: 2px 4px; resize: none; border: 0; outline: none;
+  color: inherit; background: none; font: inherit;
 }
 #input::placeholder { color: var(--vscode-input-placeholderForeground); }
-.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
-#options { display: flex; flex: 1; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.bar { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
+#options { display: flex; flex: 1; gap: 2px; min-width: 0; }
 select {
-  max-width: 100%; min-width: 0; padding: 3px; border: 1px solid var(--vscode-dropdown-border, var(--line)); border-radius: 4px;
-  color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background); font: inherit; font-size: 0.92em;
+  flex: 0 0 auto; min-width: 0; height: 26px; padding: 0 4px; border: 0; border-radius: 5px; field-sizing: content;
+  color: var(--quiet); background: none; font: inherit; font-size: 0.92em; text-overflow: ellipsis; cursor: pointer;
 }
-select:disabled { opacity: 0.6; }
+select.model { flex-shrink: 1; }
+select:hover:enabled { color: inherit; background: var(--hover); }
+select:disabled { opacity: 0.6; cursor: default; }
+:is(option, optgroup) { color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background); }
+#action { border-radius: 7px; }
+#action:disabled { opacity: 0.4; cursor: default; }
+#action.stops svg { fill: currentColor; }
 #suggestions {
-  position: absolute; right: 12px; bottom: calc(100% - 4px); left: 12px; max-height: 260px; overflow-y: auto;
-  border: 1px solid var(--vscode-editorSuggestWidget-border, var(--line)); border-radius: 4px;
+  position: absolute; right: var(--side); bottom: calc(100% + 6px); left: var(--side); z-index: 1; max-height: 260px; padding: 4px; overflow-y: auto;
+  border: 1px solid var(--vscode-editorSuggestWidget-border, var(--line)); border-radius: 8px;
   color: var(--vscode-editorSuggestWidget-foreground, inherit); background: var(--vscode-editorSuggestWidget-background, var(--vscode-editor-background));
 }
-.suggestion { padding: 4px 8px; cursor: pointer; }
+.suggestion { padding: 4px 8px; border-radius: 5px; cursor: pointer; }
 .suggestion div, .suggestion span { color: var(--quiet); font-size: 0.92em; }
 .suggestion[aria-selected="true"] {
   color: var(--vscode-editorSuggestWidget-selectedForeground, inherit);
   background: var(--vscode-editorSuggestWidget-selectedBackground, var(--code));
 }
+
+/* In a narrow panel, the model has the first row, so that the mode can always be read. */
+@media (max-width: 440px) {
+  .bar { flex-wrap: wrap; row-gap: 0; }
+  .bar::before { content: ""; order: -1; flex: 1 0 100%; }
+  #options { display: contents; }
+  select.model { order: -3; flex: 1 1 60px; }
+  select.thinking { order: -2; }
+  #action { margin-left: auto; }
+}
+@media (max-width: 260px) {
+  :root { --side: 8px; }
+  select, select.model { order: -2; flex: 1 1 100%; max-width: 100%; }
+  .tool > :not(summary), .thought > .markdown { margin-left: 0; padding-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
