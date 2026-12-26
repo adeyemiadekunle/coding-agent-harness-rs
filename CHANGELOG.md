@@ -20,14 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Projects set up for Claude Code work without changes.** Besides `CLAUDE.md` and skills, Kestrel now reads their subagents (`.claude/agents`), commands (`.claude/commands`) and MCP servers (`.mcp.json`). Those that can start programs or change files stay off until you run `kestrel trust`. [What it reads](README.md#projects-set-up-for-claude-code).
   - This also works in all of the packages above.
 - **`/compact <what to keep>`** tells Kestrel what the summary of older messages has to keep.
-- **`/tokens` shows what fills the context**: tools, instructions, your messages, tool results and more.
+- **`/tokens` shows what fills the context**: tools, tools of MCP servers, instructions, your messages, tool results and more.
   - Both work in the terminal app, `kestrel repl` and editors. `kestrel serve` has `session.compact` and `session.context`. Python and Node.js: `compact` and `context`. Rust: `compact` and `context_parts`.
-- WebAssembly and the demo on the website have none of these four, as they read no files on the computer, start no subagents, and leave the conversation to the page.
+- **The chat in VS Code shows how much of the context is left**, below the message. Choose it to see what fills the context, and to compact it now, also with what to keep.
+  - `kestrel acp` tells every editor how full the context is and what the session cost, in the way of the Agent Client Protocol. Zed, JetBrains IDEs and others decide themselves whether they show it.
+- **Answer questions in your own words in VS Code**, and not only with one of the choices. MCP servers can ask you to type something there too, as in the terminal. Zed and JetBrains IDEs only have choices, and the other packages could do it before.
+- WebAssembly and the demo on the website have none of these six, as they read no files on the computer, start no subagents, and leave the conversation to the page.
 
 ### Changed
 - A subagent that you have set up never gets more than you gave it. The model could choose another mode or other tools for it before.
 - A `thinking_budget_tokens` of 0 asks GPT, Grok and models with the same kind of API not to think at all. It used to ask for a little.
-- **The chat in VS Code has a new design.** The message, its files, the mode, the model and the send button are in one box that also fits a narrow panel. Steps take less room, each change is a card with its file, and you allow or deny with two buttons next to each other. An empty chat offers ways to start.
+- **The chat in VS Code has a new design.** The message, its files, the mode and the send button are in one box, with the model below it, and all of it fits a narrow panel. Steps take less room, each change is a card with its file, and an empty chat offers ways to start.
+  - What Kestrel asks is in the message box, so that it stays in view. It says in plain words what it is about, with the whole command or address below, and the arrow keys go through the answers.
   - It follows the colours of your theme, as before. Other editors have a chat of their own, so nothing changes in Zed and JetBrains IDEs, and neither in the other packages.
 
 ### Fixed
@@ -35,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In Rust, a subagent that a program adds comes before one of the same name in the settings.
 - In VS Code, the number on Kestrel's icon stayed there after you had answered its question.
 - In VS Code, a new chat sometimes offered no commands after `/`.
+- In editors, `/compact` did nothing until half of the context was full. Everywhere, it now says so if there is nothing to compact yet.
 
 ## [0.10.0] - 2026-12-26
 

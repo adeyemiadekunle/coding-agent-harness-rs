@@ -111,7 +111,7 @@ A server can need something from you while one of its tools runs: which account 
 - Do not type passwords or keys into such a question. Kestrel warns you if a server seems to want one.
 - The time you take does not count against `timeout_secs`.
 
-This works in the terminal app, `kestrel repl`, `kestrel run` in a terminal, and in [your own programs](../api/#questions). Editors can only show choices, so a server cannot ask you to type something there. In scripts nobody can answer, and the server is told so.
+This works in the terminal app, `kestrel repl`, `kestrel run` in a terminal, and in [your own programs](../api/#questions). From version 0.11.0 on, it also works in the chat of VS Code. Other editors can only show choices, so a server cannot ask you to type something there. In scripts nobody can answer, and the server is told so.
 
 ## What a server may do
 

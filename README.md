@@ -138,7 +138,7 @@ When Kestrel asks for approval, `y` allows it once, `a` for this session, `s` sa
 }
 ```
 
-The editor shows each change and command, and asks you when Kestrel needs your approval. You can change the model and the mode there, go on with earlier sessions, and use `/undo`, `/redo` and, from version 0.10.0 on, `/rewind`, `/fork`, `/rename` and `/export`.
+The editor shows each change and command, and asks you when Kestrel needs your approval. You can change the model and the mode there, see how full the context is if your editor shows that (from version 0.11.0 on), go on with earlier sessions, and use `/undo`, `/redo` and, from version 0.10.0 on, `/rewind`, `/fork`, `/rename` and `/export`.
 
 #### Suggestions while you type
 

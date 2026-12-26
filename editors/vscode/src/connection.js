@@ -16,7 +16,7 @@ const PATIENCE_MS = 3000;
  * reason, once.
  */
 class Connection extends EventEmitter {
-  /** `ask` gets the parameters of a question, and promises the id of the chosen option. */
+  /** `ask` gets the parameters of a question, and promises the chosen option and the user's own words. */
   constructor(program, { args = [], env = process.env, ask } = {}) {
     super();
     this._ask = ask;
@@ -49,7 +49,11 @@ class Connection extends EventEmitter {
     const answer = await this.request("initialize", {
       protocolVersion: 1,
       clientInfo: { name: "kestrel-vscode", title: "Kestrel for VS Code", version },
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        _meta: { kestrel: { takesOwnWords: true } },
+      },
     });
     return answer.agentInfo ?? {};
   }
@@ -102,9 +106,10 @@ class Connection extends EventEmitter {
     if (method === "session/update") {
       this.emit("update", params.sessionId, params.update);
     } else if (method === "session/request_permission") {
-      const optionId = await this._ask?.(params);
+      const { optionId, words } = (await this._ask?.(params)) ?? {};
       const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
-      this._send({ id, result: { outcome } });
+      const _meta = words ? { kestrel: { answer: words } } : undefined;
+      this._send({ id, result: { outcome, _meta } });
     } else if (id !== undefined) {
       this._send({ id, error: { code: NO_METHOD, message: `VS Code does not know ${method}` } });
     }

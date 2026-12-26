@@ -86,6 +86,7 @@ pub(crate) fn running(calls: &[ToolCall]) -> String {
         "subagent" => ("A subagent is working", ""),
         "subagents_parallel" => ("Subagents are working", ""),
         "task_plan" => ("Planning", ""),
+        "ask_user" => ("Asking you", ""),
         name => return format!("Using {name}"),
     };
     match call.arguments[arg].as_str().and_then(|a| a.lines().next()) {
@@ -308,6 +309,7 @@ mod tests {
             ),
             ("bash", json!({}), "Using bash"),
             ("code_execute", json!({"code": "x"}), "Running a script"),
+            ("ask_user", json!({"question": "Why?"}), "Asking you"),
             ("mcp__x__y", json!({"path": "a"}), "Using mcp__x__y"),
         ] {
             assert_eq!(running(&[call(name, args)]), expected);

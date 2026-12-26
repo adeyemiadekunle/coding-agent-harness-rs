@@ -3,6 +3,7 @@
 const { EventEmitter } = require("node:events");
 const { pathToFileURL } = require("node:url");
 const { changedLines } = require("./changes.js");
+const { readQuestion } = require("./questions.js");
 
 const ENDED = new Set(["completed", "failed", "cancelled"]);
 
@@ -25,6 +26,8 @@ class Chat extends EventEmitter {
     this.title = "";
     /** The model that suggests code, if one is chosen. */
     this.suggestionModel = undefined;
+    /** How full the context is, and with what. An older Kestrel does not say. */
+    this.context = undefined;
     this.isBusy = false;
     /** Messages that are sent when the turn ends. */
     this.queue = [];
@@ -139,24 +142,31 @@ class Chat extends EventEmitter {
     }
   }
 
-  /** Shows a question at the call that it is about, and promises the id of the answer. */
-  ask({ toolCall: { toolCallId, title, content }, options }) {
+  /** Shows a question at the call that it is about, and promises the answer. */
+  ask({ toolCall: { toolCallId, title, content }, options, _meta }) {
     if (!this._calls.has(toolCallId)) this._changeCall({ toolCallId, title });
     const number = this._calls.get(toolCallId);
     const text = content?.[0]?.content?.text ?? "";
     const choices = options.map(({ optionId, name, kind }) => ({ id: optionId, name, kind }));
-    this._change(number, { question: { title, text, choices } });
+    const takesOwnWords = Boolean(_meta?.kestrel?.takesOwnWords);
+    this._change(number, { question: { title, ...readQuestion(title, text, choices), choices, takesOwnWords } });
     this.emit("ask", title);
     return new Promise((resolve) => this._asks.set(number, resolve));
   }
 
-  answer(number, optionId) {
+  /** Answers with one of the choices, or with the user's own `words`. */
+  answer(number, optionId, words) {
     const resolve = this._asks.get(number);
     if (!resolve) return;
     this._asks.delete(number);
-    this._change(number, { question: undefined });
+    const { isPermission, choices, takesOwnWords } = this.items[number].question;
+    // Every question has a choice for no answer, which stands for the words.
+    if (words && takesOwnWords) optionId = choices.at(-1).id;
+    else words = undefined;
+    const answered = isPermission ? undefined : (words ?? choices.find(({ id }) => id === optionId)?.name);
+    this._change(number, { question: undefined, answered });
     this.emit("state");
-    resolve(optionId);
+    resolve(optionId && { optionId, words });
   }
 
   get isAsking() {
@@ -209,6 +219,13 @@ class Chat extends EventEmitter {
         }));
         this.emit("state");
         break;
+      case "usage_update": {
+        const { compactAt, parts } = update._meta?.kestrel ?? {};
+        if (!compactAt) break;
+        this.context = { used: update.used, compactAt, parts: parts ?? [] };
+        this.emit("state");
+        break;
+      }
       case "config_option_update":
         this._setOptions(update.configOptions);
         break;

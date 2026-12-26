@@ -6,8 +6,10 @@ const at = (id) => document.getElementById(id);
 const [log, plan, queue, form, input, attached, options, suggestions, action, notice, working, down, place] = [
   "log", "plan", "queue", "form", "input", "attached", "options", "suggestions", "action", "notice", "working", "down", "scroll",
 ].map(at);
+const [context, room, gauge, dock] = ["context", "room", "gauge", "question"].map(at);
 
 const ICONS = {
+  asking: "M8 3.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM8 6v2.3M8 10.3v.1",
   pending: "M8 3.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9z",
   in_progress: "M8 3.5a4.5 4.5 0 1 1-4.5 4.5",
   completed: "M3.5 8.5l3 3 6-7",
@@ -21,11 +23,16 @@ const ICONS = {
   remove: "M5 5l6 6m0-6l-6 6",
 };
 const STATUS = {
-  pending: "Waiting", in_progress: "Running", completed: "Done", failed: "Failed", cancelled: "Stopped",
+  asking: "Waits for your answer", pending: "Waiting", in_progress: "Running", completed: "Done", failed: "Failed", cancelled: "Stopped",
 };
 const HISTORY = 50;
+/** From here on, the space that is left stands out. */
+const LITTLE = 0.15;
+const short = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
 let state = { items: 0, commands: [], queue: [], options: [], plan: [], attached: [], isBusy: false };
+/** What Kestrel asks, by the number of the step that it is about. */
+const questions = new Map();
 const saved = editor.getState() ?? {};
 /** Earlier messages, for the arrow keys. */
 const said = saved.said ?? [];
@@ -81,7 +88,8 @@ function element(item, number) {
 }
 
 function toolCall(item, number) {
-  const { title, status, path, text, lines, question } = item;
+  const { title, path, text, lines, answered } = item;
+  const status = item.question ? "asking" : item.status;
   const head = [
     make("span", { class: `mark ${status}`, title: STATUS[status] }, icon(status)),
     make("span", { class: "title" }, title),
@@ -110,30 +118,55 @@ function toolCall(item, number) {
   const call = make("details", { class: "tool", open: Boolean(lines) }, make("summary", {}, ...head));
   call.append(...inside);
   if (!inside.length) call.classList.add("empty");
-  return question ? make("div", {}, call, ask(question, number)) : call;
+  return answered ? make("div", {}, call, make("div", { class: "answered" }, answered)) : call;
 }
 
-function ask({ title, text, choices }, number) {
+/** Shows the first open question in the message box, where the user answers it. */
+function showQuestion() {
+  const [number, question] = [...questions].sort(([a], [b]) => a - b)[0] ?? [];
+  const now = JSON.stringify([number, question]);
+  if (dock.dataset.shown === now) return;
+  dock.dataset.shown = now;
+  const hadFocus = dock.contains(document.activeElement);
+  dock.hidden = !question;
+  dock.replaceChildren(...(question ? ask(question, number) : []));
+  dock.setAttribute("aria-label", question?.title ?? "");
+  input.placeholder = question?.takesOwnWords ? "Or answer in your own words" : "Ask Kestrel…";
+  if (hadFocus) input.focus();
+  showAction();
+}
+
+const takesAnswer = () => dock.querySelector("[data-takes-words]") !== null;
+
+function ask({ heading, code, more, isPermission, takesOwnWords, choices }, number) {
   const answer = (choice) => () => send("answer", { number, choice });
-  const button = (look) => ({ id, name }) => make("button", { class: look, onclick: answer(id) }, name);
-  const words = text ? markdown(text, open) : make("div", { class: "text" }, title);
+  // Names in it, such as of files, are written `so`. A server can ask too, so nothing else counts.
+  const words = (text) => text.split(/`([^`\n]+)`/).map((part, n) => (n % 2 ? make("code", {}, part) : part));
+  const button = (look) => ({ id, name }) =>
+    make("button", { type: "button", class: look, onclick: answer(id) }, ...(isPermission ? [name] : words(name)));
   const is = (...kinds) => choices.filter(({ kind }) => kinds.includes(kind));
+  const about = make(
+    "div", { class: "about", tabindex: -1 },
+    make("div", { class: isPermission ? "text heading" : "text" }, ...(isPermission ? [heading] : words(heading))),
+    code && make("pre", {}, make("code", {}, code)),
+    more && make("div", { class: "text note" }, more),
+  );
   // Yes and no are next to each other. What lasts longer than this once is below them.
-  const [once, no] = [is("allow_once"), is("reject_once")];
-  const isPermission = once.length === 1 && no.length === 1;
   const buttons = isPermission
     ? [
-        make("div", { class: "answers" }, button("")(once[0]), button("second")(no[0])),
+        make("div", { class: "answers" }, ...is("allow_once").map(button("")), ...is("reject_once").map(button("second"))),
         ...is("allow_always", "reject_always").map(button("link")),
       ]
-    : choices.map(button("second"));
-  return make("div", { class: "ask", role: "group", "aria-label": title }, words, ...buttons);
+    : [...is("allow_once").map(button("choice")), ...is("reject_once").map(button("link"))];
+  return [about, make("div", { class: "choices", "data-takes-words": takesOwnWords }, ...buttons)];
 }
 
 function show(item, number) {
   const old = log.children[number];
   const now = element(item, number);
   now.classList.add("item");
+  if (item.question) questions.set(number, item.question);
+  else questions.delete(number);
   if (item.kind === "tool" || item.kind === "thought") now.classList.add("step");
   if (old) {
     // What the user has opened or closed stays that way.
@@ -161,6 +194,7 @@ const toEnd = () => { place.scrollTop = place.scrollHeight; };
 function following(change) {
   const follows = isAtEnd();
   change();
+  showQuestion();
   showWorking();
   if (follows) toEnd();
   showDown();
@@ -168,7 +202,7 @@ function following(change) {
 
 /** Says that something happens. A question says for itself that Kestrel waits. */
 function showWorking() {
-  working.hidden = !state.isBusy || Boolean(log.querySelector(".ask"));
+  working.hidden = !state.isBusy || questions.size > 0;
 }
 
 /* What is around it */
@@ -200,8 +234,54 @@ function showState() {
       ),
     ),
   );
-  options.replaceChildren(...state.options.map(option));
+  // What Kestrel may do belongs to the message. The rest is about what answers it.
+  const isMode = ({ id }) => id === "mode";
+  at("mode").replaceChildren(...state.options.filter(isMode).map(option));
+  options.replaceChildren(...state.options.filter((one) => !isMode(one)).map(option));
+  showContext();
   showAction();
+}
+
+/** Shows how much still fits before older messages become a summary, and what is in there. */
+function showContext() {
+  room.hidden = gauge.hidden = !state.context;
+  if (!state.context) {
+    openContext(false);
+    return;
+  }
+  const { used, compactAt, parts } = state.context;
+  const left = Math.max(0, compactAt - used);
+  const share = left / compactAt;
+  const all = parts.reduce((sum, { tokens }) => sum + tokens, 0) || 1;
+  const largest = Math.max(1, ...parts.map(({ tokens }) => tokens));
+  form.classList.toggle("little", share < LITTLE);
+  gauge.firstElementChild.style.width = `${share * 100}%`;
+  room.textContent = left ? `${Math.max(1, Math.floor(share * 100))}% left` : "Full";
+  room.title = `${short.format(used)} of ${short.format(compactAt)} tokens used. Show what fills the context`;
+  at("left").textContent = left ? `${short.format(left)} tokens left.` : "The context is full.";
+  at("then").textContent = left
+    ? "After that, Kestrel replaces older messages with a summary."
+    : "Kestrel replaces older messages with a summary at the next step.";
+  at("parts").replaceChildren(
+    ...parts.map(({ name, tokens }) => {
+      const bar = make("div", {});
+      bar.style.width = `${(tokens / largest) * 100}%`;
+      return make(
+        "tr", {},
+        make("th", { scope: "row" }, name[0].toUpperCase() + name.slice(1)),
+        make("td", { class: "bar-of", "aria-hidden": "true" }, bar),
+        make("td", {}, short.format(tokens)),
+        make("td", {}, tokens / all < 0.01 ? "<1%" : `${Math.round((tokens / all) * 100)}%`),
+      );
+    }),
+  );
+  at("compact").disabled = at("keep").disabled = !state.items;
+}
+
+function openContext(opens) {
+  context.hidden = !opens;
+  room.setAttribute("aria-expanded", String(opens));
+  if (opens) suggestions.hidden = true;
 }
 
 function option({ id, name, value, choices }) {
@@ -227,12 +307,13 @@ function option({ id, name, value, choices }) {
 }
 
 function showAction() {
-  const stops = state.isBusy && !input.value.trim();
+  const hasText = Boolean(input.value.trim());
+  const stops = state.isBusy && !hasText;
   action.replaceChildren(icon(stops ? "stop" : "send"));
-  action.title = stops ? "Stop (Escape)" : state.isBusy ? "Send this when Kestrel is done" : "Send (Enter)";
+  action.title = stops ? "Stop (Escape)" : takesAnswer() ? "Answer with this" : state.isBusy ? "Send this when Kestrel is done" : "Send (Enter)";
   action.setAttribute("aria-label", action.title);
   action.classList.toggle("stops", stops);
-  action.disabled = !state.isBusy && !input.value.trim();
+  action.disabled = !state.isBusy && !hasText;
 }
 
 /* The input */
@@ -251,6 +332,12 @@ function submit() {
     if (state.isBusy) send("stop");
     return;
   }
+  if (takesAnswer()) {
+    send("answer", { number: JSON.parse(dock.dataset.shown)[0], words: text });
+    input.value = "";
+    fit();
+    return;
+  }
   if (said.at(-1) !== text) said.push(text);
   said.splice(0, said.length - HISTORY);
   recalled = said.length;
@@ -260,11 +347,12 @@ function submit() {
 }
 
 function suggest() {
-  const typed = /^\/(\S*)$/.exec(input.value)?.[1].toLowerCase();
+  const typed = takesAnswer() ? undefined : /^\/(\S*)$/.exec(input.value)?.[1].toLowerCase();
   const fitting = typed === undefined ? [] : state.commands.filter(({ name }) => name.toLowerCase().includes(typed));
   fitting.sort((a, b) => b.name.toLowerCase().startsWith(typed) - a.name.toLowerCase().startsWith(typed));
   chosen = Math.min(chosen, Math.max(0, fitting.length - 1));
   suggestions.hidden = !fitting.length;
+  if (fitting.length) openContext(false);
   suggestions.replaceChildren(
     ...fitting.map(({ name, description, hint }, number) =>
       make(
@@ -295,6 +383,29 @@ function recall(step) {
   fit();
 }
 
+room.addEventListener("click", () => openContext(context.hidden));
+at("compact").addEventListener("click", () => {
+  openContext(false);
+  send("send", { text: "/compact" });
+  input.focus();
+});
+at("keep").addEventListener("click", () => {
+  // What is already there says what to keep.
+  input.value = `/compact ${input.value.trim()}`;
+  openContext(false);
+  input.focus();
+  fit();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || context.hidden) return;
+  event.stopPropagation();
+  openContext(false);
+  room.focus();
+}, true);
+document.addEventListener("pointerdown", ({ target }) => {
+  if (!context.contains(target) && target !== room) openContext(false);
+});
+
 input.addEventListener("input", () => { chosen = 0; fit(); });
 input.addEventListener("blur", () => { suggestions.hidden = true; });
 input.addEventListener("keydown", (event) => {
@@ -323,11 +434,23 @@ input.addEventListener("keydown", (event) => {
   } else if (has("Escape")) {
     if (!suggestions.hidden) suggestions.hidden = true;
     else if (state.isBusy) send("stop");
+  } else if (has("ArrowUp") && !input.value && !dock.hidden) {
+    // Up to the question
+    handled();
+    [...dock.querySelectorAll("button")].at(-1).focus();
   } else if (has("ArrowUp") && input.selectionStart === 0 && input.selectionEnd === 0) {
     recall(-1);
   } else if (has("ArrowDown") && input.selectionStart === input.value.length && recalled < said.length) {
     recall(1);
   }
+});
+dock.addEventListener("keydown", (event) => {
+  const step = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[event.key];
+  const buttons = [...dock.querySelectorAll("button")];
+  const now = buttons.indexOf(document.activeElement);
+  if (event.key !== "Escape" && (!step || now < 0)) return;
+  event.preventDefault();
+  (step ? (buttons[Math.max(0, now + step)] ?? input) : input).focus();
 });
 input.addEventListener("paste", (event) => {
   for (const file of event.clipboardData.files) {
@@ -346,7 +469,7 @@ down.addEventListener("click", toEnd);
 place.addEventListener("scroll", showDown);
 addEventListener("resize", showDown);
 at("box").addEventListener("click", ({ target }) => {
-  if (target.matches("#box, .bar, #options")) input.focus();
+  if (target.matches("#box, .bar, #mode")) input.focus();
 });
 // The words go into the message, where the user can change them first.
 for (const button of document.querySelectorAll(".start")) {
@@ -362,7 +485,9 @@ window.addEventListener("message", ({ data }) => {
     case "all":
       state = data.state;
       log.replaceChildren();
+      questions.clear();
       data.items.forEach(show);
+      showQuestion();
       showState();
       showWorking();
       toEnd();

@@ -4,10 +4,11 @@
 
 - Ask about the project, or say what to change. Kestrel reads and edits files, and runs commands.
 - See each change in the chat, and choose **Compare** to see it in VS Code.
-- Allow or deny what needs your approval.
+- Allow or deny what needs your approval, in the message box. Questions of the model are there too, and with Kestrel 0.11.0 or newer you can answer them in your own words.
 - Select code and choose **Add the Selection to the Chat** from its menu to ask about it. You can add files and paste images too.
-- Change the model and the mode below the message, and go on with earlier chats.
-- Type `/` for commands, such as `/undo` and `/review`. With Kestrel 0.11.0 or newer, `/tokens` shows what fills the context, and `/compact <what to keep>` makes room.
+- Change the mode in the message box and the model below it, and go on with earlier chats.
+- See below the message how much of the context is left, before Kestrel replaces older messages with a summary. Choose it to see what fills the context, and to make room now. This needs Kestrel 0.11.0 or newer.
+- Type `/` for commands, such as `/undo` and `/review`.
 - Let it suggest code while you type, if you want that.
 
 ## Set it up
@@ -34,6 +35,7 @@ They are off at first, as they send code to a model, and cost money, each time y
 | `Enter` | Sends the message, or lets it wait for the end of the current work |
 | `Shift+Enter` | Starts a new line |
 | `Escape` | Stops the work |
+| `↑` in an empty message, while Kestrel asks | Goes to the answers, and the arrow keys go through them |
 | `↑` in an empty message | Brings back the last one |
 
 ## Settings

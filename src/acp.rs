@@ -12,6 +12,7 @@ use crate::policy::{
     ApprovalDecision, ApprovalHandler, ChannelApprovalHandler, PermissionMode, Question,
 };
 use crate::session::{PlanStep, Said, Session};
+use crate::session_commands::Usage;
 use crate::status;
 use crate::tools::ask_tool::ASK_USER;
 use crate::turn::{self, TurnControl};
@@ -20,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::UNIX_EPOCH;
 
@@ -52,6 +53,7 @@ pub fn serve(input: impl BufRead, out: impl Write + Send + 'static, open: Box<Op
             out: Mutex::new(Box::new(out)),
             waiting: Mutex::default(),
             next_id: AtomicU64::new(1),
+            takes_own_words: AtomicBool::new(false),
         }),
         open,
         opening: Mutex::new(()),
@@ -87,6 +89,9 @@ struct Wire {
     /// Who waits for the editor's answer to a request.
     waiting: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
     next_id: AtomicU64,
+    /// Whether the editor lets the user answer in their own words. The protocol only has choices, so
+    /// this is for the extension of Kestrel.
+    takes_own_words: AtomicBool,
 }
 
 impl Wire {
@@ -148,6 +153,7 @@ struct Shown {
     calls: u64,
     plan: Vec<PlanStep>,
     text: bool,
+    usage: Value,
 }
 
 impl Server {
@@ -215,21 +221,28 @@ impl Server {
 
     fn answer(&self, method: &str, params: &Value) -> Reply {
         match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": VERSION,
-                "agentInfo": {
-                    "name": "kestrel",
-                    "title": "Kestrel",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "agentCapabilities": {
-                    "loadSession": true,
-                    "promptCapabilities": { "image": true, "embeddedContext": true },
-                    "mcpCapabilities": { "http": true },
-                    "sessionCapabilities": { "list": {}, "resume": {}, "close": {} },
-                },
-                "authMethods": [],
-            })),
+            "initialize" => {
+                let ours = &params["clientCapabilities"]["_meta"]["kestrel"];
+                let takes_own_words = ours["takesOwnWords"] == true;
+                self.wire
+                    .takes_own_words
+                    .store(takes_own_words, Ordering::Relaxed);
+                Ok(json!({
+                    "protocolVersion": VERSION,
+                    "agentInfo": {
+                        "name": "kestrel",
+                        "title": "Kestrel",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "promptCapabilities": { "image": true, "embeddedContext": true },
+                        "mcpCapabilities": { "http": true },
+                        "sessionCapabilities": { "list": {}, "resume": {}, "close": {} },
+                    },
+                    "authMethods": [],
+                }))
+            }
             "session/new" => self.open_session(params, None, false),
             "session/load" | "session/resume" => {
                 let id = text(params, "sessionId")?;
@@ -440,6 +453,7 @@ impl Server {
             id,
             json!({ "sessionUpdate": "available_commands_update", "availableCommands": commands }),
         );
+        session.view.show_usage(&harness.usage());
     }
 
     fn list(&self, params: &Value) -> Reply {
@@ -525,6 +539,7 @@ impl Server {
         let id = session.view.id();
         let mode = harness.policy.mode.as_str();
         let options = config_options(harness, &session.config);
+        let usage = harness.usage();
         drop(slot);
         if option == "mode" {
             let update = json!({ "sessionUpdate": "current_mode_update", "currentModeId": mode });
@@ -532,6 +547,7 @@ impl Server {
         }
         let update = json!({ "sessionUpdate": "config_option_update", "configOptions": options });
         self.wire.update(&id, update);
+        session.view.show_usage(&usage);
         Ok(session)
     }
 
@@ -561,6 +577,7 @@ impl Server {
         let sink = Sink {
             view,
             plan: harness.plan.clone(),
+            usage: harness.usage_now.clone(),
         };
         let command = line.trim();
         let argument = |name: &str| {
@@ -632,11 +649,7 @@ impl Server {
                     }
                     "/fork" => crate::session_commands::fork(harness),
                     "/agents" => Ok(fenced(&crate::session_commands::agents(harness), "")),
-                    "/tokens" => {
-                        harness.note_usage();
-                        let usage = harness.usage_now.lock().unwrap().text();
-                        Ok(fenced(&usage, ""))
-                    }
+                    "/tokens" => Ok(fenced(&harness.usage().text(), "")),
                     "/undo" => harness.undo().map(|undone| {
                         let note = undone.note().map(|note| format!(" {note}"));
                         match undone.restored.len() {
@@ -651,11 +664,11 @@ impl Server {
                         0 => "Nothing to redo.".to_string(),
                         n => format!("Brought back the changes to {n} file(s)."),
                     }),
-                    _ => match compact.map(str::trim).filter(|focus| !focus.is_empty()) {
-                        Some(focus) => harness.compact_about(0, Some(focus)),
-                        None => harness.compact_now(harness.compact_at() / 2),
+                    _ => {
+                        let focus = compact.map(str::trim).filter(|focus| !focus.is_empty());
+                        let sizes = harness.compact_about(0, focus);
+                        sizes.map(crate::session_commands::compacted)
                     }
-                    .map(|(before, after)| format!("From {before} to {after} tokens.")),
                 };
                 harness.was_stopped = said.is_err() && turn.signal.is_stopped();
                 said.inspect(|said| self.wire.say(&id, "agent_message_chunk", said))
@@ -666,6 +679,7 @@ impl Server {
             _ => harness.run_prompt(&line, images, &sink),
         };
         let stopped = harness.was_stopped;
+        view.show_usage(&harness.usage());
         if let Err(e) = harness.session.save() {
             eprintln!("warning: this session could not be saved: {e:#}");
         }
@@ -703,10 +717,15 @@ impl View {
     /// Lets the user choose one of these options, and returns its id. Also ends when the turn is
     /// stopped.
     fn choose(&self, call: &Value, options: &[Value]) -> Option<String> {
+        self.ask(json!({ "toolCall": call, "options": options }))?.0
+    }
+
+    /// Returns the id of the chosen option, and what the user wrote instead.
+    fn ask(&self, mut params: Value) -> Option<(Option<String>, Option<String>)> {
         let (tx, rx) = mpsc::channel();
         let id = self.wire.next_id.fetch_add(1, Ordering::Relaxed);
         self.wire.waiting.lock().unwrap().insert(id, tx);
-        let params = json!({ "sessionId": self.id(), "toolCall": call, "options": options });
+        params["sessionId"] = json!(self.id());
         self.wire.send(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -715,11 +734,15 @@ impl View {
         }));
         let answer = crate::turn::receive(&rx, None);
         self.wire.waiting.lock().unwrap().remove(&id);
-        let outcome = &answer?["outcome"];
+        let answer = answer?;
+        let outcome = &answer["outcome"];
+        if outcome["outcome"] != "selected" {
+            return None;
+        }
+        let words = answer["_meta"]["kestrel"]["answer"].as_str();
+        let words = words.map(str::trim).filter(|words| !words.is_empty());
         let chosen = outcome["optionId"].as_str();
-        chosen
-            .filter(|_| outcome["outcome"] == "selected")
-            .map(ToString::to_string)
+        Some((chosen.map(Into::into), words.map(Into::into)))
     }
 
     fn update(&self, update: Value) {
@@ -730,6 +753,24 @@ impl View {
         let plan = harness.plan.lock().unwrap().clone();
         if !plan.is_empty() {
             self.update(plan_update(&plan));
+        }
+    }
+
+    /// Shows how full the context is, if that has changed. What fills it is not part of the
+    /// protocol, so it is only for the extension of Kestrel.
+    fn show_usage(&self, usage: &Usage) {
+        let update = json!({
+            "sessionUpdate": "usage_update",
+            "used": usage.context,
+            "size": usage.window,
+            "cost": { "amount": usage.cost_usd, "currency": "USD" },
+            "_meta": { "kestrel": { "compactAt": usage.compact_at, "parts": usage.parts } },
+        });
+        let mut state = self.state.lock().unwrap();
+        if state.usage != update {
+            state.usage = update.clone();
+            drop(state);
+            self.update(update);
         }
     }
 
@@ -809,6 +850,7 @@ impl View {
 struct Sink<'a> {
     view: &'a View,
     plan: Arc<Mutex<Vec<PlanStep>>>,
+    usage: Arc<Mutex<Usage>>,
 }
 
 impl EventSink for Sink<'_> {
@@ -842,6 +884,8 @@ impl EventSink for Sink<'_> {
                 name,
                 arguments,
             } => {
+                let usage = self.usage.lock().unwrap().clone();
+                view.show_usage(&usage);
                 let call = ToolCall {
                     id: id.clone(),
                     name: name.clone(),
@@ -994,9 +1038,9 @@ impl ApprovalHandler for Approval {
         true
     }
 
-    /// Editors can only show answers to choose from.
     fn takes_own_words(&self) -> bool {
-        false
+        let view = self.0.upgrade();
+        view.is_some_and(|view| view.wire.takes_own_words.load(Ordering::Relaxed))
     }
 
     fn ask(&self, question: &Question) -> Option<String> {
@@ -1024,8 +1068,19 @@ impl ApprovalHandler for Approval {
         });
         let mut options: Vec<Value> = options.collect();
         options.push(json!({ "optionId": "none", "name": "No answer", "kind": "reject_once" }));
-        let chosen = view.choose(&call, &options)?;
-        question.options.get(chosen.parse::<usize>().ok()?).cloned()
+        let mut params = json!({ "toolCall": call, "options": options });
+        let takes_own_words = self.takes_own_words();
+        if takes_own_words {
+            params["_meta"] = json!({ "kestrel": { "takesOwnWords": true } });
+        }
+        let (chosen, words) = view.ask(params)?;
+        if takes_own_words && words.is_some() {
+            return words;
+        }
+        question
+            .options
+            .get(chosen?.parse::<usize>().ok()?)
+            .cloned()
     }
 }
 

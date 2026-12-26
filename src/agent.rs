@@ -1065,6 +1065,11 @@ impl AgentHarness {
         };
     }
 
+    pub(crate) fn usage(&self) -> crate::session_commands::Usage {
+        self.note_usage();
+        self.usage_now.lock().unwrap().clone()
+    }
+
     /// Puts what is kept elsewhere into the session.
     fn note_state(&mut self) {
         self.session.plan = self.plan.lock().unwrap().clone();

@@ -64,7 +64,7 @@ class ChatView {
     this.view?.webview.postMessage(message);
   }
 
-  async receive({ type, text, number, choice, target, id, value, image, media }) {
+  async receive({ type, text, number, choice, words, target, id, value, image, media }) {
     switch (type) {
       case "ready":
         this.showAll();
@@ -77,7 +77,7 @@ class ChatView {
         this.stop();
         break;
       case "answer":
-        this.chat?.answer(number, choice);
+        this.chat?.answer(number, choice, words);
         break;
       case "option":
         await this.chat?.setOption(id, value);
@@ -125,10 +125,10 @@ class ChatView {
   }
 
   state() {
-    const { items = [], plan = [], options = [], commands = [], queue = [], isBusy = false } = this.chat ?? {};
+    const { items = [], plan = [], options = [], commands = [], queue = [], isBusy = false, context } = this.chat ?? {};
     return {
       items: this.chat ? items.length : Number(Boolean(this.problem)),
-      plan, options, commands, isBusy,
+      plan, options, commands, isBusy, context,
       queue: queue.map(({ text }) => text),
       attached: this.attached.map(({ image, lines, path: file }) => {
         if (image) return "Image";
@@ -579,19 +579,33 @@ function page(source, style, script) {
     <div id="log" role="log" aria-label="Chat"></div>
     <div id="working" role="status" hidden>${BIRD}<span>Working</span></div>
   </main>
-  <button id="down" type="button" class="icon" title="Go to the end" aria-label="Go to the end" hidden></button>
+  <div id="edge"><button id="down" type="button" class="icon" title="Go to the end" aria-label="Go to the end" hidden></button></div>
   <details id="plan" hidden><summary id="plan-title"></summary><ol id="plan-steps"></ol></details>
   <div id="queue"></div>
   <form id="form">
-    <div id="suggestions" role="listbox" aria-label="Commands" hidden></div>
+    <div id="suggestions" class="over" role="listbox" aria-label="Commands" hidden></div>
+    <section id="context" class="over" aria-label="What fills the context" hidden>
+      <p><b id="left"></b> <span id="then"></span></p>
+      <table id="parts"></table>
+      <div class="answers">
+        <button id="compact" type="button" class="second">Compact now</button>
+        <button id="keep" type="button" class="link">Choose what to keep</button>
+      </div>
+    </section>
     <div id="box">
+      <div id="question" role="group" aria-live="polite" hidden></div>
       <div id="attached"></div>
       <textarea id="input" rows="1" placeholder="Ask Kestrel…" aria-label="Message"></textarea>
       <div class="bar">
         <button id="attach" type="button" class="icon" title="Add files of the project" aria-label="Add files of the project"></button>
-        <div id="options"></div>
+        <div id="mode"></div>
         <button id="action" type="submit"></button>
       </div>
+    </div>
+    <div id="gauge" hidden><div></div></div>
+    <div id="under">
+      <div id="options"></div>
+      <button id="room" type="button" aria-expanded="false" aria-controls="context" hidden></button>
     </div>
   </form>
   <script type="module" src="${script}"></script>
