@@ -1,6 +1,5 @@
 import init, { WasmHarness } from "@kestrel-code/wasm";
 import wasmUrl from "@kestrel-code/wasm/kestrel_wasm_bg.wasm?url";
-import release from "../release.json";
 import { Agent, type Listener } from "./agent.ts";
 import { demoModel } from "./demo-model.ts";
 import { providerModel, readyProviders, THINKING_LEVELS, type Model } from "./models.ts";
@@ -10,7 +9,6 @@ import { compare, Workspace, type Change, type ToolResult } from "./workspace.ts
 
 /** Free with an NVIDIA key, so the page starts with it when there is one. */
 const FIRST_CHOICE = "nvidia/nemotron-3.5-super-vl-120b-a12b";
-const INSTALL = "curl -fsSL https://raw.githubusercontent.com/adeyemiadekunle/kestrel/main/scripts/install.sh | sh";
 
 const COMMANDS: Record<string, [usage: string, help: string, run: (rest: string) => unknown]> = {
   "/help": ["/help", "show this list", help],
@@ -182,6 +180,7 @@ async function submit(line: string) {
   suggest();
   add("div", "user", line);
   running = new AbortController();
+  document.body.classList.add("working");
   following = true;
   showStatus();
   try {
@@ -220,6 +219,7 @@ async function submit(line: string) {
   } finally {
     for (const card of log.querySelectorAll(".running")) card.classList.replace("running", "failed");
     running = undefined;
+    document.body.classList.remove("working");
     tell("Done");
     showStatus();
     scroll();
@@ -377,27 +377,6 @@ const dollars = (usd: number) => `$${usd.toFixed(usd < 0.1 ? 4 : 2)}`;
 
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
-/** The released program's numbers were measured with measure.ts. The page's own are from this visit. */
-function showFacts(wasmBytes: number, loadMs: number) {
-  const notes = document.createElement("a");
-  notes.href = "./changelog/";
-  notes.textContent = "release notes";
-  const fact = (name: string, value: string, detail: string | Node) => {
-    const [group, term, number, about] = ["div", "dt", "dd", "dd"].map((tag) => document.createElement(tag));
-    term.textContent = name;
-    number.textContent = value;
-    about.append(detail);
-    group.append(term, number, about);
-    return group;
-  };
-  $("facts").replaceChildren(
-    fact("Version", release.version ?? "", notes),
-    fact("Program", `${release.sizeMiB} MiB`, "one file"),
-    fact("Starts in", `${release.startMs} ms`, `on ${release.measuredOn.split(", ").pop()}`),
-    fact("In this page", `${(wasmBytes / 1024 ** 2).toFixed(1)} MiB`, `loaded in ${Math.ceil(loadMs)} ms`),
-  );
-}
-
 const matching = () =>
   /^\/\w*$/.test(input.value) ? Object.keys(COMMANDS).filter((name) => name.startsWith(input.value)) : [];
 
@@ -423,7 +402,7 @@ screen.addEventListener("scroll", () => {
 });
 $("expand").addEventListener("click", () => {
   const expanded = $("terminal").classList.toggle("expanded");
-  $("expand").textContent = expanded ? "shrink" : "expand";
+  $("expand").textContent = expanded ? "Shrink" : "Expand";
   $("expand").setAttribute("aria-pressed", String(expanded));
   scroll();
   input.focus({ preventScroll: true });
@@ -460,16 +439,19 @@ $("terminal").addEventListener("click", (event) => {
   const selecting = getSelection()?.toString();
   if (!selecting && !(event.target as Element).closest("a, button, summary")) input.focus();
 });
-$("install").addEventListener("click", async ({ currentTarget }) => {
-  const button = currentTarget as HTMLElement;
-  try {
-    await navigator.clipboard.writeText(INSTALL);
-    button.textContent = "copied";
-  } catch {
-    note(INSTALL);
-  }
-  setTimeout(() => (button.textContent = "copy install"), 1500);
-});
+for (const button of document.querySelectorAll<HTMLElement>(".copy")) {
+  const command = button.previousElementSibling as HTMLElement;
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(command.innerText.trim());
+      button.textContent = "Copied";
+    } catch {
+      // The browser does not allow it, so the text is marked to be copied by hand.
+      getSelection()?.selectAllChildren(command);
+    }
+    setTimeout(() => (button.textContent = "Copy"), 1500);
+  });
+}
 
 // ---- The visitor's own key ----
 
@@ -518,7 +500,8 @@ try {
   const wasm = await (await fetch(wasmUrl)).arrayBuffer();
   await init({ module_or_path: wasm });
   kestrel = new WasmHarness();
-  showFacts(wasm.byteLength, performance.now() - start);
+  const [size, time] = [wasm.byteLength / 1024 ** 2, Math.ceil(performance.now() - start)];
+  $("loaded").textContent = `It is ${size.toFixed(1)} MiB, and was ready in ${time} ms.`;
   ready = await readyProviders();
   let signInError = "";
   const signedIn = await openRouter.finishSignIn().catch((error) => {
@@ -532,7 +515,8 @@ try {
   if (signInError) problem(signInError);
   showStatus();
   input.disabled = false;
-  input.focus({ preventScroll: true });
+  // Whoever comes back from OpenRouter wants to go on here. Others may only want to read.
+  if (signedIn || signInError) $("terminal").scrollIntoView();
 } catch (error) {
   $("status").textContent = `Could not start: ${error}`;
 }
