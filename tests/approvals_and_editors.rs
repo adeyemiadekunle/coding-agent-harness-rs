@@ -583,6 +583,26 @@ fn an_editor_shows_what_the_model_asks() {
     let params = json!({ "sessionId": session, "configId": "thinking", "value": "much" });
     let (_, refused) = editor.reply("session/set_config_option", params);
     assert!(refused["error"].is_object(), "{refused}");
+
+    // Back to before a message, and a name.
+    for (command, expected) in [
+        ("/rewind", "1. "),
+        ("/rename Colors", "called Colors now"),
+        ("/export", "Wrote the conversation to"),
+        ("/fork", "as a copy"),
+        ("/rewind 1", "back to before that message"),
+        ("/rewind 99", ""),
+    ] {
+        let asked = editor.prompt(&session, command);
+        let seen = editor.until(|m| m["id"] == json!(asked));
+        let answer = crate::said(&seen, "agent_message_chunk");
+        assert!(answer.contains(expected), "{command}: {seen:?}");
+        let failed = seen.last().unwrap()["error"].is_object();
+        assert_eq!(failed, command == "/rewind 99", "{command}: {seen:?}");
+        let info = updates(&seen, "session_info_update");
+        assert_eq!(info.len(), usize::from(command.starts_with("/rename")));
+        assert!(info.iter().all(|info| info["title"] == "Colors"));
+    }
 }
 
 #[test]
@@ -801,7 +821,7 @@ fn files_and_images_of_the_editor_reach_the_model() {
         "session/prompt",
         json!({ "sessionId": session, "prompt": prompt }),
     );
-    let answer = said(&seen, "agent_message_chunk");
+    let answer = crate::said(&seen, "agent_message_chunk");
     assert!(answer.starts_with("1 images"), "{answer}");
     assert!(answer.contains("an image was left out"));
     #[cfg(unix)]

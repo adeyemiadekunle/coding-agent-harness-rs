@@ -112,7 +112,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
-    /// Go on with a saved session, by its number or ID. Without one, shows the list to choose from
+    /// Go on with a saved session, by its number, name or ID. Without one, shows the list to choose from
     #[arg(long, global = true, num_args = 0..=1, default_missing_value = "", value_name = "SESSION")]
     pub resume: Option<String>,
 
@@ -206,8 +206,11 @@ pub enum Commands {
         list: bool,
     },
 
-    /// List the saved sessions of this project
-    Sessions,
+    /// List the saved sessions of this project, or find, name or export one
+    Sessions {
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
+    },
 
     /// Run Code Mode vs Classic token & speed benchmarks
     Bench {
@@ -691,6 +694,29 @@ pub enum PluginAction {
         /// Create in ~/.config/kestrel/plugins/ instead of workspace .kestrel/plugins/
         #[arg(long)]
         global: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionsAction {
+    /// Find the sessions in which all of these words were said
+    Search {
+        #[arg(required = true)]
+        words: Vec<String>,
+    },
+    /// Give a session a name, which `--resume` takes too
+    Rename {
+        /// Its number, name or ID
+        session: String,
+        /// An empty one takes the name away
+        name: String,
+    },
+    /// Write a conversation to a Markdown file
+    Export {
+        /// Its number, name or ID
+        session: String,
+        /// The new file, or `-` for the terminal. Without one, a file in this folder
+        file: Option<String>,
     },
 }
 

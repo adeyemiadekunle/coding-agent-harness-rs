@@ -185,7 +185,14 @@ pub(crate) fn run(
             let id = &harness.session.id;
             format!("Saved session {id} in {}", path.display())
         }),
-        "/sessions" => sessions(harness),
+        "/sessions" => sessions(harness, arg),
+        "/rewind" => rewind(harness, arg).map(|(said, text)| match text {
+            Some(text) => format!("{said}\nThe message was:\n{}", visible(&text)),
+            None => said,
+        }),
+        "/fork" => fork(harness),
+        "/rename" => rename(harness, arg),
+        "/export" => export(harness, arg),
         "/undo" => undo(harness),
         "/redo" => redo(harness),
         "/mode" => Ok(set_mode(harness, arg)),
@@ -246,14 +253,112 @@ fn plugins(harness: &AgentHarness) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-fn sessions(harness: &AgentHarness) -> Result<String> {
-    let list = crate::session::session_list(&harness.policy.workspace_root)?;
+fn sessions(harness: &AgentHarness, words: &str) -> Result<String> {
+    let root = &harness.policy.workspace_root;
+    if !words.is_empty() {
+        let found = crate::session::search_list(root, words)?;
+        return Ok(match found {
+            Some(list) => format!("{list}\nGo on with one: /resume <number>"),
+            None => format!("No session of this project has: {}", visible(words)),
+        });
+    }
+    let list = crate::session::session_list(root)?;
     Ok(match list {
         Some(list) => {
             format!("Sessions of this project:\n{list}\nGo on with one: /resume <number>")
         }
         None => "There are no earlier sessions in this project.".into(),
     })
+}
+
+/// Lists the messages that the conversation can go back to, or goes back to one. Then it also
+/// returns that message.
+pub(crate) fn rewind(harness: &mut AgentHarness, arg: &str) -> Result<(String, Option<String>)> {
+    const USAGE: &str =
+        "Go back to before one of them: /rewind <number>. That also takes back what \
+                         was done to files since; `/rewind <number> keep-files` leaves them.";
+    let mut words = arg.split_whitespace();
+    let (number, keep) = (words.next(), words.next());
+    let Some(number) = number else {
+        let earlier = harness.session.earlier_messages();
+        if earlier.is_empty() {
+            return Ok(("There is no message to go back to.".into(), None));
+        }
+        let lines = earlier.iter().take(20).enumerate().map(|(i, message)| {
+            let text = message.text.split_whitespace().collect::<Vec<_>>();
+            let text = crate::status::fit(&visible(&text.join(" ")), 90);
+            format!("{:>3}. {text}\n", i + 1)
+        });
+        let list: String = lines.collect();
+        let more = match earlier.len().saturating_sub(20) {
+            0 => String::new(),
+            more => format!("     and {more} older\n"),
+        };
+        let said = format!("Your messages, the last one first:\n{list}{more}{USAGE}");
+        return Ok((said, None));
+    };
+    let keeps = matches!(keep, Some("keep-files"));
+    let number = number.parse::<usize>().ok();
+    let Some(number) = number.filter(|_| keep.is_none() || keeps) else {
+        return Ok((USAGE.into(), None));
+    };
+    let rewound = harness.rewind(number, keeps)?;
+    let mut said = "The conversation is back to before that message.".to_string();
+    if !rewound.restored.is_empty() {
+        said.push_str(&format!(" Put back {}", list_files(&rewound.restored)));
+    }
+    if rewound.images > 0 {
+        said.push_str(&format!(
+            "\nIts {} image(s) have to be attached again.",
+            rewound.images
+        ));
+    }
+    for note in &rewound.notes {
+        said.push_str(&format!("\nNote: {note}"));
+    }
+    if rewound.copy.is_some() {
+        said.push_str("\nThe conversation as it was is in /sessions, as a copy.");
+    }
+    Ok((said, Some(rewound.text)))
+}
+
+pub(crate) fn fork(harness: &mut AgentHarness) -> Result<String> {
+    harness.fork()?;
+    Ok(
+        "Kept the conversation as it is now as a copy, which /sessions lists. You go on here."
+            .into(),
+    )
+}
+
+pub(crate) fn rename(harness: &mut AgentHarness, name: &str) -> Result<String> {
+    if name.is_empty() {
+        return Ok(match &harness.session.name {
+            Some(name) => format!("This session is called: {name}"),
+            None => "This session has no name yet. Give it one: /rename <name>".into(),
+        });
+    }
+    harness.session.rename(name)?;
+    let name = harness.session.name.clone().unwrap_or_default();
+    // An empty one is saved with its first message.
+    if harness.session.has_messages() {
+        harness.save_session()?;
+    }
+    Ok(format!(
+        "This session is called {name} now. /resume {name} goes on with it later."
+    ))
+}
+
+/// Writes the conversation to a file, by default one in the project that is named after it.
+pub(crate) fn export(harness: &AgentHarness, file: &str) -> Result<String> {
+    if !harness.session.has_messages() {
+        anyhow::bail!("there is nothing in this conversation yet");
+    }
+    let path = crate::session::export_to(&harness.session, &harness.policy.workspace_root, file)?;
+    Ok(format!(
+        "Wrote the conversation to {}. Read it before you share it: it has what the model read and \
+         ran, and Kestrel only hides the keys it knows.",
+        path.display()
+    ))
 }
 
 fn undo(harness: &mut AgentHarness) -> Result<String> {

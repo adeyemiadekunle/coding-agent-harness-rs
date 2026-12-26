@@ -404,3 +404,25 @@ test("a session has a thinking level", async () => {
     model.close();
   }
 });
+
+test("sessions can go back, be copied, saved, found and exported", async () => {
+  const model = await scriptedModel(() => ({ content: "Done." }));
+  const client = await KestrelClient.connect(model.options);
+  try {
+    await client.prompt("first");
+    await client.prompt("second");
+    assert.deepEqual((await client.messages()).map((m) => m.text), ["second", "first"]);
+    const copy = await client.fork();
+    assert.equal((await client.rewind(1)).text, "second");
+    assert.doesNotMatch(await client.exportMarkdown(), /second/);
+    const session = await client.save("Mine");
+    assert.deepEqual((await client.sessions("second")).map((s) => s.session_id), [copy]);
+    assert.equal(await client.resume(copy), "first");
+    assert.equal(await client.resume("mine"), "Mine");
+    assert.equal((await client.info()).session_id, session);
+    await assert.rejects(client.rewind(9), /no message 9/);
+  } finally {
+    await client.close();
+    model.close();
+  }
+});

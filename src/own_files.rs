@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn new_dir(path: &Path) -> io::Result<()> {
+/// Creates a folder that only the user can see into. Fails if anything has that name already.
+pub(crate) fn new_dir(path: &Path) -> io::Result<()> {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
@@ -75,7 +76,7 @@ pub(crate) fn dir(root: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 /// A name that sorts by time and that no other Kestrel uses.
-fn fresh_name() -> String {
+pub(crate) fn fresh_name() -> String {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |t| t.as_secs());

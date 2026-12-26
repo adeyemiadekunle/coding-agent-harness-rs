@@ -438,6 +438,7 @@ const SHARED_METHODS: &[&str] = &[
     "worktree.remove",
     "models.list",
     "session.diff",
+    "session.list",
     "intel.repo_map",
     "intel.diagnostics",
     "bench.run",
@@ -597,6 +598,33 @@ fn answer_shared_rpc(state: &SharedRpcState, method: &str, params: &Value) -> Rp
             json!({ "models": items.collect::<Vec<_>>() })
         }
         "session.diff" => json!({ "diffs": state.checkpoints.diff_current_vs_last_turn() }),
+        "session.list" => {
+            let root = &state.policy.workspace_root;
+            let words = text(params, "query");
+            let found = match words.trim().is_empty() {
+                true => {
+                    let all = crate::session::Session::overview(root)?.into_iter();
+                    all.map(|session| (session, None)).collect::<Vec<_>>()
+                }
+                false => {
+                    let found = crate::session::Session::search(root, words)?.into_iter();
+                    found.map(|f| (f.session, Some(f.excerpt))).collect()
+                }
+            };
+            let sessions = found.into_iter().map(|(session, excerpt)| {
+                let time = session.modified.duration_since(std::time::UNIX_EPOCH);
+                json!({
+                    "session_id": session.id,
+                    "title": session.title,
+                    "model": session.model,
+                    "turns_completed": session.turns,
+                    "modified": crate::acp::iso_time(time.unwrap_or_default().as_secs()),
+                    "is_copy": session.is_copy,
+                    "excerpt": excerpt,
+                })
+            });
+            json!({ "sessions": sessions.collect::<Vec<_>>() })
+        }
         "intel.repo_map" => {
             let max_tokens = number(params, "max_tokens", 1024) as usize;
             let map = build_repo_map(root, optional_text(params, "query"), max_tokens);
@@ -737,6 +765,40 @@ fn answer_session_rpc(
             })
         }
         "session.redo" => json!({ "restored": harness.redo()? }),
+        "session.messages" => {
+            let earlier = harness.session.earlier_messages().into_iter().enumerate();
+            let messages = earlier.map(|(i, message)| {
+                json!({ "number": i + 1, "text": message.text, "images": message.images })
+            });
+            json!({ "messages": messages.collect::<Vec<_>>() })
+        }
+        "session.rewind" => {
+            let Some(number) = params["number"].as_u64().filter(|n| *n > 0) else {
+                let why = "number has to be that of a message, where 1 is the last one";
+                return Err(RpcError::new(BAD_PARAMS, why));
+            };
+            let rewound = harness.rewind(number as usize, flag(&params, "keep_files", false))?;
+            json!({
+                "text": rewound.text,
+                "images": rewound.images,
+                "restored": rewound.restored,
+                "notes": rewound.notes,
+                "copy": rewound.copy,
+            })
+        }
+        "session.fork" => json!({ "copy": harness.fork()? }),
+        "session.save" => {
+            if let Some(name) = optional_text(&params, "name") {
+                harness.session.rename(name)?;
+            }
+            harness.save_session()?;
+            json!({ "session_id": harness.session.id, "name": harness.session.name })
+        }
+        "session.resume" => {
+            let title = harness.change_session(text(&params, "session"))?;
+            json!({ "session_id": harness.session.id, "title": title })
+        }
+        "session.export" => json!({ "markdown": harness.session.to_markdown() }),
         "codemode.exec" => {
             let _guard = InFlightGuard::new(in_flight);
             let out = harness.execute_code(params);
@@ -779,6 +841,12 @@ fn refused_now(method: &str) -> RpcError {
         | "session.redo"
         | "session.set_max_cost"
         | "session.set_thinking"
+        | "session.messages"
+        | "session.rewind"
+        | "session.fork"
+        | "session.save"
+        | "session.resume"
+        | "session.export"
         | "tools.register"
         | "codemode.exec" => "",
         _ => return RpcError::unknown(method),

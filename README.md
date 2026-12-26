@@ -65,7 +65,12 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `Ctrl+V` | Attach the image in the clipboard. You can also drop an image file on the terminal, or use `/image <file>` |
 | `/copy` | Copy the last reply to the clipboard, or only its last block of code with `/copy code` |
 | `/diff`, `/undo`, `/redo` | Show the file changes of the last turn, take them back, or bring them back again |
-| `/sessions`, `/resume <number>` | List earlier sessions, and go on with one |
+| `/sessions`, `/resume <number>` | List earlier sessions, and go on with one. `/sessions <words>` finds those in which the words were said |
+| `/rewind`, `/rewind <number>` | List your messages, and go back to before one. Its text is in the input box again, to change and send |
+| `/fork`, `/rename <name>` | Keep a copy of the conversation as it is, or give the session a name |
+| `/export <file>` | Write the conversation to a Markdown file |
+| `Ctrl+G` or `/edit` | Write the message in your editor, the one in `$VISUAL` or `$EDITOR` |
+| `!<command>` | Run a command yourself. The model sees it and its output with your next message |
 | `/model <model> --default` | Change the model, and keep it for the next start |
 | `/mode <mode>` | Change what Kestrel may do |
 | `/limit <dollars>` | Stop when this session has cost that much; `/limit off` removes the limit |
@@ -73,12 +78,19 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `/plan`, `/diff`, `/tokens` | Show the plan, the changes, or the use of tokens, also while it works |
 | `/memory`, `/memory delete <number>` | Show what Kestrel remembers between sessions, and delete some of it |
 | `/tasks`, `/tasks stop <number>` | List what runs in the background, such as a server, and stop it |
+| `/init` | Look at the project and write an `AGENTS.md` for it |
 | `/review`, `/fix`, `/test`, `/refactor` | Common tasks |
 | `/help` | Everything else |
 
 When Kestrel asks for approval, `y` allows it once, `a` for this session, `s` saves a rule for this command, and `n` refuses.
 
 `kestrel repl` is a plain, line-by-line version, which also suits screen readers. Set `NO_COLOR=1` for text without colors. `kestrel --continue` goes on with your last conversation in the project. `kestrel sessions` lists earlier ones, and `kestrel --resume <number>` continues one of them.
+
+`/rewind` also takes back what was done to files since then, as `/undo` does, and `/rewind <number> keep-files` leaves them. The conversation as it was stays in `/sessions` as a copy. Messages that were replaced by a summary, because the conversation got too long, cannot be reached. In a session from an older version, only the conversation goes back, not the files. `kestrel sessions` also has `search`, `rename` and `export`.
+
+`!<command>` runs as in your own terminal: without the sandbox, without a question, and with your keys. It cannot ask you anything while it runs, and `/undo` does not take back what it does. Kestrel hides the keys it knows from the model.
+
+All of these are new in version 0.10.0.
 
 ### In your editor
 
@@ -104,7 +116,7 @@ When Kestrel asks for approval, `y` allows it once, `a` for this session, `s` sa
 }
 ```
 
-The editor shows each change and command, and asks you when Kestrel needs your approval. You can change the model and the mode there, go on with earlier sessions, and use `/undo` and `/redo`.
+The editor shows each change and command, and asks you when Kestrel needs your approval. You can change the model and the mode there, go on with earlier sessions, and use `/undo`, `/redo` and, from version 0.10.0 on, `/rewind`, `/fork`, `/rename` and `/export`.
 
 ## Choose a model
 

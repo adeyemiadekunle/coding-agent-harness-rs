@@ -55,6 +55,20 @@ export interface HarnessInfo {
   workspace: string;
 }
 
+export interface SessionSummary {
+  session_id: string;
+  /** Its name, or else the first message. */
+  title: string;
+  model: string;
+  turns_completed: number;
+  /** Such as `2026-12-25T10:00:00Z`. */
+  modified: string;
+  /** Whether it was kept as it was, while the conversation went on elsewhere. */
+  is_copy: boolean;
+  /** What was said around the first word of the query. */
+  excerpt: string | null;
+}
+
 export interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
@@ -243,6 +257,29 @@ export class KestrelClient {
   undo(): Promise<string[]>;
   /** Does again what `undo` took back last. */
   redo(): Promise<string[]>;
+  /** The messages that `rewind` can go back to, the last one first. */
+  messages(): Promise<{ number: number; text: string; images: number }[]>;
+  /**
+   * Goes back to before a message, where 1 is the last one. This also takes back what was done to
+   * files since, unless `keepFiles` is set. Use `fork` first to keep the conversation as it is.
+   */
+  rewind(
+    number: number,
+    opts?: { keepFiles?: boolean },
+  ): Promise<{ text: string; images: number; restored: string[]; notes: string[]; copy: string | null }>;
+  /** Saves the conversation as it is now as another session, and returns the ID of that one. */
+  fork(): Promise<string>;
+  /** Saves this session in the project, with a name if you give one, and returns its ID. */
+  save(name?: string): Promise<string>;
+  /** The saved sessions, the last used first, or those in which all words of `query` were said. */
+  sessions(query?: string): Promise<SessionSummary[]>;
+  /** Goes on with a saved session, by its ID or name. Returns what it is about. */
+  resume(session: string): Promise<string>;
+  /**
+   * The conversation as a Markdown document. It has what the model read and ran, and only hides the
+   * keys that Kestrel knows.
+   */
+  exportMarkdown(): Promise<string>;
   diff(): Promise<string[]>;
   close(): Promise<void>;
 }

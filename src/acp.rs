@@ -348,6 +348,22 @@ impl Server {
         let mut commands = vec![
             json!({ "name": "undo", "description": "Take back the file changes of the last turn" }),
             json!({ "name": "redo", "description": "Bring back what was undone last" }),
+            json!({
+                "name": "rewind",
+                "description": "Go back to before one of your messages, with the files",
+                "input": { "hint": "<number>, or nothing for a list" },
+            }),
+            json!({ "name": "fork", "description": "Keep a copy of the conversation as it is now" }),
+            json!({
+                "name": "rename",
+                "description": "Give this session a name",
+                "input": { "hint": "<name>" },
+            }),
+            json!({
+                "name": "export",
+                "description": "Write the conversation to a Markdown file in the project",
+                "input": { "hint": "<file>, or nothing for a new one" },
+            }),
             json!({ "name": "compact", "description": "Shorten the conversation for the model" }),
             json!({
                 "name": "memory",
@@ -371,6 +387,10 @@ impl Server {
         let skills = skills.iter().map(|s| (&s.meta.name, &s.meta.description));
         let mut seen = HashSet::from([
             "undo".to_string(),
+            "rewind".to_string(),
+            "fork".to_string(),
+            "rename".to_string(),
+            "export".to_string(),
             "redo".to_string(),
             "compact".to_string(),
             "memory".to_string(),
@@ -515,10 +535,15 @@ impl Server {
         };
         let (memory, limit) = (argument("/memory"), argument("/limit"));
         let thinking = argument("/thinking");
+        let (rewind, rename) = (argument("/rewind"), argument("/rename"));
+        let export = argument("/export");
         let own = memory.is_some()
+            || rewind.is_some()
+            || rename.is_some()
+            || export.is_some()
             || limit.is_some()
             || thinking.is_some()
-            || matches!(command, "/undo" | "/redo" | "/compact");
+            || matches!(command, "/undo" | "/redo" | "/compact" | "/fork");
         let result = match command {
             _ if own => {
                 let turn = harness.control.run();
@@ -538,6 +563,35 @@ impl Server {
                         self.wire.update(&id, json!({ "sessionUpdate": "config_option_update", "configOptions": options }));
                         said
                     }
+                    _ if rewind.is_some() => {
+                        let arg = rewind.unwrap_or_default();
+                        crate::session_commands::rewind(harness, arg).map(|(said, text)| {
+                            view.show_plan(harness);
+                            match text {
+                                Some(text) => format!(
+                                    "{said}\n\nYour editor may still show what came after it. The \
+                                     message was:\n\n{}",
+                                    fenced(&text, "")
+                                ),
+                                // A list in the plain text of a terminal.
+                                None => fenced(&said, ""),
+                            }
+                        })
+                    }
+                    _ if rename.is_some() => {
+                        let name = rename.unwrap_or_default().trim();
+                        let said = crate::session_commands::rename(harness, name);
+                        let title = harness.session.title();
+                        self.wire.update(
+                            &id,
+                            json!({ "sessionUpdate": "session_info_update", "title": title }),
+                        );
+                        said
+                    }
+                    _ if export.is_some() => {
+                        crate::session_commands::export(harness, export.unwrap_or_default().trim())
+                    }
+                    "/fork" => crate::session_commands::fork(harness),
                     "/undo" => harness.undo().map(|undone| {
                         let note = undone.note().map(|note| format!(" {note}"));
                         match undone.restored.len() {

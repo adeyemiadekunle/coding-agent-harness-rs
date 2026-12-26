@@ -393,9 +393,16 @@ impl CheckpointManager {
     }
 
     pub fn begin_turn(&self) -> usize {
+        self.begin_turn_after(0)
+    }
+
+    /// The same, with a number above those that the session knows. Turns that changed nothing are
+    /// not saved, so theirs would be given again.
+    pub(crate) fn begin_turn_after(&self, known: usize) -> usize {
         let mut guard = self.turns.lock().unwrap();
         // Turns that were undone or not saved leave gaps.
-        let idx = guard.last().map_or(1, |turn| turn.turn_index + 1);
+        let last = guard.iter().map(|turn| turn.turn_index).max();
+        let idx = last.unwrap_or(0).max(known) + 1;
         guard.push(TurnCheckpoint {
             turn_index: idx,
             ..Default::default()
@@ -687,11 +694,66 @@ impl CheckpointManager {
 
     /// The same, and says which files may have held work of the user, and where copies of it are.
     pub fn undo(&self) -> Result<Undone> {
-        self.is_unsaved.store(true, Ordering::Relaxed);
-        let mut guard = self.turns.lock().unwrap();
-        let Some(idx) = guard.iter().rposition(TurnCheckpoint::did_something) else {
+        let turns = self.turns.lock().unwrap();
+        let Some(idx) = turns.iter().rposition(TurnCheckpoint::did_something) else {
             return Ok(Undone::default());
         };
+        drop(turns);
+        let (undone, left) = self.undo_at(idx);
+        if !left.is_empty() {
+            let note = undone.note().map(|note| format!(". {note}"));
+            bail!(
+                "restored {} file(s), but not everything in this turn can be undone: {}{}",
+                undone.restored.len(),
+                left.join("; "),
+                note.unwrap_or_default()
+            );
+        }
+        Ok(undone)
+    }
+
+    /// Undoes this turn and all after it. Returns the files, and what the user should know.
+    pub(crate) fn undo_since(&self, turn: usize) -> (Vec<PathBuf>, Vec<String>) {
+        let mut restored = BTreeSet::new();
+        let mut notes = Vec::new();
+        let mut end = self.turns.lock().unwrap().len();
+        loop {
+            let turns = self.turns.lock().unwrap();
+            let is_wanted = |t: &TurnCheckpoint| t.turn_index >= turn && t.did_something();
+            // Each turn once: what is left of one stays where it was.
+            let Some(idx) = turns[..end].iter().rposition(is_wanted) else {
+                break;
+            };
+            drop(turns);
+            let (undone, left) = self.undo_at(idx);
+            notes.extend(left);
+            notes.extend(undone.note());
+            restored.extend(undone.restored);
+            end = idx;
+        }
+        notes.dedup();
+        (restored.into_iter().collect(), notes)
+    }
+
+    /// The turns with something to undo.
+    pub(crate) fn turns_with_changes(&self) -> BTreeSet<usize> {
+        let turns = self.turns.lock().unwrap();
+        let turns = turns.iter().filter(|turn| turn.did_something());
+        turns.map(|turn| turn.turn_index).collect()
+    }
+
+    /// The files that this turn and those after it changed, unless that was undone.
+    pub(crate) fn files_since(&self, turn: usize) -> Vec<PathBuf> {
+        let turns = self.turns.lock().unwrap();
+        let since = turns.iter().filter(|t| t.turn_index >= turn);
+        let files: BTreeSet<_> = since.flat_map(|t| t.snapshots.keys()).collect();
+        files.into_iter().cloned().collect()
+    }
+
+    /// Undoes one turn. Returns also what could not be undone.
+    fn undo_at(&self, idx: usize) -> (Undone, Vec<String>) {
+        self.is_unsaved.store(true, Ordering::Relaxed);
+        let mut guard = self.turns.lock().unwrap();
         let mut turn = guard.remove(idx);
         let mut to_restore = std::mem::take(&mut turn.snapshots);
         let mut again = TurnCheckpoint {
@@ -777,16 +839,7 @@ impl CheckpointManager {
         if turn.unwatched_command {
             left.push("a command ran, and this project is too large to see what it changed".into());
         }
-        if !left.is_empty() {
-            let note = undone.note().map(|note| format!(". {note}"));
-            bail!(
-                "restored {} file(s), but not everything in this turn can be undone: {}{}",
-                restored.len(),
-                left.join("; "),
-                note.unwrap_or_default()
-            );
-        }
-        Ok(undone)
+        (undone, left)
     }
 
     /// Does again what was undone last, and returns the files. Leaves files alone that have changed

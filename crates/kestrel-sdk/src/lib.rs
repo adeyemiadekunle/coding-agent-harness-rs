@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 pub use kestrel::agent::{
-    AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent, TurnOutcome,
+    AgentConfig, AgentHarness, CollectingEventSink, EventSink, HarnessEvent, Rewound, TurnOutcome,
 };
 pub use kestrel::commands::{CommandRegistry, CommandSource, SlashCommand};
 pub use kestrel::config::{CatalogItem, HarnessConfig, ModelProfile};
@@ -31,6 +31,7 @@ pub use kestrel::policy::{
 pub use kestrel::router::ModelRouter;
 pub use kestrel::sandbox::{confine_if_asked, SandboxMode};
 use kestrel::server::{handle_http_daemon_request, handle_jsonrpc_line};
+pub use kestrel::session::{EarlierMessage, FoundSession, Session, SessionInfo};
 pub use kestrel::skills::{SkillManager, SkillRecord, SkillSource};
 pub use kestrel::tasks::{BackgroundTaskManager, BackgroundTaskState, TaskSummary};
 pub use kestrel::tools::custom_tools::CustomToolConfig;
@@ -685,6 +686,53 @@ impl HeadlessHarness {
     /// Does again what [`Self::undo`] took back last, and returns the files.
     pub fn redo(&mut self) -> Result<Vec<PathBuf>> {
         self.inner.redo()
+    }
+
+    /// The user's messages that [`Self::rewind`] can go back to, the last one first.
+    pub fn earlier_messages(&self) -> Vec<EarlierMessage> {
+        self.inner.session.earlier_messages()
+    }
+
+    /// Goes back to before a message, where 1 is the last one. This also takes back what was done
+    /// to files since, unless `keep_files` is set. Save a copy first with [`Self::fork`] if you
+    /// want to keep the conversation as it is.
+    pub fn rewind(&mut self, number: usize, keep_files: bool) -> Result<Rewound> {
+        self.inner.rewind(number, keep_files)
+    }
+
+    /// Saves the conversation as it is now as another session, and returns the ID of that one.
+    pub fn fork(&mut self) -> Result<String> {
+        self.inner.fork()
+    }
+
+    /// Saves this session in the project, with a name if you give one, and returns its ID.
+    pub fn save_session(&mut self, name: Option<&str>) -> Result<String> {
+        if let Some(name) = name {
+            self.inner.session.rename(name)?;
+        }
+        self.inner.save_session()?;
+        Ok(self.inner.session.id.clone())
+    }
+
+    /// The saved sessions of this project, the last used first.
+    pub fn sessions(&self) -> Result<Vec<SessionInfo>> {
+        Session::overview(&self.inner.policy.workspace_root)
+    }
+
+    /// The saved sessions in which all of these words were said.
+    pub fn search_sessions(&self, words: &str) -> Result<Vec<FoundSession>> {
+        Session::search(&self.inner.policy.workspace_root, words)
+    }
+
+    /// Goes on with a saved session, by its ID or name, and returns what it is about.
+    pub fn resume_session(&mut self, session: &str) -> Result<String> {
+        self.inner.change_session(session)
+    }
+
+    /// The conversation as a Markdown document. It has what the model read and ran, and only hides
+    /// the keys that Kestrel knows.
+    pub fn export_markdown(&self) -> String {
+        self.inner.session.to_markdown()
     }
 
     /// Dispatches a single JSON-RPC 2.0 control plane request line.

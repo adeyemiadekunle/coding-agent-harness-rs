@@ -3,7 +3,7 @@ use clap::Parser;
 use kestrel::agent::{AgentConfig, AgentHarness, JsonlEventSink, TerminalEventSink};
 use kestrel::cli::{
     AuthAction, Cli, Commands, McpAction, MemoryAction, ModelAction, PluginAction, RulesAction,
-    SkillAction, ToolAction, WorktreeAction,
+    SessionsAction, SkillAction, ToolAction, WorktreeAction,
 };
 use kestrel::config::{HarnessConfig, ModelProfile, NO_MODEL};
 use kestrel::llm::capabilities::{compaction_threshold, ModelSpec, ProviderKind};
@@ -189,7 +189,10 @@ fn main() -> Result<()> {
         Some(Commands::Demo) => {
             return cmd_demo();
         }
-        Some(Commands::Sessions) => {
+        Some(Commands::Sessions {
+            action: Some(action),
+        }) => return cmd_sessions(action, &workspace),
+        Some(Commands::Sessions { action: None }) => {
             let dir = Session::sessions_dir(&workspace);
             match kestrel::session::session_list(&workspace)? {
                 Some(list) => println!("{list}\n\nGo on with one: kestrel --resume <number>"),
@@ -529,6 +532,38 @@ fn main() -> Result<()> {
         _ => {}
     }
 
+    Ok(())
+}
+
+fn cmd_sessions(action: &SessionsAction, workspace: &Path) -> Result<()> {
+    match action {
+        SessionsAction::Search { words } => {
+            match kestrel::session::search_list(workspace, &words.join(" "))? {
+                Some(list) => println!("{list}\n\nGo on with one: kestrel --resume <number>"),
+                None => println!("No session of this project has these words."),
+            }
+        }
+        SessionsAction::Rename { session, name } => {
+            let mut session = Session::find(workspace, session)?;
+            session.rename(name)?;
+            session.save()?;
+            match &session.name {
+                Some(name) => println!("The session is called {name} now."),
+                None => println!("The session has no name any more."),
+            }
+        }
+        SessionsAction::Export { session, file } => {
+            let session = Session::find(workspace, session)?;
+            if file.as_deref() == Some("-") {
+                print!("{}", session.to_markdown());
+                return Ok(());
+            }
+            let here = std::env::current_dir()?;
+            let file = file.as_deref().unwrap_or_default();
+            let path = kestrel::session::export_to(&session, &here, file)?;
+            println!("Wrote {}", path.display());
+        }
+    }
     Ok(())
 }
 

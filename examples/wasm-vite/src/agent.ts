@@ -51,6 +51,8 @@ export class Agent {
   thinking?: ThinkingLevel;
   private messages: Message[] = [];
   private beforeTurn?: Files;
+  /** Where each message of the user is, and the files as they were before it. */
+  private turns: { at: number; prompt: string; files: Files }[] = [];
 
   private readonly kestrel: WasmHarness;
   private readonly workspace: Workspace;
@@ -64,6 +66,49 @@ export class Agent {
 
   clear(): void {
     this.messages = [];
+    this.turns = [];
+  }
+
+  /** The user's messages, the last one first. */
+  get prompts(): string[] {
+    return this.turns.map((turn) => turn.prompt).reverse();
+  }
+
+  /** Goes back to before a message, where 1 is the last one, and returns it. */
+  async rewind(number: number): Promise<string | undefined> {
+    const at = this.turns.length - number;
+    const turn = this.turns[at];
+    if (!turn) return undefined;
+    await this.workspace.write(turn.files);
+    this.messages.length = turn.at;
+    this.turns.length = at;
+    this.beforeTurn = undefined;
+    return turn.prompt;
+  }
+
+  /** The conversation as a Markdown document. */
+  markdown(): string {
+    let speaker = "";
+    const say = (who: string, text: string) => {
+      const heading = who === speaker && who !== "You" ? "" : `## ${who}\n\n`;
+      speaker = who;
+      return `${heading}${text.trim()}\n`;
+    };
+    // Nothing in the text can end its block.
+    const block = (text: string) => {
+      const longest = Math.max(2, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+      const fence = "`".repeat(longest + 1);
+      return `${fence}\n${text.trimEnd()}\n${fence}`;
+    };
+    const parts = this.messages.flatMap(({ role, parts }) =>
+      parts.flatMap((part) => {
+        if (part.type === "text") return say(role === "user" ? "You" : "Kestrel", String(part.text));
+        if (part.type === "tool_result") return say("Kestrel", block(String(part.content)));
+        const args = Object.values(part.arguments as object).map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg)));
+        return say("Kestrel", `Used ${part.name}:\n\n${block(args.join("\n"))}`);
+      }),
+    );
+    return [`# ${(this.turns[0]?.prompt ?? "").replace(/\s+/g, " ")}\n`, ...parts].join("\n");
   }
 
   /** The files as they were before the last turn. */
@@ -80,6 +125,7 @@ export class Agent {
 
   async run(prompt: string, spec: string, model: Model, on: Listener, signal: AbortSignal): Promise<void> {
     this.beforeTurn = await this.workspace.files();
+    this.turns.push({ at: this.messages.length, prompt, files: this.beforeTurn });
     this.messages.push({ role: "user", parts: [{ type: "text", text: prompt }] });
 
     let confirmEdits = /[?？؟](?![\p{L}\p{N}.])/u.test(prompt);

@@ -20,6 +20,8 @@ const COMMANDS: Record<string, [usage: string, help: string, run: (rest: string)
   "/files": ["/files", "list the files", async () => note([...(await workspace.files()).keys()].join("\n"))],
   "/diff": ["/diff", "show what the last turn changed", showDiff],
   "/undo": ["/undo", "take back the last turn's changes", async () => note((await agent.undo()) ? "Taken back." : "Nothing to undo.")],
+  "/rewind": ["/rewind <number>", "go back to before one of your messages, with the files", rewind],
+  "/export": ["/export", "save the conversation as a Markdown file", exportConversation],
   "/limit": ["/limit <dollars>", "stop when the replies have cost that much, or off", setLimit],
   "/thinking": ["/thinking <level>", `how much the model thinks: ${THINKING_LEVELS.join(", ")} or default`, setThinking],
   "/script": ["/script <code>", "run a script yourself, e.g. /script return tools.list_files({}).lines()", runScript],
@@ -112,6 +114,29 @@ function setThinking(level: string) {
   }
   if (level) agent.thinking = chosen;
   note(agent.thinking ? `The model thinks at the level ${agent.thinking}, if it has that.` : "The model decides how much it thinks.");
+}
+
+async function rewind(number: string) {
+  const prompts = agent.prompts;
+  if (!prompts.length) return note("There is no message to go back to.");
+  if (!number) {
+    const lines = prompts.map((prompt, i) => `${i + 1}. ${prompt.replace(/\s+/g, " ").slice(0, 90)}`);
+    return note(["Your messages, the last one first:", ...lines, "Go back to before one: /rewind <number>"].join("\n"));
+  }
+  const prompt = await agent.rewind(Number(number));
+  if (prompt === undefined) return problem(`Give a number from 1 to ${prompts.length}.`);
+  note("The conversation and the files are back to before that message, which you can change and send again.");
+  input.value = prompt;
+}
+
+function exportConversation() {
+  if (!agent.prompts.length) return note("There is nothing in this conversation yet.");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([agent.markdown()], { type: "text/markdown" }));
+  link.download = "kestrel-conversation.md";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  note("Saved as kestrel-conversation.md.");
 }
 
 async function showDiff() {

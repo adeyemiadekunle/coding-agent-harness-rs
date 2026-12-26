@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Go back to an earlier message** with `/rewind`, and send it again in other words. Later changes to files are taken back too, unless you say `keep-files`, and the conversation as it was stays as a copy. `/fork` keeps a copy at any time.
+- **Sessions have names and can be found**: `/rename <name>`, `/sessions <words>` for what was said, and `/resume` also takes a name. `/export` writes the conversation to a Markdown file. On the command line: `kestrel sessions search`, `rename` and `export`.
+  - Editors have `/rewind`, `/fork`, `/rename` and `/export`. They list the sessions themselves.
+  - `kestrel serve --stdio`: `session.messages`, `session.rewind`, `session.fork`, `session.save`, `session.list`, `session.resume` and `session.export`.
+  - Python and Node.js: `messages`, `rewind`, `fork`, `save`, `sessions`, `resume`, and `export_markdown` or `exportMarkdown`. Rust: `earlier_messages`, `rewind`, `fork`, `save_session`, `sessions`, `search_sessions`, `resume_session` and `export_markdown`.
+  - WebAssembly: `export_markdown`. The demo on the website has `/rewind` and `/export`.
+- **`!<command>` runs a command yourself**, in the terminal app and in `kestrel repl`. The model sees it and its output with your next message, without the keys that Kestrel knows. Editors have a terminal of their own for this, and the demo on the website had it before, without telling the model.
+- **Write a message in your editor** with Ctrl+G or `/edit` in the terminal app, and `/edit` in `kestrel repl`. It opens what `$VISUAL` or `$EDITOR` names.
+- **`/init` writes an `AGENTS.md`** with what someone new to the project has to know. It works wherever `/review` does.
 - **You choose how much the model thinks**: `low`, `medium`, `high`, `xhigh` or `max`, with `thinking_level` in the settings or in a profile, `--thinking`, or `/thinking` in a session. More takes longer and costs more. A model that does not have a level gets the nearest one below it, and Kestrel tells you.
   - It works with Claude, GPT, Gemini, Grok, OpenRouter, Ollama and others, in the terminal, editors (as a menu, or `/thinking`), the GitHub Action (`thinking`), and in `kestrel serve` as `session.set_thinking`.
   - Python: `thinking` and `set_thinking`. Node.js: `thinking` and `setThinking`. Rust: `thinking_level` and `set_thinking_level`.

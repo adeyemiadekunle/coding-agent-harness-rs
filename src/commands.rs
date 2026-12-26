@@ -67,7 +67,7 @@ pub struct SlashCommand {
 
 /// Registry of slash commands discovered across workspace `.kestrel/commands/`,
 /// enabled plugins' `commands/`, user `~/.config/kestrel/commands/`, and the
-/// 4 overridable built-in starter commands (`/review`, `/fix`, `/test`, `/refactor`).
+/// overridable built-in starter commands (`/init`, `/review`, `/fix`, `/test`, `/refactor`).
 #[derive(Debug, Clone, Default)]
 pub struct CommandRegistry {
     commands: BTreeMap<String, SlashCommand>,
@@ -78,7 +78,7 @@ impl CommandRegistry {
     /// 1. `<workspace>/.kestrel/commands/*.md`
     /// 2. Enabled plugin command directories (`<plugin>:<name>` + short `<name>` if free)
     /// 3. `~/.config/kestrel/commands/*.md`
-    /// 4. Built-in starter commands (`/review`, `/fix`, `/test`, `/refactor`)
+    /// 4. Built-in starter commands (`/init`, `/review`, `/fix`, `/test`, `/refactor`)
     pub fn discover(workspace_root: &Path, plugin_command_dirs: &[(PathBuf, String)]) -> Self {
         let mut commands: BTreeMap<String, SlashCommand> = BTreeMap::new();
 
@@ -555,6 +555,19 @@ pub fn expand_template(template: &str, args: &str) -> String {
 /// Returns the 4 built-in overridable starter commands (`/review`, `/fix`, `/test`, `/refactor`).
 pub fn builtin_starter_commands() -> Vec<SlashCommand> {
     vec![
+        SlashCommand {
+            name: "init".into(),
+            description: "Write an AGENTS.md with what a newcomer to this project has to know".into(),
+            template: "Look at this project and write `AGENTS.md` in its top folder, which coding agents read at the start of each session.\n\
+                       Find out how it is built, tested, linted and run: from its manifests, scripts, CI and README. Say how to run a single test. Run a command only to check that it works, if that is quick and changes nothing.\n\
+                       Then write down what someone could not guess from a look at the files: these commands, how the parts fit together, conventions that differ from what is usual, and traps. Leave out general advice, lists of files, and anything you are not sure of. Keep it under 80 lines.\n\
+                       If `AGENTS.md`, `CLAUDE.md`, `KESTREL.md`, `.cursorrules` or `.github/copilot-instructions.md` is there, take what is still true from it. If `AGENTS.md` is there, improve it with small edits, and keep what the user wrote.\n\
+                       $ARGUMENTS".into(),
+            source: CommandSource::Builtin,
+            path: None,
+            arguments: Vec::new(),
+            mcp_prompt: None,
+        },
         SlashCommand {
             name: "review".into(),
             description: "Review recent changes or target files for bugs, security risks, and test gaps".into(),

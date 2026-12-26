@@ -66,6 +66,23 @@ The turn waits for the answer as long as it takes. `AsyncKestrelClient` also tak
 
 This needs Kestrel 0.10.0. `KestrelClient(thinking="high")` takes `low`, `medium`, `high`, `xhigh` or `max`. `client.set_thinking("low")` changes it between prompts and returns the level that the model really gets, as not every model has all of them. None goes back to the settings of the user.
 
+## Go back, and keep sessions
+
+This needs Kestrel 0.10.0.
+
+```python
+client.prompt("Add a dark mode")
+back = client.rewind(1)             # before the last message, with the files; back["text"] is the message
+copy = client.fork()                # saves the conversation as it is now, and returns the ID of the copy
+client.save("dark mode")            # Kestrel saves a session only if you ask for it
+
+client.sessions("dark")             # the saved ones in which this was said; without words, all of them
+client.resume("dark mode")          # by ID or name, also in another program
+print(client.export_markdown())     # the conversation as a document
+```
+
+`client.messages()` lists the messages you can go back to. `rewind(1, keep_files=True)` leaves the files as they are.
+
 ## HTTP daemon
 
 `kestrel serve --http` requires a bearer token. It prints one at startup unless `KESTREL_HTTP_TOKEN` is set, which this client also reads:

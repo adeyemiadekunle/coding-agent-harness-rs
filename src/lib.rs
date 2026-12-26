@@ -56,6 +56,7 @@ pub mod config;
 #[doc(hidden)]
 pub mod context;
 pub mod credentials;
+pub(crate) mod editor;
 #[doc(hidden)]
 pub mod eval;
 #[doc(hidden)]

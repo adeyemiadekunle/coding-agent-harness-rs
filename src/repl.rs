@@ -85,6 +85,11 @@ fn handle_line(
     if input.is_empty() {
         return true;
     }
+    // A script must not run commands because a line of it happens to start like this.
+    if let Some(command) = own_command(input).filter(|_| io::stdin().is_terminal()) {
+        run_own_command(command, harness);
+        return true;
+    }
     if !input.starts_with('/') {
         run_turn(input, Vec::new(), harness, sink, queued);
         return true;
@@ -100,6 +105,42 @@ fn handle_line(
             run_turn(&expanded, images, harness, sink, queued);
             true
         }
+    }
+}
+
+/// The command in `!command`, which the user runs. An image in Markdown starts alike.
+pub(crate) fn own_command(line: &str) -> Option<&str> {
+    let command = line.strip_prefix('!')?.trim();
+    (!command.is_empty() && !line.starts_with("![")).then_some(command)
+}
+
+fn run_own_command(command: &str, harness: &mut AgentHarness) {
+    #[cfg(unix)]
+    let result = {
+        let control = harness.control.clone();
+        control.begin();
+        let interrupt = crate::process::CatchInterrupt::new();
+        let over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            use std::sync::atomic::Ordering;
+            s.spawn(|| {
+                while !over.load(Ordering::Acquire) {
+                    if interrupt.interrupted() {
+                        control.stop();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
+            let result = harness.run_own_command(command);
+            over.store(true, Ordering::Release);
+            result
+        })
+    };
+    #[cfg(not(unix))]
+    let result = harness.run_own_command(command);
+    match result {
+        Ok(output) => println!("{}", crate::policy::visible(&output)),
+        Err(e) => say_err!("\x1b[31m[error]\x1b[0m {e:#}"),
     }
 }
 
@@ -310,11 +351,17 @@ fn handle_slash_command(
                  /limit <dollars>      Stop when this session has cost that much; /limit off\n\
                  /thinking <level>     How much the model thinks: low, medium, high, xhigh, max or default\n\
                  /save                 Save session to .kestrel/sessions/\n\
-                 /sessions             List saved sessions\n\
-                 /resume <number>      Go on with a saved session\n\
+                 /sessions [words]     List saved sessions, or find those with these words\n\
+                 /resume <number>      Go on with a saved session, also by its name\n\
+                 /rewind [number]      List your messages, or go back to before one\n\
+                 /fork                 Keep a copy of the conversation as it is now\n\
+                 /rename <name>        Give this session a name\n\
+                 /export [file]        Write the conversation to a Markdown file\n\
+                 /edit [text]          Write a message in your editor ($EDITOR)\n\
+                 !<command>            Run a command yourself; the model sees its output\n\
                  /skills               List discovered SKILL.md skills\n\
                  /plugins              List discovered plugins & trust status\n\
-                 /commands             List built-in & custom /commands (/review, /fix, /test, /refactor)\n\
+                 /commands             List built-in & custom /commands (/init, /review, /fix, /test, /refactor)\n\
                  /clear                Clear conversation messages\n\
                  {during}\
                  /quit | /exit         Exit REPL"
@@ -443,6 +490,18 @@ fn handle_slash_command(
                     println!("Tool mode overridden to {:?}", mode);
                 }
                 None => println!("Usage: /tool-mode <auto|native|xml|none>"),
+            }
+        }
+        "/edit" => {
+            if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+                anyhow::bail!("/edit needs a terminal");
+            }
+            let text = crate::editor::edit(arg)?;
+            if text.trim().is_empty() {
+                println!("The message is empty, so nothing was sent.");
+            } else {
+                say_out!("\x1b[1;34m>\x1b[0m {text}");
+                return Ok(SlashOutcome::RunPrompt(text, Vec::new()));
             }
         }
         "/compact" => {

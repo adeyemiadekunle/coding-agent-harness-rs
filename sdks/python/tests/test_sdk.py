@@ -133,6 +133,38 @@ class TestPythonKestrelSdk(unittest.TestCase):
                 client.set_max_cost(None)
                 self.assertEqual(client.prompt("go on").outcome, "finished")
 
+    def test_sessions(self) -> None:
+        def write(n: int) -> dict:
+            args = {"path": "a.txt", "content": str(n)}
+            return tool_call("write_file", args) if n % 2 == 0 else {"content": "Done."}
+
+        with tempfile.TemporaryDirectory() as ws, scripted_model(write) as (url, asked):
+            with KestrelClient(
+                workspace=ws,
+                model="openai/gpt-6.2-sol",
+                base_url=url,
+                api_key="test-key",
+                binary_path=resolve_kestrel_binary(),
+            ) as client:
+                client.prompt("first")
+                client.prompt("second")
+                self.assertEqual([m["text"] for m in client.messages()], ["second", "first"])
+                self.assertEqual(client.sessions(), [])
+                copy = client.fork()
+                back = client.rewind(1)
+                self.assertEqual((back["text"], len(back["restored"])), ("second", 1))
+                self.assertEqual(pathlib.Path(ws, "a.txt").read_text(), "0")
+                self.assertNotIn("second", client.export_markdown())
+                session = client.save("Mine")
+                found = client.sessions("second")
+                self.assertEqual([s["session_id"] for s in found], [copy])
+                self.assertEqual(client.resume(copy), "first")
+                self.assertIn("second", client.export_markdown())
+                self.assertEqual(client.resume("mine"), "Mine")
+                self.assertEqual(client.info()["session_id"], session)
+                with self.assertRaisesRegex(KestrelRpcError, "no message 9"):
+                    client.rewind(9)
+
     def test_thinking_level(self) -> None:
         def answer(n: int) -> dict:
             return {"content": "Done."}
