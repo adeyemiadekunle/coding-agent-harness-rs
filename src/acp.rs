@@ -380,7 +380,13 @@ impl Server {
                 "description": "Write the conversation to a Markdown file in the project",
                 "input": { "hint": "<file>, or nothing for a new one" },
             }),
-            json!({ "name": "compact", "description": "Shorten the conversation for the model" }),
+            json!({
+                "name": "compact",
+                "description": "Shorten the conversation for the model",
+                "input": { "hint": "<what the summary has to keep>, or nothing" },
+            }),
+            json!({ "name": "tokens", "description": "Show the tokens used, and what fills the context" }),
+            json!({ "name": "agents", "description": "List the subagents that are set up" }),
             json!({
                 "name": "memory",
                 "description": "Show what Kestrel remembers between sessions",
@@ -414,6 +420,8 @@ impl Server {
             "export".to_string(),
             "redo".to_string(),
             "compact".to_string(),
+            "tokens".to_string(),
+            "agents".to_string(),
             "memory".to_string(),
             "usage".to_string(),
             "limit".to_string(),
@@ -563,6 +571,7 @@ impl Server {
         let thinking = argument("/thinking");
         let (rewind, rename) = (argument("/rewind"), argument("/rename"));
         let (export, usage) = (argument("/export"), argument("/usage"));
+        let compact = argument("/compact");
         let own = memory.is_some()
             || rewind.is_some()
             || rename.is_some()
@@ -570,7 +579,8 @@ impl Server {
             || usage.is_some()
             || limit.is_some()
             || thinking.is_some()
-            || matches!(command, "/undo" | "/redo" | "/compact" | "/fork");
+            || compact.is_some()
+            || matches!(command, "/undo" | "/redo" | "/fork" | "/tokens" | "/agents");
         let result = match command {
             _ if own => {
                 let turn = harness.control.run();
@@ -621,6 +631,12 @@ impl Server {
                         crate::session_commands::export(harness, export.unwrap_or_default().trim())
                     }
                     "/fork" => crate::session_commands::fork(harness),
+                    "/agents" => Ok(fenced(&crate::session_commands::agents(harness), "")),
+                    "/tokens" => {
+                        harness.note_usage();
+                        let usage = harness.usage_now.lock().unwrap().text();
+                        Ok(fenced(&usage, ""))
+                    }
                     "/undo" => harness.undo().map(|undone| {
                         let note = undone.note().map(|note| format!(" {note}"));
                         match undone.restored.len() {
@@ -635,9 +651,11 @@ impl Server {
                         0 => "Nothing to redo.".to_string(),
                         n => format!("Brought back the changes to {n} file(s)."),
                     }),
-                    _ => harness
-                        .compact_now(harness.compact_at() / 2)
-                        .map(|(before, after)| format!("From {before} to {after} tokens.")),
+                    _ => match compact.map(str::trim).filter(|focus| !focus.is_empty()) {
+                        Some(focus) => harness.compact_about(0, Some(focus)),
+                        None => harness.compact_now(harness.compact_at() / 2),
+                    }
+                    .map(|(before, after)| format!("From {before} to {after} tokens.")),
                 };
                 harness.was_stopped = said.is_err() && turn.signal.is_stopped();
                 said.inspect(|said| self.wire.say(&id, "agent_message_chunk", said))

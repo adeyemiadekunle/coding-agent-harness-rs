@@ -174,13 +174,17 @@ api_key_env = "NVIDIA_API_KEY"
 # headers = { Accept = "application/json" }
 # read_only = true
 
-# Optional reusable dynamic subagent presets (`subagent({ preset: "security-auditor", prompt: "..." })`)
+# Optional subagents that the model can use. They can also be Markdown files in .kestrel/agents.
 # [[subagents]]
 # name = "security-auditor"
+# # When to use it. The model sees this.
+# description = "Looks for security problems in changes"
 # role = "Security Auditor"
 # system_prompt = "Audit diffs strictly for auth bypasses, injection flaws, and secret leaks."
 # mode = "explore"
 # allowed_tools = ["read_file", "grep_search", "glob_files", "repo_map"]
+# # Tools that it does not get. A * at the end stands for any ending.
+# # disallowed_tools = ["github__*"]
 # # Without it, a subagent that explores gets 20 steps, and others as many as you allow above.
 # max_steps = 8
 # # Another model for it (default: yours, or fast_model for "explore")

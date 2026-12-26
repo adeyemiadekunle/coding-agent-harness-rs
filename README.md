@@ -93,7 +93,9 @@ Add `--json-events` for output that other programs can read, or `--image shot.pn
 | `/limit <dollars>` | Stop when this session has cost that much; `/limit off` removes the limit |
 | `/usage`, `/usage <days>` | Show what all sessions on this computer have used and cost |
 | `/thinking <level>` | How much the model thinks: `low`, `medium`, `high`, `xhigh`, `max`, or `default` for what your settings say |
-| `/plan`, `/diff`, `/tokens` | Show the plan, the changes, or the use of tokens, also while it works |
+| `/plan`, `/diff`, `/tokens` | Show the plan, the changes, or the use of tokens, also while it works. From version 0.11.0 on, `/tokens` also shows what fills the context |
+| `/compact`, `/compact <what to keep>` | Replace older messages by a summary, to make room. From version 0.11.0 on, you can say what the summary has to keep |
+| `/agents` | List the [subagents](#subagents) that are set up, from version 0.11.0 on |
 | `/memory`, `/memory delete <number>` | Show what Kestrel remembers between sessions, and delete some of it |
 | `/tasks`, `/tasks stop <number>` | List what runs in the background, such as a server, and stop it |
 | `/init` | Look at the project and write an `AGENTS.md` for it |
@@ -108,7 +110,7 @@ When Kestrel asks for approval, `y` allows it once, `a` for this session, `s` sa
 
 `!<command>` runs as in your own terminal: without the sandbox, without a question, and with your keys. It cannot ask you anything while it runs, and `/undo` does not take back what it does. Kestrel hides the keys it knows from the model.
 
-All of these are new in version 0.10.0.
+`/rewind`, `/fork`, `/rename`, `/export`, `/edit`, `kestrel sessions search` and `!<command>` are new in version 0.10.0.
 
 ### In your editor
 
@@ -397,7 +399,38 @@ This writes them to your settings for all projects, or with `--local` to the pro
 
 **Memory:** When you correct how Kestrel works, or tell it a rule that also holds next time, it can remember that for this project or for all of them. It tells you each time. `/memory` shows what it remembers, and `/memory delete <number>` removes some of it.
 
-Kestrel can also split work between subagents, and work in separate Git worktrees (`kestrel worktree`). Just ask it to.
+Kestrel can also work in separate Git worktrees (`kestrel worktree`). Just ask it to.
+
+### Subagents
+
+Kestrel can split work between subagents, each with a conversation of its own. Just ask it to. From version 0.11.0 on, you can also write your own ones, as Markdown files in `.kestrel/agents`, such as `.kestrel/agents/reviewer.md`:
+
+```markdown
+---
+name: reviewer
+description: Reviews changes for bugs. Use it after larger edits.
+tools: read_file, grep_search, glob_files
+---
+You review code. Name each problem with its file and line, the worst one first.
+```
+
+Ask for it by name: "Use the reviewer on my changes". The model also sees the description and can choose a subagent itself, but often does small tasks without one. `/agents` lists all of them. Those for all of your projects go into the folder `agents` next to your settings file, and plugins can bring some in a folder `agents` too.
+
+`tools` limits what it can use, and `disallowed_tools` takes some away. You can also set `mode` (`explore` only reads, `worker` can change files), `model`, `max_steps` and `isolation: worktree`. Without a `mode`, a subagent whose tools only read is an `explore` one. In a project that you do not trust yet, those that can change files stay off until you run `kestrel trust`.
+
+### Projects set up for Claude Code
+
+Kestrel also reads what a project already has for Claude Code. It never changes these files, and its own come first:
+
+| File | What Kestrel does with it |
+|---|---|
+| `CLAUDE.md` | Follows it as instructions |
+| `.claude/skills` | Skills |
+| `.claude/agents` * | Subagents, with your model instead of the one in the file |
+| `.claude/commands` * | Commands, such as `/deploy` for `deploy.md`. The model runs the shell commands in them, as far as it may |
+| `.mcp.json` * | MCP servers, once you have run `kestrel trust` in the project. Other agents use this file too |
+
+\* From version 0.11.0 on. Skills, subagents and commands in `~/.claude` count as well. Hooks and permissions of Claude Code do not.
 
 ## Use it from your own programs
 

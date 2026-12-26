@@ -326,6 +326,22 @@ export class KestrelClient {
   ): Promise<{ text: string; images: number; restored: string[]; notes: string[]; copy: string | null }>;
   /** Saves the conversation as it is now as another session, and returns the ID of that one. */
   fork(): Promise<string>;
+  /**
+   * Replaces the older messages by a summary, which `focus` says what to keep in. Returns the size
+   * of the context in tokens.
+   */
+  compact(focus?: string): Promise<{ before: number; after: number }>;
+  /** What the next request to the model consists of, the largest part first. */
+  context(): Promise<{
+    tokens: number;
+    window: number;
+    compact_at: number;
+    parts: { name: string; tokens: number }[];
+  }>;
+  /** The subagents that are set up. */
+  subagents(): Promise<
+    { name: string; description: string | null; mode: string; model: string | null; file: string | null }[]
+  >;
   /** Saves this session in the project, with a name if you give one, and returns its ID. */
   save(name?: string): Promise<string>;
   /** The saved sessions, the last used first, or those in which all words of `query` were said. */

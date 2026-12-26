@@ -98,6 +98,7 @@ pub mod secrets;
 pub mod server;
 pub mod session;
 mod session_commands;
+mod shared_files;
 pub mod skills;
 pub mod status;
 pub mod suggest;

@@ -45,7 +45,9 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 
 A few servers need more. `headers = { X-Key = "${MY_KEY}" }` sends headers to one on the web, with the value of a variable. `env = { LOG_LEVEL = "info" }` sets variables for one on your computer. It does not see your own variables that look like keys: name those it needs in `sandbox_passthrough_env`, above the first section of the file.
 
-Servers in a project's `kestrel.toml` stay off until you allow them, also in your own projects, because a server is a program that can do anything you can. Read the file, then run this in the project, and again whenever you change these settings:
+From version 0.11.0 on, Kestrel also uses the servers in a project's `.mcp.json`, which other agents read too, with values such as `${MY_KEY}` or `${PORT:-8080}`. If one has the same name in your settings, that one counts. Servers of the older type `sse` do not work.
+
+Servers in a project's `kestrel.toml` or `.mcp.json` stay off until you allow them, also in your own projects, because a server is a program that can do anything you can. Read the file, then run this in the project, and again whenever you change these settings:
 
 ```bash
 kestrel trust

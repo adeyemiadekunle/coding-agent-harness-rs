@@ -445,6 +445,18 @@ class KestrelClient {
     return (await this.rpc("session.fork", {})).copy;
   }
 
+  async compact(focus) {
+    return this.rpc("session.compact", { focus });
+  }
+
+  async context() {
+    return this.rpc("session.context", {});
+  }
+
+  async subagents() {
+    return (await this.rpc("subagents.list", {})).subagents;
+  }
+
   async save(name) {
     return (await this.rpc("session.save", { name })).session_id;
   }

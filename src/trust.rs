@@ -1,7 +1,7 @@
 //! Trust gate for repository-supplied configuration.
 //!
-//! `kestrel.toml`, `harness.toml` and `.env` inside a workspace arrive with whatever repository the
-//! user cloned. Settings that can run programs, loosen permissions, or redirect API traffic are
+//! `kestrel.toml`, `harness.toml`, `.mcp.json`, subagents in Markdown files and `.env` inside a
+//! workspace arrive with whatever repository the user cloned. Settings that can run programs, loosen permissions, or redirect API traffic are
 //! ignored until the user runs `kestrel trust`, which pins a digest of those settings. Any later
 //! change to them drops the workspace back to untrusted.
 
@@ -66,6 +66,10 @@ pub fn workspace_digest(workspace_root: &Path) -> String {
             buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
             buf.extend_from_slice(&bytes);
         }
+    }
+    for (name, bytes) in crate::shared_files::vetted(workspace_root) {
+        buf.extend_from_slice(format!("{name}\0{}\0", bytes.len()).as_bytes());
+        buf.extend_from_slice(&bytes);
     }
     if let Ok(raw) = std::fs::read_to_string(workspace_root.join(".env")) {
         for (k, v) in crate::llm::parse_dotenv(&raw) {

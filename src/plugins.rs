@@ -772,7 +772,7 @@ impl PluginManager {
                 let Ok(raw_str) = std::str::from_utf8(&raw_bytes) else {
                     continue;
                 };
-                let Ok(manifest) = toml::from_str::<PluginManifest>(raw_str) else {
+                let Ok(mut manifest) = toml::from_str::<PluginManifest>(raw_str) else {
                     continue;
                 };
                 if !is_valid_plugin_name(&manifest.name) {
@@ -787,6 +787,7 @@ impl PluginManager {
                 if plugins.contains_key(&key) {
                     continue;
                 }
+                add_agent_files(&mut manifest, &dir_canon);
                 let Ok(sha256) = compute_plugin_bundle_sha256(&dir_canon) else {
                     continue;
                 };
@@ -1073,7 +1074,7 @@ impl PluginManager {
             let raw_bytes = std::fs::read(&manifest_src)?;
             let raw_str = std::str::from_utf8(&raw_bytes)
                 .context("kestrel-plugin.toml must be valid UTF-8")?;
-            let manifest: PluginManifest = toml::from_str(raw_str)
+            let mut manifest: PluginManifest = toml::from_str(raw_str)
                 .with_context(|| format!("invalid TOML in {}", manifest_src.display()))?;
             if !is_valid_plugin_name(&manifest.name) {
                 bail!(
@@ -1221,6 +1222,7 @@ impl PluginManager {
             );
             lock.save(lockfile_path)?;
 
+            add_agent_files(&mut manifest, &dest_canon);
             let skills_path = confined_subdir(&dest_canon, &manifest.skills_dir);
             let commands_path = confined_subdir(&dest_canon, &manifest.commands_dir);
 
@@ -1496,6 +1498,19 @@ fn namespace_identifier(plugin: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{prefix}{name}")
+    }
+}
+
+/// Adds the subagents in the folder `agents` of a plugin. Those in its manifest come first.
+fn add_agent_files(manifest: &mut PluginManifest, root: &Path) {
+    let Some(dir) = confined_subdir(root, "agents") else {
+        return;
+    };
+    for agent in crate::shared_files::agents_in(&dir) {
+        let same = |own: &SubagentPreset| own.name.eq_ignore_ascii_case(&agent.name);
+        if !manifest.subagents.iter().any(same) {
+            manifest.subagents.push(agent);
+        }
     }
 }
 

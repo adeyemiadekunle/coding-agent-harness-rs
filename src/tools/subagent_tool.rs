@@ -5,11 +5,15 @@ use crate::tools::{Tool, ToolContext, ToolOutput};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 /// Reusable named subagent preset configurable under `[[subagents]]` in `harness.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SubagentPreset {
     pub name: String,
+    /// When to use it. The model gets it with the name.
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
@@ -18,14 +22,48 @@ pub struct SubagentPreset {
     pub mode: String,
     #[serde(default)]
     pub model: Option<String>,
+    /// Names of tools. `github__*` stands for all tools of the MCP server `github`.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+    /// Tools that it does not get, also if they are in `allowed_tools`.
+    #[serde(default)]
+    pub disallowed_tools: Vec<String>,
     #[serde(default)]
     pub max_steps: Option<usize>,
     #[serde(default)]
     pub isolation: Option<String>,
     #[serde(default)]
     pub auto_merge: bool,
+    /// The Markdown file that it comes from, if it is not from the settings.
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
+}
+
+/// What the model has to know to use the presets.
+pub(crate) fn index(presets: &[SubagentPreset]) -> Option<String> {
+    const MOST: usize = 40;
+    const LONGEST: usize = 300;
+    if presets.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "\n<available_subagents>\nWhen a task fits one of these, or the user asks for it, call the \
+         tool `subagent` with its name as `preset`:\n",
+    );
+    for preset in presets.iter().take(MOST) {
+        let about = preset.description.as_deref().or(preset.role.as_deref());
+        let about = about.unwrap_or_default().split_whitespace();
+        let about: String = about.collect::<Vec<_>>().join(" ");
+        let short: String = about.chars().take(LONGEST).collect();
+        let more = if short.len() < about.len() { "…" } else { "" };
+        text.push_str(&format!("- {}: {short}{more}\n", preset.name));
+    }
+    if presets.len() > MOST {
+        let left = presets.len() - MOST;
+        text.push_str(&format!("({left} more are not listed.)\n"));
+    }
+    text.push_str("</available_subagents>\n");
+    Some(text)
 }
 
 impl SubagentSpec {
@@ -92,6 +130,9 @@ pub struct SubagentSpec {
     pub isolation: Option<String>,
     #[serde(default)]
     pub auto_merge: bool,
+    /// Those of the preset.
+    #[serde(default)]
+    pub disallowed_tools: Vec<String>,
 }
 
 /// Abstraction implemented by `AgentHarness` so `SubagentTool` & `ParallelSubagentsTool`
@@ -159,6 +200,7 @@ fn parse_subagent_spec(args: &Value) -> Result<SubagentSpec, String> {
         max_steps,
         isolation,
         auto_merge,
+        disallowed_tools: Vec::new(),
     })
 }
 
@@ -173,7 +215,7 @@ impl Tool for SubagentTool {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "Clear task description for the child agent" },
-                    "preset": { "type": "string", "description": "Optional named [[subagents]] preset from kestrel.toml" },
+                    "preset": { "type": "string", "description": "Name of a subagent that the user has set up" },
                     "role": { "type": "string", "description": "Dynamic job role for the child agent (e.g. 'Security Auditor', 'Rust Test Writer')" },
                     "system_prompt": { "type": "string", "description": "Optional custom instructions injected into the child agent's system prompt" },
                     "mode": { "type": "string", "enum": ["explore", "worker"], "description": "Child permission scope (default 'explore')" },

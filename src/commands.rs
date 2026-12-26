@@ -3,7 +3,7 @@ use crate::mcp::{McpClient, McpPromptArg, McpPromptSpec};
 use crate::paths::PathExt;
 use crate::skills::SkillManager;
 use anyhow::{bail, Result};
-use kestrel_core::skills::parse_skill_markdown;
+use kestrel_core::skills::{parse_skill_markdown, split_frontmatter};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -75,9 +75,9 @@ pub struct CommandRegistry {
 
 impl CommandRegistry {
     /// Discovers commands in precedence order:
-    /// 1. `<workspace>/.kestrel/commands/*.md`
+    /// 1. `<workspace>/.kestrel/commands/*.md`, then `<workspace>/.claude/commands/**/*.md`
     /// 2. Enabled plugin command directories (`<plugin>:<name>` + short `<name>` if free)
-    /// 3. `~/.config/kestrel/commands/*.md`
+    /// 3. `~/.config/kestrel/commands/*.md`, then `~/.claude/commands/**/*.md`
     /// 4. Built-in starter commands (`/init`, `/review`, `/fix`, `/test`, `/refactor`)
     pub fn discover(workspace_root: &Path, plugin_command_dirs: &[(PathBuf, String)]) -> Self {
         let mut commands: BTreeMap<String, SlashCommand> = BTreeMap::new();
@@ -89,6 +89,7 @@ impl CommandRegistry {
             None,
             &mut commands,
         );
+        Self::load_shared(workspace_root, CommandSource::Workspace, &mut commands);
 
         // 2. Enabled plugin commands (namespaced `<plugin>:<cmd>` + short alias if free).
         for (dir, plugin_name) in plugin_command_dirs {
@@ -110,6 +111,10 @@ impl CommandRegistry {
             );
         }
 
+        if let Some(home) = dirs::home_dir() {
+            Self::load_shared(&home, CommandSource::User, &mut commands);
+        }
+
         // 4. Built-in overridable starter commands.
         for starter in builtin_starter_commands() {
             let key = starter.name.to_ascii_lowercase();
@@ -117,6 +122,53 @@ impl CommandRegistry {
         }
 
         Self { commands }
+    }
+
+    /// The commands of Claude Code, in the home folder or in a project. A folder in between only
+    /// sorts them.
+    fn load_shared(place: &Path, source: CommandSource, out: &mut BTreeMap<String, SlashCommand>) {
+        for (file, raw) in crate::shared_files::markdown_in(&place.join(".claude/commands")) {
+            let (fields, mut template) = split_frontmatter(&raw);
+            let name = file.file_stem().and_then(|stem| stem.to_str());
+            let name = name
+                .unwrap_or_default()
+                .trim()
+                .replace(char::is_whitespace, "-");
+            if name.is_empty() {
+                continue;
+            }
+            let field = |key: &str| {
+                let field = fields.iter().find(|field| field.key == key)?;
+                (!field.text.is_empty()).then(|| field.text.clone())
+            };
+            let first = |text: &str| {
+                let line = text.lines().map(|l| l.trim_start_matches('#').trim());
+                let line = line.filter(|l| !l.is_empty()).take(1).next();
+                line.map(|l| l.chars().take(160).collect::<String>())
+            };
+            let mut description = field("description")
+                .or_else(|| first(&template))
+                .unwrap_or_default();
+            if let Some(hint) = field("argument_hint") {
+                description.push_str(&format!(" ({hint})"));
+            }
+            // Claude Code runs them itself. Here, the model does, as far as it may.
+            if template.contains("!`") {
+                template.push_str(
+                    "\n\n(Text such as !`command` above stands for the output of that command. Run it first.)",
+                );
+            }
+            let key = name.to_ascii_lowercase();
+            out.entry(key).or_insert_with(|| SlashCommand {
+                name,
+                description,
+                template,
+                source: source.clone(),
+                path: Some(file),
+                arguments: Vec::new(),
+                mcp_prompt: None,
+            });
+        }
     }
 
     fn load_dir(

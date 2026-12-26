@@ -202,6 +202,9 @@ pub struct HarnessConfig {
     /// Settings that Kestrel does not know, with their file. Most are typing mistakes.
     #[serde(skip)]
     pub unknown_settings: Vec<String>,
+    /// What could not be used of the files that a project shares with other agents.
+    #[serde(skip)]
+    pub file_problems: Vec<String>,
     #[serde(skip)]
     pub main_connection: MainConnection,
 }
@@ -281,6 +284,7 @@ impl Default for HarnessConfig {
             profiles: BTreeMap::new(),
             ignored_workspace_settings: Vec::new(),
             unknown_settings: Vec::new(),
+            file_problems: Vec::new(),
             main_connection: MainConnection::default(),
         }
     }
@@ -587,7 +591,9 @@ impl PartialHarnessConfig {
             let keep = s.mode.eq_ignore_ascii_case("explore")
                 && !s.model.as_deref().is_some_and(is_refused);
             if !keep {
-                ignored.push(format!("subagent {} (mode {})", s.name, s.mode));
+                let file = s.file.as_deref().and_then(Path::file_name);
+                let file = file.map_or(String::new(), |f| format!("{}, ", f.to_string_lossy()));
+                ignored.push(format!("subagent {} ({file}mode {})", s.name, s.mode));
             }
             keep
         });
@@ -732,8 +738,61 @@ impl HarnessConfig {
             cfg.default_model = env_model;
         }
 
+        cfg.add_shared_files(workspace_root, trusted, &borrowed);
         cfg.keep_to(crate::managed::rules())?;
         Ok(cfg)
+    }
+
+    /// Adds the subagents in Markdown files, and the MCP servers of `.mcp.json`. What the settings
+    /// have under the same name comes first.
+    fn add_shared_files(&mut self, root: &Path, trusted: bool, borrowed: &[String]) {
+        use crate::shared_files::{agents_of_project, agents_of_user, McpJson};
+        let mcp = McpJson::read(root).unwrap_or_else(|e| {
+            self.file_problems
+                .push(format!(".mcp.json is not used: {e:#}"));
+            McpJson::default()
+        });
+        let mut found = PartialHarnessConfig {
+            subagents: agents_of_project(root),
+            mcp_servers: mcp.servers,
+            ..Default::default()
+        };
+        found.subagents.retain(|new| !self.has_subagent(&new.name));
+        found.mcp_servers.retain(|new| {
+            let mut own = self.mcp_servers.iter();
+            !own.any(|own| own.name.eq_ignore_ascii_case(&new.name))
+        });
+        if !trusted {
+            let ignored = found.strip_untrusted(self, borrowed);
+            self.ignored_workspace_settings.extend(ignored);
+        } else {
+            self.file_problems.extend(mcp.problems);
+            // Not before: their variables could hold keys.
+            found
+                .mcp_servers
+                .retain_mut(|server| match crate::shared_files::fill_in(server) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        let name = crate::policy::visible(&server.name);
+                        self.file_problems.push(format!(
+                            "the MCP server {name} of .mcp.json is not used: {e:#}"
+                        ));
+                        false
+                    }
+                });
+        }
+        self.merge(found);
+        for agent in agents_of_user() {
+            if !self.has_subagent(&agent.name) {
+                self.subagents.push(agent);
+            }
+        }
+    }
+
+    fn has_subagent(&self, name: &str) -> bool {
+        self.subagents
+            .iter()
+            .any(|own| own.name.eq_ignore_ascii_case(name))
     }
 
     /// Puts what the administrator allows in place of what goes further.

@@ -590,6 +590,9 @@ fn an_editor_shows_what_the_model_asks() {
         ("/rename Colors", "called Colors now"),
         ("/export", "Wrote the conversation to"),
         ("/fork", "as a copy"),
+        ("/tokens", "What fills the context"),
+        ("/agents", "No subagents are set up"),
+        ("/compact the names", "tokens."),
         ("/rewind 1", "back to before that message"),
         ("/rewind 99", ""),
     ] {
