@@ -46,6 +46,9 @@ stream = true
 # How you learn that Kestrel is done or needs an answer while you do something else: "desktop" is a
 # notification and the sound of the terminal, "bell" only the sound, "off" nothing (default "desktop")
 # notify = "bell"
+# Ask GitHub once a day whether there is a newer Kestrel, and say so when you open it in a terminal
+# (default false). `kestrel update` looks at once
+# update_check = true
 # Folders outside of the project that commands may also write to. When you let a command use the
 # network, it can write to the downloads of common package managers without this.
 # sandbox_writable = ["~/.gradle"]

@@ -49,7 +49,7 @@ impl Launch {
     }
 
     pub fn start(&self) -> Result<StdioSession> {
-        let mut cmd = Command::new(&self.command);
+        let mut cmd = Command::new(crate::process::to_start(&self.command));
         cmd.args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -52,6 +52,8 @@ pub mod cli;
 pub(crate) mod clipboard;
 pub mod codemode;
 pub mod commands;
+#[doc(hidden)]
+pub mod completions;
 pub mod config;
 #[doc(hidden)]
 pub mod context;
@@ -107,6 +109,8 @@ pub mod tui;
 pub mod turn;
 #[doc(hidden)]
 pub mod undo_store;
+#[doc(hidden)]
+pub mod updates;
 #[doc(hidden)]
 pub mod verify;
 #[cfg(windows)]

@@ -166,6 +166,9 @@ pub struct HarnessConfig {
     /// How the user learns that Kestrel is done or needs an answer.
     #[serde(default)]
     pub notify: Notify,
+    /// Ask GitHub once a day whether there is a newer Kestrel, and say so in the terminal.
+    #[serde(default)]
+    pub update_check: bool,
     /// Let the model summarize a long conversation inside of it if that is cheaper.
     #[serde(default = "default_cached_summaries")]
     pub cached_summaries: bool,
@@ -253,6 +256,7 @@ impl Default for HarnessConfig {
             long_cache: false,
             line_numbers: LineNumbers::default(),
             notify: Notify::default(),
+            update_check: false,
             cached_summaries: true,
             router: RouterConfig::default(),
             mcp_servers: Vec::new(),
@@ -302,6 +306,7 @@ struct PartialHarnessConfig {
     long_cache: Option<bool>,
     line_numbers: Option<LineNumbers>,
     notify: Option<Notify>,
+    update_check: Option<bool>,
     cached_summaries: Option<bool>,
     #[serde(default)]
     router: RouterConfig,
@@ -452,6 +457,7 @@ impl PartialHarnessConfig {
             long_cache: _,
             line_numbers: _,
             notify: _,
+            update_check: _,
             cached_summaries: _,
         } = &*self;
 
@@ -777,6 +783,7 @@ impl HarnessConfig {
             self.long_cache = long_cache;
         }
         self.notify = parsed.notify.unwrap_or(self.notify);
+        self.update_check = parsed.update_check.unwrap_or(self.update_check);
         if let Some(line_numbers) = parsed.line_numbers {
             self.line_numbers = line_numbers;
         }

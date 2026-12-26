@@ -309,6 +309,11 @@ fn mark_one(path: &Path, level: u32, policy: u32) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Keeps a file of Kestrel from every command in the sandbox.
+pub(crate) fn close_file(path: &Path) -> io::Result<()> {
+    mark_one(path, MEDIUM, NO_WRITE | NO_READ).map(|_| ())
+}
+
 /// Marks all that is in a folder like the folder. Not what is behind links, and not what has a
 /// higher mark of its own, such as the settings of Git. `_held` is the open folder, so that no
 /// program can put a link in its place meanwhile. More threads do not make this faster.
@@ -671,8 +676,10 @@ fn close_keys(access: &Access) -> Result<()> {
             mark_one(path, MEDIUM, NO_WRITE)?;
         }
     }
+    // First, as this can make one of those files.
+    crate::credentials::seal_all();
     for file in crate::sandbox::key_files() {
-        mark_one(&file, MEDIUM, NO_WRITE | NO_READ)?;
+        close_file(&file)?;
     }
     Ok(())
 }

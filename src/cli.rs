@@ -198,6 +198,15 @@ pub enum Commands {
     /// Diagnose API keys, config files, and workspace status
     Doctor,
 
+    /// Look for a newer version of Kestrel, and show how to get it
+    Update,
+
+    /// Print what your shell needs to complete commands, flags and models with Tab
+    Completions {
+        #[arg(value_enum)]
+        shell: crate::completions::Shell,
+    },
+
     /// Run a self-contained offline multi-turn coding agent repair demo
     Demo,
 

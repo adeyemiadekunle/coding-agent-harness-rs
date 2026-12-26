@@ -17,6 +17,8 @@ tags: [kestrel, config, mcp, plugin, tools, hooks]
 
 **When Kestrel is done or needs an answer**, it shows a notification. `notify = "bell"` leaves only the sound, and `"off"` nothing.
 
+**Updates**: `kestrel update` looks for a newer version and shows how to install it. `update_check = true` tells the user about new ones once a day. **Tab completion**: `kestrel completions zsh`, `bash`, `fish` or `powershell` prints what the shell has to run, such as `eval "$(kestrel completions zsh)"` in `~/.zshrc`.
+
 **An MCP server** gives tools, and skills if it has them. `kestrel mcp add docs -- npx -y some-mcp-server` or `kestrel mcp add docs --url https://example.com/mcp` adds one for all projects and tries it, `--local` for this project, and `kestrel mcp remove docs` removes it. In the file:
 
 ```toml

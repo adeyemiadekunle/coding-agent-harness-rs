@@ -30,6 +30,9 @@ fn main() -> Result<()> {
     kestrel::sandbox::confine_if_asked(); // before all else
     kestrel::process::hide_secret_environment();
     kestrel::process::stdin_is_terminal(); // before anything reads it
+    if complete_if_asked() {
+        return Ok(());
+    }
     let mut cli = Cli::parse();
     kestrel::process::install_signal_forwarding();
 
@@ -39,6 +42,18 @@ fn main() -> Result<()> {
     };
     if let Some(Commands::Trust { revoke, list }) = &cli.command {
         return cmd_trust(&workspace, *revoke, *list);
+    }
+    match &cli.command {
+        Some(Commands::Completions { shell }) => {
+            print!("{}", kestrel::completions::script(*shell));
+            return Ok(());
+        }
+        Some(Commands::Update) => {
+            let transport = kestrel::llm::transport::DefaultHttpTransport;
+            println!("{}", kestrel::updates::report(&transport)?);
+            return Ok(());
+        }
+        _ => {}
     }
     if matches!(cli.command, Some(Commands::Acp)) {
         let input = std::io::stdin().lock();
@@ -463,6 +478,9 @@ fn main() -> Result<()> {
     }
     if let Some(loaded) = earlier {
         harness.resume(loaded);
+    }
+    if matches!(cli.command, None | Some(Commands::Tui | Commands::Repl)) {
+        tell_about_updates(&mut harness, &config);
     }
     for note in &harness.notes {
         eprintln!("note: {note}");
@@ -1721,6 +1739,40 @@ fn trust_store() -> kestrel::plugins::TrustedPluginsStore {
 }
 
 /// Loads the settings, and says on stderr what is wrong with them.
+/// Answers a shell whose user has pressed Tab. That must not print anything else.
+fn complete_if_asked() -> bool {
+    use kestrel::completions::{answer, Names, ASKED};
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_none_or(|first| first != ASKED) {
+        return false;
+    }
+    let words: Vec<String> = args
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let answer = answer(&words, |which| {
+        let workspace = std::env::current_dir().unwrap_or_default();
+        let config = HarnessConfig::load(None, &workspace).unwrap_or_default();
+        match which {
+            Names::Models => {
+                let models = config.all_models().into_iter();
+                let named = models.map(|model| (model.alias.unwrap_or(model.spec), model.notes));
+                named.collect()
+            }
+            Names::McpServers => {
+                let servers = config.mcp_servers.into_iter();
+                let about = |s: &McpServerConfig| s.url.clone().or(s.command.clone());
+                let named = servers.map(|s| (s.name.clone(), about(&s).unwrap_or_default()));
+                named.collect()
+            }
+            _ => Vec::new(),
+        }
+    });
+    // The shell may not wait for all of it.
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(answer.as_bytes());
+    true
+}
+
 fn load_config(cli: &Cli, workspace: &Path) -> Result<HarnessConfig> {
     let config = HarnessConfig::load(cli.config.as_deref(), workspace)?;
     for problem in &config.unknown_settings {
@@ -1733,6 +1785,15 @@ fn load_config(cli: &Cli, workspace: &Path) -> Result<HarnessConfig> {
         );
     }
     Ok(config)
+}
+
+/// Only where somebody sits at a terminal, and only if they have asked for it.
+fn tell_about_updates(harness: &mut AgentHarness, config: &HarnessConfig) {
+    let is_seen = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    if config.update_check && is_seen {
+        let transport = kestrel::llm::transport::DefaultHttpTransport;
+        harness.notes.extend(kestrel::updates::note(transport));
+    }
 }
 
 /// Sets up the agent for a project, with everything that the flags and settings ask for.

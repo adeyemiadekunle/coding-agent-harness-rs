@@ -276,6 +276,163 @@ fn lock_file(name: &str) -> Result<std::fs::File> {
     Ok(file)
 }
 
+/// Keys that a version before 0.10.0 saved can be read by every program on Windows. This saves them
+/// again, before the first command runs.
+#[cfg(windows)]
+pub(crate) fn seal_all() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        let Some(path) = index_path().filter(|path| path.is_file()) else {
+            return;
+        };
+        let Ok(_lock) = lock_file(INDEX_LOCK) else {
+            return;
+        };
+        let index = read_index(&path).unwrap_or_default();
+        let in_store = index
+            .keys
+            .iter()
+            .filter(|(_, r)| r.location == Location::Os);
+        for (entry, _) in in_store {
+            // One that does not work now is as it was, and says so when it is needed.
+            let _ = os_store::seal_old(entry);
+        }
+    });
+}
+
+/// Windows lets every program of the user read what is in its Credential Manager, also a command in
+/// the sandbox. So what is kept there is encrypted, for this user and with a secret from a file that
+/// the sandbox closes to commands.
+#[cfg(windows)]
+mod sealed {
+    use anyhow::{ensure, Context, Result};
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use std::ffi::c_void;
+    use std::io::Write;
+    use std::path::Path;
+
+    const MARK: &str = "kestrel-sealed:";
+
+    /// `DATA_BLOB`
+    #[repr(C)]
+    struct Blob {
+        size: u32,
+        data: *mut u8,
+    }
+
+    impl Blob {
+        fn of(bytes: &[u8]) -> Result<Self> {
+            Ok(Self {
+                size: u32::try_from(bytes.len())?,
+                data: bytes.as_ptr().cast_mut(),
+            })
+        }
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data: *const Blob,
+            about: *const u16,
+            secret: *const Blob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            out: *mut Blob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data: *const Blob,
+            about: *mut *mut u16,
+            secret: *const Blob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            out: *mut Blob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+    const NEVER_ASK: u32 = 1;
+
+    fn convert(bytes: &[u8], secret: &[u8], seal: bool) -> Result<Vec<u8>> {
+        use std::ptr::{null, null_mut};
+        let (data, secret) = (Blob::of(bytes)?, Blob::of(secret)?);
+        let mut out = Blob {
+            size: 0,
+            data: null_mut(),
+        };
+        let (none, flags) = (null_mut(), NEVER_ASK);
+        // SAFETY: both functions only read what goes in, which lives until the end. They set `out` to
+        // memory that belongs to us from then on, and only if they work.
+        unsafe {
+            let worked = match seal {
+                true => CryptProtectData(&data, null(), &secret, none, none, flags, &mut out),
+                false => {
+                    CryptUnprotectData(&data, none.cast(), &secret, none, none, flags, &mut out)
+                }
+            };
+            if worked == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let result = std::slice::from_raw_parts(out.data, out.size as usize).to_vec();
+            LocalFree(out.data.cast());
+            Ok(result)
+        }
+    }
+
+    /// Makes the secret if there is none. It is closed to commands before anything is in it.
+    fn secret(path: &Path, make: bool) -> Result<Vec<u8>> {
+        if make && !path.exists() {
+            let dir = path.parent().context("no folder")?;
+            std::fs::create_dir_all(dir)?;
+            let mut bytes = [0u8; 32];
+            crate::mcp::oauth::fill_random_bytes(&mut bytes)?;
+            let mut new = tempfile_in(dir)?;
+            // On a disk that has no such marks, there is no sandbox either.
+            let _ = crate::windows_sandbox::close_file(&new.1);
+            let written = new.0.write_all(&bytes).and_then(|()| new.0.sync_all());
+            // Unlike a rename, this never replaces the one that another Kestrel has just made.
+            let linked = std::fs::hard_link(&new.1, path);
+            let _ = std::fs::remove_file(&new.1);
+            written?;
+            if !path.exists() {
+                linked?;
+            }
+        }
+        let secret = std::fs::read(path)
+            .with_context(|| format!("{} cannot be read; log in again", path.display()))?;
+        ensure!(secret.len() == 32, "{} is damaged", path.display());
+        Ok(secret)
+    }
+
+    fn tempfile_in(dir: &Path) -> Result<(std::fs::File, std::path::PathBuf)> {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("credentials.key-{}-{count}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Ok((std::fs::File::create_new(&path)?, path))
+    }
+
+    pub fn seal(secret_file: &Path, value: &str) -> Result<String> {
+        let sealed = convert(value.as_bytes(), &secret(secret_file, true)?, true)?;
+        Ok(format!("{MARK}{}", STANDARD.encode(sealed)))
+    }
+
+    /// `None` if it never was sealed.
+    pub fn open(secret_file: &Path, value: &str) -> Result<Option<String>> {
+        let Some(sealed) = value.strip_prefix(MARK) else {
+            return Ok(None);
+        };
+        let sealed = STANDARD.decode(sealed).context("it is damaged")?;
+        let opened = convert(&sealed, &secret(secret_file, false)?, false)
+            .context("it was saved by another user, or its secret has changed; log in again")?;
+        Ok(Some(String::from_utf8(opened)?))
+    }
+}
+
 /// Keeps values that are too long for one entry of the system's store in several.
 #[cfg(any(windows, test))]
 mod parts {
@@ -425,8 +582,8 @@ mod os_store {
 
 #[cfg(windows)]
 mod os_store {
-    use super::{parts, SERVICE};
-    use anyhow::Result;
+    use super::{parts, sealed, SERVICE};
+    use anyhow::{Context, Result};
     use keyring_core::{api::CredentialStoreApi, Entry, Error};
 
     pub const NAME: &str = "Windows Credential Manager";
@@ -455,16 +612,41 @@ mod os_store {
         }
     }
 
+    fn secret_file() -> Result<std::path::PathBuf> {
+        let index = super::index_path().context("no user config directory on this system")?;
+        Ok(index.with_extension("key"))
+    }
+
     pub fn set(entry: &str, key: &str) -> Result<()> {
-        parts::set(&Manager, entry, key)
+        parts::set(&Manager, entry, &sealed::seal(&secret_file()?, key)?)
     }
 
     pub fn get(entry: &str) -> Result<String> {
-        parts::get(&Manager, entry)
+        let value = parts::get(&Manager, entry)?;
+        Ok(sealed::open(&secret_file()?, &value)?.unwrap_or(value))
+    }
+
+    /// Seals what an older version saved.
+    pub fn seal_old(entry: &str) -> Result<()> {
+        let value = parts::get(&Manager, entry)?;
+        match sealed::open(&secret_file()?, &value)? {
+            Some(_) => Ok(()),
+            None => set(entry, &value),
+        }
     }
 
     pub fn delete(entry: &str) -> Result<()> {
         parts::delete(&Manager, entry)
+    }
+
+    #[cfg(test)]
+    pub fn raw(entry: &str) -> Result<String> {
+        parts::get(&Manager, entry)
+    }
+
+    #[cfg(test)]
+    pub fn set_raw(entry: &str, value: &str) -> Result<()> {
+        parts::set(&Manager, entry, value)
     }
 }
 
@@ -573,9 +755,38 @@ mod tests {
         let key = "k".repeat(3000);
         os_store::set(&entry, &key).unwrap();
         let kept = os_store::get(&entry);
+        // What other programs see there.
+        let seen = os_store::raw(&entry).unwrap();
+        // One of an older version works, and is sealed later.
+        os_store::set_raw(&entry, "made-up").unwrap();
+        let old = os_store::get(&entry);
+        os_store::seal_old(&entry).unwrap();
+        let (sealed, same) = (os_store::raw(&entry).unwrap(), os_store::get(&entry));
         os_store::delete(&entry).unwrap();
         assert_eq!(kept.unwrap(), key);
+        assert_eq!(
+            (old.unwrap(), same.unwrap()),
+            ("made-up".into(), "made-up".into())
+        );
+        for value in [seen, sealed] {
+            assert!(value.starts_with("kestrel-sealed:") && !value.contains("kkkk"));
+        }
         assert!(os_store::get(&entry).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_is_sealed_opens_only_with_its_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, other) = (dir.path().join("own"), dir.path().join("other"));
+        let value = sealed::seal(&own, "made-up").unwrap();
+        assert_eq!(sealed::open(&own, &value).unwrap().unwrap(), "made-up");
+        sealed::seal(&other, "x").unwrap();
+        assert!(sealed::open(&other, &value).is_err());
+        assert!(sealed::open(&dir.path().join("none"), &value).is_err());
+        assert!(sealed::open(&own, "plain").unwrap().is_none());
+        // Only the two secrets are left.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

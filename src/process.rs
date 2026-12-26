@@ -5,7 +5,9 @@
 //! stdin (which carries the REPL prompt or the JSON-RPC stream).
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -195,6 +197,34 @@ mod job {
     }
 }
 
+/// Where a program is, by its name. On Windows, what npm installs is a `.cmd` file, which Windows
+/// does not find by the name alone.
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
+    find_in(&std::env::var_os("PATH")?, name, cfg!(windows))
+}
+
+fn find_in(folders: &OsStr, name: &str, is_windows: bool) -> Option<PathBuf> {
+    let mut names = Vec::new();
+    if !is_windows || Path::new(name).extension().is_some() {
+        names.push(name.to_string());
+    }
+    if is_windows {
+        names.extend([format!("{name}.exe"), format!("{name}.cmd")]);
+    }
+    std::env::split_paths(folders)
+        .filter(|folder| folder.is_absolute())
+        .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
+        .find(|path| path.is_file())
+}
+
+/// What to start for a program that the settings name. Only Windows needs more than the name.
+pub(crate) fn to_start(name: &str) -> String {
+    let is_name = Path::new(name).components().count() == 1;
+    let found = (cfg!(windows) && is_name).then(|| find_program(name));
+    let found = found.flatten().map(|path| path.display().to_string());
+    found.unwrap_or_else(|| name.to_string())
+}
+
 /// The shell that runs commands. Windows has none that understands the same language, but Git
 /// brings one.
 pub fn shell() -> io::Result<Command> {
@@ -202,7 +232,6 @@ pub fn shell() -> io::Result<Command> {
     return Ok(Command::new("sh"));
     #[cfg(windows)]
     {
-        use std::path::PathBuf;
         static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
         let found = FOUND.get_or_init(|| {
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -483,6 +512,26 @@ mod tests {
         let mut c = Command::new("sh");
         c.arg("-c").arg(script);
         c
+    }
+
+    #[test]
+    fn programs_of_npm_are_found_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = dir.path().as_os_str();
+        for name in ["server", "server.cmd", "tool.exe", "node3.1.exe"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let find = |name, is_windows| {
+            let path = find_in(folders, name, is_windows)?;
+            Some(path.file_name()?.to_str()?.to_string())
+        };
+        // The one without an ending is for other shells.
+        assert_eq!(find("server", true).unwrap(), "server.cmd");
+        assert_eq!(find("server.cmd", true).unwrap(), "server.cmd");
+        assert_eq!(find("tool", true).unwrap(), "tool.exe");
+        assert_eq!(find("node3.1", true).unwrap(), "node3.1.exe");
+        assert_eq!(find("server", false).unwrap(), "server");
+        assert!(find("tool", false).is_none() && find("other", true).is_none());
     }
 
     #[test]

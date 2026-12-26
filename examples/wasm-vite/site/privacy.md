@@ -1,4 +1,4 @@
-Last changed on 25 December 2026.
+Last changed on 26 December 2026.
 
 In short: Kunemi Technology Limited, which makes Kestrel, receives nothing from this website or from the program. There are no accounts, no analytics and no advertising. What you type goes to the AI model you choose.
 
@@ -23,13 +23,13 @@ Kestrel talks straight to the services that you set up:
 
 Kestrel replaces the API keys it knows, and the values in `.env` files, before the model sees the output of a tool. This stops accidents, but it cannot find every secret.
 
-It does not report how you use it, send crash reports or look for updates.
+It does not report how you use it or send crash reports. It only looks for updates when you run `kestrel update`, or once a day if you set `update_check = true`. It then asks GitHub for the newest version, and GitHub sees your IP address and the version you have.
 
 ## The program: what it keeps on your computer
 
 | What | Where |
 |---|---|
-| API keys | macOS Keychain, Windows Credential Manager or Linux Secret Service. If there is none, a file that only your user account can read |
+| API keys | macOS Keychain, Windows Credential Manager or Linux Secret Service. If there is none, a file that only your user account can read. On Windows, they are also encrypted, with a secret in `credentials.key` in the settings folder |
 | Conversations, with the text of files that the model read | `.kestrel/sessions/` in your project |
 | A log of each tool call, with the start of what it was called with | `.kestrel/audit.jsonl` in your project |
 | Copies of files that `/undo` replaced and that may have held your own work, for the last 20 times | `.kestrel/undone/` in your project |
