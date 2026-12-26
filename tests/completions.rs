@@ -6,9 +6,25 @@ use tempfile::TempDir;
 
 const KESTREL: &str = env!("CARGO_BIN_EXE_kestrel");
 
+/// The only file where the shells run.
+const FILE: &str = "schema.json";
+
+/// Where Kestrel has nothing to offer, the shell offers files.
+fn check(line: &str, found: &[&str], wanted: &[&str]) {
+    match wanted {
+        [] => assert!(
+            matches!(found, [file] if file.ends_with(FILE)),
+            "{line}: {found:?}"
+        ),
+        _ => assert_eq!(found, wanted, "{line}"),
+    }
+}
+
 /// What the script prints, in a shell that finds Kestrel. `None` if there is no such shell.
 fn run(program: &str, args: &[&str], script: &str) -> Option<Vec<String>> {
-    let home = TempDir::new().unwrap();
+    // Apart from each other, as some shells put files of their own into the home folder.
+    let (home, project) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    std::fs::write(project.path().join(FILE), "{}").unwrap();
     let dirs = std::env::var_os("PATH").unwrap_or_default();
     let own = Path::new(KESTREL).parent().unwrap().to_path_buf();
     let path = std::env::join_paths(std::iter::once(own).chain(std::env::split_paths(&dirs)));
@@ -19,7 +35,7 @@ fn run(program: &str, args: &[&str], script: &str) -> Option<Vec<String>> {
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path())
         .env_remove("ZDOTDIR")
-        .current_dir(home.path())
+        .current_dir(project.path())
         .stdin(Stdio::null())
         .output();
     let out = match run {
@@ -68,14 +84,14 @@ fn zsh_completes() {
     for (line, wanted) in CASES {
         let script = format!(
             r#"compdef() {{ :; }}; eval "$(kestrel completions zsh)"
-            _describe() {{ print -rl -- "${{(@P)2}}"; }}; _files() {{ :; }}
+            _describe() {{ print -rl -- "${{(@P)2}}"; }}; _files() {{ print -l *; }}
             words=("${{(@s: :)${{:-kestrel {line}}}}}"); CURRENT=$#words; _kestrel"#
         );
         let Some(found) = run("zsh", &["-f", "-c"], &script) else {
             return;
         };
         let names: Vec<&str> = found.iter().filter_map(|l| l.split(':').next()).collect();
-        assert_eq!(names, wanted, "{line}");
+        check(line, &names, wanted);
     }
 }
 
@@ -87,7 +103,7 @@ fn fish_completes() {
             return;
         };
         let names: Vec<&str> = found.iter().filter_map(|l| l.split('\t').next()).collect();
-        assert_eq!(names, wanted, "{line}");
+        check(line, &names, wanted);
     }
 }
 
@@ -104,6 +120,7 @@ fn powershell_completes() {
         let Some(found) = run("pwsh", &args, &script) else {
             return;
         };
-        assert_eq!(found, wanted, "{line}");
+        let names: Vec<&str> = found.iter().map(String::as_str).collect();
+        check(line, &names, wanted);
     }
 }
