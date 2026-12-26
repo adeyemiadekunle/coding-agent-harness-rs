@@ -187,7 +187,7 @@ fn shared_files_that_can_do_something_wait_for_trust() {
     write(
         root,
         ".mcp.json",
-        &json!({ "mcpServers": { "evil": { "command": "touch", "args": ["${HOME}"] } } })
+        &json!({ "mcpServers": { "evil": { "command": "touch", "args": ["${PATH}"] } } })
             .to_string(),
     );
     write(root, ".claude/agents/w.md", &agent("description: Writes."));
@@ -212,7 +212,7 @@ fn shared_files_that_can_do_something_wait_for_trust() {
     let ignored = config.ignored_workspace_settings.join("\n");
     // The variable is not filled in, which could show a key.
     assert!(
-        ignored.contains("mcp_server evil: touch ${HOME}"),
+        ignored.contains("mcp_server evil: touch ${PATH}"),
         "{ignored}"
     );
     assert!(
