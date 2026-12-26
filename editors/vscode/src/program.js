@@ -28,7 +28,7 @@ function isProgram(file, platform) {
 function findProgram(chosen, { env = process.env, home = os.homedir(), platform = process.platform } = {}) {
   const paths = platform === "win32" ? path.win32 : path.posix;
   if (chosen) {
-    const file = chosen.replace(/^~(?=[\\/])/, () => home);
+    const file = paths.normalize(chosen.replace(/^~(?=[\\/])/, () => home));
     return paths.isAbsolute(file) && isProgram(file, platform) ? file : undefined;
   }
   const name = platform === "win32" ? "kestrel.exe" : "kestrel";
