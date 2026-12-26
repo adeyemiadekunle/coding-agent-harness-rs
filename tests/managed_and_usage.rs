@@ -100,6 +100,7 @@ impl Place {
             .env("USERPROFILE", home)
             .env("KESTREL_CREDENTIAL_STORE", "file")
             .env("KESTREL_TEST_MANAGED_RULES", home.join("managed.toml"))
+            .env("KESTREL_TEST_USAGE_DIR", home.join("usage"))
             .arg("--config")
             .arg(home.join("own.toml"))
             .args(args)
@@ -235,6 +236,7 @@ mod managed {
 }
 
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "would use the real log")]
 fn a_report_has_what_every_session_used() {
     let place = Place::new("list_dir", json!({ "path": "." }));
     place.settings("");

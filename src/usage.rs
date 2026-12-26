@@ -85,6 +85,12 @@ struct Line {
 
 /// The folder with these files. `None` if the user has no place for them.
 pub fn default_dir() -> Option<PathBuf> {
+    // Windows does not let a program say where this folder is. Only for tests, so that they do not
+    // write into the log of the person who runs them.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("KESTREL_TEST_USAGE_DIR") {
+        return Some(dir.into());
+    }
     Some(dirs::data_local_dir()?.join("kestrel").join("usage"))
 }
 

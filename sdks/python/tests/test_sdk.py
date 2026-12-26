@@ -27,6 +27,7 @@ from kestrel_sdk import (
 # What the tests use must not get into the log of the person who runs them.
 _HOME = tempfile.TemporaryDirectory()
 os.environ["HOME"] = _HOME.name
+os.environ["KESTREL_TEST_USAGE_DIR"] = os.path.join(_HOME.name, "usage")
 os.environ.pop("XDG_DATA_HOME", None)
 
 

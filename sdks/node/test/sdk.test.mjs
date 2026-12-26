@@ -15,6 +15,7 @@ const cjs = require("../src/index.cjs");
 // What the tests use must not get into the log of the person who runs them.
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "kestrel-node-home-"));
 delete process.env.XDG_DATA_HOME;
+process.env.KESTREL_TEST_USAGE_DIR = path.join(process.env.HOME, "usage");
 test.after(() => fs.rmSync(process.env.HOME, { recursive: true, force: true }));
 
 function resolveKestrelBinary() {
