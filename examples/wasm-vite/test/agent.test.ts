@@ -52,6 +52,24 @@ test("the demo model fixes the test, and undo brings the bug back", async () => 
   assert.equal((await workspace.run("./test.sh")).is_error, true);
 });
 
+test("the conversation goes back to a message, with the files", async () => {
+  const { agent, workspace, on, signal } = setUp();
+  const before = await workspace.files();
+  const write = (content: string) => call("write_file", { path: "new.txt", content });
+  const { model, asked } = replies(write("one"), "First.", write("two"), "Second. ``` ends", "Third.");
+  for (const prompt of ["go", "and more"]) await agent.run(prompt, "demo", model, on, signal);
+  assert.deepEqual(agent.prompts, ["and more", "go"]);
+  assert.match(agent.markdown(), /^# go\n\n## You\n\ngo\n\n## Kestrel\n\nUsed write_file:.*Second\. ``` ends\n$/s);
+  assert.equal(await agent.rewind(3), undefined);
+  assert.equal(await agent.rewind(1), "and more");
+  assert.equal((await workspace.files()).get("new.txt"), "one");
+  assert.doesNotMatch(agent.markdown(), /Second/);
+  await agent.run("other", "demo", model, on, signal);
+  assert.doesNotMatch(JSON.stringify(asked.at(-1)), /and more/);
+  await agent.rewind(2);
+  assert.deepEqual(compare(before, await workspace.files()), []);
+});
+
 test("the demo model finds TODOs with a script", async () => {
   const { agent, seen, on, signal } = setUp();
   await agent.run("Find every TODO", "demo", demoModel, on, signal);

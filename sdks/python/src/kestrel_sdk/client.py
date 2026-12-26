@@ -679,6 +679,40 @@ class KestrelClient:
         """Does again what `undo` took back last."""
         return list(self.rpc("session.redo", {}).get("restored", []))
 
+    def messages(self) -> List[Dict[str, Any]]:
+        """The messages that `rewind` can go back to, the last one first. Each has a `number`, its
+        `text`, and how many `images` came with it."""
+        return list(self.rpc("session.messages", {})["messages"])
+
+    def rewind(self, number: int, *, keep_files: bool = False) -> Dict[str, Any]:
+        """Goes back to before a message, where 1 is the last one. This also takes back what was
+        done to files since, unless `keep_files` is set. Returns the `text` of the message, the
+        files it `restored`, and `notes` on what could not be put back. Use `fork` first to keep
+        the conversation as it is."""
+        return self.rpc("session.rewind", {"number": number, "keep_files": keep_files})
+
+    def fork(self) -> str:
+        """Saves the conversation as it is now as another session, and returns the ID of that."""
+        return str(self.rpc("session.fork", {})["copy"])
+
+    def save(self, name: Optional[str] = None) -> str:
+        """Saves this session in the project, with a name if you give one, and returns its ID."""
+        return str(self.rpc("session.save", {"name": name})["session_id"])
+
+    def sessions(self, query: Optional[str] = None) -> List[Dict[str, Any]]:
+        """The saved sessions of the project, the last used first, or those in which all words of
+        `query` were said."""
+        return list(self.rpc("session.list", {"query": query})["sessions"])
+
+    def resume(self, session: str) -> str:
+        """Goes on with a saved session, by its ID or name. Returns what it is about."""
+        return str(self.rpc("session.resume", {"session": session})["title"])
+
+    def export_markdown(self) -> str:
+        """The conversation as a Markdown document. It has what the model read and ran, and only
+        hides the keys that Kestrel knows."""
+        return str(self.rpc("session.export", {})["markdown"])
+
     def diff(self) -> List[str]:
         return list(self.rpc("session.diff", {}).get("diffs", []))
 
@@ -784,6 +818,27 @@ class AsyncKestrelClient:
 
     async def set_thinking(self, level: Optional[str]) -> Optional[str]:
         return await asyncio.to_thread(self._sync.set_thinking, level)
+
+    async def messages(self) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(self._sync.messages)
+
+    async def rewind(self, number: int, *, keep_files: bool = False) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.rewind, number, keep_files=keep_files)
+
+    async def fork(self) -> str:
+        return await asyncio.to_thread(self._sync.fork)
+
+    async def save(self, name: Optional[str] = None) -> str:
+        return await asyncio.to_thread(self._sync.save, name)
+
+    async def sessions(self, query: Optional[str] = None) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(self._sync.sessions, query)
+
+    async def resume(self, session: str) -> str:
+        return await asyncio.to_thread(self._sync.resume, session)
+
+    async def export_markdown(self) -> str:
+        return await asyncio.to_thread(self._sync.export_markdown)
 
     async def stream_prompt(
         self, prompt_text: str, *, expand_commands: bool = True

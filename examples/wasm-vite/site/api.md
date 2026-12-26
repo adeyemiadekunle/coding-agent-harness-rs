@@ -37,9 +37,15 @@ A `?` marks what you can leave out.
 | `session.diff` | | `diffs`: a line for each file that the last turn changed |
 | `session.undo` | | `restored`, `changed_during_commands`, `copies` |
 | `session.redo` | | `restored` |
+| `session.messages` | | `messages`: those of the user, the last one first, each with `number`, `text`, `images` |
+| `session.rewind` | `number`: go back to before this message, `keep_files?` (default false: later changes to files are taken back) | `text`, `images`, `restored`, `notes`, `copy` (the session with the conversation as it was, if this one was saved) |
+| `session.fork` | | `copy`: a saved session with the conversation as it is now |
+| `session.save` | `name?` | `session_id`, `name` |
+| `session.resume` | `session`: its ID or name | `session_id`, `title` |
+| `session.export` | | `markdown` |
 | `codemode.exec` | `code`, `dry_run?`, `atomic?` | `content`, `is_error` |
 
-`usage` and `estimated_cost_usd` count the whole session. `session.set_execution_mode` does nothing any more, and is only there for old programs.
+`usage` and `estimated_cost_usd` count the whole session. Kestrel saves a session only if you ask for it with `session.save` or `session.fork`, and keeps it up to date when you go on with another one. `session.set_execution_mode` does nothing any more, and is only there for old programs.
 
 ## The project
 
@@ -47,6 +53,7 @@ A `?` marks what you can leave out.
 |---|---|---|
 | `harness.info` | | `version`, `session_id`, `model`, `permission_mode`, `workspace` |
 | `models.list` | `provider?` | `models` |
+| `session.list` | `query?`: words that were said | `sessions`: the saved ones, each with `session_id`, `title`, `model`, `turns_completed`, `modified`, `is_copy`, `excerpt` |
 | `skills.list` | `query?` | `skills` |
 | `skills.load` | `name` | `name`, `description`, `source`, `body`, `resources` |
 | `skills.read_resource` | `name`, `path` | `content` |

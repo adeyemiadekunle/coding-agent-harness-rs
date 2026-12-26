@@ -430,6 +430,34 @@ class KestrelClient {
     return this.rpc("session.redo", {}).then((r) => r.restored || []);
   }
 
+  async messages() {
+    return (await this.rpc("session.messages", {})).messages;
+  }
+
+  async rewind(number, opts = {}) {
+    return this.rpc("session.rewind", { number, keep_files: opts.keepFiles ?? false });
+  }
+
+  async fork() {
+    return (await this.rpc("session.fork", {})).copy;
+  }
+
+  async save(name) {
+    return (await this.rpc("session.save", { name })).session_id;
+  }
+
+  async sessions(query) {
+    return (await this.rpc("session.list", { query })).sessions;
+  }
+
+  async resume(session) {
+    return (await this.rpc("session.resume", { session })).title;
+  }
+
+  async exportMarkdown() {
+    return (await this.rpc("session.export", {})).markdown;
+  }
+
   async diff() {
     return this.rpc("session.diff", {}).then((r) => r.diffs || []);
   }

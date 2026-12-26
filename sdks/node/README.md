@@ -86,6 +86,23 @@ if (outcome === "spending_limit") {
 
 This needs Kestrel 0.10.0. The option `thinking` takes `"low"`, `"medium"`, `"high"`, `"xhigh"` or `"max"`. `await client.setThinking("low")` changes it between prompts and returns the level that the model really gets, as not every model has all of them. `null` goes back to the settings of the user.
 
+## Go back, and keep sessions
+
+These need Kestrel 0.10.0:
+
+```ts
+await client.prompt("Add a dark mode");
+const { text } = await client.rewind(1); // before the last message, with the files
+const copy = await client.fork(); // saves the conversation as it is now, and returns the ID of the copy
+await client.save("dark mode"); // Kestrel saves a session only if you ask for it
+
+await client.sessions("dark"); // the saved ones in which this was said; without words, all of them
+await client.resume("dark mode"); // by ID or name, also in another program
+console.log(await client.exportMarkdown()); // the conversation as a document
+```
+
+`client.messages()` lists the messages you can go back to. `rewind(1, { keepFiles: true })` leaves the files as they are.
+
 ## HTTP daemon
 
 `kestrel serve --http` requires a bearer token. It prints one at startup unless `KESTREL_HTTP_TOKEN` is set, which this client also reads:

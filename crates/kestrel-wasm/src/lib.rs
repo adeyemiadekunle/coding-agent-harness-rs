@@ -1,6 +1,7 @@
 use kestrel_core::capabilities::{
     builtin_model_catalog, estimate_cost_usd, ModelCapabilities, ModelSpec, ProviderKind,
 };
+use kestrel_core::export::to_markdown;
 use kestrel_core::normalize::prepare_request;
 use kestrel_core::notebook::Notebook;
 use kestrel_core::pdf;
@@ -9,7 +10,7 @@ use kestrel_core::shown::ShownFile;
 use kestrel_core::skills::{parse_skill_markdown, ParsedSkill, PortableSkillCatalog, SkillSummary};
 use kestrel_core::thinking::ThinkingLevel;
 use kestrel_core::tool_search::PortableToolCatalog;
-use kestrel_core::types::{CompletionRequest, StreamEvent, TokenUsage, ToolDefinition};
+use kestrel_core::types::{CompletionRequest, Message, StreamEvent, TokenUsage, ToolDefinition};
 use kestrel_core::vm::{CodeModeVm, VmHost, VmLimits, VmToolOutput, VmToolSearchHit};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -157,6 +158,16 @@ impl WasmHarness {
         let usage: TokenUsage =
             serde_json::from_str(usage_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(estimate_cost_usd(&self.parse_spec(spec), &usage))
+    }
+
+    /// A conversation as a Markdown document, for people to read. `messages_json` has the messages of
+    /// a request, as for `normalize_request`. It has all that the model read and ran, so it can hold
+    /// keys if your messages do.
+    pub fn export_markdown(&self, title: &str, messages_json: &str) -> Result<String, JsValue> {
+        let messages: Vec<Message> =
+            serde_json::from_str(messages_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let user = |message: &Message| Some(message.text_content());
+        Ok(to_markdown(title, &[], &messages, user))
     }
 
     /// The text of a PDF file, as JSON: `{"text", "pictures": [{"line", "data"}]}`. Each page starts
@@ -435,6 +446,15 @@ mod tests {
         // Requests of older pages do not have it.
         request.as_object_mut().unwrap().remove("thinking_level");
         assert_eq!(level(&request), Value::Null);
+
+        let said = json!([
+            { "role": "user", "parts": [{ "type": "text", "text": "Hi" }] },
+            { "role": "assistant", "parts": [{ "type": "text", "text": "Hello." }] },
+        ]);
+        assert_eq!(
+            h.export_markdown("Hi", &said.to_string()).unwrap(),
+            "# Hi\n\n## You\n\nHi\n\n## Kestrel\n\nHello.\n"
+        );
 
         let cost = |spec: &str, usage: Value| h.estimate_cost(spec, &usage.to_string()).unwrap();
         let usage = json!({ "input_tokens": 1000, "output_tokens": 1000 });

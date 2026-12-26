@@ -338,12 +338,26 @@ const COMMANDS: &[(&str, &str)] = &[
         "/tasks",
         "List background tasks; /tasks stop <number> ends one",
     ),
-    ("/sessions", "List the earlier sessions of this project"),
+    (
+        "/sessions",
+        "List the earlier sessions, or find some: /sessions <words>",
+    ),
+    (
+        "/rewind",
+        "Go back to one of your messages: /rewind <number>",
+    ),
+    ("/fork", "Keep a copy of the conversation as it is now"),
+    ("/rename", "Give this session a name: /rename <name>"),
+    ("/export", "Write the conversation to a Markdown file"),
+    ("/edit", "Write the message in your editor, as with Ctrl+G"),
     (
         "/memory",
         "Show what Kestrel remembers; /memory delete <number>",
     ),
-    ("/resume", "Go on with an earlier session: /resume <number>"),
+    (
+        "/resume",
+        "Go on with an earlier session, by its number or name",
+    ),
     ("/clear", "Start a new conversation"),
     ("/save", "Save this session now"),
     (
@@ -494,6 +508,10 @@ pub struct TuiApp {
     ring: bool,
     /// What a notification says at the next chance.
     tell: Option<&'static str>,
+    /// Whether the user wants to write in their editor.
+    open_editor: bool,
+    /// Whether a command of the user runs, and not the model.
+    runs_own: bool,
     wrapped: std::cell::RefCell<WrappedChat>,
     /// How far the conversation can be scrolled up.
     max_scroll: std::cell::Cell<usize>,
@@ -950,6 +968,8 @@ impl TuiApp {
             turn_started: None,
             ring: false,
             tell: None,
+            open_editor: false,
+            runs_own: false,
             wrapped: Default::default(),
             max_scroll: Default::default(),
         };
@@ -1004,9 +1024,32 @@ impl TuiApp {
         ));
     }
 
+    /// Lists the messages to go back to, or goes back to one, which is then in the input box.
+    fn rewind(&mut self, harness: &mut AgentHarness, arg: &str) {
+        let said = match crate::session_commands::rewind(harness, arg) {
+            Ok((said, None)) => ChatEntry::System(said),
+            Ok((said, Some(text))) => {
+                self.show_session(harness);
+                self.history.push(text.clone());
+                self.input = text;
+                self.cursor = self.input.len();
+                ChatEntry::System(format!(
+                    "{said}\nIt is in the input box, to change and send."
+                ))
+            }
+            Err(e) => ChatEntry::Error(format!("{e:#}")),
+        };
+        self.chat.push(said);
+    }
+
     /// Shows another session of this project instead of this one.
     fn change_session(&mut self, harness: &mut AgentHarness, choice: &str) -> Result<()> {
         harness.change_session(choice)?;
+        self.show_session(harness);
+        Ok(())
+    }
+
+    fn show_session(&mut self, harness: &AgentHarness) {
         self.chat.clear();
         self.tools_log.clear();
         self.history.clear();
@@ -1015,7 +1058,18 @@ impl TuiApp {
         self.total_out_tokens = harness.session.total_usage.output_tokens;
         self.total_cost_usd = harness.session.total_cost_usd;
         self.show_earlier(&harness.session);
-        Ok(())
+    }
+
+    /// Puts what was written in the editor into the input box.
+    fn take_edited(&mut self, written: Result<String>) {
+        match written {
+            Ok(text) => {
+                self.input = text;
+                self.cursor = self.input.len();
+                self.history_idx = None;
+            }
+            Err(e) => self.chat.push(ChatEntry::Error(format!("{e:#}"))),
+        }
     }
 
     /// Notes that a turn ended with this reply, which was usually shown already while it came in.
@@ -1996,6 +2050,17 @@ fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     rows
 }
 
+fn take_terminal() -> Result<()> {
+    enable_raw_mode()?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableFocusChange
+    )?;
+    Ok(())
+}
+
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(
@@ -2034,15 +2099,8 @@ pub fn run_tui(
     }));
 
     let _guard = TerminalGuard;
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        EnableFocusChange
-    )?;
-    let backend = CrosstermBackend::new(stdout);
+    take_terminal()?;
+    let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
     let res = run_tui_loop(&mut terminal, harness, config, show_thinking);
@@ -2115,6 +2173,7 @@ fn run_tui_loop(
                     Err(_) => "could not finish",
                 });
             }
+            let was_own = std::mem::take(&mut app.runs_own);
             app.steering.clear();
             app.pending_approval = None;
             app.pending_question = None;
@@ -2127,6 +2186,11 @@ fn run_tui_loop(
             app.total_cost_usd = h.session.total_cost_usd;
             app.running_bg_tasks = h.tasks.running_count();
             match res {
+                Ok(output) if was_own => {
+                    app.chat
+                        .push(ChatEntry::System(crate::policy::visible(&output)));
+                    app.status_message = "The model sees this with your next message".into();
+                }
                 Ok(reply) => {
                     app.finish_turn(reply);
                 }
@@ -2194,6 +2258,19 @@ fn run_tui_loop(
 
         if app.should_quit {
             break;
+        }
+        if std::mem::take(&mut app.open_editor) {
+            restore_terminal();
+            let written = crate::editor::edit(&app.input);
+            take_terminal()?;
+            // `terminal.clear()` would ask the terminal where the cursor is, and fail if a slow
+            // one does not answer in time.
+            let all = crossterm::terminal::Clear(crossterm::terminal::ClearType::All);
+            execute!(io::stdout(), all)?;
+            *terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+            app.take_edited(written);
+            changed = true;
+            continue;
         }
 
         let is_waiting = app.busy || is_checking || app.files.reading.is_some();
@@ -2648,6 +2725,7 @@ fn handle_key(
         KeyCode::End => app.cursor = app.current_line().1,
         KeyCode::Char('a') if control => app.cursor = app.current_line().0,
         KeyCode::Char('e') if control => app.cursor = app.current_line().1,
+        KeyCode::Char('g') if control => app.open_editor = true,
         KeyCode::Char('u') if control => {
             let start = app.current_line().0;
             app.remove(start, app.cursor);
@@ -2699,7 +2777,7 @@ fn handle_key(
             match line.split_whitespace().next().unwrap_or("") {
                 "/quit" | "/exit" => app.should_quit = true,
                 "/stop" => app.stop_turn(),
-                "/model" | "/help" | "/image" | "/copy" => {
+                "/model" | "/help" | "/image" | "/copy" | "/edit" => {
                     handle_tui_slash(app, &line, harness_slot, config);
                 }
                 command @ ("/plan" | "/diff" | "/tokens" | "/tasks" | "/memory" | "/mode") => {
@@ -2710,6 +2788,7 @@ fn handle_key(
                     });
                 }
                 command if command.starts_with('/') => app.queue(line),
+                _ if crate::repl::own_command(&line).is_some() => app.queue(line),
                 // The running turn only takes text.
                 _ if !app.images_in(&line).is_empty() => app.queue(line),
                 _ => app.steer(line),
@@ -2746,14 +2825,21 @@ fn submit(
         app.turn_started = Some(Instant::now());
         app.streaming_text.clear();
         app.streaming_thinking.clear();
-        app.status_message = format!("Thinking with {}...", app.active_model);
+        let own = crate::repl::own_command(&line).map(str::to_string);
+        app.runs_own = own.is_some();
+        app.status_message = match own {
+            Some(_) => "Running your command...".into(),
+            None => format!("Thinking with {}...", app.active_model),
+        };
         h.control.begin();
         let (tx, rx) = mpsc::channel();
         *worker_rx = Some(rx);
         std::thread::spawn(move || {
             let sink = ChannelEventSink(tx.clone());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let result = if line.trim() == "/compact" {
+                let result = if let Some(command) = own {
+                    h.run_own_command(&command)
+                } else if line.trim() == "/compact" {
                     compact(&mut h)
                 } else if is_command {
                     h.run_command_with(&line, images, &sink)
@@ -2796,6 +2882,10 @@ fn handle_tui_slash(
     let arg = parts.next().unwrap_or("").trim();
 
     if let Some(h) = harness_slot.as_mut() {
+        if cmd == "/rewind" {
+            app.rewind(h, arg);
+            return false;
+        }
         if let Some(said) = crate::session_commands::run(cmd, arg, h, config) {
             app.permission_mode = h.policy.mode;
             app.max_cost_usd = h.config.max_cost_usd;
@@ -2834,7 +2924,7 @@ fn handle_tui_slash(
                 help.push_str(&format!("  {name:<11} {what}\n"));
             }
             help.push_str(
-                "Keys: Ctrl+J or Alt+Enter (new line), Tab (complete a /command or @file), Up/Down (earlier messages), Ctrl+V (image from the clipboard), F2/Ctrl+P (models), F3/Ctrl+K (skills and commands), F4 (thinking), Ctrl+O (commands and their output in full), Ctrl+C (stop, clear, then quit).\nWhile the model works: Enter (steer), Tab (queue), Esc (stop).",
+                "Keys: Ctrl+J or Alt+Enter (new line), Tab (complete a /command or @file), Up/Down (earlier messages), Ctrl+G (write in your editor), Ctrl+V (image from the clipboard), F2/Ctrl+P (models), F3/Ctrl+K (skills and commands), F4 (thinking), Ctrl+O (commands and their output in full), Ctrl+C (stop, clear, then quit).\n!<command> runs a command yourself, without the sandbox, and the model sees its output.\nWhile the model works: Enter (steer), Tab (queue), Esc (stop).",
             );
             app.chat.push(ChatEntry::System(help));
         }
@@ -2851,6 +2941,10 @@ fn handle_tui_slash(
             });
         }
         "/compact" => return true,
+        "/edit" => {
+            app.insert_text(arg);
+            app.open_editor = true;
+        }
         "/resume" => {
             let Some(h) = harness_slot.as_mut() else {
                 return false;
@@ -3461,6 +3555,70 @@ mod tests {
         assert_eq!((app.session_id.as_str(), app.history.len()), ("earlier", 1));
         handle_tui_slash(&mut app, "/resume 7", &mut slot, &mut config);
         assert!(screen(&app).contains("[err] there is no session"));
+    }
+
+    #[test]
+    fn the_user_can_go_back_and_write_elsewhere() {
+        let tmp = TempDir::new().unwrap();
+        let (mut app, mut slot, mut config) = idle_app(&tmp);
+        let harness = slot.as_mut().unwrap();
+        for text in ["Fix the parser", "And the lexer"] {
+            let sink = crate::agent::CollectingEventSink::default();
+            harness.run_prompt(text, Vec::new(), &sink).unwrap();
+        }
+        handle_tui_slash(&mut app, "/rewind", &mut slot, &mut config);
+        assert!(
+            screen(&app).contains("2. Fix the parser"),
+            "{}",
+            screen(&app)
+        );
+        handle_tui_slash(&mut app, "/rewind 1", &mut slot, &mut config);
+        assert_eq!(app.input, "And the lexer");
+        let is_there = |text: &str| {
+            let mut entries = app.chat.iter();
+            entries.any(|entry| matches!(entry, ChatEntry::User(said) if said == text))
+        };
+        assert!(is_there("Fix the parser") && !is_there("And the lexer"));
+
+        let ctrl_g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        handle_key(&mut app, ctrl_g, &mut slot, &mut None, &mut config);
+        assert!(std::mem::take(&mut app.open_editor));
+        app.take_edited(Ok("two\nlines".into()));
+        assert_eq!((app.input.as_str(), app.cursor), ("two\nlines", 9));
+        app.take_edited(Err(anyhow::anyhow!("no editor")));
+        assert_eq!(app.input, "two\nlines");
+        assert!(screen(&app).contains("no editor"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_of_the_user_runs_like_a_turn() {
+        let tmp = TempDir::new().unwrap();
+        let (mut app, mut slot, mut config) = idle_app(&tmp);
+        let mut worker = None;
+        submit(
+            &mut app,
+            "!echo $((40 + 2))".into(),
+            &mut slot,
+            &mut worker,
+            &mut config,
+        );
+        assert!(app.busy && app.runs_own);
+        let wait = Duration::from_secs(20);
+        let done = worker.unwrap().recv_timeout(wait).unwrap();
+        assert!(matches!(done, WorkerMsg::Finished(_, Ok(output)) if output == "42"));
+        // While the model works, it waits.
+        let (mut app, _, mut config) = working_app(&tmp);
+        app.insert_text("!ls");
+        press(&mut app, &mut config, &[KeyCode::Enter]);
+        assert_eq!(app.queued, ["!ls"]);
+        for (line, command) in [
+            ("!ls -l", Some("ls -l")),
+            ("![a](b.png)", None),
+            ("!", None),
+        ] {
+            assert_eq!(crate::repl::own_command(line), command);
+        }
     }
 
     fn small_app(dir: &TempDir) -> (TuiApp, AgentHarness) {

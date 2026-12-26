@@ -378,6 +378,14 @@ fn a_session_open_elsewhere_goes_on_as_a_copy() {
     assert!(second.session.has_messages());
     assert!(second.notes[0].contains("open in another Kestrel"));
     drop(other);
+    // A program that another test starts right now has the file open too, for a moment.
+    let free = || std::fs::File::open(&lock).is_ok_and(|file| file.try_lock().is_ok());
+    for _ in 0..200 {
+        if free() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
     let mut third = agent(dir.path());
     third.resume(saved());
     assert_eq!(third.session.id, id);

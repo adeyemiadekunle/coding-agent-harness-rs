@@ -25,8 +25,9 @@ fn builtin_starter_commands_and_workspace_overrides_with_argument_expansion() {
     let reg = CommandRegistry::discover(ws.path(), &[(plugin_cmds, "ops".into())]);
     let skills = SkillManager::empty();
 
-    // All 4 built-in starters present (`/review` overridden by workspace, `/fix`/`/test`/`/refactor` built-in).
+    // The built-in starters are present (`/review` overridden by workspace, `/fix`/`/test`/`/refactor` built-in).
     assert_eq!(reg.get("review").unwrap().source, CommandSource::Workspace);
+    assert_eq!(reg.get("init").unwrap().source, CommandSource::Builtin);
     assert_eq!(reg.get("fix").unwrap().source, CommandSource::Builtin);
     assert_eq!(reg.get("test").unwrap().source, CommandSource::Builtin);
     assert_eq!(reg.get("refactor").unwrap().source, CommandSource::Builtin);
