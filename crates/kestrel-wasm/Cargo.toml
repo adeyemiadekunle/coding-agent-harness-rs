@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-wasm"
-version = "0.9.2"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT"
@@ -17,7 +17,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow = "1"
-kestrel-core = { package = "kestrel-code-core", version = "0.9.2", path = "../kestrel-core" }
+kestrel-core = { package = "kestrel-code-core", version = "0.10.0", path = "../kestrel-core" }
 js-sys = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

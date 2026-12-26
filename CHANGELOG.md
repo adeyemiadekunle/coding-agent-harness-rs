@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-26
+
+Kestrel comes to VS Code and GitHub Actions, tries web apps in a real browser, searches the web, and works with models in your company's cloud. Sessions can be named, searched and rewound, and a spending limit stops them in time.
+
+**Before you update:** if you use `web = true` in scripts that nobody watches, name the websites in `web_hosts`, as Kestrel now asks before it opens one. On Windows, saved keys are encrypted, and an older Kestrel cannot use them any more. Programs in Rust need a few changes, which are listed under Changed.
+
 ### Added
 - **An extension for VS Code**, and editors made from it, with a chat beside your code: approvals, changes that you can compare, selections, files and images, the model and the mode, and earlier chats. [How to install it](README.md#in-your-editor).
   - It uses the Kestrel on your computer, so all of your settings, rules and sessions count there too.

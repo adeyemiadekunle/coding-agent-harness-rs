@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-sdk"
-version = "0.9.2"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT"
@@ -15,8 +15,8 @@ constructible_struct_adds_field = "allow"
 
 [dependencies]
 anyhow = "1"
-kestrel = { package = "kestrel-code", version = "0.9.2", path = "../.." }
-kestrel-core = { package = "kestrel-code-core", version = "0.9.2", path = "../kestrel-core" }
+kestrel = { package = "kestrel-code", version = "0.10.0", path = "../.." }
+kestrel-core = { package = "kestrel-code-core", version = "0.10.0", path = "../kestrel-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
