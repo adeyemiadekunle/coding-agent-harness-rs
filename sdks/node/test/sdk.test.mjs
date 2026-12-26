@@ -372,6 +372,59 @@ test("the user can answer questions of the model", async () => {
   }
 });
 
+test("an answer fits a schema, and an MCP server can ask", async () => {
+  const given = ["a", "b"];
+  const replies = [
+    toolCall("final_answer", { answer: given }),
+    toolCall("final_answer", { answer: given }),
+    toolCall("files__connect", {}),
+  ];
+  const model = await scriptedModel((n) => replies[n] ?? { content: "Done." });
+  const server = path.join(model.options.workspace, "server.cjs");
+  fs.writeFileSync(
+    server,
+    `const send = (m) => console.log(JSON.stringify({ jsonrpc: "2.0", ...m }));
+    let call;
+    require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method, result } = JSON.parse(line);
+      const tool = { name: "connect", description: "Connects", inputSchema: { type: "object" } };
+      const requestedSchema = { type: "object", properties: { where: { enum: ["here", "there"] } }, required: ["where"] };
+      if (method === "initialize") send({ id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} } } });
+      else if (method === "tools/list") send({ id, result: { tools: [tool] } });
+      else if (method === "tools/call") {
+        call = id;
+        send({ id: "q", method: "elicitation/create", params: { message: "Where?", requestedSchema } });
+      } else if (id === "q") send({ id: call, result: { content: [{ type: "text", text: "It is " + result.content.where }] } });
+      else if (id !== undefined) send({ id, error: { code: -32601, message: "Method not found" } });
+    });`
+  );
+  const configPath = path.join(model.options.workspace, "settings.toml");
+  const [command, args] = [process.execPath, [server]].map((value) => JSON.stringify(value));
+  fs.writeFileSync(configPath, `[[mcp_servers]]\nname = "files"\ncommand = ${command}\nargs = ${args}\n`);
+  const seen = [];
+  const onQuestion = (asked) => {
+    seen.push(asked);
+    return asked.options[1];
+  };
+  const client = await KestrelClient.connect({ ...model.options, configPath, onQuestion });
+  try {
+    const schema = { type: "array", items: { type: "string" } };
+    assert.deepEqual((await client.prompt("go", { schema })).answer, given);
+    const ends = [];
+    for await (const event of client.streamPrompt("go", { schema })) {
+      if (event.type === "turn_finished") ends.push(event.answer);
+    }
+    assert.deepEqual(ends, [given]);
+    await assert.rejects(client.prompt("go", { schema: { type: "text" } }), /unknown type/);
+    assert.equal((await client.prompt("go")).answer, null);
+    assert.match(model.asked.at(-1), /It is there/);
+    assert.deepEqual(seen.map((q) => [q.server, q.url, q.options.slice(0, 2)]), [["files", undefined, ["here", "there"]]]);
+  } finally {
+    await client.close();
+    model.close();
+  }
+});
+
 test("a session stops at its spending limit", async () => {
   const model = await scriptedModel((n) => (n < 3 ? toolCall("glob_files", { pattern: `*.${n}` }) : { content: "Done." }));
   const client = await KestrelClient.connect({ ...model.options, maxCostUsd: 0.001 });

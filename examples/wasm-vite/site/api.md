@@ -28,7 +28,7 @@ A `?` marks what you can leave out.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `session.prompt` | `prompt`, `expand_commands?` (default true: a `/command` stands for its text), `queue?` (wait for the running turn instead of failing), `questions?` (the model [can ask you](#questions-of-the-model)) | `reply`, `stopped`, `outcome` (as in [`turn_finished`](#events)), `usage`, `estimated_cost_usd`, `turns_completed`, `session_id`, `unsent` (messages that the model never saw) |
+| `session.prompt` | `prompt`, `expand_commands?` (default true: a `/command` stands for its text), `queue?` (wait for the running turn instead of failing), `questions?` (the model and MCP servers [can ask you](#questions)), `schema?` (the answer has to be [JSON that fits it](#answers-as-json)) | `reply`, `answer` (with a `schema`), `stopped`, `outcome` (as in [`turn_finished`](#events)), `usage`, `estimated_cost_usd`, `turns_completed`, `session_id`, `unsent` (messages that the model never saw) |
 | `session.steer` | `message`, for the running turn | `accepted` |
 | `session.stop` | | `stopped`: whether a turn was running |
 | `session.switch_model` | `model`, `base_url?`, `api_key?`, `queue?` | `model`, `context_window`, `base_url` |
@@ -86,7 +86,26 @@ When the model calls it, Kestrel sends you a request, `tool.invoke`. Answer it w
 {"jsonrpc":"2.0","id":"cb-1","result":{"content":"Ticket 42 is open","is_error":false}}
 ```
 
-## Questions of the model
+## Answers as JSON
+
+With a [JSON Schema](https://json-schema.org) as the `schema` of a `session.prompt`, the turn ends with an `answer` that fits it. The model can use its tools first, and Kestrel lets it correct an answer that does not fit:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"session.prompt","params":{"prompt":"How risky are my changes?","schema":{"type":"object","properties":{"risk":{"enum":["low","medium","high"]}},"required":["risk"]}}}
+{"jsonrpc":"2.0","id":2,"result":{"answer":{"risk":"low"},"outcome":"finished","reply":"{\n  \"risk\": \"low\"\n}"}}
+```
+
+The result has more fields than shown here. `answer` is null if there is none, for example because the turn was stopped or the model gave up. The same `schema` works in `POST /v1/prompt`, and in the tool `agent_prompt` of `kestrel serve --mcp`.
+
+On the command line, `--schema` takes a file or the schema itself. Only the JSON goes to the output, and everything else to the error output:
+
+```bash
+kestrel run "How risky are my changes?" --schema risk.json | jq -r .risk
+```
+
+This is new in version 0.10.0. Kestrel checks types, limits, choices, patterns, common formats, objects, lists and `$ref` inside the same schema. It ignores other keywords, such as `contains`.
+
+## Questions
 
 With `"questions": true` in a `session.prompt`, the model can ask your user to decide something. Kestrel then sends you a request, `question.ask`, and waits for the answer as long as it takes. Answer with one of the options, other words, or null for no answer:
 
@@ -94,6 +113,8 @@ With `"questions": true` in a `session.prompt`, the model can ask your user to d
 {"jsonrpc":"2.0","id":"cb-2","method":"question.ask","params":{"text":"Which color?","options":["Red","Blue"]}}
 {"jsonrpc":"2.0","id":"cb-2","result":{"answer":"Blue"}}
 ```
+
+An MCP server can also ask while one of its tools runs, for example which account to use. The question then has the name of the `server`. With a `url`, the server wants your user to open that page, such as one to sign in: open it in their browser only if they choose the first option, and answer with that option. What they answer goes to the server, and not to the model.
 
 If the turn is stopped, the question is void. Without `questions`, and always over HTTP, the model decides by itself.
 
@@ -119,9 +140,9 @@ Each has a `type`. New versions can add types and fields, so skip what you do no
 | `notice` | `text` | Something you should know, such as a hook that failed |
 | `subagent` | `id`, `role`, `event` | An event of a subagent |
 | `turn_stopped` | | |
-| `turn_finished` | `steps`, `usage`, `cost_usd`, `outcome`, `session_id` | `outcome` is `finished`, `step_limit`, `spending_limit`, `checks_failed` or `stopped` |
+| `turn_finished` | `steps`, `usage`, `cost_usd`, `outcome`, `session_id`, `answer?` | `answer` is there with a [`schema`](#answers-as-json). `outcome` is `finished`, `step_limit`, `spending_limit`, `checks_failed` or `stopped` |
 
-`kestrel run` ends with code 0 when the task is done, 3 when it ran out of steps or reached the spending limit, and 1 when it failed.
+`kestrel run` ends with code 0 when the task is done, 3 when it ran out of steps or reached the spending limit, and 1 when it failed. With `--schema`, 1 also stands for no answer that fits.
 
 ## Errors
 

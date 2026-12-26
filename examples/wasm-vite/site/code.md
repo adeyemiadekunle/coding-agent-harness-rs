@@ -50,11 +50,13 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-From version 0.10.0 on, `.on_question(|question| …)` lets the model ask your user something, and `.max_cost_usd(2.0)` stops a session when it has cost that much. `turn.outcome` says whether it did. `.thinking_level(ThinkingLevel::High)` sets how much the model thinks, and `set_thinking_level` changes it between prompts.
+From version 0.10.0 on, `.on_question(|question| …)` lets the model and MCP servers ask your user something, and `.max_cost_usd(2.0)` stops a session when it has cost that much. `turn.outcome` says whether it did. `.thinking_level(ThinkingLevel::High)` sets how much the model thinks, and `set_thinking_level` changes it between prompts.
 
 From version 0.10.0 on, `rewind(1, false)` goes back to before the last message, with the files, and `earlier_messages()` lists where you can go. `fork()` saves a copy of the conversation, `save_session(Some("name"))` saves this one, and `sessions()`, `search_sessions("words")` and `resume_session("name")` find it again. `export_markdown()` gives the conversation as a document.
 
 From version 0.10.0 on, the model can also [try web apps in a browser](../docs/#trying-web-apps), here and in the Node.js and Python packages. Nobody may be there to answer its question about `localhost`, so allow it in the settings.
+
+From version 0.10.0 on, `prompt_for_json("How risky is this?", &schema)` gives an answer that fits a JSON Schema, as `turn.answer`.
 
 For a sandbox on Windows, which is new in 0.10.0, make `kestrel_sdk::confine_if_asked();` the first line of your `main`. Kestrel starts your program again there to confine a command. Without the call, commands run on Windows without a sandbox. The Node.js and Python packages need nothing.
 
@@ -85,7 +87,7 @@ const result = kestrel.execute_code(
 console.log(JSON.parse(result));
 ```
 
-From version 0.10.0 on, `kestrel.estimate_cost(model, usage)` tells what a reply cost, so that your agent can stop at a limit, and `kestrel.export_markdown(title, messages)` gives a conversation as a document. Questions to the user are a tool like any other that you give the model.
+From version 0.10.0 on, `kestrel.estimate_cost(model, usage)` tells what a reply cost, so that your agent can stop at a limit, and `kestrel.export_markdown(title, messages)` gives a conversation as a document. `kestrel.check_json(schema, value)` takes two texts and tells what is wrong with an answer that has to fit a JSON Schema, or gives nothing if it fits. Questions to the user are a tool like any other that you give the model.
 
 It can also read PDFs and Jupyter notebooks, so that your tools can show them to the model:
 
@@ -153,6 +155,7 @@ To use [your company's cloud](../docs/#models-in-your-companys-cloud), sign in w
 | `max-steps` | The most steps | 50, or what your settings say |
 | `sandbox` | With `os-enforced`, no command runs without a sandbox | `os-enforced` |
 | `working-directory` | The folder of the project | `.` |
+| `schema` | A [JSON Schema](../api/#answers-as-json), as a file in the project or as text. The answer is then JSON that fits it | |
 | `summary` | Show the answer on the page of the run | `true` |
 | `version` | The version of Kestrel | That of the action |
 | `executable` | A Kestrel program to use instead of downloading one | |

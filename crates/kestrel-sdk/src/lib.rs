@@ -113,6 +113,8 @@ pub struct TurnResult {
     pub estimated_cost_usd: f64,
     /// Whether the model finished, or why it had to stop.
     pub outcome: TurnOutcome,
+    /// The answer to [`HeadlessHarness::prompt_for_json`].
+    pub answer: Option<Value>,
     pub events: Vec<HarnessEvent>,
 }
 
@@ -465,12 +467,13 @@ impl HeadlessHarnessBuilder {
             harness.set_subagent_presets(presets);
         }
         let mcp = if self.connect_mcp {
-            config.connect_mcp()
+            config.connect_mcp_for(harness.policy.approval.can_answer())
         } else {
             Default::default()
         };
         harness.add_mcp_skills(mcp.skills);
         harness.add_mcp_prompts(mcp.prompts);
+        harness.add_mcp_clients(mcp.clients);
         let mut all_extra = config.build_custom_tools();
         all_extra.extend(mcp.tools);
         all_extra.extend(self.custom_tools);
@@ -644,6 +647,17 @@ impl HeadlessHarness {
         Ok(self.turn_result(reply, events))
     }
 
+    /// Runs a turn whose answer has to be JSON that fits this JSON Schema. It is in
+    /// [`TurnResult::answer`], which is `None` if the turn ended before the model gave one.
+    pub fn prompt_for_json(&mut self, instruction: &str, schema: &Value) -> Result<TurnResult> {
+        let sink = CollectingEventSink::default();
+        let reply = self
+            .inner
+            .run_for_json(instruction, Vec::new(), schema, &sink)?;
+        let events = sink.events.into_inner().unwrap();
+        Ok(self.turn_result(reply, events))
+    }
+
     fn turn_result(&self, reply: String, events: Vec<HarnessEvent>) -> TurnResult {
         let session = &self.inner.session;
         TurnResult {
@@ -653,6 +667,7 @@ impl HeadlessHarness {
             usage: session.total_usage,
             estimated_cost_usd: session.total_cost_usd,
             outcome: self.inner.outcome,
+            answer: self.inner.answer.clone(),
             events,
         }
     }

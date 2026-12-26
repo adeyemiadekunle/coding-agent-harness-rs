@@ -20,11 +20,13 @@ use crate::repeats::Repeats;
 use crate::router::{ModelRole, ModelRouter};
 use crate::session::{PlanStep, Session};
 use crate::status::{self, Activity};
+use crate::tools::answer_tool::{AnswerTool, FINAL_ANSWER};
 use crate::tools::subagent_tool::{SubagentPreset, SubagentRunner, SubagentSpec};
 use crate::tools::{ModelAccess, Tool, ToolContext, ToolOutput, ToolRegistry};
 use crate::turn::{StopSignal, TurnControl};
 use anyhow::Result;
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -124,6 +126,8 @@ pub enum HarnessEvent {
         outcome: TurnOutcome,
         /// What `kestrel --resume` takes.
         session_id: String,
+        /// The answer to [`AgentHarness::run_for_json`].
+        answer: Option<Value>,
     },
     /// Something a subagent did while a tool call of the main agent was running.
     #[non_exhaustive]
@@ -260,6 +264,8 @@ impl Serialize for HarnessEvent {
                 cost_usd: f64,
                 outcome: TurnOutcome,
                 session_id: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                answer: &'a Option<Value>,
             },
             Subagent {
                 id: u64,
@@ -347,12 +353,14 @@ impl Serialize for HarnessEvent {
                 cost_usd,
                 outcome,
                 session_id,
+                answer,
             } => Wire::TurnFinished {
                 steps: *steps,
                 usage,
                 cost_usd: *cost_usd,
                 outcome: *outcome,
                 session_id,
+                answer,
             },
             Self::Subagent { id, role, event } => Wire::Subagent {
                 id: *id,
@@ -700,6 +708,16 @@ const MAX_CHECK_ROUNDS: usize = 3;
 const MAX_BROKEN_REPLIES: usize = 3;
 /// Steps left when the model is told to wrap up.
 const WRAP_UP_STEPS: usize = 5;
+/// How often a model is told to give its answer in the shape that a program asked for.
+const MAX_REMINDERS: usize = 2;
+
+/// The checks of the edits of a turn.
+#[derive(Default)]
+struct Checks {
+    rounds: usize,
+    /// How many edits there were at the last one.
+    edits: usize,
+}
 /// The share of the spending limit that is left when the model is told to wrap up.
 const WRAP_UP_BUDGET: f64 = 0.15;
 /// Recent failures to look through for a repeated call.
@@ -741,6 +759,10 @@ pub struct AgentHarness {
     pub extra_deferred_tools: Vec<Arc<dyn Tool>>,
     /// Tools to load at the next compaction.
     waiting_tools: Vec<String>,
+    /// The servers to ask again when they say that their tools have changed.
+    mcp_clients: Vec<Arc<crate::mcp::McpClient>>,
+    /// What the model still has to be told about them.
+    mcp_news: Vec<String>,
     pub session: Session,
     pub config: AgentConfig,
     pub plan: Arc<Mutex<Vec<PlanStep>>>,
@@ -776,6 +798,9 @@ pub struct AgentHarness {
     pub control: TurnControl,
     /// Whether the user stopped the last turn.
     pub was_stopped: bool,
+    /// What the last turn answered, if that was [`Self::run_for_json`] and it got that far.
+    pub answer: Option<Value>,
+    answer_tool: Option<Arc<AnswerTool>>,
     /// How the last turn ended.
     pub outcome: TurnOutcome,
     /// Files that the user has undone or redone since the model last heard of it.
@@ -917,6 +942,8 @@ impl AgentHarness {
             extra_deferred_tools: Vec::new(),
             browser: Arc::default(),
             waiting_tools: Vec::new(),
+            mcp_clients: Vec::new(),
+            mcp_news: Vec::new(),
             session,
             config,
             plan,
@@ -943,6 +970,8 @@ impl AgentHarness {
             compact_floor: 0,
             control,
             was_stopped: false,
+            answer: None,
+            answer_tool: None,
             outcome: TurnOutcome::default(),
             undone: Vec::new(),
             notes: Vec::new(),
@@ -1396,6 +1425,7 @@ impl AgentHarness {
         self.was_stopped = false;
         let expanded = {
             let _joined = crate::turn::join(Some(turn.signal.clone()));
+            self.renew_mcp(sink);
             let (commands, skills) = (self.commands.clone(), self.skills.clone());
             let root = self.policy.canonical_root.clone();
             let line = line.to_string();
@@ -1429,6 +1459,96 @@ impl AgentHarness {
         let mut commands = (*self.commands).clone();
         commands.add_mcp_prompts(prompts);
         self.commands = Arc::new(commands);
+    }
+
+    /// Notices from now on when these servers say that their tools or prompts have changed.
+    pub fn add_mcp_clients(&mut self, clients: Vec<Arc<crate::mcp::McpClient>>) {
+        self.mcp_clients.extend(clients);
+    }
+
+    /// Gets the tools and prompts of the servers that have said that theirs changed.
+    fn renew_mcp(&mut self, sink: &dyn EventSink) {
+        for client in self.mcp_clients.clone() {
+            if client.took_new_prompts() {
+                let asked = client.clone();
+                let prompts = crate::turn::run_or_leave(move || asked.list_prompts());
+                if let Some(Ok(prompts)) = prompts {
+                    let mut commands = (*self.commands).clone();
+                    commands.renew_mcp_prompts(&client, prompts);
+                    self.commands = Arc::new(commands);
+                }
+            }
+            if client.took_new_tools() {
+                let asked = client.clone();
+                let said = match crate::turn::run_or_leave(move || asked.bridge_all_tools()) {
+                    Some(Ok(tools)) => self.renew_tools_of(&client, tools),
+                    Some(Err(e)) => Some(format!("could not be read, so the old ones stay: {e:#}")),
+                    None => return,
+                };
+                if let Some(said) = said {
+                    let text = format!(
+                        "The tools of the MCP server `{}` {said}",
+                        client.server_name
+                    );
+                    let text = crate::policy::visible(&text);
+                    self.mcp_news.push(text.clone());
+                    sink.on_event(&HarnessEvent::Notice { text });
+                }
+            }
+        }
+    }
+
+    /// Puts `new` in the place of the tools that this server had. Says what is different.
+    fn renew_tools_of(
+        &mut self,
+        client: &Arc<crate::mcp::McpClient>,
+        new: Vec<Arc<dyn Tool>>,
+    ) -> Option<String> {
+        let is_its = |tool: &Arc<dyn Tool>| {
+            let other = tool.mcp_client();
+            other.is_some_and(|other| Arc::ptr_eq(other, client))
+        };
+        let definitions = |tools: &[Arc<dyn Tool>]| -> BTreeMap<String, (crate::llm::types::ToolDefinition, bool)> {
+            let tools = tools.iter().filter(|tool| is_its(tool));
+            tools
+                .map(|tool| (tool.definition(), tool.is_read_only()))
+                .map(|tool| (tool.0.name.clone(), tool))
+                .collect()
+        };
+        let (before, after) = (definitions(&self.extra_deferred_tools), definitions(&new));
+        if before == after {
+            return None;
+        }
+        let mut all = self.extra_deferred_tools.clone();
+        let place = all.iter().position(is_its).unwrap_or(all.len());
+        all.retain(|tool| !is_its(tool));
+        all.splice(place..place, new);
+        self.set_extra_deferred_tools(all);
+
+        let names = |what: &str, names: Vec<&String>| {
+            const MOST: usize = 30;
+            let more = names.len().saturating_sub(MOST);
+            let shown: Vec<&str> = names.iter().take(MOST).map(|name| name.as_str()).collect();
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            (!names.is_empty()).then(|| format!("{what}: {}{more}", shown.join(", ")))
+        };
+        let new = after.keys().filter(|name| !before.contains_key(*name));
+        let gone = before.keys().filter(|name| !after.contains_key(*name));
+        let other = after.iter().filter(|(name, tool)| {
+            let old = before.get(*name);
+            old.is_some_and(|old| old != *tool)
+        });
+        let parts = [
+            names("New", new.collect()),
+            names("Gone", gone.collect()),
+            names("Changed", other.map(|(name, _)| name).collect()),
+        ];
+        let parts: Vec<String> = parts.into_iter().flatten().collect();
+        Some(format!("have changed. {}.", parts.join(". ")))
     }
 
     pub fn set_subagent_presets(&mut self, presets: Vec<SubagentPreset>) {
@@ -1471,6 +1591,12 @@ impl AgentHarness {
             self.tools.register(Arc::new(AskUserTool));
         } else {
             self.tools.remove(ASK_USER);
+        }
+        match &self.answer_tool {
+            Some(tool) => self.tools.register(tool.clone()),
+            None => {
+                self.tools.remove(FINAL_ANSWER);
+            }
         }
     }
 
@@ -1581,6 +1707,7 @@ impl AgentHarness {
     ) -> Result<String> {
         let turn = self.control.run();
         self.was_stopped = false;
+        self.answer = None;
         self.outcome = TurnOutcome::default();
         if self.depth == 0 {
             let spent = self.session.total_cost_usd;
@@ -1601,6 +1728,7 @@ impl AgentHarness {
             result.inspect_err(|_| set_status(sink, Activity::Idle, ""))?
         };
 
+        self.answer = self.given_answer();
         self.session.turns_completed += 1;
         self.note_state();
         sink.on_event(&HarnessEvent::TurnFinished {
@@ -1609,6 +1737,7 @@ impl AgentHarness {
             cost_usd: self.session.total_cost_usd,
             outcome: self.outcome,
             session_id: self.session.id.clone(),
+            answer: self.answer.clone(),
         });
         if !self.hooks.is_empty() {
             self.checkpoints.along_with_turn(|| {
@@ -1627,6 +1756,59 @@ impl AgentHarness {
             self.report_news(sink);
         }
         Ok(final_text)
+    }
+
+    /// Like [`Self::run_prompt`], for programs: the answer is JSON that fits a JSON Schema, and is in
+    /// [`Self::answer`] too. That is `None` if the turn ended before the model gave one, for example
+    /// at a limit, and the reply is then a report. [`Self::outcome`] tells why.
+    pub fn run_for_json(
+        &mut self,
+        user_prompt: &str,
+        images: Vec<ContentPart>,
+        schema: &Value,
+        sink: &dyn EventSink,
+    ) -> Result<String> {
+        self.answer = None;
+        self.answer_tool = Some(Arc::new(AnswerTool::new(schema)?));
+        let result = self.run_prompt(user_prompt, images, sink);
+        self.answer_tool = None;
+        self.offer_questions();
+        result
+    }
+
+    fn given_answer(&self) -> Option<Value> {
+        self.answer_tool.as_ref()?.given()
+    }
+
+    /// Checks the edits before the turn ends. Returns whether the model has to go on.
+    fn has_to_fix_edits(
+        &mut self,
+        is_last_step: bool,
+        checks: &mut Checks,
+        sink: &dyn EventSink,
+    ) -> bool {
+        if checks.rounds == MAX_CHECK_ROUNDS {
+            // The model has changed something since the last check, or has given up.
+            if self.check_edits(sink).is_some() || self.checkpoints.edit_count() == checks.edits {
+                self.outcome = TurnOutcome::ChecksFailed;
+            }
+            return false;
+        }
+        if is_last_step {
+            return false;
+        }
+        let Some(problems) = self.check_edits(sink).filter(|_| !crate::turn::stopped()) else {
+            return false;
+        };
+        checks.rounds += 1;
+        checks.edits = self.checkpoints.edit_count();
+        self.session.messages.push(Message::user(format!(
+            "[harness] Your edits were checked before finishing, and the check failed:\n\n\
+             {problems}\n\nFix what your edits broke. If a problem was there before or \
+             has nothing to do with them, leave it and say so. Then give your final \
+             answer again."
+        )));
+        true
     }
 
     /// Leaves the conversation in a state that the next turn can go on from.
@@ -1861,6 +2043,13 @@ impl AgentHarness {
             self.session.messages.insert(0, Message::system(sys));
         }
 
+        if self.answer_tool.is_some() {
+            context_blocks.push_str(&format!(
+                "\n[harness] A program reads your answer: when the work is done, give it with the \
+                 tool `{FINAL_ANSWER}` instead of writing it.\n"
+            ));
+        }
+
         // The user's own words stay in a part of their own, which compaction keeps.
         let plan = {
             let planner = self.router.planner.clone();
@@ -1924,8 +2113,8 @@ impl AgentHarness {
         let mut failures: VecDeque<(usize, String)> = VecDeque::new();
         let mut repeats = Repeats::default();
         let mut failed_commands = 0usize;
-        let mut check_rounds = 0usize;
-        let mut edits_at_check = 0usize;
+        let mut checks = Checks::default();
+        let mut reminders = 0usize;
         // Models like to fix what they were only asked about, so the first edit is held back once.
         let mut confirm_edits = self.depth == 0 && asks_something;
         let mut broken_replies = 0usize;
@@ -1944,6 +2133,11 @@ impl AgentHarness {
             progress.steps = step;
             self.add_steering(sink, false);
             self.report_ended_tasks();
+            self.renew_mcp(sink);
+            for text in std::mem::take(&mut self.mcp_news) {
+                let text = format!("[harness] {text}");
+                self.session.messages.push(Message::user(text));
+            }
             sink.on_event(&HarnessEvent::StepStarted {
                 step,
                 max_steps: self.config.max_steps,
@@ -2085,30 +2279,25 @@ impl AgentHarness {
                     let note = "\n[response cut off: the model reached its token limit]";
                     sink.on_event(&HarnessEvent::TextDelta(note.into()));
                     final_text.push_str(note);
-                } else if check_rounds == MAX_CHECK_ROUNDS {
-                    // The model has changed something since the last check, or has given up.
-                    if self.check_edits(sink).is_some()
-                        || self.checkpoints.edit_count() == edits_at_check
-                    {
-                        self.outcome = TurnOutcome::ChecksFailed;
-                    }
-                } else if step < self.config.max_steps {
-                    if let Some(problems) = self.check_edits(sink).filter(|_| !signal.is_stopped())
-                    {
-                        check_rounds += 1;
-                        edits_at_check = self.checkpoints.edit_count();
-                        self.session.messages.push(Message::user(format!(
-                            "[harness] Your edits were checked before finishing, and the check failed:\n\n\
-                             {problems}\n\nFix what your edits broke. If a problem was there before or \
-                             has nothing to do with them, leave it and say so. Then give your final \
-                             answer again."
-                        )));
-                        continue;
-                    }
+                } else if self.has_to_fix_edits(step == self.config.max_steps, &mut checks, sink) {
+                    continue;
                 }
                 // The user may have written something while the model gave its answer.
                 if self.add_steering(sink, true) {
                     continue;
+                }
+                if let Some(tool) = &self.answer_tool {
+                    if tool.read(&final_text) {
+                        break;
+                    }
+                    if reminders < MAX_REMINDERS && step < self.config.max_steps {
+                        reminders += 1;
+                        self.session.messages.push(Message::user(format!(
+                            "[harness] A program waits for your answer, and reads only what you give \
+                             to the tool `{FINAL_ANSWER}`. Call it now."
+                        )));
+                        continue;
+                    }
                 }
                 break;
             }
@@ -2280,8 +2469,24 @@ impl AgentHarness {
                 });
             }
             self.save_step();
+            if let Some(answer) = self.given_answer() {
+                // The next message of the user has to come after one of the model.
+                final_text = format!("{answer:#}");
+                let reply = Message::assistant_text(&final_text);
+                self.session.messages.push(reply);
+                if self.has_to_fix_edits(step == self.config.max_steps, &mut checks, sink)
+                    || self.add_steering(sink, true)
+                {
+                    self.answer_tool.iter().for_each(|tool| tool.take_back());
+                    continue;
+                }
+                break;
+            }
         }
 
+        if let Some(answer) = self.given_answer() {
+            return Ok(format!("{answer:#}"));
+        }
         if self.is_budget_spent() {
             return Ok(self.stop_spending(sink));
         }

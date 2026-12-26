@@ -52,6 +52,8 @@ class PromptResult:
     outcome: str = ""
     """How the turn ended: `finished`, `step_limit`, `spending_limit`, `checks_failed` or
     `stopped`. New versions can add others."""
+    answer: Any = None
+    """The answer to a prompt with a `schema`. None if the turn ended before the model gave one."""
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PromptResult":
@@ -64,16 +66,21 @@ class PromptResult:
             stopped=bool(data.get("stopped", False)),
             unsent=list(data.get("unsent", [])),
             outcome=str(data.get("outcome", "")),
+            answer=data.get("answer"),
         )
 
 
 @dataclass
 class Question:
-    """Something that the model wants the user to decide."""
+    """Something that the model, or an MCP server, wants to know from the user."""
 
     text: str
     options: List[str]
     """Answers to choose from, the one the model recommends first."""
+    server: Optional[str] = None
+    """The MCP server that asks. Without one, it is the model."""
+    url: Optional[str] = None
+    """A page that the server wants the user to open. Open it only if they choose the first option."""
 
 
 @dataclass
@@ -232,7 +239,7 @@ class KestrelClient:
         "xhigh" or "max". More takes longer and costs more. Without it, the settings of the user
         count, or else the company behind the model decides.
 
-        `on_question` lets the model ask the user something. It returns one of the options, other
+        `on_question` lets the model and MCP servers ask the user something. It returns one of the options, other
         words, or None for no answer. The turn waits for it as long as it takes. It runs in a
         thread of its own. Without it, the model decides by itself."""
         self._workspace = workspace
@@ -451,7 +458,12 @@ class KestrelClient:
     def _dispatch_question(self, req_id: Any, params: Dict[str, Any]) -> None:
         answer = None
         if self._on_question is not None:
-            question = Question(str(params.get("text", "")), list(params.get("options", [])))
+            question = Question(
+                str(params.get("text", "")),
+                list(params.get("options", [])),
+                params.get("server"),
+                params.get("url"),
+            )
             try:
                 answer = self._on_question(question)
             except Exception:
@@ -512,10 +524,12 @@ class KestrelClient:
         expand_commands: bool = True,
         queue: bool = False,
         timeout: Optional[float] = None,
+        schema: Optional[Dict[str, Any]] = None,
     ) -> PromptResult:
         """Runs a turn and returns its result. While another turn runs, this fails unless `queue`
         is set: then it waits, and is dropped if that turn is stopped. Never queue from inside a
-        host tool, which the running turn waits for."""
+        host tool, which the running turn waits for. With a `schema`, a JSON Schema, the `answer`
+        of the result is a value that fits it."""
         if on_event is not None:
             with self._state_lock:
                 self._event_listeners.append(on_event)
@@ -527,6 +541,7 @@ class KestrelClient:
                     "expand_commands": expand_commands,
                     "queue": queue,
                     "questions": self._on_question is not None,
+                    "schema": schema,
                 },
                 timeout=timeout,
             )
@@ -548,7 +563,11 @@ class KestrelClient:
         return bool(self.rpc("session.stop", {}).get("stopped", False))
 
     def stream_prompt(
-        self, prompt_text: str, *, expand_commands: bool = True
+        self,
+        prompt_text: str,
+        *,
+        expand_commands: bool = True,
+        schema: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Yields live HarnessEvent dicts while a prompt runs, ending with `PromptCompleted`."""
         ev_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -559,7 +578,10 @@ class KestrelClient:
         def runner() -> None:
             try:
                 res = self.prompt(
-                    prompt_text, on_event=listener, expand_commands=expand_commands
+                    prompt_text,
+                    on_event=listener,
+                    expand_commands=expand_commands,
+                    schema=schema,
                 )
                 self._flush_events()
                 ev_queue.put(("done", res))
@@ -797,11 +819,20 @@ class AsyncKestrelClient:
         return await asyncio.to_thread(self._sync.info)
 
     async def prompt(
-        self, prompt_text: str, *, expand_commands: bool = True, queue: bool = False
+        self,
+        prompt_text: str,
+        *,
+        expand_commands: bool = True,
+        queue: bool = False,
+        schema: Optional[Dict[str, Any]] = None,
     ) -> PromptResult:
         self._loop = asyncio.get_running_loop()
         return await asyncio.to_thread(
-            self._sync.prompt, prompt_text, expand_commands=expand_commands, queue=queue
+            self._sync.prompt,
+            prompt_text,
+            expand_commands=expand_commands,
+            queue=queue,
+            schema=schema,
         )
 
     async def steer(self, message: str) -> bool:
@@ -841,7 +872,11 @@ class AsyncKestrelClient:
         return await asyncio.to_thread(self._sync.export_markdown)
 
     async def stream_prompt(
-        self, prompt_text: str, *, expand_commands: bool = True
+        self,
+        prompt_text: str,
+        *,
+        expand_commands: bool = True,
+        schema: Optional[Dict[str, Any]] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         self._loop = loop = asyncio.get_running_loop()
         q: "asyncio.Queue[Tuple[str, Any]]" = asyncio.Queue()
@@ -849,7 +884,7 @@ class AsyncKestrelClient:
         def worker() -> None:
             try:
                 for item in self._sync.stream_prompt(
-                    prompt_text, expand_commands=expand_commands
+                    prompt_text, expand_commands=expand_commands, schema=schema
                 ):
                     loop.call_soon_threadsafe(q.put_nowait, ("item", item))
                 loop.call_soon_threadsafe(q.put_nowait, ("end", None))
@@ -968,12 +1003,13 @@ class KestrelHttpClient:
         *,
         expand_commands: bool = True,
         timeout: Optional[float] = None,
+        schema: Optional[Dict[str, Any]] = None,
     ) -> PromptResult:
         return PromptResult.from_dict(
             self._request(
                 "POST",
                 "/v1/prompt",
-                {"prompt": prompt_text, "expand_commands": expand_commands},
+                {"prompt": prompt_text, "expand_commands": expand_commands, "schema": schema},
                 timeout=timeout,
             )
         )

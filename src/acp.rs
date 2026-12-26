@@ -948,6 +948,10 @@ impl ApprovalHandler for Approval {
     }
 
     /// Editors can only show answers to choose from.
+    fn takes_own_words(&self) -> bool {
+        false
+    }
+
     fn ask(&self, question: &Question) -> Option<String> {
         let view = self.0.upgrade()?;
         let mut call = json!({

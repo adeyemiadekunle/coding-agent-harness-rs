@@ -254,7 +254,12 @@ impl Tool for McpReadResourceTool {
         if let Err(e) = crate::tools::web_tools::approve(ctx, "mcp_read_resource", &what) {
             return ToolOutput::err(e);
         }
-        match crate::turn::run_or_leave(move || client.read_resource(&uri)) {
+        let listening = client.listen_for(ctx.policy.approval.clone());
+        let read = move || {
+            let _listening = listening;
+            client.read_resource(&uri)
+        };
+        match crate::turn::run_or_leave(read) {
             None => ToolOutput::err("[the user stopped the turn]"),
             Some(Ok(out)) => out,
             Some(Err(e)) => ToolOutput::err(format!("MCP resource read failed: {e:#}")),

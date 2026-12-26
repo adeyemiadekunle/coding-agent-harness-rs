@@ -6,6 +6,7 @@ use kestrel_core::normalize::prepare_request;
 use kestrel_core::notebook::Notebook;
 use kestrel_core::pdf;
 use kestrel_core::react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
+use kestrel_core::schema::{check, check_schema};
 use kestrel_core::shown::ShownFile;
 use kestrel_core::skills::{parse_skill_markdown, ParsedSkill, PortableSkillCatalog, SkillSummary};
 use kestrel_core::thinking::ThinkingLevel;
@@ -158,6 +159,21 @@ impl WasmHarness {
         let usage: TokenUsage =
             serde_json::from_str(usage_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(estimate_cost_usd(&self.parse_spec(spec), &usage))
+    }
+
+    /// Checks a value against a JSON Schema, such as the arguments of a tool or an answer that has to
+    /// have a certain shape. Returns what is wrong, one problem in each line, or nothing if it fits.
+    pub fn check_json(
+        &self,
+        schema_json: &str,
+        value_json: &str,
+    ) -> Result<Option<String>, JsValue> {
+        let read = |text: &str| {
+            serde_json::from_str::<Value>(text).map_err(|e| JsValue::from_str(&e.to_string()))
+        };
+        let schema = read(schema_json)?;
+        check_schema(&schema).map_err(|e| JsValue::from_str(&e))?;
+        Ok(check(&schema, &read(value_json)?).err())
     }
 
     /// A conversation as a Markdown document, for people to read. `messages_json` has the messages of
@@ -455,6 +471,11 @@ mod tests {
             h.export_markdown("Hi", &said.to_string()).unwrap(),
             "# Hi\n\n## You\n\nHi\n\n## Kestrel\n\nHello.\n"
         );
+
+        let schema = r#"{ "type": "object", "required": ["title"] }"#;
+        assert_eq!(h.check_json(schema, r#"{ "title": 1 }"#).unwrap(), None);
+        let wrong = h.check_json(schema, "{}").unwrap().unwrap();
+        assert_eq!(wrong, r#"the value needs "title""#);
 
         let cost = |spec: &str, usage: Value| h.estimate_cost(spec, &usage.to_string()).unwrap();
         let usage = json!({ "input_tokens": 1000, "output_tokens": 1000 });

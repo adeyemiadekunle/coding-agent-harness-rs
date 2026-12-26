@@ -1,4 +1,5 @@
 #[doc(hidden)]
+pub mod answer_tool;
 pub mod ask_tool;
 pub mod bash_tool;
 #[doc(hidden)]
@@ -176,6 +177,10 @@ impl ModelAccess {
 
 pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
+    /// The MCP server that has this tool, if it is one of those.
+    fn mcp_client(&self) -> Option<&Arc<crate::mcp::McpClient>> {
+        None
+    }
     /// Whether the tool is of use with this model, or without one.
     fn works_with(&self, _model: Option<&LlmClient>) -> bool {
         true

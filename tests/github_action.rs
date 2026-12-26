@@ -179,6 +179,28 @@ fn the_action_passes_the_answer_on() {
 }
 
 #[test]
+fn the_action_gives_json_that_fits_a_schema() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("project")).unwrap();
+    let schema = json!({ "type": "object", "required": ["risk"] }).to_string();
+    std::fs::write(dir.path().join("project/schema.json"), &schema).unwrap();
+    for given in ["schema.json", &schema] {
+        let mut last = call("final_answer", json!({ "risk": "low" }));
+        last["content"] = json!("This is it.");
+        let (url, _) = model(vec![last]);
+        let run = action(dir.path(), &url, &[("INPUT_SCHEMA", given)]);
+        assert!(run.ok, "{}", run.log);
+        let answer: Value = serde_json::from_str(&run.answer).unwrap();
+        assert_eq!(answer, json!({ "risk": "low" }), "{}", run.outputs);
+        assert!(run.summary.contains("```json\n{"), "{}", run.summary);
+    }
+    // Without an answer, the step fails.
+    let (url, _) = model(vec![json!({ "content": "No." }); 3]);
+    let run = action(dir.path(), &url, &[("INPUT_SCHEMA", "schema.json")]);
+    assert!(!run.ok && run.answer.trim().is_empty(), "{}", run.log);
+}
+
+#[test]
 fn the_action_fails_if_the_work_is_not_done() {
     let look = |n: usize| call("glob_files", json!({ "pattern": format!("*.{n}") }));
     let replies = || (0..9).map(look).collect::<Vec<_>>();

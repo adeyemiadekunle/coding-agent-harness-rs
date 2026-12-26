@@ -276,9 +276,14 @@ pub struct OpenQuestion {
 
 impl OpenQuestion {
     fn new(request: QuestionRequest) -> Self {
+        let options = request.question.options.len();
         Self {
+            row: if request.question.is_typed {
+                options
+            } else {
+                0
+            },
             request,
-            row: 0,
             own: String::new(),
         }
     }
@@ -1424,7 +1429,10 @@ impl TuiApp {
         };
         let options = question.options.iter().enumerate();
         let mut rows: Vec<String> = options
-            .map(|(n, option)| format!("{}. {option}", n + 1))
+            .map(|(n, option)| match question.is_typed {
+                true => option.clone(),
+                false => format!("{}. {option}", question.key(n)),
+            })
             .collect();
         rows.push(own);
         let mut chosen = 0;
@@ -1467,7 +1475,10 @@ impl TuiApp {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Yellow))
-            .title(" The model asks ");
+            .title(match question.server {
+                Some(_) => " An MCP server asks ",
+                None => " The model asks ",
+            });
         f.render_widget(Paragraph::new(shown).block(block), area);
     }
 
@@ -2129,7 +2140,10 @@ fn run_tui_loop(
         let is_asked = app.pending_approval.is_some() || app.pending_question.is_some();
         if !is_asked {
             if let Ok(request) = question_rx.try_recv() {
-                app.status_message = "The model asks you something".into();
+                app.status_message = match &request.question.server {
+                    Some(server) => format!("The MCP server `{server}` asks you something"),
+                    None => "The model asks you something".into(),
+                };
                 app.pending_question = Some(OpenQuestion::new(request));
                 app.ring = true;
                 app.tell = Some("has a question for you");
@@ -2416,6 +2430,7 @@ fn handle_question(app: &mut TuiApp, key: KeyEvent) {
         return;
     };
     let options = open.request.question.options.len();
+    let is_typed = open.request.question.is_typed;
     match key.code {
         KeyCode::Esc => app.answer_question(None),
         KeyCode::Enter => {
@@ -2430,7 +2445,9 @@ fn handle_question(app: &mut TuiApp, key: KeyEvent) {
         KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {}
         KeyCode::Char(c) => match c.to_digit(10).map(|n| n as usize) {
             // In an answer of one's own, a digit is part of it.
-            Some(n) if open.row < options && (1..=options).contains(&n) => open.row = n - 1,
+            Some(n) if !is_typed && open.row < options && (1..=options).contains(&n) => {
+                open.row = n - 1
+            }
             _ => open.write(c.encode_utf8(&mut [0; 4])),
         },
         KeyCode::Backspace if open.row == options => {
@@ -3097,6 +3114,7 @@ mod tests {
             cost_usd: 0.0,
             outcome: Default::default(),
             session_id: "s".into(),
+            answer: None,
         });
 
         let backend = TestBackend::new(120, 32);
@@ -3328,6 +3346,28 @@ mod tests {
         let (answer, shown) = ask(&[Esc]);
         assert_eq!(answer, Some(None));
         assert!(shown.contains("Your answer: none"), "{shown}");
+
+        // Where an answer has to be typed, a digit is never an option, and an option has to be chosen.
+        let mut typed = |keys: &[KeyCode]| {
+            let (reply_tx, reply) = mpsc::channel();
+            let options = vec!["Decline to answer".to_string()];
+            let mut question = crate::policy::Question::new("The address?", options);
+            (question.is_typed, question.server) = (true, Some("mail".into()));
+            app.pending_question = Some(OpenQuestion::new(QuestionRequest { question, reply_tx }));
+            press(&mut app, &mut config, keys);
+            (reply.try_recv().ok(), screen(&app))
+        };
+        assert_eq!(
+            typed(&[Char('1'), Char(' '), Char('A'), Enter]).0,
+            some("1 A")
+        );
+        assert_eq!(typed(&[KeyCode::Up, Enter]).0, some("Decline to answer"));
+        let (answer, shown) = typed(&[Enter]);
+        assert!(
+            answer.is_none() && shown.contains("An MCP server asks"),
+            "{shown}"
+        );
+        app.pending_question = None;
 
         // Who is typing at that moment writes on, and does not answer.
         press(&mut app, &mut config, &[Char('v')]);

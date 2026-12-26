@@ -80,15 +80,32 @@ pub trait ApprovalHandler: Send + Sync {
     fn ask(&self, _question: &Question) -> Option<String> {
         None
     }
+
+    /// Whether the user can answer in their own words, and not only choose an option.
+    fn takes_own_words(&self) -> bool {
+        true
+    }
+
+    /// Whether Kestrel opens the page of a question, on the computer where it runs. A program that
+    /// shows questions itself opens [`Question::url`] for its user.
+    fn opens_pages(&self) -> bool {
+        true
+    }
 }
 
-/// Something that the model wants the user to decide.
+/// Something that the model, or an MCP server, wants to know from the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Question {
     pub text: String,
     /// Answers to choose from.
     pub options: Vec<String>,
+    /// The MCP server that asks. Without one, it is the model.
+    pub server: Option<String>,
+    /// A page that the user is asked to open. Only open it if they choose to.
+    pub url: Option<String>,
+    /// Whether the user is meant to type the answer. What they type then never stands for an option.
+    pub(crate) is_typed: bool,
 }
 
 impl Question {
@@ -96,13 +113,24 @@ impl Question {
         Self {
             text: text.into(),
             options,
+            server: None,
+            url: None,
+            is_typed: false,
         }
     }
 
-    /// The answer that this input stands for: the number of an option, or the user's own words.
+    /// What to type for an option, counted from 0.
+    pub(crate) fn key(&self, option: usize) -> String {
+        match self.is_typed {
+            true => format!("/{}", option + 1),
+            false => (option + 1).to_string(),
+        }
+    }
+
+    /// The answer that this input stands for: the key of an option, or the user's own words.
     pub(crate) fn answer(&self, input: &str) -> Option<String> {
         let input = input.trim();
-        let number = input.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        let number = (0..self.options.len()).find(|n| self.key(*n) == input);
         let option = number.and_then(|n| self.options.get(n)).cloned();
         option.or_else(|| (!input.is_empty()).then(|| input.to_string()))
     }
@@ -150,6 +178,10 @@ impl ApprovalHandler for AnswerHandler {
         let answer = (self.answer)(question)?;
         let answer = answer.trim();
         (!answer.is_empty()).then(|| answer.to_string())
+    }
+
+    fn opens_pages(&self) -> bool {
+        false
     }
 }
 
@@ -213,9 +245,14 @@ impl ApprovalHandler for StdinApprovalHandler {
         let _hold = crate::status::hold();
         eprintln!("[question] {}", question.text.replace('\n', "\n    "));
         for (n, option) in question.options.iter().enumerate() {
-            eprintln!("    {}. {option}", n + 1);
+            eprintln!("    {}. {option}", question.key(n));
         }
-        eprint!("Type a number or your own answer, or only Enter for no answer: ");
+        match question.is_typed {
+            true => eprint!(
+                "Type your answer, or /1 and so on for one of these, or only Enter for no answer: "
+            ),
+            false => eprint!("Type a number or your own answer, or only Enter for no answer: "),
+        }
         crate::notify::tell("Kestrel has a question for you");
         question.answer(&Self::read_line()?)
     }

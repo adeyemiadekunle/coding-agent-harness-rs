@@ -932,9 +932,15 @@ impl HarnessConfig {
 
     /// Starts or connects to the `[[mcp_servers]]`, all at the same time.
     pub fn connect_mcp(&self) -> McpConnections {
+        self.connect_mcp_for(false)
+    }
+
+    /// The same, where the servers are told whether they may ask the user something. That is so if
+    /// [`crate::policy::ApprovalHandler::can_answer`] says yes.
+    pub fn connect_mcp_for(&self, may_ask: bool) -> McpConnections {
         let mut all = McpConnections::default();
         let mut resource_clients = Vec::new();
-        for (cfg, found) in self.mcp_servers.iter().zip(self.connect_each_mcp()) {
+        for (cfg, found) in self.mcp_servers.iter().zip(self.connect_each_mcp(may_ask)) {
             for client in &found.clients {
                 if client.supports_resources() {
                     resource_clients.push(client.clone());
@@ -961,10 +967,10 @@ impl HarnessConfig {
     }
 
     /// What each of the `[[mcp_servers]]` has, in the same order.
-    pub(crate) fn connect_each_mcp(&self) -> Vec<McpConnections> {
+    pub(crate) fn connect_each_mcp(&self, may_ask: bool) -> Vec<McpConnections> {
         let connect = |cfg: &McpServerConfig| {
             let mut found = McpConnections::default();
-            let client = match cfg.connect(&self.sandbox_passthrough_env) {
+            let client = match cfg.connect_for(&self.sandbox_passthrough_env, may_ask) {
                 Ok(client) => client,
                 Err(e) => {
                     found.problems.push(format!("not connected: {e:#}"));

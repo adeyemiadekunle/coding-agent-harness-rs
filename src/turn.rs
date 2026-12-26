@@ -127,8 +127,18 @@ pub fn on_stop(action: impl FnOnce() + Send + 'static) -> OnStop {
 
 /// Receives a message, or nothing if the turn is stopped, the time is up or the sender is gone.
 pub fn receive<T>(from: &mpsc::Receiver<T>, limit: Option<Duration>) -> Option<T> {
+    receive_unless(from, limit, || false)
+}
+
+/// The same, where the time only counts while `is_paused` says no.
+pub(crate) fn receive_unless<T>(
+    from: &mpsc::Receiver<T>,
+    limit: Option<Duration>,
+    is_paused: impl Fn() -> bool,
+) -> Option<T> {
     const STEP: Duration = Duration::from_millis(50);
-    let start = std::time::Instant::now();
+    let mut start = std::time::Instant::now();
+    let mut counted = std::time::Instant::now();
     loop {
         let left = limit.map_or(STEP, |limit| limit.saturating_sub(start.elapsed()));
         match from.recv_timeout(left.min(STEP)) {
@@ -136,6 +146,11 @@ pub fn receive<T>(from: &mpsc::Receiver<T>, limit: Option<Duration>) -> Option<T
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        let now = std::time::Instant::now();
+        if is_paused() {
+            start += now - counted;
+        }
+        counted = now;
         if stopped() || limit.is_some_and(|limit| start.elapsed() >= limit) {
             return None;
         }

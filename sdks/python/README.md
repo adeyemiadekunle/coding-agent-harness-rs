@@ -60,6 +60,24 @@ with KestrelClient(workspace=".", max_cost_usd=2.00, on_question=ask) as client:
 
 The turn waits for the answer as long as it takes. `AsyncKestrelClient` also takes an `async def`. Without `on_question`, the model decides by itself.
 
+MCP servers can ask too. `question.server` then has the name of the server. With a `question.url`, it wants the user to open that page: open it only if they choose the first option, and return that option.
+
+## Answers as JSON
+
+With a JSON Schema, the result has an `answer` that fits it. This needs Kestrel 0.10.0:
+
+```python
+schema = {
+    "type": "object",
+    "properties": {"risk": {"enum": ["low", "medium", "high"]}},
+    "required": ["risk"],
+}
+result = client.prompt("How risky are my changes?", schema=schema)
+print(result.answer["risk"] if result.answer else "no answer")
+```
+
+`answer` is None if there is none, for example because the turn was stopped. `stream_prompt`, `AsyncKestrelClient` and the HTTP client take `schema` as well.
+
 `outcome` is `finished`, `step_limit`, `spending_limit`, `checks_failed` or `stopped`. Costs are estimated from list prices.
 
 ## How much the model thinks

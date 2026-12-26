@@ -43,6 +43,8 @@ The first time, Kestrel asks for a provider and an API key. Then type what you w
 kestrel run "Fix the failing tests"
 ```
 
+For scripts, `kestrel run "How risky are my changes?" --schema risk.json` prints only JSON that fits your [JSON Schema](https://adeyemiadekunle.github.io/kestrel/api/#answers-as-json). This needs version 0.10.0.
+
 It also reads what you pipe in: `cargo test 2>&1 | kestrel run "Explain these errors"`. Without a key, choose Ollama on the first start to use a model on your own computer.
 
 Kestrel also reads PDFs and pictures in your project, and works on the cells of Jupyter notebooks: `kestrel run "Plot the prices from report.pdf in sales.ipynb"`.
@@ -293,7 +295,7 @@ kestrel mcp add github --url https://api.githubcopilot.com/mcp/
 kestrel mcp remove files
 ```
 
-This writes them to your settings for all projects, or with `--local` to the project's. In a project's own `kestrel.toml`, they stay off until you run `kestrel trust` there. `kestrel mcp login github` signs in to a server in your browser, or asks for a key if the server takes one. `kestrel mcp list` shows whether each server works. Kestrel can also read a server's resources, and its prompts are commands: `/mcp:<server>:<prompt>`. Signing in with a browser, resources and prompts need version 0.9.1 or newer. [More about MCP](https://adeyemiadekunle.github.io/kestrel/mcp/)
+This writes them to your settings for all projects, or with `--local` to the project's. In a project's own `kestrel.toml`, they stay off until you run `kestrel trust` there. `kestrel mcp login github` signs in to a server in your browser, or asks for a key if the server takes one. `kestrel mcp list` shows whether each server works. Kestrel can also read a server's resources, and its prompts are commands: `/mcp:<server>:<prompt>`. Signing in with a browser, resources and prompts need version 0.9.1 or newer. From version 0.10.0 on, a server can ask you something while it works, and Kestrel notices when its tools change. [More about MCP](https://adeyemiadekunle.github.io/kestrel/mcp/)
 
 **Plugins** bundle skills, commands, tools, hooks and MCP servers. Install one from a folder or a Git address with `kestrel plugin install <source>`, and allow it to run programs with `kestrel plugin trust <name>`.
 

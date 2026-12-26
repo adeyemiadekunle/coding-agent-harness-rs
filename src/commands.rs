@@ -272,6 +272,16 @@ impl CommandRegistry {
         }
     }
 
+    /// Puts these prompts in the place of those that this server had.
+    pub fn renew_mcp_prompts(&mut self, client: &Arc<McpClient>, prompts: Vec<McpPromptSpec>) {
+        self.commands.retain(|_, command| {
+            let prompt = command.mcp_prompt.as_ref();
+            !prompt.is_some_and(|prompt| Arc::ptr_eq(&prompt.client, client))
+        });
+        let prompts = prompts.into_iter();
+        self.add_mcp_prompts(prompts.map(|prompt| (client.clone(), prompt)).collect());
+    }
+
     /// Returns all currently registered MCP prompt bindings so they can be preserved across
     /// plugin/command reloads.
     pub fn mcp_prompt_bindings(&self) -> Vec<(Arc<McpClient>, McpPromptSpec)> {

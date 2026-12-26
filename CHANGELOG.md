@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Answers as JSON for your scripts.** `kestrel run "…" --schema risk.json` prints only JSON that fits your JSON Schema. The model can use its tools first, and corrects an answer that does not fit. It works with every model. [How it works](https://adeyemiadekunle.github.io/kestrel/api/#answers-as-json).
+  - Python and Node.js: `schema` in `prompt`, `stream_prompt` or `streamPrompt`, and the HTTP client, with the result in `answer`. Rust: `prompt_for_json` and `TurnResult::answer`.
+  - `kestrel serve`: `schema` in `session.prompt`, `POST /v1/prompt` and `agent_prompt`. The GitHub Action: the input `schema`.
+  - WebAssembly: `check_json` tells whether a value fits a schema, and what is wrong. Editors have no way to ask for such an answer, and the demo on the website has nobody to give it to.
+- **MCP servers can ask you something while they work**, such as which account to use, or that you sign in on a page. You see which server asks and can always decline. The time you take does not count as time of the tool.
+  - It works in the terminal app, `kestrel repl` and `kestrel run` in a terminal. Editors only show choices, so there a server cannot ask you to type something.
+  - Your programs get these questions like those of the model, with the new fields `server` and `url`: in Python, Node.js, Rust and `kestrel serve --stdio`.
+  - In Rust, `connect_mcp_for(true)` tells the servers that they may ask. WebAssembly and the demo on the website connect to no MCP servers.
+- **Kestrel notices when the tools or prompts of an MCP server change**, without a restart. You and the model are told what is new, gone or different. It works wherever Kestrel uses MCP servers.
 - **Go back to an earlier message** with `/rewind`, and send it again in other words. Later changes to files are taken back too, unless you say `keep-files`, and the conversation as it was stays as a copy. `/fork` keeps a copy at any time.
 - **Sessions have names and can be found**: `/rename <name>`, `/sessions <words>` for what was said, and `/resume` also takes a name. `/export` writes the conversation to a Markdown file. On the command line: `kestrel sessions search`, `rename` and `export`.
   - Editors have `/rewind`, `/fork`, `/rename` and `/export`. They list the sessions themselves.

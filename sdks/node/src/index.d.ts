@@ -32,11 +32,15 @@ export interface KestrelConnectOptions {
 
 export type ThinkingLevel = "low" | "medium" | "high" | "xhigh" | "max";
 
-/** Something that the model wants the user to decide. */
+/** Something that the model, or an MCP server, wants to know from the user. */
 export interface Question {
   text: string;
   /** Answers to choose from, the one the model recommends first. */
   options: string[];
+  /** The MCP server that asks. Without one, it is the model. */
+  server?: string;
+  /** A page that the server wants the user to open. Open it only if they choose the first option. */
+  url?: string;
 }
 
 /** How a turn ended. New versions can add others. */
@@ -91,6 +95,8 @@ export interface PromptResult {
   outcome: TurnOutcome;
   /** Messages given to `steer()` that the model never saw. Not set over HTTP. */
   unsent?: string[];
+  /** The answer to a prompt with a `schema`. Null if the turn ended before the model gave one. */
+  answer: unknown;
 }
 
 export interface CodeExecResult {
@@ -224,6 +230,8 @@ export class KestrelClient {
        * turn is stopped. Never use this inside a host tool, which the running turn waits for.
        */
       queue?: boolean;
+      /** A JSON Schema. The `answer` of the result is then a value that fits it. */
+      schema?: Record<string, unknown>;
     }
   ): Promise<PromptResult>;
   /** Gives the running turn a message for its next step. `false` if no turn takes it any more. */
@@ -232,7 +240,7 @@ export class KestrelClient {
   stop(): Promise<boolean>;
   streamPrompt(
     promptText: string,
-    opts?: { expandCommands?: boolean }
+    opts?: { expandCommands?: boolean; schema?: Record<string, unknown> }
   ): AsyncGenerator<Record<string, unknown>, void, unknown>;
   execCode(code: string, opts?: { dryRun?: boolean; atomic?: boolean }): Promise<CodeExecResult>;
   registerTool(
@@ -293,7 +301,7 @@ export class KestrelHttpClient {
   skills(): Promise<SkillSummary[]>;
   plugins(): Promise<PluginSummary[]>;
   commands(): Promise<SlashCommandSummary[]>;
-  prompt(promptText: string, opts?: { expandCommands?: boolean }): Promise<PromptResult>;
+  prompt(promptText: string, opts?: { expandCommands?: boolean; schema?: Record<string, unknown> }): Promise<PromptResult>;
   execCode(code: string, opts?: { dryRun?: boolean; atomic?: boolean }): Promise<CodeExecResult>;
   repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;
 }

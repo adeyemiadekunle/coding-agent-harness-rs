@@ -5,6 +5,7 @@ pub mod normalize;
 pub mod notebook;
 pub mod pdf;
 pub mod react_xml;
+pub mod schema;
 pub mod shown;
 pub mod skills;
 pub mod thinking;

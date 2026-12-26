@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Unified error type for LLM transport and provider operations.
@@ -257,7 +257,7 @@ fn reject_control_chars(method: &str, url: &str, headers: &[(&str, &str)]) -> Re
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The largest answer `send_raw` accepts. A larger one is an error: half of it would be useless.
-const MAX_RAW_BODY: usize = 64 << 20;
+pub(crate) const MAX_RAW_BODY: usize = 64 << 20;
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -308,6 +308,21 @@ pub trait HttpTransport: Send + Sync {
             }),
             Err(e) => Err(e),
         }
+    }
+
+    /// Like [`Self::send_raw`], but hands over the body as it comes.
+    fn send_raw_stream(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_secs: u64,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
+    ) -> Result<(u16, Vec<(String, String)>), LlmError> {
+        let answer = self.send_raw(method, url, headers, body, timeout_secs)?;
+        on_chunk(&answer.body)?;
+        Ok((answer.status, answer.headers))
     }
 
     fn send_stream(
@@ -382,10 +397,6 @@ impl HttpTransport for DefaultHttpTransport {
         body: Option<&[u8]>,
         timeout_secs: u64,
     ) -> Result<HttpResponse, LlmError> {
-        reject_control_chars(method, url, headers)?;
-        if crate::turn::stopped() {
-            return Err(LlmError::Transport("the user stopped the turn".into()));
-        }
         let mut collected = Vec::new();
         let mut collect = |chunk: &[u8]| {
             if collected.len() + chunk.len() > MAX_RAW_BODY {
@@ -397,20 +408,37 @@ impl HttpTransport for DefaultHttpTransport {
             collected.extend_from_slice(chunk);
             Ok(())
         };
-        let (status, resp_headers) = if url.starts_with("http://") {
-            send_http_plain_inner(method, url, headers, body, timeout_secs, true, &mut collect)?
-        } else if url.starts_with("https://") {
-            send_https_curl_inner(method, url, headers, body, timeout_secs, true, &mut collect)?
-        } else {
-            return Err(LlmError::Transport(format!(
-                "unsupported URL scheme: {url}"
-            )));
-        };
+        let (status, headers) =
+            self.send_raw_stream(method, url, headers, body, timeout_secs, &mut collect)?;
         Ok(HttpResponse {
             status,
-            headers: resp_headers,
+            headers,
             body: collected,
         })
+    }
+
+    fn send_raw_stream(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_secs: u64,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
+    ) -> Result<(u16, Vec<(String, String)>), LlmError> {
+        reject_control_chars(method, url, headers)?;
+        if crate::turn::stopped() {
+            return Err(LlmError::Transport("the user stopped the turn".into()));
+        }
+        if url.starts_with("http://") {
+            send_http_plain_inner(method, url, headers, body, timeout_secs, true, on_chunk)
+        } else if url.starts_with("https://") {
+            send_https_curl_inner(method, url, headers, body, timeout_secs, true, on_chunk)
+        } else {
+            Err(LlmError::Transport(format!(
+                "unsupported URL scheme: {url}"
+            )))
+        }
     }
 
     fn send_stream(
@@ -760,6 +788,75 @@ fn escape_curl_config_value(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Reads with a limit for the time spent waiting. What happens between two reads does not count.
+struct Timed {
+    from: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    rest: std::io::Cursor<Vec<u8>>,
+    limit: Option<Duration>,
+    left: Duration,
+    /// Whether the limit is for each piece, and not for all of them.
+    limits_silence: bool,
+    is_late: bool,
+}
+
+impl Timed {
+    fn new(mut from: impl Read + Send + 'static, clock: Option<(Duration, bool)>) -> Self {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(16);
+        std::thread::spawn(move || loop {
+            let mut buf = vec![0; 8192];
+            let piece = match from.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Ok(buf)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => Err(e),
+            };
+            let is_last = piece.is_err();
+            if sender.send(piece).is_err() || is_last {
+                break;
+            }
+        });
+        Self {
+            from: receiver,
+            rest: Default::default(),
+            limit: clock.map(|(limit, _)| limit),
+            left: clock.map_or(Duration::ZERO, |(limit, _)| limit),
+            limits_silence: clock.is_some_and(|(_, silence)| silence),
+            is_late: false,
+        }
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::sync::mpsc::RecvTimeoutError;
+        if self.rest.position() == self.rest.get_ref().len() as u64 {
+            let start = Instant::now();
+            let next = match self.limit {
+                Some(_) => self.from.recv_timeout(self.left),
+                None => self.from.recv().map_err(Into::into),
+            };
+            match next {
+                Ok(piece) => self.rest = std::io::Cursor::new(piece?),
+                Err(RecvTimeoutError::Disconnected) => return Ok(0),
+                Err(RecvTimeoutError::Timeout) => {
+                    self.is_late = true;
+                    let limit = self.limit.unwrap_or_default().as_secs();
+                    let why = format!("no answer within {limit} seconds");
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, why));
+                }
+            }
+            self.left = match self.limits_silence {
+                true => self.limit.unwrap_or_default(),
+                false => self.left.saturating_sub(start.elapsed()),
+            };
+        }
+        self.rest.read(buf)
+    }
+}
+
 fn send_https_curl_inner(
     method: &str,
     url: &str,
@@ -838,7 +935,12 @@ fn send_https_curl_inner(
 
     // Long model responses stream for many minutes, so long timeouts limit silence, not duration.
     let limits_silence = timeout_secs >= 120;
-    let timeout_secs = timeout_secs.max(1).to_string();
+    let limit = Duration::from_secs(timeout_secs.max(1));
+    // In a raw answer the server may ask the user something, and the time they need does not count.
+    // Kestrel then keeps the time, and `curl` only ends by itself if Kestrel is gone.
+    let has_own_clock = allow_error_status;
+    let later = if has_own_clock { 3600 } else { 0 };
+    let timeout_secs = (limit.as_secs() + later).to_string();
     let time_limit: &[&str] = if limits_silence {
         &["--speed-limit", "1", "--speed-time", &timeout_secs]
     } else {
@@ -893,11 +995,15 @@ fn send_https_curl_inner(
     }
 
     let stdout = stdout.ok_or_else(|| LlmError::Transport("missing curl stdout".into()))?;
-    let mut reader = BufReader::new(stdout);
+    let clock = has_own_clock.then_some((limit, limits_silence));
+    let mut reader = BufReader::new(Timed::new(stdout, clock));
     let header_res = read_http_headers(&mut reader);
     let (status, resp_headers) = match header_res {
         Ok(v) => v,
         Err(e) => {
+            if reader.get_ref().is_late {
+                return Err(e);
+            }
             return Err(LlmError::Transport(format!("{e}; {}", read_stderr())));
         }
     };
@@ -1060,6 +1166,42 @@ impl NdjsonReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_waiting_counts_as_time() {
+        /// Has a piece ready after each of these many milliseconds.
+        struct Slow(Vec<u64>);
+        impl Read for Slow {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(wait) = self.0.pop() else {
+                    return Ok(0);
+                };
+                std::thread::sleep(Duration::from_millis(wait));
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let read = |waits: &[u64], limits_silence: bool, thinks_for: u64| {
+            let clock = Some((Duration::from_millis(1000), limits_silence));
+            let mut timed = Timed::new(Slow(waits.to_vec()), clock);
+            let mut pieces = 0;
+            loop {
+                match timed.read(&mut [0; 10]) {
+                    Ok(0) => return Ok(pieces),
+                    Ok(n) => pieces += n,
+                    Err(e) => return Err(e.to_string()),
+                }
+                std::thread::sleep(Duration::from_millis(thinks_for));
+            }
+        };
+        // Whoever reads takes longer than the limit.
+        assert_eq!(read(&[10, 10], false, 1200), Ok(2));
+        // Together too long, but never silent for that long.
+        assert_eq!(read(&[600, 600], true, 0), Ok(2));
+        let late = read(&[600, 600], false, 0).unwrap_err();
+        assert!(late.contains("no answer within 1 seconds"), "{late}");
+        assert!(read(&[1500], true, 0).is_err());
+    }
 
     #[test]
     fn a_known_address_is_used_instead_of_looking_up_the_name() {
