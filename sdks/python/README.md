@@ -112,6 +112,18 @@ for row in client.usage_report()["by_model"]:
 
 If an administrator has set rules for the computer, they hold for your program too, and `client.info()["administrator_rules"]` lists them.
 
+## Suggest code at a cursor
+
+This needs Kestrel 0.11.0, for an editor or a tool of your own:
+
+```python
+client = KestrelClient(workspace=".", suggestion_model="deepseek/deepseek-flash")
+found = client.suggest("total = sum(", ")\n", path="cart.py", others={"item.py": "class Item: ..."})
+print(found["text"], found["cost_usd"])     # the text is None if there is nothing to add
+```
+
+It works during a prompt too, and is no part of the conversation. Without `suggestion_model`, the one in the settings counts.
+
 ## HTTP daemon
 
 `kestrel serve --http` requires a bearer token. It prints one at startup unless `KESTREL_HTTP_TOKEN` is set, which this client also reads:

@@ -187,3 +187,49 @@ fn a_program_can_answer_questions_and_limit_the_cost() {
     harness.set_max_cost(None);
     assert_eq!(harness.prompt("hi").unwrap().outcome, TurnOutcome::Finished);
 }
+
+#[test]
+fn code_is_suggested_at_the_cursor() {
+    use kestrel_sdk::{Cursor, Part};
+    use std::io::{Read, Write};
+    let dir = tempfile::TempDir::new().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut asked = String::new();
+            while !asked.ends_with('}') {
+                let mut part = [0; 65536];
+                let n = stream.read(&mut part).unwrap();
+                asked.push_str(&String::from_utf8_lossy(&part[..n]));
+            }
+            assert!(asked.starts_with("POST /v1/fim/completions ") && asked.contains("fn b()"));
+            let answer = r#"{"choices":[{"text":"b();"}],"usage":{"prompt_tokens":1000}}"#;
+            let length = answer.len();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+            stream.write_all((head + answer).as_bytes()).unwrap();
+        }
+    });
+    let config = dir.path().join("own.toml");
+    let profile =
+        "provider = \"openai\"\nmodel = \"small\"\napi_key = \"k\"\ninput_cost_per_m = 1000.0";
+    let text = format!("[profiles.small]\n{profile}\nbase_url = \"{url}\"\n");
+    std::fs::write(&config, text).unwrap();
+    let builder = HeadlessHarness::builder(dir.path()).model("mock/echo");
+    let builder = builder.config_path(&config).suggestion_model("small");
+    let mut harness = builder.max_cost_usd(5.0).build().unwrap();
+    let cursor = Cursor {
+        path: "a.rs".into(),
+        before: "let x = ".into(),
+        after: ";\n".into(),
+        others: vec![Part {
+            path: "b.rs".into(),
+            text: "fn b() {}".into(),
+        }],
+    };
+    let found = harness.suggest(&cursor).unwrap();
+    assert_eq!((found.text.as_deref(), found.cost_usd), (Some("b()"), 1.0));
+    harness.set_max_cost(Some(1.0));
+    assert!(harness.suggest(&cursor).is_err());
+}

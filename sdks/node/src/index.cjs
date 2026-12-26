@@ -116,6 +116,7 @@ class KestrelClient {
     if (this.options.baseUrl) args.push("--base-url", String(this.options.baseUrl));
     if (this.options.configPath) args.push("--config", String(this.options.configPath));
     if (this.options.maxCostUsd != null) args.push("--max-cost", String(this.options.maxCostUsd));
+    if (this.options.suggestionModel) args.push("--suggestion-model", String(this.options.suggestionModel));
     if (this.options.thinking) args.push("--thinking", String(this.options.thinking));
     args.push("serve", "--stdio");
 
@@ -456,6 +457,10 @@ class KestrelClient {
     return this.rpc("usage.report", { days: opts.days ?? 30, here: opts.onlyHere ?? false });
   }
 
+  async suggest(cursor) {
+    return this.rpc("code.suggest", cursor);
+  }
+
   async resume(session) {
     return (await this.rpc("session.resume", { session })).title;
   }
@@ -582,6 +587,10 @@ class KestrelHttpClient {
 
   usageReport(opts = {}) {
     return this._json("GET", `/v1/usage?days=${opts.days ?? 30}&here=${opts.onlyHere ?? false}`);
+  }
+
+  suggest(cursor) {
+    return this._json("POST", "/v1/suggest", cursor);
   }
 
   prompt(promptText, opts = {}) {

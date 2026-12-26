@@ -27,6 +27,10 @@ const answers = [
 ];
 const model = http.createServer((request, response) => {
   request.resume().on("end", () => {
+    if (request.url.endsWith("/fim/completions")) {
+      response.end(JSON.stringify({ choices: [{ text: "ree + four" }] }));
+      return;
+    }
     const event = JSON.stringify({ choices: [{ delta: answers.shift() ?? {}, finish_reason: "stop" }] });
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.end(`data: ${event}\n\ndata: [DONE]\n\n`);
@@ -40,9 +44,12 @@ model.listen(0, "127.0.0.1", () => {
   const script = `#!/bin/sh\nexec env -i PATH=/usr/bin:/bin HOME='${at("home")}' KESTREL_CREDENTIAL_STORE=file '${program}' "$@"\n`;
   fs.writeFileSync(at("kestrel"), script, { mode: 0o755 });
   const url = `http://127.0.0.1:${model.address().port}/v1`;
+  const small = `[profiles.small]\nprovider = "openai"\nmodel = "small"\nbase_url = "${url}"\napi_key = "k"\n`;
+  fs.writeFileSync(at("own.toml"), `suggestion_model = "small"\n${small}`);
   const settings = {
     "kestrel.path": at("kestrel"),
-    "kestrel.arguments": ["--model", "openai/made-up", "--base-url", url, "--api-key", "k"],
+    "kestrel.arguments": ["--model", "openai/made-up", "--base-url", url, "--api-key", "k", "--config", at("own.toml")],
+    "kestrel.suggestions": true,
     "telemetry.telemetryLevel": "off",
     "update.mode": "none",
     "workbench.startupEditor": "none",

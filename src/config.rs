@@ -175,6 +175,9 @@ pub struct HarnessConfig {
     /// Let the model summarize a long conversation inside of it if that is cheaper.
     #[serde(default = "default_cached_summaries")]
     pub cached_summaries: bool,
+    /// The model that suggests code while the user types in an editor. Without it, none does.
+    #[serde(default)]
+    pub suggestion_model: Option<String>,
     #[serde(default)]
     pub router: RouterConfig,
     #[serde(default)]
@@ -266,6 +269,7 @@ impl Default for HarnessConfig {
             update_check: false,
             usage_log: true,
             cached_summaries: true,
+            suggestion_model: None,
             router: RouterConfig::default(),
             mcp_servers: Vec::new(),
             custom_tools: Vec::new(),
@@ -317,6 +321,7 @@ struct PartialHarnessConfig {
     update_check: Option<bool>,
     usage_log: Option<bool>,
     cached_summaries: Option<bool>,
+    suggestion_model: Option<String>,
     #[serde(default)]
     router: RouterConfig,
     #[serde(default)]
@@ -446,6 +451,7 @@ impl PartialHarnessConfig {
             profiles: _,
             max_cost_usd: _,
             usage_log: _,
+            suggestion_model: _,
             // These are harmless. They change how much is done or spent, not what is allowed.
             max_steps: _,
             compact_at_tokens: _,
@@ -504,6 +510,10 @@ impl PartialHarnessConfig {
             .take_if(|limit| limit.is_nan() || *limit > own_limit)
         {
             ignored.push(format!("max_cost_usd = {limit}"));
+        }
+        // It sends code, and costs money, while the user only types.
+        if let Some(model) = self.suggestion_model.take() {
+            ignored.push(format!("suggestion_model = {model}"));
         }
         // Else it could hide what it costs.
         if self.usage_log.take_if(|on| !*on).is_some() {
@@ -810,6 +820,7 @@ impl HarnessConfig {
         if let Some(cached) = parsed.cached_summaries {
             self.cached_summaries = cached;
         }
+        self.suggestion_model = parsed.suggestion_model.or(self.suggestion_model.take());
         if let Some(st) = parsed.stream {
             self.stream = st;
         }

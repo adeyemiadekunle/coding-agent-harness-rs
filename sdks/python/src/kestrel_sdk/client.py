@@ -38,6 +38,13 @@ class KestrelRpcError(RuntimeError):
         self.data = data
 
 
+def _cursor(
+    before: str, after: str, path: str, others: Optional[Dict[str, str]]
+) -> Dict[str, Any]:
+    parts = [{"path": name, "text": text} for name, text in (others or {}).items()]
+    return {"path": path, "before": before, "after": after, "others": parts}
+
+
 @dataclass
 class PromptResult:
     reply: str
@@ -226,6 +233,7 @@ class KestrelClient:
         env: Optional[Dict[str, str]] = None,
         timeout: Optional[float] = 120.0,
         max_cost_usd: Optional[float] = None,
+        suggestion_model: Optional[str] = None,
         thinking: Optional[str] = None,
         on_question: Optional[Callable[[Question], Optional[str]]] = None,
     ) -> None:
@@ -234,6 +242,8 @@ class KestrelClient:
 
         `max_cost_usd` stops the session, with its subagents, when it has cost that much. The
         cost is estimated from list prices.
+
+        `suggestion_model` is the model for `suggest()`, such as "deepseek/deepseek-flash".
 
         `thinking` is how much the model thinks before it answers: "low", "medium", "high",
         "xhigh" or "max". More takes longer and costs more. Without it, the settings of the user
@@ -253,6 +263,7 @@ class KestrelClient:
         self._extra_env = dict(env or {})
         self._timeout = timeout
         self._max_cost_usd = max_cost_usd
+        self._suggestion_model = suggestion_model
         self._thinking = thinking
         self._on_question = on_question
 
@@ -298,6 +309,8 @@ class KestrelClient:
             args.extend(["--config", str(self._config_path)])
         if self._max_cost_usd is not None:
             args.extend(["--max-cost", str(self._max_cost_usd)])
+        if self._suggestion_model:
+            args.extend(["--suggestion-model", str(self._suggestion_model)])
         if self._thinking:
             args.extend(["--thinking", str(self._thinking)])
         args.extend(["serve", "--stdio"])
@@ -731,6 +744,19 @@ class KestrelClient:
         only in this one: `total`, `by_model`, `by_project` and `by_day`."""
         return self.rpc("usage.report", {"days": days, "here": only_here})
 
+    def suggest(
+        self,
+        before: str,
+        after: str = "",
+        *,
+        path: str = "",
+        others: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Suggests code at the cursor of an editor, between `before` and `after`. The answer has the
+        `text` to insert, or None, the `cost_usd` and the `model`. `others` are parts of other files
+        by their path, the most useful ones first. It works during a prompt too."""
+        return self.rpc("code.suggest", _cursor(before, after, path, others))
+
     def resume(self, session: str) -> str:
         """Goes on with a saved session, by its ID or name. Returns what it is about."""
         return str(self.rpc("session.resume", {"session": session})["title"])
@@ -875,6 +901,18 @@ class AsyncKestrelClient:
     ) -> Dict[str, Any]:
         return await asyncio.to_thread(self._sync.usage_report, days, only_here=only_here)
 
+    async def suggest(
+        self,
+        before: str,
+        after: str = "",
+        *,
+        path: str = "",
+        others: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._sync.suggest, before, after, path=path, others=others
+        )
+
     async def resume(self, session: str) -> str:
         return await asyncio.to_thread(self._sync.resume, session)
 
@@ -1011,6 +1049,18 @@ class KestrelHttpClient:
         """What Kestrel has used and cost on that computer, as in `KestrelClient.usage_report`."""
         here = "true" if only_here else "false"
         return self._request("GET", f"/v1/usage?days={days}&here={here}")
+
+    def suggest(
+        self,
+        before: str,
+        after: str = "",
+        *,
+        path: str = "",
+        others: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Suggests code at the cursor of an editor, as in `KestrelClient.suggest`. The daemon does
+        one thing at a time, so this waits for a prompt."""
+        return self._request("POST", "/v1/suggest", _cursor(before, after, path, others))
 
     def prompt(
         self,

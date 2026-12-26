@@ -34,6 +34,7 @@ pub use kestrel::sandbox::{confine_if_asked, SandboxMode};
 use kestrel::server::{handle_http_daemon_request, handle_jsonrpc_line};
 pub use kestrel::session::{EarlierMessage, FoundSession, Session, SessionInfo};
 pub use kestrel::skills::{SkillManager, SkillRecord, SkillSource};
+pub use kestrel::suggest::{Cursor, Part, Suggestion};
 pub use kestrel::tasks::{BackgroundTaskManager, BackgroundTaskState, TaskSummary};
 pub use kestrel::tools::custom_tools::CustomToolConfig;
 pub use kestrel::tools::subagent_tool::{SubagentPreset, SubagentSpec};
@@ -139,6 +140,7 @@ pub struct HeadlessHarnessBuilder {
     sandbox_mode: Option<SandboxMode>,
     max_steps: Option<usize>,
     max_cost_usd: Option<f64>,
+    suggestion_model: Option<String>,
     compact_at_tokens: Option<usize>,
     stream: Option<bool>,
     thinking_level: Option<ThinkingLevel>,
@@ -171,6 +173,7 @@ impl HeadlessHarnessBuilder {
             sandbox_mode: None,
             max_steps: None,
             max_cost_usd: None,
+            suggestion_model: None,
             compact_at_tokens: None,
             stream: None,
             thinking_level: None,
@@ -244,6 +247,12 @@ impl HeadlessHarnessBuilder {
         answer: impl Fn(&Question) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.on_question = Some(Box::new(answer));
+        self
+    }
+
+    /// The model for [`HeadlessHarness::suggest`], such as `deepseek/deepseek-flash`.
+    pub fn suggestion_model(mut self, spec: impl Into<String>) -> Self {
+        self.suggestion_model = Some(spec.into());
         self
     }
 
@@ -378,6 +387,7 @@ impl HeadlessHarnessBuilder {
             &self.workspace,
             &workspace_trust,
         )?;
+        config.suggestion_model = self.suggestion_model.or(config.suggestion_model);
         // Keys are looked up below, and another thread may build an agent for another project.
         let _project = kestrel::turn::join(Some(kestrel::turn::StopSignal::for_project(Some(
             &self.workspace,
@@ -572,6 +582,13 @@ impl HeadlessHarness {
         let dir = kestrel::usage::default_dir().context("there is no folder for local data")?;
         let root = only_here.then(|| self.canonical_root());
         kestrel::usage::report(&dir, days, root)
+    }
+
+    /// Suggests code at the cursor of an editor, with the model of
+    /// [`HeadlessHarnessBuilder::suggestion_model`] or of the settings. The conversation has no part
+    /// in it.
+    pub fn suggest(&self, cursor: &Cursor) -> Result<Suggestion> {
+        Ok(self.inner.suggest(cursor)?)
     }
 
     /// Changes how much the model thinks, from the next prompt on. `None` for what the settings say.

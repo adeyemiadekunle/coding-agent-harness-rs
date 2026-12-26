@@ -181,6 +181,7 @@ test("HTTP client authenticates with the daemon's token", async () => {
     assert.match((await client.execCode("return 42;")).content, /42/);
     assert.match((await client.prompt("hé")).reply, /hé/);
     assert.equal((await client.usageReport({ days: 7 })).days, 7);
+    await assert.rejects(client.suggest({ before: "x = " }), /suggestion_model/);
     const denied = new KestrelHttpClient(url, { token: "wrong" }).execCode("return 1;");
     await assert.rejects(denied, { code: 401 });
   } finally {
@@ -319,7 +320,12 @@ async function scriptedModel(answer) {
     let body = "";
     req.on("data", (part) => (body += part));
     req.on("end", () => {
-      const choices = [{ delta: answer(asked.push(body) - 1), finish_reason: "stop" }];
+      const delta = answer(asked.push(body) - 1);
+      if (req.url.endsWith("/fim/completions")) {
+        res.end(JSON.stringify({ choices: [delta] }));
+        return;
+      }
+      const choices = [{ delta, finish_reason: "stop" }];
       const usage = { prompt_tokens: 100_000, completion_tokens: 0 };
       res.setHeader("content-type", "text/event-stream");
       res.end(`data: ${JSON.stringify({ choices, usage })}\n\ndata: [DONE]\n\n`);
@@ -459,6 +465,23 @@ test("a session has a thinking level", async () => {
     await assert.rejects(client.setThinking("much"), /much/);
     const efforts = model.asked.map((request) => JSON.parse(request).reasoning_effort);
     assert.deepEqual(efforts, ["low", "max", undefined]);
+  } finally {
+    await client.close();
+    model.close();
+  }
+});
+
+test("code is suggested at the cursor", async () => {
+  const model = await scriptedModel(() => ({ text: "b();" }));
+  const configPath = path.join(model.options.workspace, "own.toml");
+  const profile = `provider = "openai"\nmodel = "small"\nbase_url = "${model.options.baseUrl}"\napi_key = "k"`;
+  fs.writeFileSync(configPath, `[profiles.small]\n${profile}\n`);
+  const client = await KestrelClient.connect({ ...model.options, configPath, suggestionModel: "small" });
+  try {
+    const others = [{ path: "b.js", text: "function b() {}" }];
+    const found = await client.suggest({ before: "x = ", after: ";\n", path: "a.js", others });
+    assert.deepEqual([found.text, found.model], ["b()", "small"]);
+    assert.match(JSON.parse(model.asked[0]).prompt, /function b/);
   } finally {
     await client.close();
     model.close();

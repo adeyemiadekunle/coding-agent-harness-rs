@@ -52,6 +52,13 @@ def scripted_model(answer: Callable[[int], dict]) -> Iterator[Tuple[str, List[st
     class Model(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             asked.append(self.rfile.read(int(self.headers["content-length"])).decode())
+            if self.path.endswith("/fim/completions"):
+                body = json.dumps({"choices": [answer(len(asked) - 1)]}).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             choice = {"delta": answer(len(asked) - 1), "finish_reason": "stop"}
             usage = {"prompt_tokens": 100_000, "completion_tokens": 0}
             event = json.dumps({"choices": [choice], "usage": usage})
@@ -229,6 +236,31 @@ for line in sys.stdin:
                     client.set_max_cost(0)
                 client.set_max_cost(None)
                 self.assertEqual(client.prompt("go on").outcome, "finished")
+
+    def test_suggestions(self) -> None:
+        with tempfile.TemporaryDirectory() as ws, scripted_model(lambda _: {"text": "b();"}) as (
+            url,
+            asked,
+        ):
+            config = pathlib.Path(ws, "own.toml")
+            config.write_text(
+                f'[profiles.small]\nprovider = "openai"\nmodel = "small"\nbase_url = "{url}"\napi_key = "k"\n'
+            )
+            with KestrelClient(
+                workspace=ws,
+                model="mock/echo",
+                config_path=str(config),
+                suggestion_model="small",
+                binary_path=resolve_kestrel_binary(),
+            ) as client:
+                found = client.suggest("x = ", ";\n", path="a.js", others={"b.js": "function b() {}"})
+                self.assertEqual((found["text"], found["model"]), ("b()", "small"))
+                self.assertIn("function b", asked[0])
+            with KestrelClient(
+                workspace=ws, model="mock/echo", binary_path=resolve_kestrel_binary()
+            ) as client:
+                with self.assertRaisesRegex(KestrelRpcError, "suggestion_model"):
+                    client.suggest("x = ")
 
     def test_sessions(self) -> None:
         def write(n: int) -> dict:
@@ -449,6 +481,8 @@ for line in sys.stdin:
                 self.assertIn("42", client.exec_code("return 42;").content)
                 self.assertIn("hi", client.prompt("hi").reply)
                 self.assertEqual(client.usage_report(7)["days"], 7)
+                with self.assertRaisesRegex(KestrelRpcError, "suggestion_model"):
+                    client.suggest("x = ")
                 with self.assertRaises(KestrelRpcError) as denied:
                     KestrelHttpClient(url[0], token="wrong").exec_code("return 1;")
                 self.assertEqual(denied.exception.code, 401)

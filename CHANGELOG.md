@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Suggestions while you type.** Kestrel can suggest code at the cursor, with a model that you choose as `suggestion_model` in your settings or with `--suggestion-model`. Without one, nothing is sent. [How to turn them on](README.md#suggestions-while-you-type).
+  - It works with models made for it, from DeepSeek, Mistral, Inception, Ollama and llama.cpp, and more slowly with others. It looks at the code around the cursor and at other open files, but not at `.env` files, and hides the keys it knows.
+  - `kestrel usage` shows what they cost, and `max_cost_usd` limits them.
+  - VS Code: the setting `kestrel.suggestions`. Zed: through `kestrel serve --http`. JetBrains IDEs would need a plugin of their own.
+  - `kestrel serve`: `code.suggest`, `POST /v1/suggest`, and `POST /v1/completions` in the format of OpenAI. Python, Node.js and Rust: `suggest`.
+  - WebAssembly: `suggestion_request` and `read_suggestion`, as the page itself asks the model. The demo on the website has no editor to show them in.
+
+### Changed
+- A `thinking_budget_tokens` of 0 asks GPT, Grok and models with the same kind of API not to think at all. It used to ask for a little.
+
 ## [0.10.0] - 2026-12-26
 
 Kestrel comes to VS Code and GitHub Actions, tries web apps in a real browser, searches the web, and works with models in your company's cloud. Sessions can be named, searched and rewound, and a spending limit stops them in time.

@@ -143,7 +143,7 @@ impl OpenAiResponsesProvider {
         if let Some(temp) = req.temperature {
             body.insert("temperature".into(), json!(temp));
         }
-        if let Some(effort) = self.levels.for_request(req) {
+        if let Some(effort) = self.levels.effort(req) {
             body.insert(
                 "reasoning".into(),
                 json!({ "effort": effort, "summary": "auto" }),

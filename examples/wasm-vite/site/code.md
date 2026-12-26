@@ -62,6 +62,8 @@ For a sandbox on Windows, which is new in 0.10.0, make `kestrel_sdk::confine_if_
 
 From version 0.10.0 on, `note_usage(true)` on the builder adds what your program uses to the log of `kestrel usage`, and `usage_report(30, false)` gives the report. The [rules of an administrator](../docs/#rules-for-everyone-on-a-computer) hold for your program too, and `administrator_rules()` shows them.
 
+From version 0.11.0 on, `suggest(&cursor)` suggests code at the cursor of an editor. Choose the model with `suggestion_model("deepseek/deepseek-flash")` on the builder, or in the settings.
+
 [docs.rs](https://docs.rs/kestrel-sdk) describes everything else.
 
 ## Browsers (WebAssembly)
@@ -90,6 +92,8 @@ console.log(JSON.parse(result));
 ```
 
 From version 0.10.0 on, `kestrel.estimate_cost(model, usage)` tells what a reply cost, so that your agent can stop at a limit, and `kestrel.export_markdown(title, messages)` gives a conversation as a document. `kestrel.check_json(schema, value)` takes two texts and tells what is wrong with an answer that has to fit a JSON Schema, or gives nothing if it fits. Questions to the user are a tool like any other that you give the model. Usage reports and the rules of an administrator need files on the computer, which a page cannot read, so keep what `estimate_cost` tells you yourself.
+
+From version 0.11.0 on, it helps with suggestions in an editor on a page. `kestrel.suggestion_request(cursor)` takes `{"before", "after", "path", "others"}` as text, and says what to send: `prompt` and `suffix` for a model that fills gaps, or `instructions` and `question` for any other. `kestrel.read_suggestion(cursor, answer)` gives the text to insert, without what is there already.
 
 It can also read PDFs and Jupyter notebooks, so that your tools can show them to the model:
 

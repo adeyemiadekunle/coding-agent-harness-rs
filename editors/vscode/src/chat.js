@@ -23,6 +23,8 @@ class Chat extends EventEmitter {
     this.options = [];
     this.commands = [];
     this.title = "";
+    /** The model that suggests code, if one is chosen. */
+    this.suggestionModel = undefined;
     this.isBusy = false;
     /** Messages that are sent when the turn ends. */
     this.queue = [];
@@ -38,7 +40,7 @@ class Chat extends EventEmitter {
   async start() {
     const answer = await this.connection.request("session/new", { cwd: this.cwd, mcpServers: [] });
     this.id = answer.sessionId;
-    this._setOptions(answer.configOptions);
+    this._open(answer);
   }
 
   /** Goes on with a saved session. */
@@ -49,11 +51,21 @@ class Chat extends EventEmitter {
     this._isLoading = true;
     try {
       const params = { sessionId: id, cwd: this.cwd, mcpServers: [] };
-      const answer = await this.connection.request("session/load", params);
-      this._setOptions(answer.configOptions);
+      this._open(await this.connection.request("session/load", params));
     } finally {
       this._isLoading = false;
     }
+  }
+
+  _open({ configOptions, _meta }) {
+    this.suggestionModel = _meta?.kestrel?.suggestionModel;
+    this._setOptions(configOptions);
+  }
+
+  /** Text for the cursor, as `{ path, before, after, others }`. It is no part of the chat. */
+  async suggest(cursor) {
+    const params = { sessionId: this.id, cursor };
+    return (await this.connection.request("_kestrel/suggest", params)).text;
   }
 
   close() {

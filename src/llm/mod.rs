@@ -1263,7 +1263,7 @@ pub(crate) fn own_env_var(key: &str) -> Option<String> {
 /// Finds the provider's own key: its environment variables first, then the key saved for this
 /// endpoint. `KESTREL_API_KEY` belongs to the main model only; see
 /// [`HarnessConfig::resolve_main_model`](crate::config::HarnessConfig::resolve_main_model).
-fn resolve_api_key(provider: ProviderKind, base_url: &str) -> Option<String> {
+pub(crate) fn resolve_api_key(provider: ProviderKind, base_url: &str) -> Option<String> {
     if let Some(v) = provider
         .env_api_key_vars()
         .iter()

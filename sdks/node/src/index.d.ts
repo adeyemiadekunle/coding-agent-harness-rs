@@ -16,6 +16,8 @@ export interface KestrelConnectOptions {
    * prices.
    */
   maxCostUsd?: number;
+  /** The model for `suggest()`, such as `deepseek/deepseek-flash`. */
+  suggestionModel?: string;
   /**
    * How much the model thinks before it answers. More takes longer and costs more. Without it, the
    * settings of the user count, or else the company behind the model decides.
@@ -86,6 +88,24 @@ export interface UsageReport {
   by_model: UsageRow[];
   by_project: UsageRow[];
   by_day: UsageRow[];
+}
+
+/** The place of the cursor in an editor. */
+export interface Cursor {
+  /** The text of the file up to the cursor. */
+  before: string;
+  /** The text from there on. */
+  after?: string;
+  path?: string;
+  /** Parts of other files, the most useful ones first. */
+  others?: Array<{ path: string; text: string }>;
+}
+
+export interface Suggestion {
+  /** What to insert at the cursor, if there is anything. */
+  text: string | null;
+  cost_usd: number;
+  model: string;
 }
 
 export interface SessionSummary {
@@ -312,6 +332,8 @@ export class KestrelClient {
   sessions(query?: string): Promise<SessionSummary[]>;
   /** What Kestrel has used and cost on this computer, in the last 30 days unless you say more. */
   usageReport(opts?: { days?: number; onlyHere?: boolean }): Promise<UsageReport>;
+  /** Suggests code at the cursor, with the `suggestionModel`. It works during a prompt too. */
+  suggest(cursor: Cursor): Promise<Suggestion>;
   /** Goes on with a saved session, by its ID or name. Returns what it is about. */
   resume(session: string): Promise<string>;
   /**
@@ -333,6 +355,8 @@ export class KestrelHttpClient {
   plugins(): Promise<PluginSummary[]>;
   commands(): Promise<SlashCommandSummary[]>;
   usageReport(opts?: { days?: number; onlyHere?: boolean }): Promise<UsageReport>;
+  /** As in `KestrelClient`, but it waits for a prompt: the daemon does one thing at a time. */
+  suggest(cursor: Cursor): Promise<Suggestion>;
   prompt(promptText: string, opts?: { expandCommands?: boolean; schema?: Record<string, unknown> }): Promise<PromptResult>;
   execCode(code: string, opts?: { dryRun?: boolean; atomic?: boolean }): Promise<CodeExecResult>;
   repoMap(opts?: { query?: string; maxTokens?: number }): Promise<string>;

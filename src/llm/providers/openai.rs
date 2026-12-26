@@ -275,7 +275,7 @@ impl OpenAiChatProvider {
             body.insert("stream_options".into(), json!({"include_usage": true}));
         }
         if (flags & ADAPT_STRIP_REASONING_EFFORT) == 0 {
-            if let Some(effort) = self.levels.for_request(req) {
+            if let Some(effort) = self.levels.effort(req) {
                 if self.provider_kind == ProviderKind::OpenRouter {
                     body.insert("reasoning".into(), json!({ "effort": effort }));
                 } else {

@@ -7,11 +7,13 @@ const { Chat } = require("./chat.js");
 const { Connection } = require("./connection.js");
 const { placeOf, readLink } = require("./places.js");
 const { findProgram } = require("./program.js");
+const { Suggestions, linesAround } = require("./suggestions.js");
 
 const VIEW = "kestrel.chat";
 /** The texts of a change that VS Code compares. */
 const COMPARED = "kestrel-change";
 const INSTALL = "https://github.com/adeyemiadekunle/kestrel#install";
+const SUGGESTIONS = "https://github.com/adeyemiadekunle/kestrel/blob/main/editors/vscode/README.md#suggestions";
 const LAST = "lastSession";
 /** Text of a model comes in many small pieces, which are shown together. */
 const PAUSE_MS = 40;
@@ -466,6 +468,66 @@ class ChatView {
   }
 }
 
+/** Shows suggestions at the cursor, for the project of the chat. */
+class SuggestionProvider {
+  constructor(view) {
+    this.view = view;
+    /** Where the user was in each file, the last one at the end. */
+    this.places = new Map();
+    this.suggestions = new Suggestions({
+      chatFor: (file) => this.chatFor(file),
+      tell: async (text) => {
+        view.log.warn(text);
+        const how = "How to Set It Up";
+        const isClicked = (await vscode.window.showWarningMessage(text, how)) === how;
+        if (isClicked) vscode.env.openExternal(vscode.Uri.parse(SUGGESTIONS));
+      },
+    });
+  }
+
+  /** Kestrel starts for it if it does not run yet, but not again and again if it cannot. */
+  async chatFor(file) {
+    const { view } = this;
+    if (!view.chat && !view.problem) await view.open({ last: true });
+    return view.chat && view.connection && placeOf(view.chat.cwd, file) ? view.chat : undefined;
+  }
+
+  remember({ document, selection }) {
+    if (document.uri.scheme !== "file") return;
+    this.places.delete(document.uri.fsPath);
+    this.places.set(document.uri.fsPath, selection.active.line);
+  }
+
+  /** Parts of the files that the user was in before, those in the same language first. */
+  others({ uri, languageId }) {
+    const open = new Map(vscode.workspace.textDocuments.map((document) => [document.uri.fsPath, document]));
+    const files = [...this.places.keys()].reverse().filter((file) => file !== uri.fsPath && open.has(file));
+    const isSame = (file) => Number(open.get(file).languageId === languageId);
+    files.sort((a, b) => isSame(b) - isSame(a));
+    return files.map((file) => ({ file, text: linesAround(open.get(file).getText(), this.places.get(file)) }));
+  }
+
+  async provideInlineCompletionItems(document, position, { triggerKind, selectedCompletionInfo }, token) {
+    // The list of VS Code itself is open, and is about something else.
+    if (!settings().get("suggestions", false) || selectedCompletionInfo) return undefined;
+    const text = await this.suggestions.suggest({
+      file: document.uri.fsPath,
+      text: document.getText(),
+      offset: document.offsetAt(position),
+      others: this.others(document),
+      isAsked: triggerKind === vscode.InlineCompletionTriggerKind.Invoke,
+      isOver: () => token.isCancellationRequested,
+    });
+    return text && [new vscode.InlineCompletionItem(text, new vscode.Range(position, position))];
+  }
+
+  async toggle() {
+    const isOn = !settings().get("suggestions", false);
+    await settings().update("suggestions", isOn, vscode.ConfigurationTarget.Global);
+    vscode.window.setStatusBarMessage(`Kestrel's suggestions are ${isOn ? "on" : "off"}`, 3000);
+  }
+}
+
 function withActions(text, actions) {
   return Object.assign(new Error(text), { actions });
 }
@@ -524,6 +586,7 @@ function page(source, style, script) {
 
 function activate(context) {
   const chat = new ChatView(context);
+  const suggestions = new SuggestionProvider(chat);
   const command = (name, run) => vscode.commands.registerCommand(`kestrel.${name}`, run);
   context.subscriptions.push(
     chat,
@@ -531,10 +594,14 @@ function activate(context) {
     vscode.workspace.registerTextDocumentContentProvider(COMPARED, {
       provideTextDocumentContent: (uri) => chat.compared.get(uri.toString()) ?? "",
     }),
+    vscode.languages.registerInlineCompletionItemProvider({ scheme: "file" }, suggestions),
+    vscode.window.onDidChangeTextEditorSelection(({ textEditor }) => suggestions.remember(textEditor)),
     vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("kestrel")) suggestions.suggestions.reset();
       const isOther = event.affectsConfiguration("kestrel.path") || event.affectsConfiguration("kestrel.arguments");
       // A running turn is not ended for it.
-      if (isOther && chat.view && !chat.chat?.isBusy) chat.restart();
+      const isUsed = chat.view || chat.connection || settings().get("suggestions", false);
+      if (isOther && isUsed && !chat.chat?.isBusy) chat.restart();
     }),
     command("open", () => chat.focus()),
     command("newChat", () => chat.newChat()),
@@ -545,11 +612,13 @@ function activate(context) {
     command("terminal", () => chat.openTerminal()),
     command("restart", async () => {
       if (await chat.mayLeave()) await chat.restart();
+      suggestions.suggestions.reset();
     }),
+    command("toggleSuggestions", () => suggestions.toggle()),
     command("log", () => chat.log.show()),
   );
   // For the tests.
-  return context.extensionMode === vscode.ExtensionMode.Test ? { chat } : undefined;
+  return context.extensionMode === vscode.ExtensionMode.Test ? { chat, suggestions } : undefined;
 }
 
 module.exports = { activate };

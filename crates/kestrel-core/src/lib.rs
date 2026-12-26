@@ -8,6 +8,7 @@ pub mod react_xml;
 pub mod schema;
 pub mod shown;
 pub mod skills;
+pub mod suggest;
 pub mod thinking;
 pub mod tool_search;
 pub mod types;

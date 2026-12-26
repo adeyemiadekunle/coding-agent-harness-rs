@@ -28,6 +28,13 @@ impl LevelCap {
         self.apply(req.thinking_level.or(budget)?)
     }
 
+    /// The same by its name. A budget of no tokens is `none`, for a model that should not think.
+    pub fn effort(&self, req: &CompletionRequest) -> Option<&'static str> {
+        let is_none = req.thinking_level.is_none() && req.thinking_budget_tokens == Some(0);
+        let level = self.for_request(req)?;
+        Some(if is_none { "none" } else { level.as_str() })
+    }
+
     /// Notes that the server refused this level, so that a lower one or none is sent from now on.
     pub fn refuse(&self, sent: ThinkingLevel) {
         let cap = if sent > ThinkingLevel::High {

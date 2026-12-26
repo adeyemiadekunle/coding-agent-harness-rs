@@ -9,6 +9,7 @@ use kestrel_core::react_xml::{extract_thinking_and_tool_calls, XmlStreamFilter};
 use kestrel_core::schema::{check, check_schema};
 use kestrel_core::shown::ShownFile;
 use kestrel_core::skills::{parse_skill_markdown, ParsedSkill, PortableSkillCatalog, SkillSummary};
+use kestrel_core::suggest::{Cursor, INSTRUCTIONS};
 use kestrel_core::thinking::ThinkingLevel;
 use kestrel_core::tool_search::PortableToolCatalog;
 use kestrel_core::types::{CompletionRequest, Message, StreamEvent, TokenUsage, ToolDefinition};
@@ -25,6 +26,10 @@ struct CustomWasmModel {
     provider: ProviderKind,
     context_window: usize,
     notes: String,
+}
+
+fn read_cursor(json: &str) -> Result<Cursor, JsValue> {
+    serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 fn shown_json(shown: &ShownFile) -> String {
@@ -184,6 +189,30 @@ impl WasmHarness {
             serde_json::from_str(messages_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         let user = |message: &Message| Some(message.text_content());
         Ok(to_markdown(title, &[], &messages, user))
+    }
+
+    /// What to ask a model for a suggestion at the cursor of an editor, as JSON. `cursor_json` has
+    /// `before` and `after`, and can have a `path` and `others`, a list of `{"path", "text"}`. Send
+    /// `prompt` and `suffix` to a model that fills gaps, or `instructions` and `question` to any
+    /// other. Leave out files with keys yourself.
+    pub fn suggestion_request(&self, cursor_json: &str) -> Result<String, JsValue> {
+        let cursor = read_cursor(cursor_json)?.shortened();
+        let request = json!({
+            "prompt": cursor.prefix(),
+            "suffix": cursor.after,
+            "instructions": INSTRUCTIONS,
+            "question": cursor.question(),
+        });
+        Ok(request.to_string())
+    }
+
+    /// What to insert at the cursor, of the answer of the model. Nothing if there is no use in it.
+    pub fn read_suggestion(
+        &self,
+        cursor_json: &str,
+        answer: &str,
+    ) -> Result<Option<String>, JsValue> {
+        Ok(read_cursor(cursor_json)?.suggestion(answer))
     }
 
     /// The text of a PDF file, as JSON: `{"text", "pictures": [{"line", "data"}]}`. Each page starts
@@ -426,6 +455,25 @@ impl WasmHarness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_is_suggested_at_the_cursor() {
+        let h = WasmHarness::new();
+        let cursor = r#"{"path": "a.js", "before": "const x = ", "after": ";\n"}"#;
+        let asked = h.suggestion_request(cursor).unwrap();
+        let asked: Value = serde_json::from_str(&asked).unwrap();
+        assert_eq!(
+            (&asked["prompt"], &asked["suffix"]),
+            (&json!("const x = "), &json!(";\n"))
+        );
+        assert!(asked["question"]
+            .as_str()
+            .unwrap()
+            .contains("const x = <cursor/>;"));
+        let found = h.read_suggestion(cursor, "```js\nb();\n```").unwrap();
+        assert_eq!(found.as_deref(), Some("b()"));
+        assert_eq!(h.read_suggestion(cursor, " ").unwrap(), None);
+    }
 
     #[test]
     fn wasm_harness_lists_curated_models_and_adds_custom_model() {
