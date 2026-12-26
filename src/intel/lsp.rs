@@ -307,8 +307,7 @@ impl LspSession {
 
         // A Ctrl-C that only stops the turn must not reach the server.
         crate::process::isolate_process_group(&mut cmd);
-        let mut child = cmd
-            .spawn()
+        let mut child = crate::process::spawn_lasting(cmd)
             .with_context(|| format!("failed spawning LSP server '{}'", cfg.command))?;
         let stdin = child
             .stdin

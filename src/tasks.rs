@@ -327,8 +327,7 @@ impl BackgroundTaskManager {
         let log_file = crate::own_files::new_file(&log_path)
             .with_context(|| format!("failed opening task log {}", log_path.display()))?;
 
-        let mut child = cmd
-            .spawn()
+        let mut child = crate::process::spawn_lasting(cmd)
             .with_context(|| format!("failed spawning background task '{trimmed}'"))?;
         let pid = child.id();
         let log_sink = Arc::new(Mutex::new(log_file));
