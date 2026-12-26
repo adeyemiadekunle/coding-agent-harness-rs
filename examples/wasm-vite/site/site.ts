@@ -96,7 +96,9 @@ export function render(markdown: string): { body: string; sections: { id: string
     .replace(/<table>\n<thead>\n<tr>\n(?:<th[^>]*><\/th>\n)+<\/tr>\n<\/thead>/g, "<table>")
     .replace(/<table>/g, '<div class="table"><table>')
     .replace(/<\/table>/g, "</table></div>")
-    .replaceAll('href="https://github.com/adeyemiadekunle/kestrel#install"', 'href="../docs/#install"');
+    .replaceAll('href="https://github.com/adeyemiadekunle/kestrel#install"', 'href="../docs/#install"')
+    // The changelog links to sections of the README, which are on this page.
+    .replaceAll('href="README.md#', 'href="../docs/#');
   return { body, sections };
 }
 
