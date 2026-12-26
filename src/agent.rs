@@ -794,6 +794,7 @@ pub struct AgentHarness {
     session_start_fired: bool,
     activated_skills: std::collections::HashSet<String>,
     skill_index_sent: bool,
+    subagent_index_sent: bool,
     /// Input tokens the provider reported for the last request, relative to our estimate of it.
     token_ratio: Option<f64>,
     /// When the last request was answered, and how much of it the provider keeps in its cache.
@@ -979,6 +980,7 @@ impl AgentHarness {
             session_start_fired: false,
             activated_skills: std::collections::HashSet::new(),
             skill_index_sent: false,
+            subagent_index_sent: false,
             token_ratio: None,
             cached: None,
             compact_floor: 0,
@@ -1059,6 +1061,7 @@ impl AgentHarness {
             context: self.context_tokens(),
             window: self.client.capabilities.context_window,
             compact_at: self.compact_at(),
+            parts: self.context_parts(),
         };
     }
 
@@ -1165,6 +1168,7 @@ impl AgentHarness {
     fn forget_what_was_sent(&mut self) {
         self.activated_skills.clear();
         self.skill_index_sent = false;
+        self.subagent_index_sent = false;
         self.undone.clear();
     }
 
@@ -2055,6 +2059,13 @@ impl AgentHarness {
                 self.skill_index_sent = true;
             }
         }
+        if self.catalog.get("subagent").is_some() && !self.subagent_index_sent {
+            if let Some(index) = crate::tools::subagent_tool::index(&self.subagent_presets) {
+                self.load_tool("subagent");
+                context_blocks.push_str(&index);
+                self.subagent_index_sent = true;
+            }
+        }
         let skills = self.skills.clone();
         for sk in skills.select_auto_activated(user_prompt, &[], &self.activated_skills) {
             self.activated_skills
@@ -2223,7 +2234,7 @@ impl AgentHarness {
                 self.token_ratio = Some(ratio.max(window / estimate as f64));
                 let (before, after) = match self.compact_now(0) {
                     // Without room for the next request, a crude summary is better than none.
-                    Err(_) if !signal.is_stopped() => self.compact_with(0, Summary::Crude)?,
+                    Err(_) if !signal.is_stopped() => self.compact_with(0, Summary::Crude, None)?,
                     result => result?,
                 };
                 if after < before {
@@ -2781,6 +2792,12 @@ impl AgentHarness {
         (estimate as f64 * self.token_ratio.unwrap_or(1.0)) as usize
     }
 
+    /// What the next request consists of, the largest part first.
+    pub fn context_parts(&self) -> Vec<crate::context::ContextPart> {
+        let tools = self.tools.definitions();
+        crate::context::context_parts(&self.session.messages, &tools, self.context_tokens())
+    }
+
     /// Context size at which this session is compacted.
     pub fn compact_at(&self) -> usize {
         compaction_threshold(
@@ -2814,7 +2831,7 @@ impl AgentHarness {
                     });
                     return Ok(());
                 }
-                self.compact_with(target, Summary::Crude)?
+                self.compact_with(target, Summary::Crude, None)?
             }
             result => result?,
         };
@@ -2832,6 +2849,25 @@ impl AgentHarness {
     /// `target` tokens. Returns its size before and after. If no summary can be made, or the user
     /// stops it, the conversation stays as it is.
     pub fn compact_now(&mut self, target: usize) -> Result<(usize, usize)> {
+        self.compact_about(target, None)
+    }
+
+    /// Summarizes the older messages. `focus` is what the summary has to keep, in the words of the
+    /// user. Returns the size before and after, in tokens. It can be stopped like a turn, and
+    /// `was_stopped` says so then.
+    pub fn compact(&mut self, focus: Option<&str>) -> Result<(usize, usize)> {
+        let turn = self.control.run();
+        let _turn = crate::turn::join(Some(turn.signal.clone()));
+        let result = self.compact_about(0, focus);
+        self.was_stopped = result.is_err() && turn.signal.is_stopped();
+        result
+    }
+
+    pub(crate) fn compact_about(
+        &mut self,
+        target: usize,
+        focus: Option<&str>,
+    ) -> Result<(usize, usize)> {
         /// In milliseconds. It is not worth a longer wait, as it can be tried again later.
         const LONGEST_WAIT: u64 = 15_000;
         let mut last = None;
@@ -2840,7 +2876,7 @@ impl AgentHarness {
             models.push(self.client.clone());
         }
         if self.summary_is_cheaper_inside(&models[0]) {
-            match self.compact_with(target, Summary::Inside) {
+            match self.compact_with(target, Summary::Inside, focus) {
                 Ok(sizes) => return Ok(sizes),
                 Err(_) if crate::turn::stopped() => {
                     anyhow::bail!("stopped, so the conversation stays as it was")
@@ -2859,7 +2895,7 @@ impl AgentHarness {
                 0
             };
             for attempt in 0..=retries {
-                let err = match self.compact_with(target, Summary::By(&model)) {
+                let err = match self.compact_with(target, Summary::By(&model), focus) {
                     Ok(sizes) => return Ok(sizes),
                     Err(e) => e,
                 };
@@ -2920,9 +2956,14 @@ impl AgentHarness {
 
     /// Asks for a summary with the same request as for a step, so that the provider finds it in its
     /// cache.
-    fn summarize_inside(&self, messages: &[Message], used: &mut TokenUsage) -> Result<String> {
+    fn summarize_inside(
+        &self,
+        messages: &[Message],
+        focus: Option<&str>,
+        used: &mut TokenUsage,
+    ) -> Result<String> {
         let mut messages = messages.to_vec();
-        messages.push(crate::context::request_for_summary());
+        messages.push(crate::context::request_for_summary(focus));
         let mut req = CompletionRequest::new(self.client.spec.model.clone(), messages);
         req.tools = self.tools.definitions();
         if req.tools.is_empty() {
@@ -2942,7 +2983,12 @@ impl AgentHarness {
     }
 
     /// One attempt.
-    fn compact_with(&mut self, target: usize, how: Summary) -> Result<(usize, usize)> {
+    fn compact_with(
+        &mut self,
+        target: usize,
+        how: Summary,
+        focus: Option<&str>,
+    ) -> Result<(usize, usize)> {
         let before = self.context_tokens();
         // The summary is written from the full output.
         let full = self.session.messages.clone();
@@ -2953,8 +2999,8 @@ impl AgentHarness {
                 (self.compact_at() as f64 / self.token_ratio.unwrap_or(1.0) / 2.0) as usize;
             let mut used = TokenUsage::default();
             let compacted = compact_with(&full, 6, budget, |old| match how {
-                Summary::Inside => self.summarize_inside(&full, &mut used),
-                Summary::By(model) => summarize_with_llm(model, old, &mut used),
+                Summary::Inside => self.summarize_inside(&full, focus, &mut used),
+                Summary::By(model) => summarize_with_llm(model, old, focus, &mut used),
                 Summary::Crude => Ok(deterministic_summary(old)),
             });
             // It costs the same if it is of no use.
@@ -2987,6 +3033,7 @@ impl AgentHarness {
                 // attached again.
                 self.activated_skills.clear();
                 self.skill_index_sent = false;
+                self.subagent_index_sent = false;
                 self.add_open_work();
             }
         }
@@ -3640,20 +3687,20 @@ impl HarnessSubagentSpawner {
                 .system_prompt
                 .clone()
                 .or_else(|| p.system_prompt.clone()),
-            mode: if !raw.mode.is_empty() {
-                raw.mode.clone()
-            } else {
-                p.mode.clone()
+            // The model can narrow what the user has set up, but not widen it.
+            mode: match raw.mode.is_empty() || p.mode.eq_ignore_ascii_case("explore") {
+                true => p.mode.clone(),
+                false => raw.mode.clone(),
             },
             model: raw.model.clone().or_else(|| p.model.clone()),
-            allowed_tools: if raw.allowed_tools.is_empty() {
-                p.allowed_tools.clone()
-            } else {
-                raw.allowed_tools.clone()
+            allowed_tools: match p.allowed_tools.is_empty() {
+                true => raw.allowed_tools.clone(),
+                false => p.allowed_tools.clone(),
             },
             max_steps: raw.max_steps.or(p.max_steps),
             isolation: raw.isolation.clone().or_else(|| p.isolation.clone()),
             auto_merge: raw.auto_merge || p.auto_merge,
+            disallowed_tools: p.disallowed_tools.clone(),
         })
     }
 }
@@ -3807,16 +3854,12 @@ impl SubagentRunner for HarnessSubagentSpawner {
         child.budget = self.budget.clone();
         child.extra_deferred_tools = self.extra_deferred_tools.clone();
 
-        let allow_opt = if spec.allowed_tools.is_empty() {
-            None
-        } else {
-            Some(spec.allowed_tools.as_slice())
-        };
-        let (t, c) = ToolRegistry::with_catalog_filtered(
+        let (t, c) = ToolRegistry::with_catalog_chosen(
             is_explore,
             next_depth < child.config.max_subagent_depth && !is_explore,
             usable_with(&self.extra_deferred_tools, &child.client),
-            allow_opt,
+            &spec.allowed_tools,
+            &spec.disallowed_tools,
         );
         child.tools = t;
         child.catalog = c;

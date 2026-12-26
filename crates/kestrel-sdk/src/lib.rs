@@ -10,6 +10,7 @@ pub use kestrel::agent::{
 };
 pub use kestrel::commands::{CommandRegistry, CommandSource, SlashCommand};
 pub use kestrel::config::{CatalogItem, HarnessConfig, ModelProfile};
+pub use kestrel::context::ContextPart;
 pub use kestrel::hooks::{AuditEntry, AuditLogger, HookConfig, HookEvent, HookRunner};
 pub use kestrel::intel::lsp::{LspManager, LspServerConfig};
 use kestrel::intel::repo_map::build_repo_map;
@@ -486,8 +487,14 @@ impl HeadlessHarnessBuilder {
             )));
         }
         harness.set_harness_config(config.clone());
-        let mut presets = config.subagents.clone();
-        presets.extend(self.subagent_presets);
+        // Those of the program come first.
+        let mut presets = self.subagent_presets;
+        for preset in &config.subagents {
+            let same = |own: &SubagentPreset| own.name.eq_ignore_ascii_case(&preset.name);
+            if !presets.iter().any(same) {
+                presets.push(preset.clone());
+            }
+        }
         if !presets.is_empty() {
             harness.set_subagent_presets(presets);
         }
@@ -767,6 +774,22 @@ impl HeadlessHarness {
     /// Saves the conversation as it is now as another session, and returns the ID of that one.
     pub fn fork(&mut self) -> Result<String> {
         self.inner.fork()
+    }
+
+    /// Replaces the older messages by a summary, which `focus` says what to keep in. Returns the size
+    /// of the context before and after, in tokens.
+    pub fn compact(&mut self, focus: Option<&str>) -> Result<(usize, usize)> {
+        self.inner.compact(focus)
+    }
+
+    /// What the next request to the model consists of, the largest part first.
+    pub fn context_parts(&self) -> Vec<ContextPart> {
+        self.inner.context_parts()
+    }
+
+    /// The subagents that are set up, in the settings and in Markdown files.
+    pub fn subagents(&self) -> &[SubagentPreset] {
+        &self.inner.subagent_presets
     }
 
     /// Saves this session in the project, with a name if you give one, and returns its ID.

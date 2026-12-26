@@ -52,8 +52,10 @@ def scripted_model(answer: Callable[[int], dict]) -> Iterator[Tuple[str, List[st
     class Model(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             asked.append(self.rfile.read(int(self.headers["content-length"])).decode())
-            if self.path.endswith("/fim/completions"):
-                body = json.dumps({"choices": [answer(len(asked) - 1)]}).encode()
+            if self.path.endswith("/fim/completions") or not json.loads(asked[-1]).get("stream"):
+                found = answer(len(asked) - 1)
+                found = {"message": found, "finish_reason": "stop"} if "content" in found else found
+                body = json.dumps({"choices": [found]}).encode()
                 self.send_response(200)
                 self.send_header("content-length", str(len(body)))
                 self.end_headers()
@@ -261,6 +263,30 @@ for line in sys.stdin:
             ) as client:
                 with self.assertRaisesRegex(KestrelRpcError, "suggestion_model"):
                     client.suggest("x = ")
+
+    def test_the_context_can_be_seen_and_compacted(self) -> None:
+        model = scripted_model(lambda _n: {"content": "Done."})
+        with tempfile.TemporaryDirectory() as ws, model as (url, asked):
+            agents = pathlib.Path(ws, ".kestrel", "agents")
+            agents.mkdir(parents=True)
+            (agents / "looker.md").write_text("---\ndescription: Looks.\ntools: Read\n---\nLook.\n")
+            with KestrelClient(
+                workspace=ws,
+                model="openai/gpt-6.2-sol",
+                base_url=url,
+                api_key="test-key",
+                binary_path=resolve_kestrel_binary(),
+            ) as client:
+                for _ in range(6):
+                    client.prompt("word " * 500)
+                context = client.context()
+                self.assertIn("your messages", [part["name"] for part in context["parts"]])
+                self.assertLess(context["tokens"], context["window"])
+                sizes = client.compact("the names")
+                self.assertLess(sizes["after"], sizes["before"])
+                self.assertIn("the names", asked[-1])
+                found = [(s["name"], s["mode"]) for s in client.subagents()]
+                self.assertIn(("looker", "explore"), found)
 
     def test_sessions(self) -> None:
         def write(n: int) -> dict:

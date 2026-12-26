@@ -346,8 +346,8 @@ fn handle_slash_command(
                  /copy                 Copy the last reply; /copy code copies its last code\n\
                  /undo                 Revert file edits from last turn\n\
                  /redo                 Bring back what was undone last\n\
-                 /compact              Compact conversation history\n\
-                 /tokens               Show token usage & context estimate\n\
+                 /compact [what]       Shorten the conversation; say what the summary has to keep\n\
+                 /tokens               Show the tokens used, and what fills the context\n\
                  /usage [days]         Show what all sessions have used and cost\n\
                  /limit <dollars>      Stop when this session has cost that much; /limit off\n\
                  /thinking <level>     How much the model thinks: low, medium, high, xhigh, max or default\n\
@@ -361,6 +361,7 @@ fn handle_slash_command(
                  /edit [text]          Write a message in your editor ($EDITOR)\n\
                  !<command>            Run a command yourself; the model sees its output\n\
                  /skills               List discovered SKILL.md skills\n\
+                 /agents               List the subagents that are set up\n\
                  /plugins              List discovered plugins & trust status\n\
                  /commands             List built-in & custom /commands (/init, /review, /fix, /test, /refactor)\n\
                  /clear                Clear conversation messages\n\
@@ -507,7 +508,7 @@ fn handle_slash_command(
         }
         "/compact" => {
             println!("Summarizing the conversation...");
-            let (before, after) = harness.compact_now(0)?;
+            let (before, after) = harness.compact(Some(arg))?;
             println!("Compacted context: {before} -> {after} est. tokens");
         }
         "/resume" => {

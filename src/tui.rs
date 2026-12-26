@@ -325,10 +325,13 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/undo", "Take back the file changes of the last turn"),
     ("/redo", "Bring back what was undone last"),
-    ("/compact", "Shorten the conversation for the model"),
+    (
+        "/compact",
+        "Shorten the conversation for the model: /compact <what to keep>",
+    ),
     (
         "/tokens",
-        "Show the tokens used, and the size of the context",
+        "Show the tokens used, and what fills the context",
     ),
     (
         "/usage",
@@ -343,6 +346,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "How much the model thinks: low to max, or default",
     ),
     ("/plan", "Show the plan of the agent"),
+    ("/agents", "List the subagents that are set up"),
     (
         "/tasks",
         "List background tasks; /tasks stop <number> ends one",
@@ -999,6 +1003,10 @@ impl TuiApp {
         for problem in &config.unknown_settings {
             let note = format!("Unknown setting in {problem}");
             app.chat.push(ChatEntry::System(note));
+        }
+        for problem in &config.file_problems {
+            app.chat
+                .push(ChatEntry::System(format!("Warning: {problem}")));
         }
         if !config.ignored_workspace_settings.is_empty() {
             app.chat.push(ChatEntry::System(format!(
@@ -2861,8 +2869,8 @@ fn submit(
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let result = if let Some(command) = own {
                     h.run_own_command(&command)
-                } else if line.trim() == "/compact" {
-                    compact(&mut h)
+                } else if let Some(focus) = focus_of(&line) {
+                    compact(&mut h, focus)
                 } else if is_command {
                     h.run_command_with(&line, images, &sink)
                 } else {
@@ -2876,13 +2884,15 @@ fn submit(
     }
 }
 
+/// What `/compact` has to keep. `None` if the line is something else.
+fn focus_of(line: &str) -> Option<&str> {
+    let focus = line.trim().strip_prefix("/compact")?;
+    (focus.is_empty() || focus.starts_with(char::is_whitespace)).then_some(focus.trim())
+}
+
 /// Shortens the conversation as a turn of its own, so that it can be stopped.
-fn compact(harness: &mut AgentHarness) -> Result<String> {
-    let turn = harness.control.run();
-    let _turn = crate::turn::join(Some(turn.signal.clone()));
-    harness.was_stopped = false;
-    let result = harness.compact_now(0);
-    harness.was_stopped = result.is_err() && turn.signal.is_stopped();
+fn compact(harness: &mut AgentHarness, focus: &str) -> Result<String> {
+    let result = harness.compact(Some(focus));
     match result {
         _ if harness.was_stopped => Ok("[Stopped by the user.]".into()),
         Ok((before, after)) => Ok(format!(

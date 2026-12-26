@@ -730,6 +730,21 @@ class KestrelClient:
         """Saves the conversation as it is now as another session, and returns the ID of that."""
         return str(self.rpc("session.fork", {})["copy"])
 
+    def compact(self, focus: Optional[str] = None) -> Dict[str, int]:
+        """Replaces the older messages by a summary, which `focus` says what to keep in. Returns the
+        size of the context in tokens `before` and `after`."""
+        return self.rpc("session.compact", {"focus": focus})
+
+    def context(self) -> Dict[str, Any]:
+        """What the next request to the model consists of: its size in `tokens`, the `parts` of that,
+        each with a `name` and `tokens`, the `window` of the model, and the size to `compact_at`."""
+        return self.rpc("session.context", {})
+
+    def subagents(self) -> List[Dict[str, Any]]:
+        """The subagents that are set up, each with its `name`, `description`, `mode`, `model` and
+        `file`."""
+        return list(self.rpc("subagents.list", {})["subagents"])
+
     def save(self, name: Optional[str] = None) -> str:
         """Saves this session in the project, with a name if you give one, and returns its ID."""
         return str(self.rpc("session.save", {"name": name})["session_id"])
@@ -889,6 +904,15 @@ class AsyncKestrelClient:
 
     async def fork(self) -> str:
         return await asyncio.to_thread(self._sync.fork)
+
+    async def compact(self, focus: Optional[str] = None) -> Dict[str, int]:
+        return await asyncio.to_thread(self._sync.compact, focus)
+
+    async def context(self) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.context)
+
+    async def subagents(self) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(self._sync.subagents)
 
     async def save(self, name: Optional[str] = None) -> str:
         return await asyncio.to_thread(self._sync.save, name)

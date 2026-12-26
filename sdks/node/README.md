@@ -110,6 +110,8 @@ These need Kestrel 0.10.0:
 ```ts
 await client.prompt("Add a dark mode");
 const { text } = await client.rewind(1); // before the last message, with the files
+await client.compact("the API design"); // summarizes older messages, and keeps what you name (from 0.11.0 on)
+(await client.context()).parts; // what fills the context (from 0.11.0 on)
 const copy = await client.fork(); // saves the conversation as it is now, and returns the ID of the copy
 await client.save("dark mode"); // Kestrel saves a session only if you ask for it
 

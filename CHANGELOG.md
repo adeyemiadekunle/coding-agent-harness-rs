@@ -14,13 +14,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - VS Code: the setting `kestrel.suggestions`. Zed: through `kestrel serve --http`. JetBrains IDEs would need a plugin of their own.
   - `kestrel serve`: `code.suggest`, `POST /v1/suggest`, and `POST /v1/completions` in the format of OpenAI. Python, Node.js and Rust: `suggest`.
   - WebAssembly: `suggestion_request` and `read_suggestion`, as the page itself asks the model. The demo on the website has no editor to show them in.
+- **Your own subagents as Markdown files**, in `.kestrel/agents` for a project, in the folder `agents` next to your settings for all of them, or in a plugin. `/agents` lists them. [How to write one](README.md#subagents).
+  - They work wherever Kestrel does: in the terminal, editors, `kestrel serve`, the GitHub Action, and the SDKs. `kestrel serve` has `subagents.list` and `GET /v1/subagents`, and Python, Node.js and Rust have `subagents`.
+  - Subagents in the settings have two new fields: `description` and `disallowed_tools`.
+- **Projects set up for Claude Code work without changes.** Besides `CLAUDE.md` and skills, Kestrel now reads their subagents (`.claude/agents`), commands (`.claude/commands`) and MCP servers (`.mcp.json`). Those that can start programs or change files stay off until you run `kestrel trust`. [What it reads](README.md#projects-set-up-for-claude-code).
+  - This also works in all of the packages above.
+- **`/compact <what to keep>`** tells Kestrel what the summary of older messages has to keep.
+- **`/tokens` shows what fills the context**: tools, instructions, your messages, tool results and more.
+  - Both work in the terminal app, `kestrel repl` and editors. `kestrel serve` has `session.compact` and `session.context`. Python and Node.js: `compact` and `context`. Rust: `compact` and `context_parts`.
+- WebAssembly and the demo on the website have none of these four, as they read no files on the computer, start no subagents, and leave the conversation to the page.
 
 ### Changed
+- A subagent that you have set up never gets more than you gave it. The model could choose another mode or other tools for it before.
 - A `thinking_budget_tokens` of 0 asks GPT, Grok and models with the same kind of API not to think at all. It used to ask for a little.
 - **The chat in VS Code has a new design.** The message, its files, the mode, the model and the send button are in one box that also fits a narrow panel. Steps take less room, each change is a card with its file, and you allow or deny with two buttons next to each other. An empty chat offers ways to start.
   - It follows the colours of your theme, as before. Other editors have a chat of their own, so nothing changes in Zed and JetBrains IDEs, and neither in the other packages.
 
 ### Fixed
+- The model was never told which subagents are in your settings, so it only used them by chance.
+- In Rust, a subagent that a program adds comes before one of the same name in the settings.
 - In VS Code, the number on Kestrel's icon stayed there after you had answered its question.
 - In VS Code, a new chat sometimes offered no commands after `/`.
 

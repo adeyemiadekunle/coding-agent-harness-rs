@@ -103,30 +103,39 @@ impl From<(SkillFrontmatter, McpSkill)> for SkillRecord {
 impl SkillRecord {
     /// The tools the skill asks for, by the names they have here.
     pub fn tools(&self) -> Vec<&str> {
-        let mut tools: Vec<&str> = Vec::new();
-        for name in &self.meta.allowed_tools {
-            // Claude Code can limit a tool to some commands: `Bash(git diff:*)`.
-            let name = name.split('(').next().unwrap_or_default().trim();
-            let name = match name {
-                "Read" => "read_file",
-                "Write" => "write_file",
-                "Edit" | "MultiEdit" => "edit_file",
-                "Bash" => "bash",
-                "Glob" => "glob_files",
-                "Grep" => "grep_search",
-                "LS" => "list_dir",
-                "Task" | "Agent" => "subagent",
-                "TodoWrite" => "task_plan",
-                "WebFetch" => "web_fetch",
-                "WebSearch" => "web_search",
-                other => other,
-            };
-            if !name.is_empty() && !tools.contains(&name) {
-                tools.push(name);
-            }
-        }
-        tools
+        own_names(&self.meta.allowed_tools)
     }
+}
+
+/// The names that these tools have here, which can be those of Claude Code.
+pub(crate) fn own_names(tools: &[String]) -> Vec<&str> {
+    let mut own: Vec<&str> = Vec::new();
+    for name in tools {
+        // Claude Code can limit a tool to some commands: `Bash(git diff:*)`.
+        let name = name.split('(').next().unwrap_or_default().trim();
+        let name = match name {
+            "Read" => "read_file",
+            "Write" => "write_file",
+            "Edit" | "MultiEdit" => "edit_file",
+            "Bash" => "bash",
+            "Glob" => "glob_files",
+            "Grep" => "grep_search",
+            "LS" => "list_dir",
+            "Task" | "Agent" => "subagent",
+            "TodoWrite" => "task_plan",
+            "BashOutput" => "task_output",
+            "KillShell" | "KillBash" => "task_stop",
+            "Skill" => "skill_load",
+            "WebFetch" => "web_fetch",
+            "WebSearch" => "web_search",
+            // Here, a tool of an MCP server is `server__tool`.
+            other => other.strip_prefix("mcp__").unwrap_or(other),
+        };
+        if !name.is_empty() && !own.contains(&name) {
+            own.push(name);
+        }
+    }
+    own
 }
 
 /// What the user decided about skills with `kestrel skill disable` and `kestrel skill trust`.

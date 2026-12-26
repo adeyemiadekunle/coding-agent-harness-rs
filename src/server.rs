@@ -11,6 +11,7 @@ use crate::memory::{MemoryScope, MemoryStore};
 use crate::plugins::PluginManager;
 use crate::policy::{ActionKind, AnswerHandler, Question, WorkspacePolicy};
 use crate::skills::SkillManager;
+use crate::tools::subagent_tool::SubagentPreset;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 use crate::turn::TurnControl;
 use crate::worktree::WorktreeManager;
@@ -337,6 +338,7 @@ struct SharedRpcState {
     skills: Arc<SkillManager>,
     plugins: Arc<PluginManager>,
     commands: Arc<CommandRegistry>,
+    subagents: Arc<[SubagentPreset]>,
     memory: Arc<MemoryStore>,
     checkpoints: Arc<CheckpointManager>,
     suggestions: Arc<crate::suggest::Suggestions>,
@@ -352,6 +354,7 @@ impl SharedRpcState {
             skills: harness.skills.clone(),
             plugins: harness.plugins.clone(),
             commands: harness.commands.clone(),
+            subagents: harness.subagent_presets.clone().into(),
             memory: harness.memory.clone(),
             checkpoints: harness.checkpoints.clone(),
             suggestions: harness.suggestions(),
@@ -442,6 +445,7 @@ const SHARED_METHODS: &[&str] = &[
     "skills.load",
     "skills.read_resource",
     "plugins.list",
+    "subagents.list",
     "commands.list",
     "commands.expand",
     "memory.save",
@@ -574,6 +578,18 @@ fn answer_shared_rpc(state: &SharedRpcState, method: &str, params: &Value) -> Rp
                 })
             });
             json!({ "plugins": items.collect::<Vec<_>>() })
+        }
+        "subagents.list" => {
+            let items = state.subagents.iter().map(|s| {
+                json!({
+                    "name": s.name,
+                    "description": s.description.as_ref().or(s.role.as_ref()),
+                    "mode": s.mode,
+                    "model": s.model,
+                    "file": s.file,
+                })
+            });
+            json!({ "subagents": items.collect::<Vec<_>>() })
         }
         "commands.list" => {
             let items = state.commands.list().into_iter().map(|c| {
@@ -899,6 +915,17 @@ fn answer_session_rpc(
             })
         }
         "session.fork" => json!({ "copy": harness.fork()? }),
+        "session.compact" => {
+            let _guard = InFlightGuard::new(in_flight);
+            let (before, after) = harness.compact(optional_text(&params, "focus"))?;
+            json!({ "before": before, "after": after })
+        }
+        "session.context" => json!({
+            "tokens": harness.context_tokens(),
+            "window": harness.client.capabilities.context_window,
+            "compact_at": harness.compact_at(),
+            "parts": harness.context_parts(),
+        }),
         "session.save" => {
             if let Some(name) = optional_text(&params, "name") {
                 harness.session.rename(name)?;
@@ -956,6 +983,8 @@ fn refused_now(method: &str) -> RpcError {
         | "session.messages"
         | "session.rewind"
         | "session.fork"
+        | "session.compact"
+        | "session.context"
         | "session.save"
         | "session.resume"
         | "session.export"
@@ -1155,6 +1184,7 @@ pub fn handle_http_daemon_request(
     let shared = match (method, clean_path) {
         ("GET", "/v1/skills") => Some(("skills.list", json!({}))),
         ("GET", "/v1/plugins") => Some(("plugins.list", json!({}))),
+        ("GET", "/v1/subagents") => Some(("subagents.list", json!({}))),
         ("GET", "/v1/commands") => Some(("commands.list", json!({}))),
         ("POST", "/v1/commands/expand") => Some(("commands.expand", args())),
         ("GET", "/v1/memory") => Some(("memory.list", json!({}))),

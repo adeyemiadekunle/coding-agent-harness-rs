@@ -40,6 +40,8 @@ A `?` marks what you can leave out.
 | `session.messages` | | `messages`: those of the user, the last one first, each with `number`, `text`, `images` |
 | `session.rewind` | `number`: go back to before this message, `keep_files?` (default false: later changes to files are taken back) | `text`, `images`, `restored`, `notes`, `copy` (the session with the conversation as it was, if this one was saved) |
 | `session.fork` | | `copy`: a saved session with the conversation as it is now |
+| `session.compact` | `focus?`: what the summary has to keep | `before`, `after`: the size of the context in tokens. From version 0.11.0 on |
+| `session.context` | | `tokens`, `parts`: what fills the context, each with a `name` and `tokens`, `window`, `compact_at`. From version 0.11.0 on |
 | `session.save` | `name?` | `session_id`, `name` |
 | `session.resume` | `session`: its ID or name | `session_id`, `title` |
 | `session.export` | | `markdown` |
@@ -60,6 +62,7 @@ A `?` marks what you can leave out.
 | `skills.load` | `name` | `name`, `description`, `source`, `body`, `resources` |
 | `skills.read_resource` | `name`, `path` | `content` |
 | `plugins.list` | | `plugins` |
+| `subagents.list` | | `subagents`, each with `name`, `description`, `mode`, `model`, `file`. From version 0.11.0 on |
 | `commands.list` | | `commands` |
 | `commands.expand` | `input`, such as `/review src` | `name`, `prompt`, `images?` |
 | `memory.save` | `content`, `key?`, `tags?`, `scope?` (`workspace` or `global`), `importance?` (default 3) | The entry |
@@ -173,6 +176,7 @@ Every request needs the header `Authorization: Bearer <token>`, except `/health`
 | `POST /v1/completions` | The same in the format of OpenAI's completions, for editors such as Zed: `prompt`, with the marks of Qwen or StarCoder for the cursor, or with a `suffix`. The answer has one choice |
 | `GET /v1/skills` | `skills.list` |
 | `GET /v1/plugins` | `plugins.list` |
+| `GET /v1/subagents` | `subagents.list` |
 | `GET /v1/commands` | `commands.list` |
 | `POST /v1/commands/expand` | `commands.expand` |
 | `GET /v1/memory` | `memory.list` |

@@ -1803,6 +1803,9 @@ fn load_config(cli: &Cli, workspace: &Path) -> Result<HarnessConfig> {
     for problem in &config.unknown_settings {
         eprintln!("warning: unknown setting in {problem}");
     }
+    for problem in &config.file_problems {
+        eprintln!("warning: {}", sanitize_terminal_inline(problem));
+    }
     if !config.ignored_workspace_settings.is_empty() {
         eprintln!(
             "warning: ignored {} setting(s) from this workspace's config because it is not trusted.\n         Review them with `kestrel trust --list`, then enable with `kestrel trust`.",

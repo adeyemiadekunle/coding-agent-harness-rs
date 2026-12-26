@@ -3,6 +3,7 @@
 use crate::agent::AgentHarness;
 use crate::checkpoint::CheckpointManager;
 use crate::config::{usd, HarnessConfig, ModelProfile};
+use crate::context::ContextPart;
 use crate::llm::capabilities::ModelSpec;
 use crate::llm::types::TokenUsage;
 use crate::memory::MemoryStore;
@@ -15,7 +16,7 @@ use anyhow::Result;
 use std::sync::{Arc, Mutex};
 
 /// The numbers that a turn changes, as of its last step.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Usage {
     pub tokens: TokenUsage,
     pub cost_usd: f64,
@@ -23,10 +24,11 @@ pub(crate) struct Usage {
     pub context: usize,
     pub window: usize,
     pub compact_at: usize,
+    pub parts: Vec<ContextPart>,
 }
 
 impl Usage {
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         let used = &self.tokens;
         let cached = match used.input_tokens {
             0 => String::new(),
@@ -44,8 +46,49 @@ impl Usage {
             self.context,
             self.window,
             self.compact_at
-        )
+        ) + &filled(&self.parts)
     }
+}
+
+/// What fills the context, as a table.
+fn filled(parts: &[ContextPart]) -> String {
+    let all: usize = parts.iter().map(|part| part.tokens).sum();
+    if all == 0 {
+        return String::new();
+    }
+    let lines = parts.iter().map(|part| {
+        let share = (100.0 * part.tokens as f64 / all as f64).round();
+        format!("\n  {:<24} {:>9} {share:>3}%", part.name, part.tokens)
+    });
+    format!(
+        "\nWhat fills the context, in tokens (estimated):{}",
+        lines.collect::<String>()
+    )
+}
+
+/// The subagents that are set up, and what each may do.
+pub(crate) fn agents(harness: &AgentHarness) -> String {
+    let all = &harness.subagent_presets;
+    if all.is_empty() {
+        return "No subagents are set up. Write one as a Markdown file in .kestrel/agents.".into();
+    }
+    let root = &harness.policy.canonical_root;
+    let lines = all.iter().map(|agent| {
+        let about = agent.description.as_deref().or(agent.role.as_deref());
+        let what = match agent.mode.eq_ignore_ascii_case("explore") {
+            true => "only reads",
+            false => "can change files",
+        };
+        let file = agent.file.as_deref();
+        let from = file.map(|file| file.strip_prefix(root).unwrap_or(file).display());
+        let from = from.map_or(String::new(), |from| format!(", {from}"));
+        visible(&format!(
+            "  {:<22} [{what}{from}] {}",
+            agent.name,
+            about.unwrap_or_default()
+        ))
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// What can be looked at while a turn runs on another thread, which has the agent itself.
@@ -72,7 +115,7 @@ impl Watch {
     }
 
     pub fn usage(&self) -> Usage {
-        *self.usage.lock().unwrap()
+        self.usage.lock().unwrap().clone()
     }
 
     /// Runs a command that needs no more than this. `None` if it is another one.
@@ -185,6 +228,7 @@ pub(crate) fn run(
         }
         "/skills" => Ok(skills(harness)),
         "/plugins" => Ok(plugins(harness)),
+        "/agents" => Ok(agents(harness)),
         "/save" => harness.session.save().map(|path| {
             let id = &harness.session.id;
             format!("Saved session {id} in {}", path.display())

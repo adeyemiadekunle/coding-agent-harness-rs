@@ -255,6 +255,24 @@ impl ToolRegistry {
         extra_deferred_tools: Vec<Arc<dyn Tool>>,
         allowed_tools: Option<&[String]>,
     ) -> (Self, Arc<ToolCatalog>) {
+        let allowed = allowed_tools.unwrap_or_default();
+        Self::with_catalog_chosen(
+            read_only,
+            include_subagent,
+            extra_deferred_tools,
+            allowed,
+            &[],
+        )
+    }
+
+    /// The same without the `disallowed` tools. An empty list of `allowed` ones allows all.
+    pub(crate) fn with_catalog_chosen(
+        read_only: bool,
+        include_subagent: bool,
+        extra_deferred_tools: Vec<Arc<dyn Tool>>,
+        allowed: &[String],
+        disallowed: &[String],
+    ) -> (Self, Arc<ToolCatalog>) {
         let mut tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(fs_tools::ReadFileTool),
             Arc::new(search_tools::ListDirTool),
@@ -301,17 +319,24 @@ impl ToolRegistry {
             }
         }
 
-        let allowed_tools = allowed_tools.filter(|allow| !allow.is_empty());
-        if let Some(allow) = allowed_tools {
-            tools.retain(|t| {
-                let name = t.definition().name;
-                allow.iter().any(|a| a.eq_ignore_ascii_case(&name))
-            });
-        }
+        let is_in = |list: &[String], name: &str| {
+            let name = name.to_ascii_lowercase();
+            list.iter().any(|entry| {
+                let entry = entry.trim().to_ascii_lowercase();
+                match entry.strip_suffix('*') {
+                    Some(start) => name.starts_with(start),
+                    None => name == entry,
+                }
+            })
+        };
+        tools.retain(|t| {
+            let name = t.definition().name;
+            (allowed.is_empty() || is_in(allowed, &name)) && !is_in(disallowed, &name)
+        });
 
         // A subagent's own list of tools is short, and what it was given to use.
         let waits = |t: &Arc<dyn Tool>| {
-            allowed_tools.is_none() && !CORE_TOOLS.contains(&t.definition().name.as_str())
+            allowed.is_empty() && !CORE_TOOLS.contains(&t.definition().name.as_str())
         };
         let mut visible = Self::default();
         visible.register(Arc::new(CodeExecuteTool));

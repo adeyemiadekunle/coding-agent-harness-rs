@@ -91,6 +91,8 @@ This needs Kestrel 0.10.0.
 ```python
 client.prompt("Add a dark mode")
 back = client.rewind(1)             # before the last message, with the files; back["text"] is the message
+client.compact("the API design")    # summarizes older messages, and keeps what you name (from 0.11.0 on)
+client.context()["parts"]           # what fills the context (from 0.11.0 on)
 copy = client.fork()                # saves the conversation as it is now, and returns the ID of the copy
 client.save("dark mode")            # Kestrel saves a session only if you ask for it
 

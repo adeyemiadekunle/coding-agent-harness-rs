@@ -234,6 +234,67 @@ pub fn estimate_request_tokens(messages: &[Message], tools: &[ToolDefinition]) -
     estimate_messages_tokens(messages) + schemas / 4
 }
 
+/// A part of what the model gets with each request.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct ContextPart {
+    /// Such as `tool results`.
+    pub name: &'static str,
+    /// An estimate.
+    pub tokens: usize,
+}
+
+/// What a request consists of, the largest part first. The parts add up to about `total` tokens.
+pub(crate) fn context_parts(
+    messages: &[Message],
+    tools: &[ToolDefinition],
+    total: usize,
+) -> Vec<ContextPart> {
+    const NOTES: &str = "rules, skills and notes";
+    let mut parts: Vec<ContextPart> = Vec::new();
+    let mut add = |name: &'static str, size: usize| match parts.iter_mut().find(|p| p.name == name)
+    {
+        Some(part) => part.tokens += size,
+        None => parts.push(ContextPart { name, tokens: size }),
+    };
+    add("tools", estimate_request_tokens(&[], tools) * 4);
+    for message in messages {
+        let is_summary = message.parts.first().is_some_and(
+            |part| matches!(part, ContentPart::Text { text } if text.starts_with(SUMMARY_TAG)),
+        );
+        for (i, part) in message.parts.iter().enumerate() {
+            let text = match part {
+                ContentPart::Text { text } => text.as_str(),
+                _ => "",
+            };
+            let is_from_harness = text.starts_with("[harness]") || text.starts_with(TOOL_IMAGES);
+            let name = match (message.role, part) {
+                (_, ContentPart::Image { .. }) => "images",
+                (_, ContentPart::ToolResult(_)) => "tool results",
+                (_, ContentPart::ToolCall(_)) => "tool calls",
+                (Role::System, _) => "instructions",
+                (Role::Assistant, _) => "replies",
+                (Role::User, _) if text.starts_with(USER_TAG) => "your messages",
+                (Role::User, _) if i == 0 && is_summary => "summary",
+                (Role::User, _) if i == 0 && !is_from_harness => "your messages",
+                _ => NOTES,
+            };
+            let alone = Message {
+                role: message.role,
+                parts: vec![part.clone()],
+            };
+            add(name, estimate_messages_tokens(&[alone]) * 4);
+        }
+    }
+    let all: usize = parts.iter().map(|part| part.tokens).sum();
+    for part in &mut parts {
+        part.tokens = (part.tokens as f64 / all.max(1) as f64 * total as f64).round() as usize;
+    }
+    parts.retain(|part| part.tokens > 0);
+    parts.sort_by_key(|part| std::cmp::Reverse(part.tokens));
+    parts
+}
+
 /// Where the last reply of the model starts, if it called tools whose results it has not seen yet.
 pub(crate) fn first_unread(messages: &[Message]) -> Option<usize> {
     let last = messages.iter().rposition(|m| m.role == Role::Assistant)?;
@@ -363,7 +424,7 @@ pub fn compact_conversation(
     user_budget: usize,
 ) -> Result<Vec<Message>> {
     compact_with(messages, keep_recent, user_budget, |old| match client {
-        Some(client) => summarize_with_llm(client, old, &mut TokenUsage::default()),
+        Some(client) => summarize_with_llm(client, old, None, &mut TokenUsage::default()),
         None => Ok(deterministic_summary(old)),
     })
 }
@@ -441,12 +502,23 @@ const SUMMARY_SECTIONS: &str =
 
 /// Asks for a summary at the end of the conversation itself. The provider has all of it in its cache
 /// but for this message.
-pub(crate) fn request_for_summary() -> Message {
+pub(crate) fn request_for_summary(focus: Option<&str>) -> Message {
+    let focus = what_to_keep(focus);
     Message::user(format!(
         "[harness] This conversation is getting too long, so its older part will be replaced by a \
          summary. Write it now, as your whole reply, and do not call any tools. Another engineer has \
-         to be able to go on with it, without seeing the conversation. {SUMMARY_SECTIONS}"
+         to be able to go on with it, without seeing the conversation. {SUMMARY_SECTIONS}{focus}"
     ))
+}
+
+/// What the user wrote after `/compact`.
+fn what_to_keep(focus: Option<&str>) -> String {
+    let focus = focus.map(str::trim).filter(|focus| !focus.is_empty());
+    focus.map_or_else(String::new, |focus| {
+        format!(
+            " The user asks for this in the summary, which comes before what is said above: {focus}"
+        )
+    })
 }
 
 /// The older messages as a text to summarize, with long results cut.
@@ -493,6 +565,7 @@ pub(crate) fn transcript(old_messages: &[Message], max_chars: usize) -> String {
 pub(crate) fn summarize_with_llm(
     client: &LlmClient,
     old_messages: &[Message],
+    focus: Option<&str>,
     used: &mut TokenUsage,
 ) -> Result<String> {
     // The summarizer is often a smaller model. Two characters per token is a cautious reading, and
@@ -503,7 +576,8 @@ pub(crate) fn summarize_with_llm(
         vec![
             Message::system(format!(
                 "Summarize the following coding session so that another engineer can continue it \
-                 without seeing it. {SUMMARY_SECTIONS}"
+                 without seeing it. {SUMMARY_SECTIONS}{}",
+                what_to_keep(focus)
             )),
             Message::user(transcript),
         ],

@@ -325,6 +325,10 @@ async function scriptedModel(answer) {
         res.end(JSON.stringify({ choices: [delta] }));
         return;
       }
+      if (!JSON.parse(body).stream) {
+        res.end(JSON.stringify({ choices: [{ message: delta, finish_reason: "stop" }] }));
+        return;
+      }
       const choices = [{ delta, finish_reason: "stop" }];
       const usage = { prompt_tokens: 100_000, completion_tokens: 0 };
       res.setHeader("content-type", "text/event-stream");
@@ -482,6 +486,28 @@ test("code is suggested at the cursor", async () => {
     const found = await client.suggest({ before: "x = ", after: ";\n", path: "a.js", others });
     assert.deepEqual([found.text, found.model], ["b()", "small"]);
     assert.match(JSON.parse(model.asked[0]).prompt, /function b/);
+  } finally {
+    await client.close();
+    model.close();
+  }
+});
+
+test("the context can be seen and compacted", async () => {
+  const model = await scriptedModel(() => ({ content: "Done." }));
+  const agents = path.join(model.options.workspace, ".kestrel", "agents");
+  fs.mkdirSync(agents, { recursive: true });
+  fs.writeFileSync(path.join(agents, "looker.md"), "---\ndescription: Looks.\ntools: Read\n---\nLook.\n");
+  const client = await KestrelClient.connect(model.options);
+  try {
+    for (let i = 0; i < 6; i += 1) await client.prompt("word ".repeat(500));
+    const context = await client.context();
+    assert.ok(context.parts.some((part) => part.name === "your messages"));
+    assert.ok(context.tokens < context.window);
+    const sizes = await client.compact("the names");
+    assert.ok(sizes.after < sizes.before);
+    assert.match(model.asked.at(-1), /the names/);
+    const looker = (await client.subagents()).find((agent) => agent.name === "looker");
+    assert.equal(looker.mode, "explore");
   } finally {
     await client.close();
     model.close();

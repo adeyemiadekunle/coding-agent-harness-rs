@@ -7,7 +7,7 @@
 - Allow or deny what needs your approval.
 - Select code and choose **Add the Selection to the Chat** from its menu to ask about it. You can add files and paste images too.
 - Change the model and the mode below the message, and go on with earlier chats.
-- Type `/` for commands, such as `/undo` and `/review`.
+- Type `/` for commands, such as `/undo` and `/review`. With Kestrel 0.11.0 or newer, `/tokens` shows what fills the context, and `/compact <what to keep>` makes room.
 - Let it suggest code while you type, if you want that.
 
 ## Set it up

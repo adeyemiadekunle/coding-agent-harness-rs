@@ -428,7 +428,7 @@ return { single, parallel };
     let all_reqs = captured.lock().unwrap();
     let sec_req = all_reqs
         .iter()
-        .find(|r| r.body.contains("Security Auditor"))
+        .find(|r| r.body.contains("Dynamic Subagent Role: Security Auditor"))
         .expect("captured request for Security Auditor child");
     assert!(
         sec_req

@@ -246,6 +246,46 @@ fn derive_fallback_description(body: &str) -> String {
 /// assert!(parsed.body.contains("Always check"));
 /// ```
 pub fn parse_skill_markdown(raw: &str, fallback_name: &str) -> ParsedSkill {
+    let (fields, body) = split_frontmatter(raw);
+    let mut fm = SkillFrontmatter::default();
+    for FrontmatterField { key, text, list } in fields {
+        match key.as_str() {
+            "name" => fm.name = text,
+            "description" => fm.description = text,
+            "version" if !text.is_empty() => fm.version = Some(text),
+            "globs" | "paths" | "files" => fm.globs = list,
+            "triggers" | "keywords" => fm.triggers = list,
+            "allowed_tools" | "tools" => fm.allowed_tools = list,
+            "tags" => fm.tags = list,
+            "disable_model_invocation" => fm.disable_model_invocation = parse_yaml_bool(&text),
+            _ => {}
+        }
+    }
+    if fm.name.trim().is_empty() {
+        fm.name = fallback_name.trim().to_string();
+    }
+    if fm.description.trim().is_empty() {
+        fm.description = derive_fallback_description(&body);
+    }
+    ParsedSkill {
+        frontmatter: fm,
+        body,
+    }
+}
+
+/// A line of the YAML at the top of a Markdown file, such as `tools: Read, Grep`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrontmatterField {
+    /// In lower case, with `_` for `-`.
+    pub key: String,
+    pub text: String,
+    /// The same as a list, with one item if it is none.
+    pub list: Vec<String>,
+}
+
+/// Splits a Markdown file into the YAML between `---` lines at its top, and the text after it.
+pub fn split_frontmatter(raw: &str) -> (Vec<FrontmatterField>, String) {
     let normalized = raw.replace("\r\n", "\n");
     let trimmed_bom = normalized.strip_prefix('\u{feff}').unwrap_or(&normalized);
 
@@ -269,7 +309,7 @@ pub fn parse_skill_markdown(raw: &str, fallback_name: &str) -> ParsedSkill {
         (None, trimmed_bom.trim())
     };
 
-    let mut fm = SkillFrontmatter::default();
+    let mut fields = Vec::new();
     if let Some(yaml) = frontmatter_text {
         let lines: Vec<&str> = yaml.lines().collect();
         let mut i = 0usize;
@@ -341,36 +381,18 @@ pub fn parse_skill_markdown(raw: &str, fallback_name: &str) -> ParsedSkill {
                     Vec::new()
                 };
 
-                match key.as_str() {
-                    "name" => fm.name = scalar,
-                    "description" => fm.description = scalar,
-                    "version" if !scalar.is_empty() => fm.version = Some(scalar),
-                    "globs" | "paths" | "files" => fm.globs = list_vals,
-                    "triggers" | "keywords" => fm.triggers = list_vals,
-                    "allowed_tools" | "tools" => fm.allowed_tools = list_vals,
-                    "tags" => fm.tags = list_vals,
-                    "disable_model_invocation" => {
-                        fm.disable_model_invocation = parse_yaml_bool(val)
-                    }
-                    _ => {}
-                }
+                fields.push(FrontmatterField {
+                    key,
+                    text: scalar,
+                    list: list_vals,
+                });
             } else {
                 i += 1;
             }
         }
     }
 
-    if fm.name.trim().is_empty() {
-        fm.name = fallback_name.trim().to_string();
-    }
-    if fm.description.trim().is_empty() {
-        fm.description = derive_fallback_description(body_text);
-    }
-
-    ParsedSkill {
-        frontmatter: fm,
-        body: body_text.to_string(),
-    }
+    (fields, body_text.to_string())
 }
 
 /// Portable glob matcher supporting `*` (single segment), `**` (recursive), and `?` (single char).
